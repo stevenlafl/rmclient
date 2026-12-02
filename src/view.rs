@@ -151,7 +151,10 @@ impl ApplicationHandler<Event> for App {
                 eprintln!("{s}");
                 el.exit();
             }
-            Event::Rotation(r) => self.rotation = r,
+            Event::Rotation(r) => {
+                self.rotation = r;
+                log::info!("tablet rotation {r}, showing {}", (self.rotation + self.extra).rem_euclid(360));
+            }
             Event::Cursor(c) => self.cursor = c,
             Event::Resized(..) | Event::Updated(..) => {}
         }
@@ -167,6 +170,7 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => match event.logical_key {
                 Key::Character(c) if c.as_str() == "r" => {
                     self.extra = (self.extra + 90) % 360;
+                    log::info!("r pressed, showing {}", (self.rotation + self.extra).rem_euclid(360));
                     if let Some(w) = &self.window {
                         w.request_redraw();
                     }
