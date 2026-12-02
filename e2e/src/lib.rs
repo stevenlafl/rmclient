@@ -35,16 +35,55 @@ pub async fn pair_on_bench(base: &Url, device_id: &str, desc: &str) -> Result<Ap
     Ok(api)
 }
 
-/// The test picture for update number `n`: a gradient that shifts per update.
-pub fn pixel(n: u32, x: u16, y: u16) -> u16 {
-    (x as u32 * 7 + y as u32 * 13 + n * 101) as u16
+const WHITE: u16 = 0xffff;
+const BLACK: u16 = 0x0000;
+const GRID: u16 = 0xc618; // light grey
+
+/// The page the sim starts with: white, a grey 100 px grid, a black border and a black
+/// triangle in the top-left corner, so a viewer can tell orientation and placement by eye.
+pub fn draw_page(fb: &mut Framebuffer) {
+    let (w, h) = (fb.width as usize, fb.height as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let border = x < 4 || y < 4 || x >= w - 4 || y >= h - 4;
+            let marker = x + y < 160;
+            let grid = x % 100 == 0 || y % 100 == 0;
+            fb.pixels[y * w + x] = if border || marker { BLACK } else if grid { GRID } else { WHITE };
+        }
+    }
 }
 
-pub fn rect_for(n: u32, x: u16, y: u16, w: u16, h: u16) -> Rect {
+/// Pen position for update `n`: a wavy line working down the page.
+pub fn pen(n: u32, w: u16, h: u16) -> (u16, u16) {
+    let (w, h) = (w as f64, h as f64);
+    let x = w / 2.0 + w * 0.38 * (n as f64 * 0.05).sin();
+    let m = h / 12.0;
+    let y = m + (n as f64 * 3.0) % (h - 2.0 * m);
+    (x as u16, y as u16)
+}
+
+/// Draw a pen dot into the sim's own picture and return the rect around it.
+pub fn draw_dot(fb: &mut Framebuffer, (cx, cy): (u16, u16), r: i32) -> (u16, u16, u16, u16) {
+    let (w, h) = (fb.width as i32, fb.height as i32);
+    let (x0, y0) = ((cx as i32 - r).max(0), (cy as i32 - r).max(0));
+    let (x1, y1) = ((cx as i32 + r + 1).min(w), (cy as i32 + r + 1).min(h));
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (dx, dy) = (x - cx as i32, y - cy as i32);
+            if dx * dx + dy * dy <= r * r {
+                fb.pixels[(y * w + x) as usize] = BLACK;
+            }
+        }
+    }
+    (x0 as u16, y0 as u16, (x1 - x0) as u16, (y1 - y0) as u16)
+}
+
+/// A rect carrying the current pixels of `fb` in that area.
+pub fn rect_from(fb: &Framebuffer, x: u16, y: u16, w: u16, h: u16) -> Rect {
     let mut pixels = Vec::with_capacity(w as usize * h as usize * 2);
     for yy in y..y + h {
         for xx in x..x + w {
-            pixels.extend_from_slice(&pixel(n, xx, yy).to_le_bytes());
+            pixels.extend_from_slice(&fb.pixels[yy as usize * fb.width as usize + xx as usize].to_le_bytes());
         }
     }
     Rect { x, y, w, h, pixels }
@@ -72,6 +111,7 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
     log::info!("sim tablet: room {}", room.id);
     let mut viewers: HashMap<String, Viewer> = HashMap::new();
     let mut fb = Framebuffer::new(script.width, script.height);
+    draw_page(&mut fb);
     let mut keepalive = interval(Duration::from_secs(30));
     let mut ping = interval(Duration::from_secs(1));
     let mut tick = interval(Duration::from_millis(20));
@@ -94,14 +134,12 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
                 }
                 let rects = if !started {
                     started = true;
-                    vec![rect_for(0, 0, 0, script.width, script.height)]
+                    vec![rect_from(&fb, 0, 0, script.width, script.height)]
                 } else if script.updates == 0 || sent < script.updates {
                     sent += 1;
-                    // Two dirty regions per update, like strokes in different places.
-                    let (w, h) = (script.width / 4, script.height / 8);
-                    let x = (sent as u16 * 37) % (script.width - w);
-                    let y = (sent as u16 * 53) % (script.height - h);
-                    vec![rect_for(sent, x, y, w, h), rect_for(sent, script.width - w, script.height - h, w, h)]
+                    // One stroke segment per update, as a pen drawing a line.
+                    let (x, y, w, h) = draw_dot(&mut fb, pen(sent, script.width, script.height), 5);
+                    vec![rect_from(&fb, x, y, w, h)]
                 } else {
                     for v in &ready {
                         v.peer.send(&rfb::encode_shutdown()).ok();
@@ -111,7 +149,6 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     return Ok(fb);
                 };
-                fb.apply(&rects);
                 let bytes = rfb::encode_update(&rects)?;
                 let mut gone = Vec::new();
                 for (id, v) in viewers.iter().filter(|(_, v)| v.version.is_some()) {
