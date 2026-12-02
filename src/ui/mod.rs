@@ -10,6 +10,7 @@ pub mod actions;
 mod library;
 mod login;
 mod menu;
+mod recovery;
 mod screenshare;
 mod sheets;
 
@@ -80,6 +81,7 @@ pub struct App {
     wizard: login::Wizard,
     library: library::Library,
     settings: sheets::Settings,
+    recovery: recovery::Recovery,
     dialog: Option<Dialog>,
     /// UserInfo: filled from the user token once that is read.
     email: String,
@@ -115,6 +117,7 @@ impl App {
             wizard: login::Wizard::new(logged_in),
             library: library::Library::default(),
             settings: sheets::Settings::default(),
+            recovery: recovery::Recovery::default(),
             dialog: None,
             email: String::new(),
             name: String::new(),
@@ -210,7 +213,7 @@ impl App {
             Some(Dialog::Export | Dialog::About | Dialog::Naming(_) | Dialog::LogoutConfirm)
         );
         Ctx {
-            active: !blocking && !wizard_visible && !self.settings.open() && !screen_share_on,
+            active: !blocking && !wizard_visible && !self.settings.open() && !screen_share_on && !self.recovery.visible,
             viewing: false,
             screen_share_on,
             search_view_visible: self.library.search_visible,
@@ -387,6 +390,13 @@ impl App {
                 self.dialogs(ui);
             } else {
                 self.library_screen(ui, &c);
+                // RecoveryPopup's parent is window.contentItem: over the whole app area.
+                self.recovery.poll();
+                for o in self.recovery.ui(ui) {
+                    match o {
+                        recovery::Out::OpenUrl(u) => self.open_url(u),
+                    }
+                }
             }
             self.paint_toast(ui);
         });
@@ -421,6 +431,7 @@ impl App {
                 sheets::Out::ConfirmLogout => self.dialog = Some(Dialog::LogoutConfirm),
                 sheets::Out::WhatsNew => self.dialog = Some(Dialog::WhatsNew),
                 sheets::Out::RestartTutorial => log::info!("onboarding: not built yet"),
+                sheets::Out::DiscoverDevice => self.recovery.discover(ui.ctx()),
                 sheets::Out::Todo(what) => log::info!("{what}: not built yet"),
             }
         }

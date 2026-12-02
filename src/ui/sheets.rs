@@ -16,6 +16,8 @@ pub enum Out {
     ConfirmLogout,
     WhatsNew,
     RestartTutorial,
+    /// "Start recovery": deviceRecovery.discoverDevice().
+    DiscoverDevice,
     /// Not built yet; the name says what.
     Todo(&'static str),
 }
@@ -246,10 +248,14 @@ impl Settings {
                 ] {
                     ui.label(RichText::new(t).size(14.0).color(DARK));
                 }
-                // rm_recover's equivalent is not built, and must never run against Steven's
-                // tablet (CLAUDE.md).
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Read more on ").size(14.0).color(DARK));
+                    if ui.link(RichText::new("support.remarkable.com").size(14.0).color(DARK)).clicked() {
+                        out.push(Out::OpenUrl("https://support.remarkable.com"));
+                    }
+                });
                 if ui.button("Start recovery").clicked() {
-                    out.push(Out::Todo("device recovery (rm_recover)"));
+                    out.push(Out::DiscoverDevice);
                 }
             }
             Page::About => about(ui, &mut self.stack),
