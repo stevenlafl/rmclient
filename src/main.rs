@@ -83,6 +83,9 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("reMarkable")
+            // Wayland takes the window icon from the .desktop file named by the app id
+            // (scripts/install-desktop.sh).
+            .with_app_id("rmclient")
             .with_inner_size([1270.0, 875.0])
             .with_min_inner_size([420.0, 400.0]),
         ..Default::default()

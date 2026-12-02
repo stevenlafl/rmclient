@@ -281,7 +281,7 @@ impl App {
 
     fn viewer_window(&mut self, ctx: &egui::Context) {
         let Some(size) = self.viewer else { return };
-        let builder = ViewportBuilder::default().with_title("Screen Share").with_inner_size(size);
+        let builder = ViewportBuilder::default().with_title("Screen Share").with_app_id("rmclient").with_inner_size(size);
         let (pic, closed, is_active) = (self.pic.clone(), self.viewer_closed.clone(), self.viewer_is_active_window.clone());
         ctx.show_viewport_deferred(viewer_id(), builder, move |ui, _| {
             let (req, keys, full, focused, f11) = ui.input(|i| {
