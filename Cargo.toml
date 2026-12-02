@@ -11,10 +11,14 @@ base64 = "0.22"
 datachannel = { version = "0.16", features = ["vendored-libdatachannel", "log"] }
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 log = "0.4"
+env_logger = "0.11"
+png = "0.18"
+softbuffer = "0.4"
+winit = "0.30"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 url = "2"

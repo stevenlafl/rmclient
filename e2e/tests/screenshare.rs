@@ -60,3 +60,34 @@ async fn viewer_waits_for_a_room() {
     let ended = tokio::time::timeout(std::time::Duration::from_secs(20), view).await.unwrap().unwrap().unwrap();
     assert_eq!(ended, "tablet stopped sharing");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tablet_survives_a_viewer_leaving() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let tablet = pair_on_bench(&base, "SIM-3", "remarkable").await.unwrap();
+    let script = Script { width: 64, height: 96, updates: 150, rotation: 0, cursor: (1, 1) };
+    let tablet_task = tokio::spawn(run_tablet(tablet, script));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // First viewer takes one picture and drops its session mid-stream.
+    let mut first = pair_on_bench(&base, "viewer-a", "desktop-windows").await.unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let fb = session::SharedFb::default();
+    let a = tokio::spawn(async move { session::run(&mut first, fb, tx).await });
+    while !matches!(rx.recv().await, Some(Event::Updated(..))) {}
+    a.abort();
+
+    // A second viewer still gets the stream to the end.
+    let mut second = pair_on_bench(&base, "viewer-b", "desktop-windows").await.unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        session::run(&mut second, session::SharedFb::default(), tx),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ended, "tablet stopped sharing");
+    tablet_task.await.unwrap().expect("tablet must not fail when a viewer leaves");
+}

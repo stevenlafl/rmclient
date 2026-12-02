@@ -1,0 +1,61 @@
+//! Our device identity and device token, one file per cloud:
+//! $XDG_CONFIG_HOME/rmclient/<profile>.json (default ~/.config). The production profile holds a
+//! real pairing with the user's account; bench profiles never mix with it.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::api::Cloud;
+
+#[derive(Serialize, Deserialize)]
+pub struct Profile {
+    /// Generated once; the cloud addresses this client by it (sourceDeviceID, targetClientId).
+    pub device_id: String,
+    pub device_token: Option<String>,
+}
+
+pub fn profile_name(cloud: &Cloud) -> String {
+    match cloud {
+        Cloud::Production => "production".into(),
+        Cloud::Bench(u) => format!(
+            "bench-{}-{}",
+            u.host_str().unwrap_or("local"),
+            u.port_or_known_default().unwrap_or(0)
+        ),
+    }
+}
+
+fn path(cloud: &Cloud) -> Result<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .context("no HOME or XDG_CONFIG_HOME")?;
+    Ok(base.join("rmclient").join(format!("{}.json", profile_name(cloud))))
+}
+
+pub fn load(cloud: &Cloud) -> Result<Profile> {
+    let p = path(cloud)?;
+    match std::fs::read(&p) {
+        Ok(b) => serde_json::from_slice(&b).with_context(|| format!("reading {}", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(Profile { device_id: uuid::Uuid::new_v4().to_string(), device_token: None })
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn save(cloud: &Cloud, p: &Profile) -> Result<()> {
+    let path = path(cloud)?;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(p)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, &path)?;
+    Ok(())
+}

@@ -113,13 +113,18 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
                 };
                 fb.apply(&rects);
                 let bytes = rfb::encode_update(&rects)?;
-                for v in &ready {
-                    for chunk in bytes.chunks(CHUNK) {
-                        v.peer.send(chunk)?;
+                let mut gone = Vec::new();
+                for (id, v) in viewers.iter().filter(|(_, v)| v.version.is_some()) {
+                    let sent_ok = bytes.chunks(CHUNK).try_for_each(|c| v.peer.send(c)).is_ok()
+                        && (sent != 1 || v.peer.send(&rfb::encode_cursor(script.cursor.0, script.cursor.1)).is_ok());
+                    if !sent_ok {
+                        gone.push(id.clone());
                     }
-                    if sent == 1 {
-                        v.peer.send(&rfb::encode_cursor(script.cursor.0, script.cursor.1))?;
-                    }
+                }
+                for id in gone {
+                    // A viewer that went away costs only its own peer.
+                    log::info!("sim tablet: viewer {id} gone");
+                    viewers.remove(&id);
                 }
             }
             m = ws.next() => {
@@ -158,6 +163,7 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
         let ids: Vec<String> = viewers.keys().cloned().collect();
         for id in ids {
             let mut outgoing = Vec::new();
+            let mut closed = false;
             let v = viewers.get_mut(&id).unwrap();
             while let Ok(e) = v.events.try_recv() {
                 match e {
@@ -177,8 +183,14 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
                         }
                     }
                     PeerEvent::Open(l) if l == LABEL => log::info!("sim tablet: channel open to {id}"),
+                    PeerEvent::Closed(_) => closed = true,
                     _ => {}
                 }
+            }
+            if closed {
+                log::info!("sim tablet: viewer {id} closed");
+                viewers.remove(&id);
+                continue;
             }
             for p in outgoing {
                 api.direct(&room.id, &id, json!({"type": "webtrc", "payload": p})).await?;
