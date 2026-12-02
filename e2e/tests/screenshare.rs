@@ -213,3 +213,35 @@ async fn second_channel_is_refused_and_the_first_kept() {
     assert_eq!(updates, 41, "one full frame plus 40 updates");
     assert!(c.fb.lock().unwrap().as_ref().unwrap().pixels == expected.pixels);
 }
+
+/// The app's negotiation timeout ends the session silently (no channel, no window), but an
+/// offer still answered afterwards opens the channel and goes live (onChannelOpened has no
+/// state check, FUN_14005e2b0). A link slower than 10 s still gets its viewer, late.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_after_the_negotiation_timeout_still_goes_live() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let base = bench().await;
+    let tablet = pair_on_bench(&base, "SIM-SERIAL", "remarkable").await.unwrap();
+    let viewer = pair_on_bench(&base, "viewer-uuid", "desktop-windows").await.unwrap();
+    let script = Script {
+        width: 64,
+        height: 96,
+        updates: 3,
+        offer_delay: Duration::from_secs(12),
+        ..Default::default()
+    };
+    let tablet_task = tokio::spawn(run_tablet(tablet, script));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut c = start(viewer);
+    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.send(Cmd::Accept);
+    let t = std::time::Instant::now();
+    c.wait(25, |e| *e == Event::Active(true)).await;
+    assert!(t.elapsed() >= Duration::from_secs(12), "went live before the delayed offer");
+    assert!(!c.seen.iter().any(|e| matches!(e, Event::Disconnected { .. })), "{:?}", c.seen);
+    let end = c.wait(20, |e| matches!(e, Event::Disconnected { .. })).await;
+    assert_eq!(end, Event::Disconnected { reason: "Server is shutting down".into(), code: 1 });
+    let expected = tablet_task.await.unwrap().unwrap();
+    assert!(c.fb.lock().unwrap().as_ref().unwrap().pixels == expected.pixels);
+}

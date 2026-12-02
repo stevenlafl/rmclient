@@ -91,6 +91,9 @@ struct Engine {
     state: State,
     /// Room id held by the broker (set on join, cleared on stop).
     room: Option<String>,
+    /// The room of the last request-offer, for answering signalling that arrives after the
+    /// session ended (see UX-FIX in peer_event).
+    signal_room: Option<String>,
     /// Joined room waiting for accept or decline.
     parked: Option<Room>,
     /// ICE servers from the last startWebRtcNegotiation (Manager::setConfig).
@@ -136,6 +139,7 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
         events,
         state: State::Stopped,
         room: None,
+        signal_room: None,
         parked: None,
         ice: Vec::new(),
         peers: HashMap::new(),
@@ -245,6 +249,7 @@ impl Engine {
         self.state = State::Negotiating;
         self.negotiation_timer = Some(timer());
         self.last_signal = Some(Instant::now());
+        self.signal_room = Some(room.id.clone());
         if let Err(err) = self.api.broadcast(&room.id, json!({"type": "request-offer"})).await {
             log::warn!("request-offer failed: {err:#}");
         }
@@ -333,7 +338,14 @@ impl Engine {
 
     async fn peer_event(&mut self, id: String, pe: PeerEvent) {
         match pe {
-            PeerEvent::Signal(p) => match self.room.clone() {
+            // UX-FIX(roombroker.cpp sendDirectMessage FUN_14011b000, check at line 0x37): after
+            // the 10 s negotiation timeout, `stopped` clears the room id (FUN_140115fe0) but the
+            // tablet's late offer is still answered (no room or state check on the way,
+            // FUN_1401173b0, FUN_1400680f0), and sending the answer with no room id fails a
+            // contract check that calls terminate(): the app crashes. We send it to the room we
+            // asked in, so a link slower than 10 s goes live late; on the wire that is the
+            // app's normal session. The room id itself is still cleared as the app does.
+            PeerEvent::Signal(p) => match self.room.clone().or_else(|| self.signal_room.clone()) {
                 Some(room) => {
                     if let Err(err) = self.api.direct(&room, &id, json!({"type": "webtrc", "payload": p})).await {
                         log::warn!("direct message failed: {err:#}");

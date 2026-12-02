@@ -102,6 +102,8 @@ pub struct Script {
     /// When set, open a second `screenshare` channel to each viewer once it has shaken hands,
     /// and set the flag when the viewer closes that channel.
     pub second_channel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Wait this long after a request-offer before offering, to model a slow link.
+    pub offer_delay: std::time::Duration,
 }
 
 struct Viewer {
@@ -182,6 +184,9 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
                         match n.data["type"].as_str() {
                             Some("request-offer") => {
                                 script.offers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if !script.offer_delay.is_zero() {
+                                    tokio::time::sleep(script.offer_delay).await;
+                                }
                                 let (tx, rx) = mpsc::unbounded_channel();
                                 let mut peer = Peer::new(&room.ice_servers, tx.clone())?;
                                 peer.create_channel(tx)?;
