@@ -13,7 +13,9 @@
 //! - Picture: the largest framebuffer-shaped box that fits once rotated, smooth-scaled, turned
 //!   counter-clockwise by the tablet's rotation. Pen cursor: 15 px disc, #F41515 at 80% alpha.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{
     self, Align2, Color32, ColorImage, FontId, Key, Modifiers, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2,
@@ -38,18 +40,29 @@ const DISCONNECT_TITLE: &str = "Screen Share is no longer active";
 const NOT_FOUND: &str = "No active Screen Share sessions found";
 const CONNECTING: &str = "Screen Share is connecting";
 
+/// What the viewer window draws. It is a deferred viewport with its own repaints, so the
+/// picture keeps moving when the main window is minimised or covered (on Wayland a covered
+/// window may get no frames, and then eframe runs only App::logic for it).
+#[derive(Default)]
+struct Picture {
+    tex: Option<TextureHandle>,
+    active: bool,
+    rotation: i32,
+    cursor: Option<(u16, u16)>,
+    fullscreen: bool,
+}
+
 pub struct App {
     cmds: UnboundedSender<Cmd>,
     events: Receiver<Event>,
     fb: SharedFb,
-    tex: Option<TextureHandle>,
+    pic: Arc<Mutex<Picture>>,
+    /// Set by the viewer window when the user closes it.
+    viewer_closed: Arc<AtomicBool>,
     dirty: Option<(u16, u16, u16, u16)>,
     active: bool,
-    rotation: i32,
-    cursor: Option<(u16, u16)>,
     /// Viewer window and its size when created.
     viewer: Option<Vec2>,
-    viewer_fullscreen: bool,
     main_fullscreen: bool,
     accept_dialog: bool,
     /// 0 Cancel, 1 Accept: which button Return presses.
@@ -65,13 +78,11 @@ impl App {
             cmds,
             events,
             fb,
-            tex: None,
+            pic: Arc::default(),
+            viewer_closed: Arc::default(),
             dirty: None,
             active: false,
-            rotation: 0,
-            cursor: None,
             viewer: None,
-            viewer_fullscreen: false,
             main_fullscreen: false,
             accept_dialog: false,
             accept_focus: 1,
@@ -99,20 +110,24 @@ impl App {
             Event::RoomNotFound => self.toast = Some((NOT_FOUND.into(), ctx.input(|i| i.time) + TOAST_SECS)),
             Event::Active(a) => {
                 self.active = a;
+                self.pic.lock().unwrap().active = a;
                 if a && self.viewer.is_none() {
                     self.viewer = Some(self.viewer_size());
-                    self.viewer_fullscreen = false;
+                    self.pic.lock().unwrap().fullscreen = false;
                 }
             }
             Event::Disconnected { .. } => {
-                self.viewer = None;
+                // Close it now too: the main window's pass, which would drop it, may not run
+                // while a fullscreen viewer covers it.
+                if self.viewer.take().is_some() {
+                    ctx.send_viewport_cmd_to(viewer_id(), ViewportCommand::Close);
+                }
                 self.disconnect_dialog = true;
-                self.tex = None;
-                self.cursor = None;
+                *self.pic.lock().unwrap() = Picture::default();
             }
             Event::Resized(w, h) => {
                 let img = ColorImage::new([w as usize, h as usize], vec![Color32::WHITE; w as usize * h as usize]);
-                self.tex = Some(ctx.load_texture("screenshare", img, TextureOptions::LINEAR));
+                self.pic.lock().unwrap().tex = Some(ctx.load_texture("screenshare", img, TextureOptions::LINEAR));
                 self.dirty = None;
             }
             Event::Updated(x, y, w, h) => {
@@ -125,8 +140,8 @@ impl App {
                     }
                 })
             }
-            Event::Cursor(c) => self.cursor = c,
-            Event::Rotation(r) => self.rotation = r,
+            Event::Cursor(c) => self.pic.lock().unwrap().cursor = c,
+            Event::Rotation(r) => self.pic.lock().unwrap().rotation = r,
         }
     }
 
@@ -141,7 +156,9 @@ impl App {
     }
 
     fn upload(&mut self) {
-        let (Some(tex), Some((x, y, w, h))) = (self.tex.as_mut(), self.dirty.take()) else { return };
+        let Some((x, y, w, h)) = self.dirty.take() else { return };
+        let mut pic = self.pic.lock().unwrap();
+        let Some(tex) = pic.tex.as_mut() else { return };
         let g = self.fb.lock().unwrap();
         let Some(f) = g.as_ref() else { return };
         let mut px = Vec::with_capacity(w as usize * h as usize);
@@ -160,7 +177,7 @@ impl App {
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("View", |ui| {
-                    let full = if self.viewer.is_some() { self.viewer_fullscreen } else { self.main_fullscreen };
+                    let full = if self.viewer.is_some() { self.pic.lock().unwrap().fullscreen } else { self.main_fullscreen };
                     if ui.button(if full { "Show normal" } else { "Show fullscreen" }).clicked() {
                         self.toggle_fullscreen(&ctx);
                     }
@@ -199,8 +216,8 @@ impl App {
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         if self.viewer.is_some() {
-            self.viewer_fullscreen = !self.viewer_fullscreen;
-            ctx.send_viewport_cmd_to(viewer_id(), ViewportCommand::Fullscreen(self.viewer_fullscreen));
+            let full = !self.pic.lock().unwrap().fullscreen;
+            ctx.send_viewport_cmd_to(viewer_id(), ViewportCommand::Fullscreen(full));
         } else {
             self.main_fullscreen = !self.main_fullscreen;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.main_fullscreen));
@@ -251,44 +268,43 @@ impl App {
     fn viewer_window(&mut self, ctx: &egui::Context) {
         let Some(size) = self.viewer else { return };
         let builder = ViewportBuilder::default().with_title("Screen Share").with_inner_size(size);
-        let mut close = false;
-        ctx.show_viewport_immediate(viewer_id(), builder, |ui, _| {
-            let (req, keys) = ui.input(|i| {
+        let (pic, closed) = (self.pic.clone(), self.viewer_closed.clone());
+        ctx.show_viewport_deferred(viewer_id(), builder, move |ui, _| {
+            let (req, keys, full) = ui.input(|i| {
                 let ctrl = |k| i.modifiers.matches_exact(Modifiers::COMMAND) && i.key_pressed(k);
-                (i.viewport().close_requested(), ctrl(Key::W) || ctrl(Key::F4))
+                (i.viewport().close_requested(), ctrl(Key::W) || ctrl(Key::F4), i.viewport().fullscreen)
             });
-            if let Some(f) = ui.input(|i| i.viewport().fullscreen) {
-                self.viewer_fullscreen = f;
+            if req || keys {
+                closed.store(true, Ordering::SeqCst);
+                ui.ctx().request_repaint_of(ViewportId::ROOT);
             }
-            close = req || keys;
-            let bg = if self.viewer_fullscreen { DARK } else { LIGHT };
+            let mut pic = pic.lock().unwrap();
+            if let Some(f) = full {
+                pic.fullscreen = f;
+            }
+            let bg = if pic.fullscreen { DARK } else { LIGHT };
             egui::CentralPanel::default().frame(egui::Frame::new().fill(bg)).show(ui, |ui| {
                 // Swallow clicks, as the app's full-window MouseArea does.
                 let area = ui.allocate_rect(ui.max_rect(), Sense::click());
-                self.paint_picture(ui, area.rect);
+                paint_picture(&pic, ui, area.rect);
             });
         });
-        if close {
-            // onClosing: ScreenShareClient.stop(), drop the window.
-            self.viewer = None;
-            self.send(Cmd::Stop);
-        }
     }
+}
 
-    fn paint_picture(&self, ui: &egui::Ui, win: Rect) {
-        let p = ui.painter();
-        p.text(win.center(), Align2::CENTER_CENTER, CONNECTING, FontId::proportional(15.0), DARK);
-        let (Some(tex), true) = (&self.tex, self.active) else { return };
-        let [fw, fh] = tex.resolution().map(|v| v as f32);
-        let dpr = ui.ctx().pixels_per_point().clamp(1.0, 2.0);
-        let size = item_size(win.size(), Vec2::new(fw, fh), self.rotation, dpr);
-        let rect = Rect::from_center_size(win.center(), size);
-        let angle = (-self.rotation as f32).to_radians();
-        egui::Image::new((tex.id(), size)).rotate(angle, Vec2::splat(0.5)).paint_at(ui, rect);
-        if let Some(c) = self.cursor {
-            let at = win.center() + cursor_offset(c, size, fh, self.rotation);
-            p.circle_filled(at, CURSOR_SIZE / dpr / 2.0, CURSOR);
-        }
+fn paint_picture(pic: &Picture, ui: &egui::Ui, win: Rect) {
+    let p = ui.painter();
+    p.text(win.center(), Align2::CENTER_CENTER, CONNECTING, FontId::proportional(15.0), DARK);
+    let (Some(tex), true) = (&pic.tex, pic.active) else { return };
+    let [fw, fh] = tex.resolution().map(|v| v as f32);
+    let dpr = ui.ctx().pixels_per_point().clamp(1.0, 2.0);
+    let size = item_size(win.size(), Vec2::new(fw, fh), pic.rotation, dpr);
+    let rect = Rect::from_center_size(win.center(), size);
+    let angle = (-pic.rotation as f32).to_radians();
+    egui::Image::new((tex.id(), size)).rotate(angle, Vec2::splat(0.5)).paint_at(ui, rect);
+    if let Some(c) = pic.cursor {
+        let at = win.center() + cursor_offset(c, size, fh, pic.rotation);
+        p.circle_filled(at, CURSOR_SIZE / dpr / 2.0, CURSOR);
     }
 }
 
@@ -346,11 +362,26 @@ fn focus_button(ui: &mut egui::Ui, text: &str, focused: bool) -> egui::Response 
 }
 
 impl eframe::App for App {
+    /// Runs before every pass and also while the main window is hidden.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut any = false;
+        while let Ok(e) = self.events.try_recv() {
+            self.event(ctx, e);
+            any = true;
+        }
+        if self.viewer_closed.swap(false, Ordering::SeqCst) && self.viewer.is_some() {
+            // onClosing: ScreenShareClient.stop(), drop the window.
+            self.viewer = None;
+            self.send(Cmd::Stop);
+        }
+        self.upload();
+        if any {
+            ctx.request_repaint_of(viewer_id());
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        while let Ok(e) = self.events.try_recv() {
-            self.event(&ctx, e);
-        }
         ctx.input(|i| {
             if let Some(r) = i.viewport().inner_rect {
                 self.main_size = r.size();
@@ -359,7 +390,6 @@ impl eframe::App for App {
                 self.main_fullscreen = f;
             }
         });
-        self.upload();
         self.main_window(ui);
         self.viewer_window(&ctx);
     }
