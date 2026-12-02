@@ -32,10 +32,11 @@ const CURSOR: Color32 = Color32::from_rgba_unmultiplied_const(0xf4, 0x15, 0x15, 
 const CURSOR_SIZE: f32 = 15.0;
 /// Values.qml: the viewer's aspect, 1872 / 1404.
 const VIEWER_ASPECT: f32 = 1872.0 / 1404.0;
-const TOAST_SECS: f64 = 3.0;
+/// NotificationManager.show: default timeout 4000 ms.
+const TOAST_SECS: f64 = 4.0;
 
 const ACCEPT_TITLE: &str = "Screen Share";
-const ACCEPT_TEXT: &str = "Accept the connection from your reMarkable paper tablet to start sharing, collaborating and\u{a0}presenting\u{a0}on\u{a0}your\u{a0}computer\u{a0}screen.";
+const ACCEPT_TEXT: &str = "Accept the connection from your reMarkable paper tablet to start sharing, collaborating and presenting on\u{a0}your\u{a0}computer\u{a0}screen.";
 const DISCONNECT_TITLE: &str = "Screen Share is no longer active";
 const NOT_FOUND: &str = "No active Screen Share sessions found";
 const CONNECTING: &str = "Screen Share is connecting";
@@ -59,14 +60,19 @@ pub struct App {
     pic: Arc<Mutex<Picture>>,
     /// Set by the viewer window when the user closes it.
     viewer_closed: Arc<AtomicBool>,
+    /// main.qml activeWindow is the viewer: set when the viewer is created, cleared when the main
+    /// window becomes active. Ctrl+W in the viewer and View > fullscreen depend on it.
+    viewer_is_active_window: Arc<AtomicBool>,
+    main_focused: bool,
     dirty: Option<(u16, u16, u16, u16)>,
     active: bool,
     /// Viewer window and its size when created.
     viewer: Option<Vec2>,
     main_fullscreen: bool,
     accept_dialog: bool,
-    /// 0 Cancel, 1 Accept: which button Return presses.
-    accept_focus: usize,
+    /// ConfirmDialog showFocus: None (neither; Return accepts), Some(false) Cancel, Some(true)
+    /// Accept. Left and Right both toggle; it resets when the dialog closes.
+    accept_focus: Option<bool>,
     disconnect_dialog: bool,
     toast: Option<(String, f64)>,
     main_size: Vec2,
@@ -80,12 +86,14 @@ impl App {
             fb,
             pic: Arc::default(),
             viewer_closed: Arc::default(),
+            viewer_is_active_window: Arc::default(),
+            main_focused: false,
             dirty: None,
             active: false,
             viewer: None,
             main_fullscreen: false,
             accept_dialog: false,
-            accept_focus: 1,
+            accept_focus: None,
             disconnect_dialog: false,
             toast: None,
             main_size: Vec2::new(1270.0, 875.0),
@@ -104,7 +112,6 @@ impl App {
                 if !self.active {
                     self.disconnect_dialog = false;
                     self.accept_dialog = true;
-                    self.accept_focus = 1;
                 }
             }
             Event::RoomNotFound => self.toast = Some((NOT_FOUND.into(), ctx.input(|i| i.time) + TOAST_SECS)),
@@ -113,6 +120,7 @@ impl App {
                 self.pic.lock().unwrap().active = a;
                 if a && self.viewer.is_none() {
                     self.viewer = Some(self.viewer_size());
+                    self.viewer_is_active_window.store(true, Ordering::SeqCst);
                     self.pic.lock().unwrap().fullscreen = false;
                 }
             }
@@ -121,6 +129,8 @@ impl App {
                 // while a fullscreen viewer covers it.
                 if self.viewer.take().is_some() {
                     ctx.send_viewport_cmd_to(viewer_id(), ViewportCommand::Close);
+                    // The viewer's close() runs its onClosing, which calls stop() again.
+                    self.send(Cmd::Stop);
                 }
                 self.disconnect_dialog = true;
                 *self.pic.lock().unwrap() = Picture::default();
@@ -178,10 +188,10 @@ impl App {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("View", |ui| {
                     // fullScreenAction: the label follows the main window; it acts on
-                    // activeWindow, which is the main window once its menu has been clicked.
+                    // activeWindow.
                     let label = if self.main_fullscreen { "Show normal" } else { "Show fullscreen" };
                     if ui.button(label).clicked() {
-                        self.toggle_main_fullscreen(&ctx);
+                        self.toggle_active_fullscreen(&ctx);
                     }
                 });
                 ui.menu_button("Help", |ui| {
@@ -216,32 +226,36 @@ impl App {
         });
     }
 
-    fn toggle_main_fullscreen(&mut self, ctx: &egui::Context) {
-        self.main_fullscreen = !self.main_fullscreen;
-        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Fullscreen(self.main_fullscreen));
+    /// fullScreenAction: showFullScreen / showNormal on activeWindow.
+    fn toggle_active_fullscreen(&mut self, ctx: &egui::Context) {
+        if self.viewer.is_some() && self.viewer_is_active_window.load(Ordering::SeqCst) {
+            let full = !self.pic.lock().unwrap().fullscreen;
+            ctx.send_viewport_cmd_to(viewer_id(), ViewportCommand::Fullscreen(full));
+        } else {
+            self.main_fullscreen = !self.main_fullscreen;
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Fullscreen(self.main_fullscreen));
+        }
     }
 
     fn accept_sheet(&mut self, ui: &mut egui::Ui) {
         let (left, right, ret, esc) = ui.input(|i| {
             (i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.key_pressed(Key::Enter), i.key_pressed(Key::Escape))
         });
-        if left {
-            self.accept_focus = 0;
-        }
-        if right {
-            self.accept_focus = 1;
+        if left || right {
+            // setButtonFocus: Cancel if Accept had focus, otherwise Accept.
+            self.accept_focus = Some(self.accept_focus != Some(true));
         }
         let mut answer = None;
         sheet(ui, ACCEPT_TITLE, Some(ACCEPT_TEXT), |ui| {
-            if focus_button(ui, "Cancel", self.accept_focus == 0).clicked() {
+            if focus_button(ui, "Cancel", self.accept_focus == Some(false)).clicked() {
                 answer = Some(Cmd::Decline);
             }
-            if focus_button(ui, "Accept", self.accept_focus == 1).clicked() {
+            if focus_button(ui, "Accept", self.accept_focus == Some(true)).clicked() {
                 answer = Some(Cmd::Accept);
             }
         });
         if ret && answer.is_none() {
-            answer = Some(if self.accept_focus == 1 { Cmd::Accept } else { Cmd::Decline });
+            answer = Some(if self.accept_focus == Some(false) { Cmd::Decline } else { Cmd::Accept });
         }
         if let Some(c) = answer {
             self.send(c);
@@ -249,6 +263,9 @@ impl App {
         } else if esc {
             // SheetDialog: Escape hides without accepting or declining.
             self.accept_dialog = false;
+        }
+        if !self.accept_dialog {
+            self.accept_focus = None;
         }
     }
 
@@ -265,12 +282,16 @@ impl App {
     fn viewer_window(&mut self, ctx: &egui::Context) {
         let Some(size) = self.viewer else { return };
         let builder = ViewportBuilder::default().with_title("Screen Share").with_inner_size(size);
-        let (pic, closed) = (self.pic.clone(), self.viewer_closed.clone());
+        let (pic, closed, is_active) = (self.pic.clone(), self.viewer_closed.clone(), self.viewer_is_active_window.clone());
         ctx.show_viewport_deferred(viewer_id(), builder, move |ui, _| {
             let (req, keys, full) = ui.input(|i| {
                 let ctrl = |k| i.modifiers.matches_exact(Modifiers::COMMAND) && i.key_pressed(k);
                 (i.viewport().close_requested(), ctrl(Key::W) || ctrl(Key::F4), i.viewport().fullscreen)
             });
+            // The viewer's Shortcut triggers closeAction, which closes activeWindow only when that
+            // is not the main window: after the main window has been active, Ctrl+W here does
+            // nothing (main.qml:312-315, ActionManager.qml:325-338).
+            let keys = keys && is_active.load(Ordering::SeqCst);
             if req || keys {
                 closed.store(true, Ordering::SeqCst);
                 ui.ctx().request_repaint_of(ViewportId::ROOT);
@@ -278,12 +299,6 @@ impl App {
             let mut pic = pic.lock().unwrap();
             if let Some(f) = full {
                 pic.fullscreen = f;
-            }
-            // StandardKey.FullScreen with the viewer focused: activeWindow is the viewer then.
-            // That Qt delivers the main window's action shortcut here is inferred, not traced.
-            if ui.input(|i| i.key_pressed(Key::F11)) {
-                pic.fullscreen = !pic.fullscreen;
-                ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(pic.fullscreen));
             }
             let bg = if pic.fullscreen { DARK } else { LIGHT };
             egui::CentralPanel::default().frame(egui::Frame::new().fill(bg)).show(ui, |ui| {
@@ -392,9 +407,16 @@ impl eframe::App for App {
             if let Some(f) = i.viewport().fullscreen {
                 self.main_fullscreen = f;
             }
+            // onActiveChanged: the main window becoming active makes it activeWindow.
+            let focused = i.viewport().focused.unwrap_or(false);
+            if focused && !self.main_focused {
+                self.viewer_is_active_window.store(false, Ordering::SeqCst);
+            }
+            self.main_focused = focused;
         });
+        // StandardKey.FullScreen belongs to the main window's menu item, so it fires there.
         if ctx.input(|i| i.key_pressed(Key::F11)) {
-            self.toggle_main_fullscreen(&ctx);
+            self.toggle_active_fullscreen(&ctx);
         }
         self.main_window(ui);
         self.viewer_window(&ctx);
