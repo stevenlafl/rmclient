@@ -309,7 +309,8 @@ mod tests {
         assert_eq!(r.popup, PopupState::ConnectionError);
     }
 
-    /// Draws every state headless, and checks Escape does not close the popup.
+    /// Draws every state headless; Escape does not close the popup (the page under it is
+    /// covered by ui::tests::escape_under_the_recovery_popup_keeps_the_page).
     #[test]
     fn every_state_draws() {
         let ctx = egui::Context::default();

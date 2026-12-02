@@ -682,6 +682,39 @@ mod tests {
         assert_eq!(app.wizard.page, login::Page::Intro);
     }
 
+    /// RecoveryPopup ignores Escape, so the Recovery page under it must stay.
+    #[test]
+    fn escape_under_the_recovery_popup_keeps_the_page() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut app = App::new(tx, rx, SharedFb::default(), true);
+        app.settings.stack = vec![sheets::Page::General, sheets::Page::Recovery];
+        let escape = || {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            });
+            input
+        };
+        app.recovery.visible = true;
+        let _ = ctx.run_ui(escape(), |ui| {
+            let c = app.ctx();
+            app.library_screen(ui, &c);
+        });
+        assert_eq!(app.settings.stack.len(), 2, "popup up: Escape ignored");
+        app.recovery.visible = false;
+        let _ = ctx.run_ui(escape(), |ui| {
+            let c = app.ctx();
+            app.library_screen(ui, &c);
+        });
+        assert_eq!(app.settings.stack.len(), 1, "no popup: Escape pops the page");
+    }
+
     #[test]
     fn wizard_and_settings_switch_actions_off() {
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
