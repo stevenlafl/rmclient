@@ -89,6 +89,7 @@ pub fn rect_from(fb: &Framebuffer, x: u16, y: u16, w: u16, h: u16) -> Rect {
     Rect { x, y, w, h, pixels }
 }
 
+#[derive(Default)]
 pub struct Script {
     pub width: u16,
     pub height: u16,
@@ -96,6 +97,8 @@ pub struct Script {
     pub updates: u32,
     pub rotation: i32,
     pub cursor: (u16, u16),
+    /// Counts request-offer broadcasts the tablet received, for tests.
+    pub offers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct Viewer {
@@ -175,6 +178,7 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
                         }
                         match n.data["type"].as_str() {
                             Some("request-offer") => {
+                                script.offers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 let (tx, rx) = mpsc::unbounded_channel();
                                 let mut peer = Peer::new(&room.ice_servers, tx.clone())?;
                                 peer.create_channel(tx)?;

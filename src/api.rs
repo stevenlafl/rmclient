@@ -59,6 +59,7 @@ pub struct Room {
     pub ice_servers: Vec<String>,
 }
 
+#[derive(Clone)]
 pub struct Api {
     http: reqwest::Client,
     pub cloud: Cloud,
@@ -68,8 +69,12 @@ pub struct Api {
     webapp: Option<String>,
 }
 
+/// The Windows app's User-Agent, byte for byte (docs/screenshare-ui.md section 10). Steven's
+/// choice: send exactly what the app sends.
+pub const USER_AGENT: &str = "desktop/3.29.0.1804 (windows 11 build 26100)";
+
 pub fn user_agent() -> String {
-    format!("rmclient/{} (linux)", env!("CARGO_PKG_VERSION"))
+    USER_AGENT.to_owned()
 }
 
 impl Api {

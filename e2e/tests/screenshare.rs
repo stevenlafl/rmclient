@@ -1,93 +1,185 @@
-//! Client session against the bench and the simulated tablet, over real WebRTC on loopback.
-use rmclient::session::{self, Event};
+//! The client engine against the bench and the simulated tablet, over real WebRTC on loopback.
+//! Each test plays the user: it answers the accept dialog by sending Cmd::Accept.
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use rmclient::api::Api;
+use rmclient::engine::{self, Cmd, Event, SharedFb};
 use rmclient_e2e::{Script, pair_on_bench, run_tablet};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use url::Url;
+
+struct Client {
+    cmds: UnboundedSender<Cmd>,
+    events: UnboundedReceiver<Event>,
+    fb: SharedFb,
+    seen: Vec<Event>,
+}
+
+fn start(api: Api) -> Client {
+    let (cmds, crx) = unbounded_channel();
+    let (etx, events) = unbounded_channel();
+    let fb = SharedFb::default();
+    tokio::spawn(engine::run(api, fb.clone(), crx, etx));
+    Client { cmds, events, fb, seen: Vec::new() }
+}
+
+impl Client {
+    /// Wait for an event matching `f`, keeping everything seen on the way.
+    async fn wait(&mut self, secs: u64, f: impl Fn(&Event) -> bool) -> Event {
+        tokio::time::timeout(Duration::from_secs(secs), async {
+            loop {
+                let e = self.events.recv().await.expect("engine stopped");
+                self.seen.push(e.clone());
+                if f(&e) {
+                    return e;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out; seen {:?}", self.seen))
+    }
+    fn send(&self, c: Cmd) {
+        self.cmds.send(c).unwrap();
+    }
+}
+
+async fn bench() -> Url {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    Url::parse(&format!("http://{addr}")).unwrap()
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn viewer_receives_the_tablet_picture() {
     let _ = env_logger::builder().is_test(true).try_init();
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
-    let base = Url::parse(&format!("http://{addr}")).unwrap();
-
+    let base = bench().await;
     let tablet = pair_on_bench(&base, "SIM-SERIAL", "remarkable").await.unwrap();
-    let mut viewer = pair_on_bench(&base, "viewer-uuid", "desktop-windows").await.unwrap();
+    let viewer = pair_on_bench(&base, "viewer-uuid", "desktop-windows").await.unwrap();
 
     // Full Paper Pro Move size, so the first frame spans many DataChannel messages.
-    let script = Script { width: 960, height: 1696, updates: 25, rotation: 90, cursor: (300, 400) };
+    let script = Script { width: 960, height: 1696, updates: 25, rotation: 90, cursor: (300, 400), ..Default::default() };
     let tablet_task = tokio::spawn(run_tablet(tablet, script));
-    // Let the room exist first; the session also handles waiting for it.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let fb = session::SharedFb::default();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let ended = tokio::time::timeout(std::time::Duration::from_secs(30), session::run(&mut viewer, fb.clone(), tx))
-        .await
-        .expect("session timed out")
-        .expect("session failed");
-    assert_eq!(ended, "tablet stopped sharing");
+    // The room exists, so the silent join at login finds it.
+    let mut c = start(viewer);
+    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.send(Cmd::Accept);
+    c.wait(10, |e| *e == Event::Active(true)).await;
+    let end = c.wait(30, |e| matches!(e, Event::Disconnected { .. })).await;
+    assert_eq!(end, Event::Disconnected { reason: "Server is shutting down".into(), code: 1 });
 
     let expected = tablet_task.await.unwrap().unwrap();
-    let mut events = Vec::new();
-    while let Ok(e) = rx.try_recv() {
-        events.push(e);
-    }
-    assert!(events.contains(&Event::Resized(960, 1696)), "{events:?}");
-    assert!(events.contains(&Event::Rotation(90)));
-    assert!(events.contains(&Event::Cursor(Some((300, 400)))));
-    let updates = events.iter().filter(|e| matches!(e, Event::Updated(..))).count();
+    assert!(c.seen.contains(&Event::Resized(960, 1696)), "{:?}", c.seen);
+    assert!(c.seen.contains(&Event::Rotation(90)));
+    assert!(c.seen.contains(&Event::Cursor(Some((300, 400)))));
+    let updates = c.seen.iter().filter(|e| matches!(e, Event::Updated(..))).count();
     assert_eq!(updates, 26, "one full frame plus 25 updates");
-
-    let got = fb.lock().unwrap();
-    let got = got.as_ref().unwrap();
-    assert!(got.pixels == expected.pixels, "viewer picture differs from the tablet's");
+    let got = c.fb.lock().unwrap();
+    assert!(got.as_ref().unwrap().pixels == expected.pixels, "viewer picture differs from the tablet's");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn viewer_waits_for_a_room() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
-    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base = bench().await;
     let tablet = pair_on_bench(&base, "SIM-2", "remarkable").await.unwrap();
-    let mut viewer = pair_on_bench(&base, "viewer-2", "desktop-windows").await.unwrap();
+    let viewer = pair_on_bench(&base, "viewer-2", "desktop-windows").await.unwrap();
 
-    let fb = session::SharedFb::default();
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let view = tokio::spawn(async move { session::run(&mut viewer, fb, tx).await });
-    // Viewer starts first and must pick up ScreenshareRoomCreated.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let script = Script { width: 64, height: 96, updates: 3, rotation: 0, cursor: (1, 1) };
+    // Viewer starts first: the silent join finds nothing and shows nothing.
+    let mut c = start(viewer);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(c.events.try_recv().is_err(), "a silent join must not report anything");
+
+    let script = Script { width: 64, height: 96, updates: 3, rotation: 0, cursor: (1, 1), ..Default::default() };
     tokio::spawn(run_tablet(tablet, script));
-    let ended = tokio::time::timeout(std::time::Duration::from_secs(20), view).await.unwrap().unwrap().unwrap();
-    assert_eq!(ended, "tablet stopped sharing");
+    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.send(Cmd::Accept);
+    let end = c.wait(20, |e| matches!(e, Event::Disconnected { .. })).await;
+    assert_eq!(end, Event::Disconnected { reason: "Server is shutting down".into(), code: 1 });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_reaches_the_tablet_before_accept() {
+    let base = bench().await;
+    let tablet = pair_on_bench(&base, "SIM-4", "remarkable").await.unwrap();
+    let viewer = pair_on_bench(&base, "viewer-4", "desktop-windows").await.unwrap();
+    let script = Script { width: 64, height: 96, updates: 0, rotation: 0, cursor: (1, 1), ..Default::default() };
+    let offers = script.offers.clone();
+    tokio::spawn(run_tablet(tablet, script));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut c = start(viewer);
+    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(offers.load(Ordering::SeqCst), 0, "request-offer sent before Accept");
+
+    // Cancel sends nothing either.
+    c.send(Cmd::Decline);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(offers.load(Ordering::SeqCst), 0, "request-offer sent after Cancel");
+
+    // The menu join asks again; Accept starts the session.
+    c.send(Cmd::JoinActive);
+    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.send(Cmd::Accept);
+    c.wait(10, |e| *e == Event::Active(true)).await;
+    assert_eq!(offers.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_viewer_stops_and_keeps_listening() {
+    let base = bench().await;
+    let tablet = pair_on_bench(&base, "SIM-5", "remarkable").await.unwrap();
+    let viewer = pair_on_bench(&base, "viewer-5", "desktop-windows").await.unwrap();
+    let script = Script { width: 64, height: 96, updates: 0, rotation: 0, cursor: (1, 1), ..Default::default() };
+    tokio::spawn(run_tablet(tablet, script));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut c = start(viewer);
+    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.send(Cmd::Accept);
+    c.wait(10, |e| *e == Event::Active(true)).await;
+    c.send(Cmd::Stop);
+    let end = c.wait(10, |e| matches!(e, Event::Disconnected { .. })).await;
+    assert_eq!(end, Event::Disconnected { reason: "Canceled by app".into(), code: 0 });
+    assert!(c.seen.contains(&Event::Active(false)));
+
+    // Still running: the menu join reaches the same room again.
+    c.send(Cmd::JoinActive);
+    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.send(Cmd::Accept);
+    c.wait(10, |e| *e == Event::Active(true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn menu_join_without_a_room_reports_not_found() {
+    let base = bench().await;
+    let viewer = pair_on_bench(&base, "viewer-6", "desktop-windows").await.unwrap();
+    let mut c = start(viewer);
+    c.send(Cmd::JoinActive);
+    c.wait(10, |e| *e == Event::RoomNotFound).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tablet_survives_a_viewer_leaving() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
-    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let base = bench().await;
     let tablet = pair_on_bench(&base, "SIM-3", "remarkable").await.unwrap();
-    let script = Script { width: 64, height: 96, updates: 150, rotation: 0, cursor: (1, 1) };
+    let script = Script { width: 64, height: 96, updates: 150, rotation: 0, cursor: (1, 1), ..Default::default() };
     let tablet_task = tokio::spawn(run_tablet(tablet, script));
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // First viewer takes one picture and drops its session mid-stream.
-    let mut first = pair_on_bench(&base, "viewer-a", "desktop-windows").await.unwrap();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let fb = session::SharedFb::default();
-    let a = tokio::spawn(async move { session::run(&mut first, fb, tx).await });
-    while !matches!(rx.recv().await, Some(Event::Updated(..))) {}
-    a.abort();
+    // First viewer takes one picture and closes its viewer mid-stream.
+    let mut a = start(pair_on_bench(&base, "viewer-a", "desktop-windows").await.unwrap());
+    a.wait(10, |e| *e == Event::ServerAvailable).await;
+    a.send(Cmd::Accept);
+    a.wait(10, |e| matches!(e, Event::Updated(..))).await;
+    a.send(Cmd::Stop);
 
     // A second viewer still gets the stream to the end.
-    let mut second = pair_on_bench(&base, "viewer-b", "desktop-windows").await.unwrap();
-    let (tx, _rx) = mpsc::unbounded_channel();
-    let ended = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        session::run(&mut second, session::SharedFb::default(), tx),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(ended, "tablet stopped sharing");
+    let mut b = start(pair_on_bench(&base, "viewer-b", "desktop-windows").await.unwrap());
+    b.wait(10, |e| *e == Event::ServerAvailable).await;
+    b.send(Cmd::Accept);
+    let end = b.wait(20, |e| matches!(e, Event::Disconnected { .. })).await;
+    assert_eq!(end, Event::Disconnected { reason: "Server is shutting down".into(), code: 1 });
     tablet_task.await.unwrap().expect("tablet must not fail when a viewer leaves");
 }

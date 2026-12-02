@@ -11,7 +11,7 @@ async fn main() -> Result<()> {
     let rotation = std::env::args().nth(2).map(|r| r.parse()).transpose()?.unwrap_or(0);
     let id = format!("SIM-{}", std::process::id());
     let api = pair_on_bench(&base, &id, "remarkable").await?;
-    let script = Script { width: 960, height: 1696, updates: 0, rotation, cursor: (480, 848) };
+    let script = Script { width: 960, height: 1696, updates: 0, rotation, cursor: (480, 848), ..Default::default() };
     tokio::select! {
         r = run_tablet(api, script) => { r?; }
         _ = tokio::signal::ctrl_c() => {}
