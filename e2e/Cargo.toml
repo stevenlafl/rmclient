@@ -1,0 +1,23 @@
+# End-to-end tests: the client against the cloud test bench (../../../cloud/bench) and a
+# simulated tablet. Kept out of the client package so the client builds from its own repo alone;
+# this needs the cloud repo checked out next to desktop.
+[package]
+name = "rmclient-e2e"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+env_logger = "0.11"
+futures-util = "0.3"
+log = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+rmbench = { path = "../../../cloud/bench" }
+rmclient = { path = ".." }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio-tungstenite = "0.26"
+url = "2"

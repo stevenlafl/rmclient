@@ -1,0 +1,359 @@
+//! Cloud calls: host resolution, the legacy token flow, the screenshare room broker and the
+//! notifications socket.
+//!
+//! Spec: ../../cloud/docs/api/{hosts,auth,screenshare,notifications}.md. Production follows the
+//! official app: gateway `<tectonic>.tectonic.remarkable.com` (or internal.cloud when the token
+//! has no tectonic), token calls on the discovery `webapp` host. Bench mode sends everything to
+//! one base URL and refuses any other host, so a bench token's tectonic claim can never route a
+//! request to the real cloud.
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use serde_json::{Value, json};
+use std::time::{SystemTime, UNIX_EPOCH};
+use url::Url;
+
+pub const PRODUCTION_FALLBACK: &str = "internal.cloud.remarkable.com";
+pub const TECTONIC_CLAIM: &str = "https://auth.remarkable.com/tectonic";
+/// What the official Windows app sends as deviceDesc (docs/auth.md).
+pub const DEVICE_DESC: &str = "desktop-windows";
+
+#[derive(Clone, Debug)]
+pub enum Cloud {
+    Production,
+    /// Base URL of a test bench, e.g. http://127.0.0.1:8085.
+    Bench(Url),
+}
+
+#[derive(Clone, Debug)]
+pub struct UserToken {
+    pub raw: String,
+    pub exp: u64,
+    pub tectonic: Option<String>,
+}
+
+impl UserToken {
+    /// Decode the JWT payload the way the app does: no signature check, integer exp.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let raw = raw.trim().to_owned();
+        let parts: Vec<&str> = raw.split('.').collect();
+        ensure!(parts.len() >= 3, "user token is not a JWT");
+        let claims: Value = serde_json::from_slice(&B64.decode(parts[1].trim_end_matches('='))?)?;
+        let exp = claims["exp"].as_u64().context("user token has no integer exp")?;
+        let tectonic = [TECTONIC_CLAIM, "tectonic"]
+            .iter()
+            .find_map(|k| claims[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned));
+        Ok(Self { raw, exp, tectonic })
+    }
+
+    /// The app refreshes 37.5 s before exp.
+    pub fn needs_refresh(&self) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        now >= self.exp as f64 - 37.5
+    }
+}
+
+pub struct Room {
+    pub id: String,
+    /// libdatachannel ICE server URLs built from the reply's iceServers.
+    pub ice_servers: Vec<String>,
+}
+
+pub struct Api {
+    http: reqwest::Client,
+    pub cloud: Cloud,
+    pub device_id: String,
+    pub device_token: Option<String>,
+    pub user: Option<UserToken>,
+    webapp: Option<String>,
+}
+
+pub fn user_agent() -> String {
+    format!("rmclient/{} (linux)", env!("CARGO_PKG_VERSION"))
+}
+
+impl Api {
+    pub fn new(cloud: Cloud, device_id: String, device_token: Option<String>) -> Result<Self> {
+        let http = reqwest::Client::builder().user_agent(user_agent()).build()?;
+        Ok(Self { http, cloud, device_id, device_token, user: None, webapp: None })
+    }
+
+    /// In bench mode, refuse anything but the bench's own host and port.
+    pub fn check(&self, url: &Url) -> Result<()> {
+        if let Cloud::Bench(base) = &self.cloud {
+            ensure!(
+                url.host_str() == base.host_str() && url.port_or_known_default() == base.port_or_known_default(),
+                "bench mode refused a request to {url}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Gateway for rooms, discovery and notifications.
+    pub fn gateway(&self) -> Url {
+        match &self.cloud {
+            Cloud::Bench(base) => base.clone(),
+            Cloud::Production => {
+                let host = match self.user.as_ref().and_then(|u| u.tectonic.as_deref()) {
+                    Some(t) => format!("{t}.tectonic.remarkable.com"),
+                    None => PRODUCTION_FALLBACK.to_owned(),
+                };
+                Url::parse(&format!("https://{host}")).unwrap()
+            }
+        }
+    }
+
+    pub fn notifications_url(&self) -> Url {
+        let mut u = self.gateway();
+        let scheme = if u.scheme() == "http" { "ws" } else { "wss" };
+        u.set_scheme(scheme).unwrap();
+        u.set_path("/notifications/ws/json/1");
+        u
+    }
+
+    async fn token_base(&mut self) -> Result<Url> {
+        if let Cloud::Bench(base) = &self.cloud {
+            return Ok(base.clone());
+        }
+        if self.webapp.is_none() {
+            let mut u = self.gateway();
+            u.set_path("/discovery/v1/endpoints");
+            self.check(&u)?;
+            let v: Value = self.http.get(u).send().await?.error_for_status()?.json().await?;
+            let host = v["webapp"].as_str().context("discovery reply has no webapp host")?;
+            self.webapp = Some(host.to_owned());
+        }
+        Ok(Url::parse(&format!("https://{}", self.webapp.as_ref().unwrap()))?)
+    }
+
+    /// Pair with a one-time code from the account page, as the Windows app. Returns the device
+    /// token.
+    pub async fn pair(&mut self, code: &str) -> Result<String> {
+        self.pair_as(code, DEVICE_DESC).await
+    }
+
+    /// Pair with a given deviceDesc (the simulated tablet uses "remarkable").
+    pub async fn pair_as(&mut self, code: &str, desc: &str) -> Result<String> {
+        let mut u = self.token_base().await?;
+        u.set_path("/token/json/2/device/new");
+        self.check(&u)?;
+        let body = json!({"deviceID": self.device_id, "deviceDesc": desc, "code": code, "secret": ""});
+        let r = self.http.post(u).json(&body).send().await?;
+        let status = r.status();
+        let text = r.text().await?;
+        if status.as_u16() == 409 {
+            bail!("this device id is already paired");
+        }
+        if text.to_lowercase().contains("invalid one-time-code") {
+            bail!("invalid one-time code");
+        }
+        ensure!(status.is_success(), "pairing failed: {status} {text}");
+        let token = text.trim().to_owned();
+        self.device_token = Some(token.clone());
+        Ok(token)
+    }
+
+    /// Fetch a user token with the device token.
+    pub async fn refresh_user_token(&mut self) -> Result<&UserToken> {
+        let dt = self.device_token.clone().context("not paired: no device token")?;
+        let mut u = self.token_base().await?;
+        u.set_path("/token/json/2/user/new");
+        self.check(&u)?;
+        let r = self.http.post(u).bearer_auth(dt).send().await?;
+        let status = r.status();
+        let text = r.text().await?;
+        // The official app unpairs on 401/403. We only report it: unpairing changes the account.
+        ensure!(!matches!(status.as_u16(), 401 | 403), "device token rejected ({status}); pair again");
+        ensure!(status.is_success(), "user token request failed: {status} {text}");
+        self.user = Some(UserToken::parse(&text)?);
+        Ok(self.user.as_ref().unwrap())
+    }
+
+    pub async fn user_token(&mut self) -> Result<String> {
+        if self.user.as_ref().is_none_or(UserToken::needs_refresh) {
+            self.refresh_user_token().await?;
+        }
+        Ok(self.user.as_ref().unwrap().raw.clone())
+    }
+
+    async fn room_call(&mut self, method: reqwest::Method, path: &str, body: Value) -> Result<Value> {
+        let tok = self.user_token().await?;
+        let mut u = self.gateway();
+        u.set_path(&format!("/screenshare/v1{path}"));
+        self.check(&u)?;
+        let r = self.http.request(method, u).bearer_auth(tok).json(&body).send().await?;
+        let status = r.status();
+        let text = r.text().await?;
+        if status.as_u16() == 404 {
+            return Err(anyhow!(NotFound(text)));
+        }
+        ensure!(status.is_success(), "{path}: {status} {text}");
+        Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({})))
+    }
+
+    pub async fn join_active(&mut self) -> Result<Room> {
+        let v = self.room_call(reqwest::Method::POST, "/rooms/join-active", json!({})).await?;
+        let id = v["roomId"].as_str().filter(|s| !s.is_empty()).context("reply has no roomId")?.to_owned();
+        let ice_servers = v["iceServers"].as_array().map(|a| a.iter().filter_map(ice_server_url).collect()).unwrap_or_default();
+        Ok(Room { id, ice_servers })
+    }
+
+    pub async fn broadcast(&mut self, room: &str, payload: Value) -> Result<()> {
+        self.room_call(reqwest::Method::POST, &format!("/rooms/{room}/messages/broadcast"), json!({"payload": payload})).await?;
+        Ok(())
+    }
+
+    pub async fn direct(&mut self, room: &str, target: &str, payload: Value) -> Result<()> {
+        let body = json!({"payload": payload, "targetClientId": target});
+        self.room_call(reqwest::Method::POST, &format!("/rooms/{room}/messages/direct"), body).await?;
+        Ok(())
+    }
+
+    /// Bench-only helper for tests: create a room as its owner (what the tablet does).
+    pub async fn create_room(&mut self) -> Result<Room> {
+        let v = self.room_call(reqwest::Method::POST, "/rooms", json!({})).await?;
+        let id = v["roomId"].as_str().filter(|s| !s.is_empty()).context("reply has no roomId")?.to_owned();
+        let ice_servers = v["iceServers"].as_array().map(|a| a.iter().filter_map(ice_server_url).collect()).unwrap_or_default();
+        Ok(Room { id, ice_servers })
+    }
+
+    pub async fn keepalive(&mut self, room: &str) -> Result<()> {
+        self.room_call(reqwest::Method::POST, &format!("/rooms/{room}/keepalive"), json!({})).await?;
+        Ok(())
+    }
+
+    pub async fn delete_room(&mut self, room: &str) -> Result<()> {
+        self.room_call(reqwest::Method::DELETE, &format!("/rooms/{room}"), json!({})).await?;
+        Ok(())
+    }
+
+    /// Open the notifications socket with the same headers as the app.
+    pub async fn connect_notifications(
+        &mut self,
+    ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
+        let tok = self.user_token().await?;
+        let u = self.notifications_url();
+        self.check(&u)?;
+        let mut req = u.as_str().into_client_request()?;
+        req.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {tok}"))?);
+        req.headers_mut().insert("User-Agent", HeaderValue::from_str(&user_agent())?);
+        let (ws, _) = tokio_tungstenite::connect_async(req).await?;
+        Ok(ws)
+    }
+}
+
+#[derive(Debug)]
+pub struct NotFound(pub String);
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not found: {}", self.0)
+    }
+}
+impl std::error::Error for NotFound {}
+
+/// `{"url": "turn:host:port", "username": u, "credential": c}` to libdatachannel's
+/// `turn:u:c@host:port`. Entries without a url are skipped.
+pub fn ice_server_url(v: &Value) -> Option<String> {
+    let url = v["url"].as_str().filter(|s| !s.is_empty())?;
+    let user = v["username"].as_str().unwrap_or_default();
+    let cred = v["credential"].as_str().unwrap_or_default();
+    if user.is_empty() {
+        return Some(url.to_owned());
+    }
+    let (scheme, rest) = url.split_once(':')?;
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>().replace('+', "%20");
+    Some(format!("{scheme}:{}:{}@{rest}", enc(user), enc(cred)))
+}
+
+/// A parsed notification (notifications.md).
+#[derive(Debug, Clone)]
+pub struct Notification {
+    pub event: String,
+    pub room_id: Option<String>,
+    pub source: Option<String>,
+    pub data: Value,
+}
+
+impl Notification {
+    pub fn parse(text: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(text).ok()?;
+        let a = &v["message"]["attributes"];
+        let event = a["event"].as_str()?.to_owned();
+        // Qt's decoder is lenient: tolerate padding and stray characters.
+        let data = v["message"]["data"]
+            .as_str()
+            .map(|d| d.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>())
+            .and_then(|d| B64.decode(d).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null);
+        Some(Self {
+            event,
+            room_id: a["roomId"].as_str().map(str::to_owned),
+            source: a["sourceDeviceID"].as_str().map(str::to_owned),
+            data,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jwt(claims: Value) -> String {
+        format!("{}.{}.sig", B64.encode("{}"), B64.encode(claims.to_string()))
+    }
+
+    #[test]
+    fn token_claims() {
+        let t = UserToken::parse(&jwt(json!({"exp": 100, TECTONIC_CLAIM: "eu"}))).unwrap();
+        assert_eq!((t.exp, t.tectonic.as_deref()), (100, Some("eu")));
+        let t = UserToken::parse(&jwt(json!({"exp": 100, "tectonic": "us"}))).unwrap();
+        assert_eq!(t.tectonic.as_deref(), Some("us"));
+        assert!(UserToken::parse(&jwt(json!({"exp": "100"}))).is_err());
+        assert!(UserToken::parse("opaque").is_err());
+    }
+
+    #[test]
+    fn production_hosts_follow_tectonic() {
+        let mut a = Api::new(Cloud::Production, "d".into(), None).unwrap();
+        assert_eq!(a.gateway().as_str(), "https://internal.cloud.remarkable.com/");
+        a.user = Some(UserToken { raw: String::new(), exp: 0, tectonic: Some("eu".into()) });
+        assert_eq!(a.gateway().as_str(), "https://eu.tectonic.remarkable.com/");
+        assert_eq!(a.notifications_url().as_str(), "wss://eu.tectonic.remarkable.com/notifications/ws/json/1");
+    }
+
+    #[test]
+    fn bench_ignores_tectonic_and_refuses_other_hosts() {
+        let base = Url::parse("http://127.0.0.1:8085").unwrap();
+        let mut a = Api::new(Cloud::Bench(base), "d".into(), None).unwrap();
+        a.user = Some(UserToken { raw: String::new(), exp: 0, tectonic: Some("bench".into()) });
+        assert_eq!(a.gateway().as_str(), "http://127.0.0.1:8085/");
+        assert_eq!(a.notifications_url().as_str(), "ws://127.0.0.1:8085/notifications/ws/json/1");
+        assert!(a.check(&a.notifications_url()).is_ok());
+        assert!(a.check(&Url::parse("https://bench.tectonic.remarkable.com/x").unwrap()).is_err());
+        assert!(a.check(&Url::parse("http://127.0.0.1:9999/x").unwrap()).is_err());
+    }
+
+    #[test]
+    fn ice_urls() {
+        assert_eq!(ice_server_url(&json!({"url": "stun:s.example:3478"})).unwrap(), "stun:s.example:3478");
+        assert_eq!(
+            ice_server_url(&json!({"url": "turn:t.example:3478", "username": "u:1", "credential": "p@w"})).unwrap(),
+            "turn:u%3A1:p%40w@t.example:3478"
+        );
+        assert!(ice_server_url(&json!({})).is_none());
+    }
+
+    #[test]
+    fn notification_parse() {
+        let data = B64.encode(r#"{"type":"request-offer"}"#);
+        let n = Notification::parse(&format!(
+            r#"{{"message":{{"attributes":{{"event":"ScreenshareMessage","sourceDeviceID":"T"}},"data":"{data}=="}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(n.event, "ScreenshareMessage");
+        assert_eq!(n.source.as_deref(), Some("T"));
+        assert_eq!(n.data["type"], "request-offer");
+    }
+}

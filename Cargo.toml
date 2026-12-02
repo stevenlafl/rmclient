@@ -18,4 +18,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 url = "2"
+webrtc-sdp = "=0.3.17"
 uuid = { version = "1", features = ["v4"] }
