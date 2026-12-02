@@ -35,7 +35,7 @@ mkdir -p "$data/applications"
 cat > "$entry" <<DESKTOP
 [Desktop Entry]
 Type=Application
-Name=reMarkable (rmclient)
+Name=reMarkable
 Comment=Linux client for reMarkable tablets
 Exec=$here/target/release/rmclient
 Icon=rmclient
