@@ -1,28 +1,41 @@
 //! The Screen Share client, as the official app runs it (docs/screenshare-ui.md sections 3-9,
-//! the app's screenshare::Client and RestBroker). Runs for the life of the program:
+//! the app's screenshare::Client, RestBroker and WebRtc::Manager). Runs for the life of the
+//! program:
 //!
 //! - Once logged in: a silent join-active (no message if there is no room).
 //! - On ScreenshareRoomCreated: join-active silently unless a session is live, then a second,
 //!   loud join-active (the broker's own), whose failure shows "No active Screen Share sessions
 //!   found".
 //! - Menu "Join active Screen Share session": a loud join-active.
-//! - A successful join parks the room and asks the user (ServerAvailable). Nothing reaches the
-//!   tablet before Accept. Accept starts negotiation: request-offer broadcast, state
-//!   negotiating. Decline goes back to stopped and sends nothing.
-//! - Live once the `screenshare` channel opens: handshake, picture.
-//! - Endings go through disconnect(reason, code) with the app's reasons and codes. The UI's
-//!   "no longer active" dialog follows only when a channel existed, as the app's comes from the
-//!   channel's destructor. No REST call on any ending, and no retry.
-//! - Timers tick every 10 s: negotiation ends 10 s after the last signalling message, the ping
-//!   check after more than 19999 ms without a ping.
+//! - A successful join parks the room and asks the user (ServerAvailable). Accept starts
+//!   negotiation (negotiateRoom: state 0, negotiation timer, request-offer broadcast). Decline
+//!   goes back to stopped and sends nothing. A room joined while live renegotiates at once.
+//! - Signalling (WebRtc::Manager): one peer per sending device, made by its first offer and
+//!   reused for later offers ("PeerConnection already exists"); candidates that come before a
+//!   peer or its remote description are stashed and added after the offer. Every incoming
+//!   webtrc message is handled whatever the state.
+//! - The first `screenshare` channel to open is the connection (hasConnection): handshake,
+//!   state 1. Any further channel while one is held is closed ("Another connection is already
+//!   established"); the held one stays.
+//! - Endings go through disconnect(reason, code) with the app's reasons and codes. It deletes
+//!   the held channel and with it its peer; other peers stay, as in the app. The UI's "no longer
+//!   active" dialog follows only when a channel was held (the app's comes from the channel's
+//!   destruction, onChannelClosed). No REST call on any ending. The app's Reconnector is
+//!   compiled in but never enabled on Windows, so nothing is retried.
+//! - Two 10 s timers. Negotiation: started by negotiateRoom, stopped when the channel opens and
+//!   on disconnect; outside state 1 it ends the session 10 s after the last incoming signalling
+//!   message. Ping: started when a channel opens unless already running, stopped when the
+//!   channel closes; in state 1 with a connection it ends the session after more than 19999 ms
+//!   without a ping.
 //! - The notifications socket reconnects on its own and never ends a session.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::time::{Instant, interval, sleep};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval, interval_at, sleep};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::api::{Api, Notification, Room};
@@ -49,9 +62,9 @@ pub enum Event {
     ServerAvailable,
     /// "No active Screen Share sessions found".
     RoomNotFound,
-    /// The picture is live (state 1) or not. The viewer window opens when this turns true.
+    /// The client's state signal: live (state 1) or not. The viewer window opens on true.
     Active(bool),
-    /// The channel went away: close the viewer, show "Screen Share is no longer active".
+    /// The held channel went away: close the viewer, show "Screen Share is no longer active".
     Disconnected { reason: String, code: i32 },
     Resized(u16, u16),
     Updated(u16, u16, u16, u16),
@@ -66,7 +79,8 @@ enum State {
     Stopped = 2,
 }
 
-const TICK: Duration = Duration::from_secs(10);
+/// Both timers' interval (QBasicTimer::start(10 s) in negotiateRoom and onChannelOpened).
+const TIMER: Duration = Duration::from_secs(10);
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_millis(10_000);
 const PING_LIMIT: Duration = Duration::from_millis(19_999);
 
@@ -79,24 +93,43 @@ struct Engine {
     room: Option<String>,
     /// Joined room waiting for accept or decline.
     parked: Option<Room>,
-    peer: Option<(Peer, UnboundedReceiver<PeerEvent>)>,
-    /// The device that sent us webtrc messages; our answers go back to it.
-    tablet: Option<String>,
-    pending: Vec<Value>,
+    /// ICE servers from the last startWebRtcNegotiation (Manager::setConfig).
+    ice: Vec<String>,
+    /// WebRtc::Manager's peers, by the sending device's id.
+    peers: HashMap<String, Peer>,
+    /// Candidates from devices with no peer yet.
+    stash: HashMap<String, Vec<Value>>,
+    peer_tx: UnboundedSender<(String, PeerEvent)>,
+    /// hasConnection: the device whose channel is the connection.
+    conn: Option<String>,
     decoder: Decoder,
-    had_channel: bool,
-    negotiating: bool,
-    last_signal: Instant,
+    negotiation_timer: Option<Interval>,
+    /// Time of negotiateRoom or the last incoming webtrc message; None once the timer stops.
+    last_signal: Option<Instant>,
+    ping_timer: Option<Interval>,
     last_ping: Instant,
-    /// The app starts its 10 s timers in negotiateRoom and onChannelOpened; restart ours there.
-    restart_timer: bool,
+}
+
+fn timer() -> Interval {
+    let mut t = interval_at(Instant::now() + TIMER, TIMER);
+    t.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    t
+}
+
+async fn tick(t: &mut Option<Interval>) {
+    match t {
+        Some(t) => {
+            t.tick().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 /// Run until the UI drops its command sender.
 pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, events: UnboundedSender<Event>) {
     let (ntx, mut nrx) = unbounded_channel();
     let notifier = tokio::spawn(notifications(api.clone(), ntx));
-    let now = Instant::now();
+    let (peer_tx, mut prx) = unbounded_channel();
     let mut e = Engine {
         api,
         fb,
@@ -104,18 +137,17 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
         state: State::Stopped,
         room: None,
         parked: None,
-        peer: None,
-        tablet: None,
-        pending: Vec::new(),
+        ice: Vec::new(),
+        peers: HashMap::new(),
+        stash: HashMap::new(),
+        peer_tx,
+        conn: None,
         decoder: Decoder::new(),
-        had_channel: false,
-        negotiating: false,
-        last_signal: now,
-        last_ping: now,
-        restart_timer: false,
+        negotiation_timer: None,
+        last_signal: None,
+        ping_timer: None,
+        last_ping: Instant::now(),
     };
-    let mut tick = interval(TICK);
-    tick.tick().await;
 
     // Logged in: connectedToServer, then a silent join.
     e.join(false).await;
@@ -127,16 +159,9 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
                 None => break,
             },
             Some(n) = nrx.recv() => e.notification(n).await,
-            pe = async { match &mut e.peer { Some((_, rx)) => rx.recv().await, None => std::future::pending().await } } => {
-                match pe {
-                    Some(pe) => e.peer_event(pe).await,
-                    None => e.channel_closed(),
-                }
-            }
-            _ = tick.tick() => e.timers(),
-        }
-        if std::mem::take(&mut e.restart_timer) {
-            tick.reset();
+            Some((id, pe)) = prx.recv() => e.peer_event(id, pe).await,
+            _ = tick(&mut e.negotiation_timer) => e.negotiation_tick(),
+            _ = tick(&mut e.ping_timer) => e.ping_tick(),
         }
     }
     e.disconnect("Shutting down", 0);
@@ -148,6 +173,7 @@ impl Engine {
         self.events.send(ev).ok();
     }
 
+    /// A state change the app signals (disconnect, onChannelOpened).
     fn set_state(&mut self, s: State) {
         let was_active = self.state == State::Active;
         self.state = s;
@@ -209,29 +235,16 @@ impl Engine {
         }
     }
 
-    /// startWebRtcNegotiation + negotiateRoom.
+    /// startWebRtcNegotiation (Manager::setConfig) + negotiateRoom. No peer is made here and
+    /// none is replaced; a held channel stays.
     async fn start_negotiation(&mut self, room: Room) {
         log::info!("Start WebRTC negotiation for room {}", room.id);
-        if self.peer.take().is_some() && self.had_channel {
-            // Replacing the peer destroys its channel, which the app reports (inferred).
-            self.had_channel = false;
-            self.emit(Event::Disconnected { reason: "WebRTC channel closed".into(), code: 5 });
-        }
-        let (tx, rx) = unbounded_channel();
-        match Peer::new(&room.ice_servers, tx) {
-            Ok(p) => self.peer = Some((p, rx)),
-            Err(err) => {
-                log::warn!("WebRTC setup failed: {err:#}");
-                return;
-            }
-        }
-        self.tablet = None;
-        self.pending.clear();
-        self.decoder = Decoder::new();
-        self.set_state(State::Negotiating);
-        self.negotiating = true;
-        self.last_signal = Instant::now();
-        self.restart_timer = true;
+        self.ice = room.ice_servers.clone();
+        log::info!("negotiating room {}", room.id);
+        // negotiateRoom writes the state without signalling it.
+        self.state = State::Negotiating;
+        self.negotiation_timer = Some(timer());
+        self.last_signal = Some(Instant::now());
         if let Err(err) = self.api.broadcast(&room.id, json!({"type": "request-offer"})).await {
             log::warn!("request-offer failed: {err:#}");
         }
@@ -253,51 +266,83 @@ impl Engine {
             }
             "ScreenshareMessage" if n.data["type"] == "webtrc" => {
                 let Some(src) = n.source else { return };
-                self.last_signal = Instant::now();
-                let Some(room) = self.room.clone() else { return };
-                if self.tablet.is_none() {
-                    self.tablet = Some(src.clone());
-                    for p in std::mem::take(&mut self.pending) {
-                        self.direct(&room, &src, p).await;
-                    }
-                }
-                if self.tablet.as_deref() == Some(src.as_str())
-                    && let Some((peer, _)) = &mut self.peer
-                    && let Err(err) = peer.handle(&n.data["payload"])
-                {
-                    log::warn!("signalling message rejected: {err:#}");
-                }
+                self.last_signal = Some(Instant::now());
+                self.signalling(&src, &n.data["payload"]);
             }
             _ => {}
         }
     }
 
-    async fn direct(&mut self, room: &str, to: &str, payload: Value) {
-        if let Err(err) = self.api.direct(room, to, json!({"type": "webtrc", "payload": payload})).await {
-            log::warn!("direct message failed: {err:#}");
+    /// WebRtc::Manager::onSignalingMessage.
+    fn signalling(&mut self, src: &str, payload: &Value) {
+        match payload["type"].as_str() {
+            Some("offer") => {
+                if self.peers.contains_key(src) {
+                    log::warn!("PeerConnection already exists");
+                } else {
+                    let (tx, mut rx) = unbounded_channel();
+                    match Peer::new(&self.ice, tx) {
+                        Ok(p) => {
+                            self.peers.insert(src.to_owned(), p);
+                            let (fwd, id) = (self.peer_tx.clone(), src.to_owned());
+                            tokio::spawn(async move {
+                                while let Some(pe) = rx.recv().await {
+                                    if fwd.send((id.clone(), pe)).is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            log::warn!("WebRTC setup failed: {err:#}");
+                            return;
+                        }
+                    }
+                }
+                let peer = self.peers.get_mut(src).expect("peer just made");
+                if let Err(err) = peer.handle(payload) {
+                    log::warn!("offer rejected: {err:#}");
+                }
+                for c in self.stash.remove(src).unwrap_or_default() {
+                    if let Err(err) = peer.handle(&c) {
+                        log::warn!("candidate rejected: {err:#}");
+                    }
+                }
+            }
+            Some("answer") => {
+                if let Some(peer) = self.peers.get_mut(src)
+                    && let Err(err) = peer.handle(payload)
+                {
+                    log::warn!("answer rejected: {err:#}");
+                }
+            }
+            Some("candidate") => match self.peers.get_mut(src) {
+                Some(peer) => {
+                    if let Err(err) = peer.handle(payload) {
+                        log::warn!("candidate rejected: {err:#}");
+                    }
+                }
+                None => {
+                    log::debug!("Candidate received from unknown client: {src} - stashing");
+                    self.stash.entry(src.to_owned()).or_default().push(payload.clone());
+                }
+            },
+            other => log::warn!("Unknown message type from {src}, type: {other:?}"),
         }
     }
 
-    async fn peer_event(&mut self, pe: PeerEvent) {
+    async fn peer_event(&mut self, id: String, pe: PeerEvent) {
         match pe {
-            PeerEvent::Signal(p) => match (self.tablet.clone(), self.room.clone()) {
-                (Some(t), Some(room)) => self.direct(&room, &t, p).await,
-                _ => self.pending.push(p),
-            },
-            PeerEvent::Open(l) if l == LABEL && self.state != State::Active => {
-                // onChannelOpened: handshake, state 1, ping clock starts now.
-                self.had_channel = true;
-                if let Some((peer, _)) = &self.peer
-                    && let Err(err) = peer.send(&rfb::client_handshake(rfb::CLIENT_VERSION))
-                {
-                    log::warn!("handshake failed: {err:#}");
+            PeerEvent::Signal(p) => match self.room.clone() {
+                Some(room) => {
+                    if let Err(err) = self.api.direct(&room, &id, json!({"type": "webtrc", "payload": p})).await {
+                        log::warn!("direct message failed: {err:#}");
+                    }
                 }
-                self.negotiating = false;
-                self.last_ping = Instant::now();
-                self.restart_timer = true;
-                self.set_state(State::Active);
-            }
-            PeerEvent::Data(d) => {
+                None => log::warn!("no room to send signalling to {id}"),
+            },
+            PeerEvent::Open(l, _) if l == LABEL => self.channel_opened(&id),
+            PeerEvent::Data(d) if self.conn.as_deref() == Some(id.as_str()) => {
                 self.decoder.push(&d);
                 loop {
                     match self.decoder.next() {
@@ -315,10 +360,51 @@ impl Engine {
                     }
                 }
             }
-            PeerEvent::Closed(l) if l == LABEL => self.channel_closed(),
-            PeerEvent::State(s) if matches!(s.as_str(), "Disconnected" | "Failed" | "Closed") => self.channel_closed(),
+            PeerEvent::Closed(l, n)
+                if l == LABEL
+                    && self.conn.as_deref() == Some(id.as_str())
+                    && self.peers.get(&id).and_then(Peer::channel_serial) == Some(n) =>
+            {
+                self.peers.remove(&id);
+                self.channel_closed();
+            }
+            PeerEvent::State(s)
+                if matches!(s.as_str(), "Disconnected" | "Failed" | "Closed")
+                    && self.conn.as_deref() == Some(id.as_str()) =>
+            {
+                self.peers.remove(&id);
+                self.channel_closed();
+            }
             _ => {}
         }
+    }
+
+    /// Client::onChannelOpened.
+    fn channel_opened(&mut self, id: &str) {
+        let Some(peer) = self.peers.get_mut(id) else { return };
+        log::info!("WebRTC channel opened for screenshare");
+        if self.conn.is_some() {
+            log::warn!("Another connection is already established, disconnecting this low level connection");
+            peer.reject();
+            if !peer.has_channel() {
+                log::info!("No datachannels left, deleting peer");
+                self.peers.remove(id);
+            }
+            return;
+        }
+        peer.adopt();
+        self.conn = Some(id.to_owned());
+        self.last_ping = Instant::now();
+        if self.ping_timer.is_none() {
+            self.ping_timer = Some(timer());
+        }
+        self.decoder = Decoder::new();
+        if let Err(err) = peer.send(&rfb::client_handshake(rfb::CLIENT_VERSION)) {
+            log::warn!("handshake failed: {err:#}");
+        }
+        self.set_state(State::Active);
+        self.stop_negotiation_timer();
+        log::info!("WebRTC connection successfully established");
     }
 
     /// Returns false when the session ended.
@@ -345,21 +431,39 @@ impl Engine {
         true
     }
 
-    /// onChannelClosed: the channel object is gone.
+    /// Client::onChannelClosed: the held channel is gone.
     fn channel_closed(&mut self) {
+        self.ping_timer = None;
+        self.decoder = Decoder::new();
+        if self.conn.take().is_none() {
+            return;
+        }
         if self.state != State::Stopped {
             self.disconnect("WebRTC channel closed", 5);
-        } else if self.peer.take().is_some() && self.had_channel {
-            self.had_channel = false;
-            self.emit(Event::Disconnected { reason: "WebRTC channel closed".into(), code: 5 });
+        } else {
+            log::info!("WebRTC channel closed but client already stopped, not triggering disconnect");
+        }
+        self.emit(Event::Disconnected { reason: "WebRTC channel closed".into(), code: 5 });
+    }
+
+    fn stop_negotiation_timer(&mut self) {
+        self.negotiation_timer = None;
+        self.last_signal = None;
+    }
+
+    /// handleNegotiationTimerEvent.
+    fn negotiation_tick(&mut self) {
+        if self.state != State::Active
+            && let Some(t) = self.last_signal
+            && t.elapsed() >= NEGOTIATION_TIMEOUT
+        {
+            self.disconnect("Negotiation timeout", 3);
         }
     }
 
-    fn timers(&mut self) {
-        let now = Instant::now();
-        if self.negotiating && self.state != State::Active && now - self.last_signal >= NEGOTIATION_TIMEOUT {
-            self.disconnect("Negotiation timeout", 3);
-        } else if self.state == State::Active && now - self.last_ping > PING_LIMIT {
+    /// handlePingTimerEvent.
+    fn ping_tick(&mut self) {
+        if self.state == State::Active && self.conn.is_some() && self.last_ping.elapsed() > PING_LIMIT {
             self.disconnect("Ping timeout", 2);
         }
     }
@@ -368,16 +472,23 @@ impl Engine {
     fn disconnect(&mut self, reason: &str, code: i32) {
         log::info!(
             "ScreenShareClient disconnecting: {reason} (code: {code}, hasConnection: {}, currentState: {:?})",
-            self.peer.is_some(),
+            self.conn.is_some(),
             self.state
         );
-        let had = self.peer.take().is_some() && self.had_channel;
-        self.had_channel = false;
-        self.negotiating = false;
+        let held = self.conn.clone();
         self.set_state(State::Stopped);
+        self.stop_negotiation_timer();
         // stopped: the broker clears its room id.
         self.room = None;
-        if had {
+        if let Some(id) = held {
+            log::info!("Disconnecting WebRTC channel");
+            // deleteChannel: the channel goes, and its peer with it (its only channel). The
+            // channel's destruction runs onChannelClosed with the state already stopped.
+            self.peers.remove(&id);
+            self.ping_timer = None;
+            self.decoder = Decoder::new();
+            self.conn = None;
+            log::info!("WebRTC channel closed but client already stopped, not triggering disconnect");
             self.emit(Event::Disconnected { reason: reason.into(), code });
         }
     }

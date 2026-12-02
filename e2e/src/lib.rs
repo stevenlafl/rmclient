@@ -99,12 +99,16 @@ pub struct Script {
     pub cursor: (u16, u16),
     /// Counts request-offer broadcasts the tablet received, for tests.
     pub offers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// When set, open a second `screenshare` channel to each viewer once it has shaken hands,
+    /// and set the flag when the viewer closes that channel.
+    pub second_channel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 struct Viewer {
     peer: Peer,
     events: mpsc::UnboundedReceiver<PeerEvent>,
     version: Option<u16>,
+    second: Option<mpsc::UnboundedReceiver<PeerEvent>>,
 }
 
 /// Run the tablet. Returns the picture it ended with, for comparison with a viewer's copy.
@@ -126,13 +130,12 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
         tokio::select! {
             _ = keepalive.tick() => api.keepalive(&room.id).await?,
             _ = ping.tick() => {
-                for v in viewers.values().filter(|v| v.version.is_some()) {
+                for v in viewers.values_mut().filter(|v| v.version.is_some()) {
                     v.peer.send(&rfb::encode_ping()).ok();
                 }
             }
             _ = tick.tick() => {
-                let ready: Vec<&Viewer> = viewers.values().filter(|v| v.version.is_some()).collect();
-                if ready.is_empty() {
+                if !viewers.values().any(|v| v.version.is_some()) {
                     continue;
                 }
                 let rects = if !started {
@@ -144,7 +147,7 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
                     let (x, y, w, h) = draw_dot(&mut fb, pen(sent, script.width, script.height), 5);
                     vec![rect_from(&fb, x, y, w, h)]
                 } else {
-                    for v in &ready {
+                    for v in viewers.values_mut().filter(|v| v.version.is_some()) {
                         v.peer.send(&rfb::encode_shutdown()).ok();
                     }
                     api.delete_room(&room.id).await?;
@@ -154,7 +157,7 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
                 };
                 let bytes = rfb::encode_update(&rects)?;
                 let mut gone = Vec::new();
-                for (id, v) in viewers.iter().filter(|(_, v)| v.version.is_some()) {
+                for (id, v) in viewers.iter_mut().filter(|(_, v)| v.version.is_some()) {
                     let sent_ok = bytes.chunks(CHUNK).try_for_each(|c| v.peer.send(c)).is_ok()
                         && (sent != 1 || v.peer.send(&rfb::encode_cursor(script.cursor.0, script.cursor.1)).is_ok());
                     if !sent_ok {
@@ -182,7 +185,7 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
                                 let (tx, rx) = mpsc::unbounded_channel();
                                 let mut peer = Peer::new(&room.ice_servers, tx.clone())?;
                                 peer.create_channel(tx)?;
-                                viewers.insert(src.clone(), Viewer { peer, events: rx, version: None });
+                                viewers.insert(src.clone(), Viewer { peer, events: rx, version: None, second: None });
                                 log::info!("sim tablet: offering to {src}");
                             }
                             Some("webtrc") => {
@@ -219,13 +222,27 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
                                 v.peer.send(&rfb::encode_rotation(ver, script.rotation))?;
                                 // A new viewer needs the whole picture.
                                 started = false;
+                                if script.second_channel.is_some() && v.second.is_none() {
+                                    let (tx, rx) = mpsc::unbounded_channel();
+                                    v.peer.create_extra_channel(tx)?;
+                                    v.second = Some(rx);
+                                    log::info!("sim tablet: second channel to {id}");
+                                }
                             }
                             Err(e) => log::warn!("sim tablet: {e}"),
                         }
                     }
-                    PeerEvent::Open(l) if l == LABEL => log::info!("sim tablet: channel open to {id}"),
-                    PeerEvent::Closed(_) => closed = true,
+                    PeerEvent::Open(l, _) if l == LABEL => log::info!("sim tablet: channel open to {id}"),
+                    PeerEvent::Closed(..) => closed = true,
                     _ => {}
+                }
+            }
+            if let (Some(rx), Some(flag)) = (v.second.as_mut(), script.second_channel.as_ref()) {
+                while let Ok(e) = rx.try_recv() {
+                    if matches!(e, PeerEvent::Closed(..)) {
+                        log::info!("sim tablet: viewer {id} closed the second channel");
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
             }
             if closed {

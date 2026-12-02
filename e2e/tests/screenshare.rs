@@ -128,6 +128,7 @@ async fn nothing_reaches_the_tablet_before_accept() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_the_viewer_stops_and_keeps_listening() {
+    let _ = env_logger::builder().is_test(true).try_init();
     let base = bench().await;
     let tablet = pair_on_bench(&base, "SIM-5", "remarkable").await.unwrap();
     let viewer = pair_on_bench(&base, "viewer-5", "desktop-windows").await.unwrap();
@@ -182,4 +183,33 @@ async fn tablet_survives_a_viewer_leaving() {
     let end = b.wait(20, |e| matches!(e, Event::Disconnected { .. })).await;
     assert_eq!(end, Event::Disconnected { reason: "Server is shutting down".into(), code: 1 });
     tablet_task.await.unwrap().expect("tablet must not fail when a viewer leaves");
+}
+
+/// The app holds one connection: a further `screenshare` channel is closed at once
+/// ("Another connection is already established"), and the first keeps the picture coming.
+#[tokio::test(flavor = "multi_thread")]
+async fn second_channel_is_refused_and_the_first_kept() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let base = bench().await;
+    let tablet = pair_on_bench(&base, "SIM-SERIAL", "remarkable").await.unwrap();
+    let viewer = pair_on_bench(&base, "viewer-uuid", "desktop-windows").await.unwrap();
+    let refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let script =
+        Script { width: 200, height: 300, updates: 40, second_channel: Some(refused.clone()), ..Default::default() };
+    let tablet_task = tokio::spawn(run_tablet(tablet, script));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut c = start(viewer);
+    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.send(Cmd::Accept);
+    c.wait(10, |e| *e == Event::Active(true)).await;
+    let end = c.wait(30, |e| matches!(e, Event::Disconnected { .. })).await;
+    assert_eq!(end, Event::Disconnected { reason: "Server is shutting down".into(), code: 1 });
+    assert!(refused.load(Ordering::SeqCst), "the second channel was not closed");
+    assert_eq!(c.seen.iter().filter(|e| **e == Event::Active(true)).count(), 1, "{:?}", c.seen);
+
+    let expected = tablet_task.await.unwrap().unwrap();
+    let updates = c.seen.iter().filter(|e| matches!(e, Event::Updated(..))).count();
+    assert_eq!(updates, 41, "one full frame plus 40 updates");
+    assert!(c.fb.lock().unwrap().as_ref().unwrap().pixels == expected.pixels);
 }
