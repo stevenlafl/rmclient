@@ -176,6 +176,11 @@ impl Auth {
         if body.contains("You must connect a rM device") {
             self.emit(Event::DeviceMissing(true));
             self.refreshing = false;
+        } else if (status == 401 || status == 403) && matches!(self.cloud, Cloud::Production) {
+            // The app logs out here, which sends device/delete. On the real cloud that changes
+            // the account without a click, so it waits for Steven's go-ahead (ISSUES.md).
+            log::warn!("Device token rejected ({status}); the app would log out and delete this device. Not done on the real cloud.");
+            self.refreshing = false;
         } else if status == 401 || status == 403 {
             log::info!("Device token timed out");
             self.logout().await;
@@ -220,6 +225,13 @@ impl Auth {
             log::error!("cannot clear the device token: {e:#}");
         }
         self.clear_user_token();
+        // UX-FIX(authentication.cpp logout FUN_14007cde0, tryRetry FUN_14007efe0): the app's
+        // logout leaves the refreshing flag (+0x1e9) set when it happens during a retry
+        // backoff; the pending retry then finds no device token and stops without clearing
+        // it, so after the next pairing refreshAuthToken says "Already refreshing user
+        // token" and no user token ever comes. We end the refresh with the session.
+        self.refreshing = false;
+        self.retry_count = 0;
         self.emit(Event::LoggedOut);
         if let Some(t) = old {
             match self.api.device_delete(&t).await {

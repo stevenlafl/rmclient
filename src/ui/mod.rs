@@ -633,6 +633,38 @@ mod tests {
     }
 
     #[test]
+    fn login_events_drive_the_wizard() {
+        use crate::api::LoginResult;
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut app = App::new(tx, rx, SharedFb::default(), false);
+        app.wizard.page = login::Page::Waiting;
+
+        // UX-FIX: Ok with a message (a generic failure) goes back to the code page with a toast.
+        app.auth_event(&ctx, AuthEvent::LoginFinished { result: LoginResult::Ok, message: "Bad request".into() });
+        assert!(!app.logged_in);
+        assert_eq!(app.wizard.page, login::Page::Login);
+        assert_eq!(app.toast.as_ref().unwrap().0, "Bad request");
+
+        app.auth_event(&ctx, AuthEvent::LoginFinished { result: LoginResult::DeviceAlreadyConnected, message: String::new() });
+        assert!(!app.toast.as_ref().unwrap().0.is_empty());
+
+        app.auth_event(&ctx, AuthEvent::LoginFinished { result: LoginResult::Ok, message: String::new() });
+        assert!(app.logged_in && app.ctx().active, "wizard gone, actions live");
+
+        app.auth_event(&ctx, AuthEvent::DeviceMissing(true));
+        assert_eq!(app.wizard.page, login::Page::MissingDevice);
+        assert!(!app.ctx().active);
+        app.auth_event(&ctx, AuthEvent::DeviceMissing(false));
+
+        app.settings.show();
+        app.auth_event(&ctx, AuthEvent::LoggedOut);
+        assert!(!app.logged_in && !app.settings.open());
+        assert_eq!(app.wizard.page, login::Page::Intro);
+    }
+
+    #[test]
     fn wizard_and_settings_switch_actions_off() {
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let (_, rx) = std::sync::mpsc::channel();

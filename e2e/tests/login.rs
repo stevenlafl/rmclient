@@ -14,7 +14,7 @@ use url::Url;
 fn config_dir() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let d = std::env::temp_dir().join(format!("rmclient-e2e-login-{}", std::process::id()));
+        let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("login-config");
         // SAFETY: set once, before any test thread reads the environment.
         unsafe { std::env::set_var("XDG_CONFIG_HOME", d) };
     });

@@ -263,7 +263,7 @@ impl Api {
         let r = self.http.post(u).bearer_auth(dt).send().await?;
         let status = r.status();
         let text = r.text().await?;
-        // The official app unpairs on 401/403. We only report it: unpairing changes the account.
+        // The CLI only reports a 401/403; the app's logout on it is in auth.rs.
         ensure!(!matches!(status.as_u16(), 401 | 403), "device token rejected ({status}); pair again");
         ensure!(status.is_success(), "user token request failed: {status} {text}");
         self.user = Some(UserToken::parse(&text)?);
