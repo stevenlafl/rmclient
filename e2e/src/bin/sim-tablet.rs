@@ -1,6 +1,6 @@
 //! sim-tablet <bench URL> [rotation degrees]
 //! Pair a simulated Paper Pro Move with the bench and share a moving test picture until stopped.
-//! For running `rmclient --bench <URL> view` by hand.
+//! For running `rmclient --bench <URL>` by hand.
 use anyhow::Result;
 use rmclient_e2e::{Script, pair_on_bench, run_tablet};
 

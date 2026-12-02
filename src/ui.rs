@@ -1,0 +1,408 @@
+//! The windows around a Screen Share session, as the official app has them
+//! (docs/screenshare-ui.md sections 3-7). Function follows the app exactly; looks are close,
+//! not pixel-exact (Steven, 2026-12-02: function parity, appearance may diverge a little).
+//!
+//! - Main window "reMarkable" with Help > "Join active Screen Share session" (enabled while
+//!   not active) and View > "Show fullscreen"/"Show normal". The app's library has no
+//!   counterpart here, so the window is otherwise empty.
+//! - The accept dialog and the "no longer active" dialog are sheets over the main window. Accept
+//!   or Cancel answer the engine; Escape only hides the accept dialog.
+//! - "No active Screen Share sessions found" is a toast in the main window.
+//! - The viewer is a separate window "Screen Share", created when the channel opens and closed
+//!   on disconnect. Closing it (title bar, Ctrl+W, Ctrl+F4) stops the session.
+//! - Picture: the largest framebuffer-shaped box that fits once rotated, smooth-scaled, turned
+//!   counter-clockwise by the tablet's rotation. Pen cursor: 15 px disc, #F41515 at 80% alpha.
+
+use std::sync::mpsc::Receiver;
+
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, FontId, Key, Modifiers, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2,
+    ViewportBuilder, ViewportCommand, ViewportId,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::engine::{Cmd, Event, SharedFb};
+use crate::rfb::rgb565_to_rgb32;
+
+const LIGHT: Color32 = Color32::from_rgb(0xf9, 0xf6, 0xf1); // Colors.light
+const DARK: Color32 = Color32::from_rgb(0x37, 0x32, 0x2f); // Colors.dark / gray1
+const CURSOR: Color32 = Color32::from_rgba_unmultiplied_const(0xf4, 0x15, 0x15, 0xcc);
+const CURSOR_SIZE: f32 = 15.0;
+/// Values.qml: the viewer's aspect, 1872 / 1404.
+const VIEWER_ASPECT: f32 = 1872.0 / 1404.0;
+const TOAST_SECS: f64 = 3.0;
+
+const ACCEPT_TITLE: &str = "Screen Share";
+const ACCEPT_TEXT: &str = "Accept the connection from your reMarkable paper tablet to start sharing, collaborating and\u{a0}presenting\u{a0}on\u{a0}your\u{a0}computer\u{a0}screen.";
+const DISCONNECT_TITLE: &str = "Screen Share is no longer active";
+const NOT_FOUND: &str = "No active Screen Share sessions found";
+const CONNECTING: &str = "Screen Share is connecting";
+
+pub struct App {
+    cmds: UnboundedSender<Cmd>,
+    events: Receiver<Event>,
+    fb: SharedFb,
+    tex: Option<TextureHandle>,
+    dirty: Option<(u16, u16, u16, u16)>,
+    active: bool,
+    rotation: i32,
+    cursor: Option<(u16, u16)>,
+    /// Viewer window and its size when created.
+    viewer: Option<Vec2>,
+    viewer_fullscreen: bool,
+    main_fullscreen: bool,
+    accept_dialog: bool,
+    /// 0 Cancel, 1 Accept: which button Return presses.
+    accept_focus: usize,
+    disconnect_dialog: bool,
+    toast: Option<(String, f64)>,
+    main_size: Vec2,
+}
+
+impl App {
+    pub fn new(cmds: UnboundedSender<Cmd>, events: Receiver<Event>, fb: SharedFb) -> Self {
+        Self {
+            cmds,
+            events,
+            fb,
+            tex: None,
+            dirty: None,
+            active: false,
+            rotation: 0,
+            cursor: None,
+            viewer: None,
+            viewer_fullscreen: false,
+            main_fullscreen: false,
+            accept_dialog: false,
+            accept_focus: 1,
+            disconnect_dialog: false,
+            toast: None,
+            main_size: Vec2::new(1270.0, 875.0),
+        }
+    }
+
+    fn send(&self, c: Cmd) {
+        self.cmds.send(c).ok();
+    }
+
+    fn event(&mut self, ctx: &egui::Context, e: Event) {
+        match e {
+            Event::ServerAvailable => {
+                // main.qml: on serverAvailableChanged while not active, hide the disconnect
+                // dialog and show the accept dialog.
+                if !self.active {
+                    self.disconnect_dialog = false;
+                    self.accept_dialog = true;
+                    self.accept_focus = 1;
+                }
+            }
+            Event::RoomNotFound => self.toast = Some((NOT_FOUND.into(), ctx.input(|i| i.time) + TOAST_SECS)),
+            Event::Active(a) => {
+                self.active = a;
+                if a && self.viewer.is_none() {
+                    self.viewer = Some(self.viewer_size());
+                    self.viewer_fullscreen = false;
+                }
+            }
+            Event::Disconnected { .. } => {
+                self.viewer = None;
+                self.disconnect_dialog = true;
+                self.tex = None;
+                self.cursor = None;
+            }
+            Event::Resized(w, h) => {
+                let img = ColorImage::new([w as usize, h as usize], vec![Color32::WHITE; w as usize * h as usize]);
+                self.tex = Some(ctx.load_texture("screenshare", img, TextureOptions::LINEAR));
+                self.dirty = None;
+            }
+            Event::Updated(x, y, w, h) => {
+                self.dirty = Some(match self.dirty {
+                    None => (x, y, w, h),
+                    Some((dx, dy, dw, dh)) => {
+                        let (x0, y0) = (x.min(dx), y.min(dy));
+                        let (x1, y1) = ((x + w).max(dx + dw), (y + h).max(dy + dh));
+                        (x0, y0, x1 - x0, y1 - y0)
+                    }
+                })
+            }
+            Event::Cursor(c) => self.cursor = c,
+            Event::Rotation(r) => self.rotation = r,
+        }
+    }
+
+    /// main.qml:300-310: width = main height x 1.2, height = width / (1872 / 1404); the main
+    /// window's size when it is fullscreen.
+    fn viewer_size(&self) -> Vec2 {
+        if self.main_fullscreen {
+            return self.main_size;
+        }
+        let w = (self.main_size.y * 1.2).trunc();
+        Vec2::new(w, (w / VIEWER_ASPECT).trunc())
+    }
+
+    fn upload(&mut self) {
+        let (Some(tex), Some((x, y, w, h))) = (self.tex.as_mut(), self.dirty.take()) else { return };
+        let g = self.fb.lock().unwrap();
+        let Some(f) = g.as_ref() else { return };
+        let mut px = Vec::with_capacity(w as usize * h as usize);
+        for row in y..y + h {
+            let start = row as usize * f.width as usize + x as usize;
+            for p in &f.pixels[start..start + w as usize] {
+                let c = rgb565_to_rgb32(*p);
+                px.push(Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+            }
+        }
+        tex.set_partial([x as usize, y as usize], ColorImage::new([w as usize, h as usize], px), TextureOptions::LINEAR);
+    }
+
+    fn main_window(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("menu").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("View", |ui| {
+                    let full = if self.viewer.is_some() { self.viewer_fullscreen } else { self.main_fullscreen };
+                    if ui.button(if full { "Show normal" } else { "Show fullscreen" }).clicked() {
+                        self.toggle_fullscreen(&ctx);
+                    }
+                });
+                ui.menu_button("Help", |ui| {
+                    if ui.add_enabled(!self.active, egui::Button::new("Join active Screen Share session")).clicked() {
+                        self.send(Cmd::JoinActive);
+                    }
+                });
+            });
+        });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(LIGHT)).show(ui, |ui| {
+            if self.accept_dialog {
+                self.accept_sheet(ui);
+            } else if self.disconnect_dialog {
+                self.disconnect_sheet(ui);
+            }
+            if let Some((text, until)) = &self.toast {
+                let now = ctx.input(|i| i.time);
+                if now < *until {
+                    let r = ui.max_rect();
+                    ui.painter().text(
+                        Pos2::new(r.center().x, r.bottom() - 40.0),
+                        Align2::CENTER_CENTER,
+                        text,
+                        FontId::proportional(15.0),
+                        DARK,
+                    );
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+                } else {
+                    self.toast = None;
+                }
+            }
+        });
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        if self.viewer.is_some() {
+            self.viewer_fullscreen = !self.viewer_fullscreen;
+            ctx.send_viewport_cmd_to(viewer_id(), ViewportCommand::Fullscreen(self.viewer_fullscreen));
+        } else {
+            self.main_fullscreen = !self.main_fullscreen;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.main_fullscreen));
+        }
+    }
+
+    fn accept_sheet(&mut self, ui: &mut egui::Ui) {
+        let (left, right, ret, esc) = ui.input(|i| {
+            (i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.key_pressed(Key::Enter), i.key_pressed(Key::Escape))
+        });
+        if left {
+            self.accept_focus = 0;
+        }
+        if right {
+            self.accept_focus = 1;
+        }
+        let mut answer = None;
+        sheet(ui, ACCEPT_TITLE, Some(ACCEPT_TEXT), |ui| {
+            if focus_button(ui, "Cancel", self.accept_focus == 0).clicked() {
+                answer = Some(Cmd::Decline);
+            }
+            if focus_button(ui, "Accept", self.accept_focus == 1).clicked() {
+                answer = Some(Cmd::Accept);
+            }
+        });
+        if ret && answer.is_none() {
+            answer = Some(if self.accept_focus == 1 { Cmd::Accept } else { Cmd::Decline });
+        }
+        if let Some(c) = answer {
+            self.send(c);
+            self.accept_dialog = false;
+        } else if esc {
+            // SheetDialog: Escape hides without accepting or declining.
+            self.accept_dialog = false;
+        }
+    }
+
+    fn disconnect_sheet(&mut self, ui: &mut egui::Ui) {
+        let mut close = ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape));
+        sheet(ui, DISCONNECT_TITLE, None, |ui| {
+            close |= focus_button(ui, "Close", true).clicked();
+        });
+        if close {
+            self.disconnect_dialog = false;
+        }
+    }
+
+    fn viewer_window(&mut self, ctx: &egui::Context) {
+        let Some(size) = self.viewer else { return };
+        let builder = ViewportBuilder::default().with_title("Screen Share").with_inner_size(size);
+        let mut close = false;
+        ctx.show_viewport_immediate(viewer_id(), builder, |ui, _| {
+            let (req, keys) = ui.input(|i| {
+                let ctrl = |k| i.modifiers.matches_exact(Modifiers::COMMAND) && i.key_pressed(k);
+                (i.viewport().close_requested(), ctrl(Key::W) || ctrl(Key::F4))
+            });
+            if let Some(f) = ui.input(|i| i.viewport().fullscreen) {
+                self.viewer_fullscreen = f;
+            }
+            close = req || keys;
+            let bg = if self.viewer_fullscreen { DARK } else { LIGHT };
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(bg)).show(ui, |ui| {
+                // Swallow clicks, as the app's full-window MouseArea does.
+                let area = ui.allocate_rect(ui.max_rect(), Sense::click());
+                self.paint_picture(ui, area.rect);
+            });
+        });
+        if close {
+            // onClosing: ScreenShareClient.stop(), drop the window.
+            self.viewer = None;
+            self.send(Cmd::Stop);
+        }
+    }
+
+    fn paint_picture(&self, ui: &egui::Ui, win: Rect) {
+        let p = ui.painter();
+        p.text(win.center(), Align2::CENTER_CENTER, CONNECTING, FontId::proportional(15.0), DARK);
+        let (Some(tex), true) = (&self.tex, self.active) else { return };
+        let [fw, fh] = tex.resolution().map(|v| v as f32);
+        let dpr = ui.ctx().pixels_per_point().clamp(1.0, 2.0);
+        let size = item_size(win.size(), Vec2::new(fw, fh), self.rotation, dpr);
+        let rect = Rect::from_center_size(win.center(), size);
+        let angle = (-self.rotation as f32).to_radians();
+        egui::Image::new((tex.id(), size)).rotate(angle, Vec2::splat(0.5)).paint_at(ui, rect);
+        if let Some(c) = self.cursor {
+            let at = win.center() + cursor_offset(c, size, fh, self.rotation);
+            p.circle_filled(at, CURSOR_SIZE / dpr / 2.0, CURSOR);
+        }
+    }
+}
+
+/// ScreenShare.qml updateSize: the largest framebuffer-shaped box that fits the window once
+/// rotated, computed in device pixels (ratio clamped to 1..2 by the caller), returned in points.
+fn item_size(win: Vec2, fb: Vec2, rotation: i32, dpr: f32) -> Vec2 {
+    let (w, h) = (win.x * dpr, win.y * dpr);
+    let (iw, ih) = if rotation % 180 == 0 {
+        (w.min(h * fb.x / fb.y).floor(), h.min(w * fb.y / fb.x).floor())
+    } else {
+        (h.min(w * fb.x / fb.y).floor(), w.min(h * fb.y / fb.x).floor())
+    };
+    Vec2::new(iw, ih) / dpr
+}
+
+/// Where a framebuffer point lands, from the picture's centre. The Painter places it in the
+/// unrotated item (factor item height / buffer height); the item is then turned by
+/// `-rotation`, clockwise-positive on a y-down screen, so counter-clockwise by the value.
+fn cursor_offset((cx, cy): (u16, u16), size: Vec2, fb_h: f32, rotation: i32) -> Vec2 {
+    let f = size.y / fb_h;
+    let d = Vec2::new(cx as f32 * f, cy as f32 * f) - size / 2.0;
+    let (s, c) = (-rotation as f32).to_radians().sin_cos();
+    Vec2::new(d.x * c - d.y * s, d.x * s + d.y * c)
+}
+
+fn viewer_id() -> ViewportId {
+    ViewportId::from_hash_of("screenshare-viewer")
+}
+
+/// A sheet over the whole main window, as the app's SheetDialog: title, optional text, buttons.
+fn sheet(ui: &mut egui::Ui, title: &str, text: Option<&str>, buttons: impl FnOnce(&mut egui::Ui)) {
+    let r = ui.max_rect();
+    ui.painter().rect_filled(r, 0.0, LIGHT);
+    let inner = Rect::from_center_size(r.center(), Vec2::new(r.width().min(480.0), 220.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new(title).size(22.0).color(DARK));
+            ui.add_space(12.0);
+            if let Some(t) = text {
+                ui.label(egui::RichText::new(t).size(15.0).color(DARK));
+                ui.add_space(20.0);
+            }
+            ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - 220.0).max(0.0) / 2.0);
+                buttons(ui);
+            });
+        });
+    });
+}
+
+fn focus_button(ui: &mut egui::Ui, text: &str, focused: bool) -> egui::Response {
+    let b = egui::Button::new(egui::RichText::new(text).size(15.0)).min_size(Vec2::new(100.0, 32.0));
+    let b = if focused { b.stroke(egui::Stroke::new(2.0, DARK)) } else { b };
+    ui.add(b)
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        while let Ok(e) = self.events.try_recv() {
+            self.event(&ctx, e);
+        }
+        ctx.input(|i| {
+            if let Some(r) = i.viewport().inner_rect {
+                self.main_size = r.size();
+            }
+            if let Some(f) = i.viewport().fullscreen {
+                self.main_fullscreen = f;
+            }
+        });
+        self.upload();
+        self.main_window(ui);
+        self.viewer_window(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FB: Vec2 = Vec2::new(960.0, 1696.0);
+
+    #[test]
+    fn portrait_fits_by_height() {
+        let s = item_size(Vec2::new(1050.0, 787.0), FB, 0, 1.0);
+        assert_eq!(s, Vec2::new((787.0f32 * 960.0 / 1696.0).floor(), 787.0));
+    }
+
+    #[test]
+    fn quarter_turn_swaps_the_fit() {
+        // Turned 90, the item's height lies along the window's width.
+        let s = item_size(Vec2::new(1050.0, 787.0), FB, 90, 1.0);
+        assert_eq!(s, Vec2::new(787.0f32.min(1050.0 * 960.0 / 1696.0).floor(), 1050.0f32.min(787.0 * 1696.0 / 960.0).floor()));
+        assert!(s.y <= 1050.0 && s.x <= 787.0);
+    }
+
+    #[test]
+    fn rotation_is_counter_clockwise() {
+        let size = Vec2::new(480.0, 848.0);
+        let top_left = cursor_offset((0, 0), size, FB.y, 0);
+        assert_eq!(top_left, Vec2::new(-240.0, -424.0));
+        // 90 counter-clockwise: the top-left corner ends up bottom-left.
+        let o = cursor_offset((0, 0), size, FB.y, 90);
+        assert!((o.x - -424.0).abs() < 1e-3 && (o.y - 240.0).abs() < 1e-3, "{o:?}");
+        // 270 (a quarter turn clockwise): top-right.
+        let o = cursor_offset((0, 0), size, FB.y, 270);
+        assert!((o.x - 424.0).abs() < 1e-3 && (o.y - -240.0).abs() < 1e-3, "{o:?}");
+    }
+
+    #[test]
+    fn viewer_default_size() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let app = App::new(tx, rx, SharedFb::default());
+        assert_eq!(app.viewer_size(), Vec2::new(1050.0, 787.0));
+    }
+}
