@@ -1,0 +1,21 @@
+[package]
+name = "rmclient"
+version = "0.1.0"
+edition = "2024"
+description = "Linux client for reMarkable Screen Share, written from the protocol docs in ../docs"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+datachannel = { version = "0.16", features = ["vendored-libdatachannel", "log"] }
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+log = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
