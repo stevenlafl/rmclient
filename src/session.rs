@@ -80,15 +80,33 @@ pub async fn run(api: &mut Api, fb: SharedFb, events: mpsc::UnboundedSender<Even
     let mut deadline = Instant::now() + NEGOTIATION_TIMEOUT;
     let mut ws_ping = interval(WS_PING);
     ws_ping.tick().await;
+    // Once the channel is open the media no longer needs signalling, so losing the
+    // notifications socket (token expiry, network blip) must not end the picture.
+    let mut ws_alive = true;
 
     loop {
         tokio::select! {
             _ = sleep_until(deadline) => {
                 bail!(if opened { "ping timeout" } else { "negotiation timeout" });
             }
-            _ = ws_ping.tick() => { ws.send(Message::Ping(Vec::new().into())).await?; }
-            m = ws.next() => {
-                let m = m.context("notifications socket closed")??;
+            _ = ws_ping.tick(), if ws_alive => {
+                if let Err(e) = ws.send(Message::Ping(Vec::new().into())).await {
+                    if !opened { return Err(e.into()); }
+                    log::warn!("notifications socket lost after the channel opened: {e}");
+                    ws_alive = false;
+                }
+            }
+            m = ws.next(), if ws_alive => {
+                let m = match m {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) if !opened => return Err(e.into()),
+                    None if !opened => bail!("notifications socket closed"),
+                    other => {
+                        log::warn!("notifications socket lost after the channel opened: {other:?}");
+                        ws_alive = false;
+                        continue;
+                    }
+                };
                 let Message::Text(t) = m else { continue };
                 let Some(n) = Notification::parse(&t) else { continue };
                 let Some(src) = n.source.clone() else { continue };
