@@ -177,9 +177,11 @@ impl App {
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("View", |ui| {
-                    let full = if self.viewer.is_some() { self.pic.lock().unwrap().fullscreen } else { self.main_fullscreen };
-                    if ui.button(if full { "Show normal" } else { "Show fullscreen" }).clicked() {
-                        self.toggle_fullscreen(&ctx);
+                    // fullScreenAction: the label follows the main window; it acts on
+                    // activeWindow, which is the main window once its menu has been clicked.
+                    let label = if self.main_fullscreen { "Show normal" } else { "Show fullscreen" };
+                    if ui.button(label).clicked() {
+                        self.toggle_main_fullscreen(&ctx);
                     }
                 });
                 ui.menu_button("Help", |ui| {
@@ -214,14 +216,9 @@ impl App {
         });
     }
 
-    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
-        if self.viewer.is_some() {
-            let full = !self.pic.lock().unwrap().fullscreen;
-            ctx.send_viewport_cmd_to(viewer_id(), ViewportCommand::Fullscreen(full));
-        } else {
-            self.main_fullscreen = !self.main_fullscreen;
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.main_fullscreen));
-        }
+    fn toggle_main_fullscreen(&mut self, ctx: &egui::Context) {
+        self.main_fullscreen = !self.main_fullscreen;
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Fullscreen(self.main_fullscreen));
     }
 
     fn accept_sheet(&mut self, ui: &mut egui::Ui) {
@@ -281,6 +278,12 @@ impl App {
             let mut pic = pic.lock().unwrap();
             if let Some(f) = full {
                 pic.fullscreen = f;
+            }
+            // StandardKey.FullScreen with the viewer focused: activeWindow is the viewer then.
+            // That Qt delivers the main window's action shortcut here is inferred, not traced.
+            if ui.input(|i| i.key_pressed(Key::F11)) {
+                pic.fullscreen = !pic.fullscreen;
+                ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(pic.fullscreen));
             }
             let bg = if pic.fullscreen { DARK } else { LIGHT };
             egui::CentralPanel::default().frame(egui::Frame::new().fill(bg)).show(ui, |ui| {
@@ -390,6 +393,9 @@ impl eframe::App for App {
                 self.main_fullscreen = f;
             }
         });
+        if ctx.input(|i| i.key_pressed(Key::F11)) {
+            self.toggle_main_fullscreen(&ctx);
+        }
         self.main_window(ui);
         self.viewer_window(&ctx);
     }
