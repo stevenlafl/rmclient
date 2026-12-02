@@ -416,7 +416,14 @@ impl App {
         let mut settings_out = Vec::new();
         let (settings, paper, hwc) = (&mut self.settings, &mut self.paper, &mut self.hwc_language);
         let open = settings.open();
-        let mut draw = |ui: &mut egui::Ui| settings_out = settings.ui(ui, &values, paper, hwc);
+        // RecoveryPopup ignores Escape (line 14); the page under it must not see it either.
+        let popup = self.recovery.visible;
+        let mut draw = |ui: &mut egui::Ui| {
+            if popup {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            }
+            settings_out = settings.ui(ui, &values, paper, hwc)
+        };
         let outs = self.library.ui(ui, c, if open { Some(&mut draw) } else { None });
         for o in outs {
             match o {

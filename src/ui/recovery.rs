@@ -309,6 +309,39 @@ mod tests {
         assert_eq!(r.popup, PopupState::ConnectionError);
     }
 
+    /// Draws every state headless, and checks Escape does not close the popup.
+    #[test]
+    fn every_state_draws() {
+        let ctx = egui::Context::default();
+        let mut r = Recovery::with_tool("/nonexistent/rm_recover".into());
+        r.visible = true;
+        for popup in [
+            PopupState::ConnectionError,
+            PopupState::ReadyForRecovery,
+            PopupState::FlashInProgress,
+            PopupState::Success,
+            PopupState::RecoveryFailed,
+        ] {
+            for kind in [Kind::Rootfs, Kind::All] {
+                r.popup = popup;
+                r.kind = kind;
+                r.state.last_task = "Flash".into();
+                let mut input = egui::RawInput::default();
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                });
+                let _ = ctx.run_ui(input, |ui| {
+                    r.ui(ui);
+                });
+                assert!(r.visible && r.popup == popup, "{popup:?} {kind:?}");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn discover_then_reset_with_a_fake_tool() {

@@ -110,7 +110,8 @@ pub async fn run(tool: PathBuf, command: &'static str, events: UnboundedSender<E
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
-            log::warn!("{command}: Recovery process returned error value: {e} ({})", tool.display());
+            let slot = if command == "discover-device" { "discoverDevice" } else { "startRecovery" };
+            log::warn!("{slot}: Recovery process returned error value: {e} ({})", tool.display());
             events.send(Event::Finished).ok();
             return;
         }
@@ -127,21 +128,24 @@ pub async fn run(tool: PathBuf, command: &'static str, events: UnboundedSender<E
         });
     }
     drop(tx);
+    // devicerecovery.cpp's log lines: discoverDevice's lambda and handleRecoveryOutput.
+    let slot = if command == "discover-device" { "discoverDevice" } else { "startRecovery" };
     while let Some(line) = rx.recv().await {
         log::info!("Recovery tool says: {line}");
         match parse_line(&line, command) {
             Ok(t) if t.status == Outcome::UnexpectedMessage => {
-                log::warn!("{command}: could not get status - unexpected message format")
+                log::warn!("{slot}: could not get status - unexpected message format")
             }
             Ok(t) => {
                 events.send(Event::Trace(t)).ok();
             }
+            Err(e) if slot == "discoverDevice" => log::warn!("discoverDevice: trace message not detected ({e})"),
             Err(e) => log::warn!("Could not parse recovery output - {e}"),
         }
     }
     match child.wait().await {
-        Ok(s) => log::info!("{command}: Recovery process returned success value: {s}"),
-        Err(e) => log::warn!("{command}: Recovery process returned error value: {e}"),
+        Ok(s) => log::info!("{slot}: Recovery process returned success value: {s}"),
+        Err(e) => log::warn!("{slot}: Recovery process returned error value: {e}"),
     }
     events.send(Event::Finished).ok();
 }
