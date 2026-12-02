@@ -1,0 +1,480 @@
+//! The app's ActionManager (qml/client/ActionManager.qml, docs/app/main.md sections 3-4): every
+//! menu item, header button and shortcut goes through one of these actions, whose text,
+//! visibility and enabled state follow the app's conditions exactly.
+//!
+//! Only the default handler (ActionManager.handleAction) exists so far. The focused-item
+//! handlers (TagsView, DocumentViewport, PageOverview, TagSelectionPopup) come with those views.
+
+use eframe::egui::{Key, KeyboardShortcut, Modifiers};
+
+/// LibraryView filter values the sidebar sets (Sidebar.qml:44-117). Favorites is
+/// `Pinned | Documents`, which is not equal to Documents, so it counts as a filtered view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    /// My files and Trash (Trash is Documents with the trash folder as root).
+    Documents,
+    NativeDocuments,
+    Pdfs,
+    Ebooks,
+    Favorites,
+    Tags,
+}
+
+/// What the action conditions read. Field names follow ActionManager.qml.
+#[derive(Debug, Clone, Default)]
+pub struct Ctx {
+    /// ActionManager.active (main.qml:106-110): no export, about, login wizard, onboarding,
+    /// settings, naming or log-out dialog up, and Screen Share not on.
+    pub active: bool,
+    /// main.qml:111: documentView visible, page overview not, about and log-out dialogs not.
+    pub viewing: bool,
+    pub screen_share_on: bool,
+    pub search_view_visible: bool,
+    pub document_visible: bool,
+    pub logged_in: bool,
+    /// UserInfo.featureToggles.clientEdit (canEditDocuments).
+    pub can_edit_documents: bool,
+    pub filter: Option<Filter>,
+    pub in_trash: bool,
+    /// rootDirectoryId is "" (My files rather than Trash).
+    pub at_root: bool,
+    pub entry_count: usize,
+    pub grid_zoom: f32,
+    pub main_fullscreen: bool,
+    pub sel: Sel,
+    /// movePageSelection.isMoving
+    pub moving_pages: bool,
+}
+
+/// NavigatorSelection's members the conditions use (library.md).
+#[derive(Debug, Clone, Default)]
+pub struct Sel {
+    pub size: usize,
+    pub includes_folders: bool,
+    pub includes_exporting: bool,
+    pub includes_downloading: bool,
+    pub password_protected: usize,
+    pub copy_count: usize,
+    pub move_panel_visible: bool,
+    /// copyData.action is Move and the current directory is copyData.parentId.
+    pub moving_into_own_folder: bool,
+    /// documentViews.window(ids[0]) is set.
+    pub has_window: bool,
+}
+
+impl Ctx {
+    fn is_documents(&self) -> bool {
+        self.filter == Some(Filter::Documents)
+    }
+    pub fn is_my_files(&self) -> bool {
+        self.is_documents() && self.at_root
+    }
+    pub fn is_trash(&self) -> bool {
+        self.is_documents() && self.in_trash
+    }
+    fn selecting(&self) -> bool {
+        self.active && self.sel.size > 0 && !self.document_visible
+    }
+    fn can_paste_copied(&self) -> bool {
+        self.active
+            && self.sel.copy_count > 0
+            && self.is_my_files()
+            && !self.document_visible
+            && !self.moving_pages
+            && !self.sel.moving_into_own_folder
+    }
+    fn can_delete(&self) -> bool {
+        self.selecting()
+            && !self.sel.includes_exporting
+            && !self.sel.includes_downloading
+            && self.is_trash()
+            && !self.moving_pages
+    }
+    fn can_open(&self) -> bool {
+        self.selecting() && self.sel.size == 1 && !self.sel.includes_folders && !self.sel.has_window && !self.moving_pages
+    }
+    fn can_copy(&self) -> bool {
+        self.selecting()
+            && !self.sel.includes_folders
+            && !self.sel.includes_exporting
+            && !self.sel.includes_downloading
+            && self.is_my_files()
+            && !self.sel.move_panel_visible
+            && !self.moving_pages
+    }
+    fn can_move(&self) -> bool {
+        self.selecting()
+            && !self.sel.includes_exporting
+            && !self.sel.includes_downloading
+            && !self.sel.move_panel_visible
+            && !self.moving_pages
+            && self.is_my_files()
+    }
+    fn can_rename(&self) -> bool {
+        self.selecting() && self.sel.size == 1 && !self.sel.includes_exporting && !self.is_trash()
+    }
+    fn can_export(&self) -> bool {
+        (self.selecting()
+            && !self.sel.includes_folders
+            && !self.sel.includes_exporting
+            && self.sel.password_protected < 2
+            && !self.moving_pages)
+            || (self.viewing && !self.screen_share_on)
+    }
+    fn can_bookmark(&self) -> bool {
+        self.selecting() && !self.is_trash()
+    }
+    fn can_trash(&self) -> bool {
+        self.selecting() && !self.sel.includes_downloading && !self.is_trash() && !self.moving_pages
+    }
+    fn can_restore(&self) -> bool {
+        self.selecting() && self.is_trash()
+    }
+    fn can_tag(&self) -> bool {
+        !self.is_trash() && self.active
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum A {
+    Tag,
+    OpenWindow,
+    Bookmark,
+    Copy,
+    Cut,
+    Move,
+    Rename,
+    Paste,
+    PasteWithoutFormatting,
+    Undo,
+    Redo,
+    Title,
+    Subheading,
+    Subheading2,
+    Paragraph,
+    Bulletpoint,
+    NumberedList,
+    Checkbox,
+    Bold,
+    Italic,
+    FullScreen,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    FitToWidth,
+    FitToHeight,
+    Export,
+    ExportRmBundle,
+    Delete,
+    DeleteSelection,
+    ConvertPageToText,
+    ConvertSelectionToText,
+    Restore,
+    Duplicate,
+    Close,
+    SignOut,
+    OpenSupportPage,
+    JoinScreenShare,
+    CheckForUpdates,
+    ImportFiles,
+    About,
+    WhatsNew,
+    CreateCollection,
+    CreateQuicksheet,
+    CreateNew,
+    EmptyTrash,
+    SelectAll,
+    HideTemplate,
+}
+
+/// Every action with a shortcut, for dispatch. Order does not matter.
+pub const WITH_SHORTCUTS: &[A] = &[
+    A::Copy,
+    A::Cut,
+    A::Move,
+    A::Paste,
+    A::PasteWithoutFormatting,
+    A::Undo,
+    A::Redo,
+    A::Title,
+    A::Subheading,
+    A::Subheading2,
+    A::Paragraph,
+    A::Bulletpoint,
+    A::NumberedList,
+    A::Checkbox,
+    A::Bold,
+    A::Italic,
+    A::FullScreen,
+    A::ZoomIn,
+    A::ZoomOut,
+    A::ZoomReset,
+    A::Export,
+    A::ExportRmBundle,
+    A::Delete,
+    A::Close,
+    A::ImportFiles,
+    A::CreateCollection,
+    A::CreateQuicksheet,
+    A::CreateNew,
+    A::SelectAll,
+];
+
+/// What an action shows: ProxyAction's visible/text/enabled after the instance bindings
+/// (main.md section 3: an instance `text:` or `enabled:` replaces the proxy's).
+#[derive(Debug, Clone)]
+pub struct Props {
+    pub text: &'static str,
+    pub visible: bool,
+    pub enabled: bool,
+}
+
+const fn p(text: &'static str, visible: bool, enabled: bool) -> Props {
+    Props { text, visible, enabled }
+}
+
+pub fn props(a: A, c: &Ctx) -> Props {
+    use A::*;
+    match a {
+        Tag => p("Tag", true, c.can_tag()),
+        OpenWindow => p("Open in a new window", true, c.can_open()),
+        Bookmark => p("Favorite", true, c.can_bookmark()),
+        Copy => p("Copy", true, c.can_copy()),
+        Cut => p("Cut", true, c.can_move()),
+        // canMove && isMobile: never on desktop.
+        Move => p("Move", true, false),
+        Rename => p("Rename", true, c.can_rename()),
+        Paste => p("Paste", true, c.can_paste_copied()),
+        PasteWithoutFormatting => p("Paste without formatting", true, false),
+        Undo => p("Undo", true, false),
+        Redo => p("Redo", true, false),
+        // The default handler returns only {visible: false}, so enabled stays true and the
+        // shortcut stays armed (main.md 4.3).
+        Title => p("Title", false, true),
+        Subheading => p("Subheading", false, true),
+        Subheading2 => p("Subheading 2", false, true),
+        Paragraph => p("Body text", false, true),
+        Bulletpoint => p("Bullet points", false, true),
+        // No case in the default handler: visible, enabled, does nothing (main.md 4.3).
+        NumberedList => p("Numbered list", true, true),
+        Checkbox => p("Checkboxes", false, true),
+        Bold => p("Bold", false, true),
+        Italic => p("Italic", false, true),
+        FullScreen => p(if c.main_fullscreen { "Show normal" } else { "Show fullscreen" }, true, true),
+        ZoomIn => p("Zoom in", true, c.active),
+        ZoomOut => p("Zoom out", true, c.active),
+        ZoomReset => p("Reset zoom", true, c.active && c.grid_zoom != 1.0),
+        FitToWidth => p("Fit to width", true, false),
+        FitToHeight => p("Fit to height", true, false),
+        Export => p("Export...", true, c.can_export()),
+        ExportRmBundle => p("Export as rM file", true, c.can_export()),
+        Delete => p("Delete", true, if c.is_trash() { c.can_delete() } else { c.can_trash() }),
+        DeleteSelection => p("Delete", true, false),
+        ConvertPageToText | ConvertSelectionToText => p("Convert to text", true, false),
+        Restore => p("Restore", true, c.can_restore()),
+        Duplicate => p("Duplicate", true, false),
+        Close => p("Close", true, true),
+        SignOut => p("Log out", true, c.logged_in),
+        OpenSupportPage => p("FAQ and support", true, true),
+        JoinScreenShare => p("", true, true),
+        // !isMobile && PlatformApp.sparkleEnabled(), a constant true on Windows.
+        CheckForUpdates => p("Check for updates", true, true),
+        ImportFiles => p("Import", true, c.active && !c.document_visible && !c.selecting() && !c.is_trash()),
+        About => p("About", true, true),
+        WhatsNew => p("What's new", true, true),
+        CreateCollection => p(
+            "Create a new folder",
+            true,
+            c.active && !c.document_visible && c.is_my_files() && (c.sel.move_panel_visible || !c.selecting()),
+        ),
+        CreateQuicksheet => p(
+            "Add quick sheets",
+            true,
+            c.active && !c.document_visible && !c.selecting() && c.is_my_files() && c.can_edit_documents,
+        ),
+        CreateNew => p(
+            "Create a new notebook",
+            true,
+            c.active
+                && !c.selecting()
+                && (c.is_my_files() || c.filter == Some(Filter::NativeDocuments))
+                && c.can_edit_documents,
+        ),
+        // A plain Action: no `visible` member, enabled isTrash && entryIds.length.
+        EmptyTrash => p("Empty", true, c.is_trash() && c.entry_count > 0),
+        // The instance binding wins over the handler's (main.md 4.3).
+        SelectAll => p("Select all", true, !c.search_view_visible),
+        HideTemplate => p("", false, true),
+    }
+}
+
+/// Shortcuts as Windows maps them (main.md 4.4). The first is the one menus show.
+pub fn shortcuts(a: A, c: &Ctx) -> Vec<KeyboardShortcut> {
+    use A::*;
+    let ctrl = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
+    let ctrl_shift = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
+    let shift = |k| KeyboardShortcut::new(Modifiers::SHIFT, k);
+    let alt = |k| KeyboardShortcut::new(Modifiers::ALT, k);
+    let plain = |k| KeyboardShortcut::new(Modifiers::NONE, k);
+    match a {
+        Copy => vec![ctrl(Key::C), ctrl(Key::Insert)],
+        Cut => vec![ctrl(Key::X), shift(Key::Delete)],
+        Paste => vec![ctrl(Key::V), shift(Key::Insert)],
+        Move => vec![ctrl_shift(Key::M)],
+        PasteWithoutFormatting => vec![ctrl_shift(Key::V)],
+        Undo => vec![ctrl(Key::Z), alt(Key::Backspace)],
+        Redo => vec![
+            ctrl(Key::Y),
+            ctrl_shift(Key::Z),
+            KeyboardShortcut::new(Modifiers::ALT | Modifiers::SHIFT, Key::Backspace),
+        ],
+        Title => vec![ctrl(Key::Num1)],
+        Subheading => vec![ctrl(Key::Num2)],
+        Subheading2 => vec![ctrl(Key::Num3)],
+        Paragraph => vec![ctrl(Key::Num4)],
+        Bulletpoint => vec![ctrl(Key::Num5)],
+        NumberedList => vec![ctrl(Key::Num6)],
+        Checkbox => vec![ctrl(Key::Num7)],
+        Bold => vec![ctrl(Key::B)],
+        Italic => vec![ctrl(Key::I)],
+        FullScreen => vec![plain(Key::F11), alt(Key::Enter)],
+        ZoomIn => vec![ctrl(Key::Plus), ctrl(Key::Equals)],
+        ZoomOut => vec![ctrl(Key::Minus)],
+        ZoomReset => vec![ctrl(Key::Num0)],
+        Export => vec![ctrl(Key::E)],
+        ExportRmBundle => vec![ctrl_shift(Key::E)],
+        // Qt.platform.os === "osx" && !viewing ? "Ctrl+Backspace" : StandardKey.Delete
+        Delete => {
+            let _ = c;
+            vec![plain(Key::Delete)]
+        }
+        Close => vec![ctrl(Key::F4), ctrl(Key::W)],
+        ImportFiles => vec![ctrl(Key::I)],
+        CreateCollection => vec![ctrl_shift(Key::N)],
+        CreateQuicksheet => vec![ctrl(Key::O)],
+        CreateNew => vec![ctrl(Key::N)],
+        SelectAll => vec![ctrl(Key::A)],
+        _ => vec![],
+    }
+}
+
+/// The shortcut's text as Qt's portableText writes it, for the menus.
+pub fn shortcut_text(a: A, c: &Ctx) -> String {
+    let Some(s) = shortcuts(a, c).into_iter().next() else { return String::new() };
+    let mut t = String::new();
+    if s.modifiers.command {
+        t.push_str("Ctrl+");
+    }
+    if s.modifiers.alt {
+        t.push_str("Alt+");
+    }
+    if s.modifiers.shift {
+        t.push_str("Shift+");
+    }
+    t.push_str(match s.logical_key {
+        Key::Delete => "Del",
+        Key::Plus => "+",
+        Key::Minus => "-",
+        Key::Insert => "Ins",
+        k => k.name(),
+    });
+    t
+}
+
+/// The action a key press triggers, if exactly one matches.
+///
+/// UX-FIX(ActionManager.qml:241-243 italicAction, 383-386 importFilesAction; main.md 4.4):
+/// in the library italicAction is hidden but enabled, so Ctrl+I matches two enabled actions,
+/// which Qt's shortcut map treats as ambiguous and fires neither (inferred from Qt's
+/// QShortcutMap; not seen running): Import's own shortcut is dead there. We let only visible
+/// actions take shortcuts, so Ctrl+I imports in the library and still formats in a document.
+pub fn match_shortcut(input: &eframe::egui::InputState, c: &Ctx) -> Option<A> {
+    let mut hit = None;
+    for &a in WITH_SHORTCUTS {
+        let pr = props(a, c);
+        if !pr.enabled || !pr.visible {
+            continue;
+        }
+        let pressed = shortcuts(a, c)
+            .iter()
+            .any(|s| input.modifiers.matches_logically(s.modifiers) && input.key_pressed(s.logical_key));
+        if pressed {
+            if hit.is_some() {
+                // Ambiguous, as Qt: neither fires.
+                return None;
+            }
+            hit = Some(a);
+        }
+    }
+    hit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn library() -> Ctx {
+        Ctx { active: true, logged_in: true, filter: Some(Filter::Documents), at_root: true, grid_zoom: 1.0, ..Default::default() }
+    }
+
+    #[test]
+    fn library_edit_menu_matches_main_md_5_3() {
+        let c = library();
+        assert!(props(A::Undo, &c).visible && !props(A::Undo, &c).enabled);
+        assert!(!props(A::Cut, &c).enabled && !props(A::Copy, &c).enabled && !props(A::Paste, &c).enabled);
+        assert!(props(A::SelectAll, &c).enabled);
+        assert!(!props(A::Title, &c).visible && !props(A::Bold, &c).visible);
+        let n = props(A::NumberedList, &c);
+        assert!(n.visible && n.enabled);
+        assert!(props(A::ZoomIn, &c).enabled && !props(A::ZoomReset, &c).enabled);
+        assert!(!props(A::FitToWidth, &c).enabled);
+    }
+
+    #[test]
+    fn notebook_and_quick_sheets_need_client_edit() {
+        let mut c = library();
+        assert!(!props(A::CreateNew, &c).enabled && !props(A::CreateQuicksheet, &c).enabled);
+        assert!(props(A::CreateCollection, &c).enabled && props(A::ImportFiles, &c).enabled);
+        c.can_edit_documents = true;
+        assert!(props(A::CreateNew, &c).enabled && props(A::CreateQuicksheet, &c).enabled);
+    }
+
+    #[test]
+    fn trash_swaps_delete_rules_and_blocks_import() {
+        let mut c = library();
+        c.at_root = false;
+        c.in_trash = true;
+        c.sel.size = 1;
+        assert!(!props(A::ImportFiles, &c).enabled);
+        assert!(props(A::Delete, &c).enabled && props(A::Restore, &c).enabled);
+        assert!(!props(A::Bookmark, &c).enabled && !props(A::Rename, &c).enabled);
+        assert!(!props(A::EmptyTrash, &c).enabled);
+        c.entry_count = 2;
+        assert!(props(A::EmptyTrash, &c).enabled);
+    }
+
+    #[test]
+    fn favorites_is_a_filtered_view() {
+        let mut c = library();
+        c.filter = Some(Filter::Favorites);
+        assert!(!c.is_my_files() && !props(A::CreateCollection, &c).enabled);
+    }
+
+    #[test]
+    fn dialogs_switch_actions_off_but_not_select_all() {
+        let mut c = library();
+        c.active = false;
+        assert!(!props(A::ZoomIn, &c).enabled && !props(A::ImportFiles, &c).enabled);
+        assert!(props(A::SelectAll, &c).enabled, "instance binding ignores active");
+    }
+
+    #[test]
+    fn shortcut_texts() {
+        let c = library();
+        assert_eq!(shortcut_text(A::CreateCollection, &c), "Ctrl+Shift+N");
+        assert_eq!(shortcut_text(A::Delete, &c), "Del");
+        assert_eq!(shortcut_text(A::FullScreen, &c), "F11");
+        assert_eq!(shortcut_text(A::ZoomIn, &c), "Ctrl++");
+        assert_eq!(shortcut_text(A::Close, &c), "Ctrl+F4");
+    }
+}

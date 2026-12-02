@@ -1,0 +1,596 @@
+//! The app's windows (docs/app/main.md, dialogs.md, screenshare-ui.md). Function follows the
+//! official app exactly; looks are close, not pixel-exact (Steven, 2026-12-02). Where the app's
+//! UI behaviour is a clear defect we fix it, marked `UX-FIX` (../CLAUDE.md, Parity).
+//!
+//! The main window "reMarkable" holds, top to bottom in priority: the Screen Share sheets, the
+//! login wizard, the dialogs, and under them the library with its settings panel. Screen
+//! Share's viewer is a window of its own.
+
+pub mod actions;
+mod library;
+mod login;
+mod menu;
+mod screenshare;
+mod sheets;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, FontId, Key, Modifiers, Pos2, Sense, TextureOptions, Vec2, ViewportBuilder,
+    ViewportCommand, ViewportId,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::engine::{Cmd, Event, SharedFb};
+use crate::rfb::rgb565_to_rgb32;
+use actions::{A, Ctx};
+use screenshare::{Picture, focus_button, sheet, viewer_id};
+
+pub(crate) const LIGHT: Color32 = Color32::from_rgb(0xf9, 0xf6, 0xf1); // Colors.light
+pub(crate) const DARK: Color32 = Color32::from_rgb(0x37, 0x32, 0x2f); // Colors.dark / gray1
+/// NotificationManager.show: default timeout 4000 ms.
+const TOAST_SECS: f64 = 4.0;
+
+/// What the UI asks of the rest of the program besides Screen Share.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    /// Authentication.legacyLogin(code).
+    Login(String),
+    /// Authentication.refreshAuthToken().
+    RefreshToken,
+    /// PlatformApp.logout().
+    Logout,
+}
+
+/// Dialogs over the main window, one at a time as the app's sheets stack in practice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialog {
+    LogoutConfirm,
+    About,
+    WhatsNew,
+    Naming(&'static str),
+    Export,
+}
+
+pub struct App {
+    cmds: UnboundedSender<Cmd>,
+    events: Receiver<Event>,
+    requests: Option<UnboundedSender<Request>>,
+    fb: SharedFb,
+    pic: Arc<Mutex<Picture>>,
+    /// Set by the viewer window when the user closes it.
+    viewer_closed: Arc<AtomicBool>,
+    /// main.qml activeWindow is the viewer: set when the viewer is created, cleared when the main
+    /// window becomes active. Ctrl+W in the viewer and View > fullscreen depend on it.
+    viewer_is_active_window: Arc<AtomicBool>,
+    main_focused: bool,
+    dirty: Option<(u16, u16, u16, u16)>,
+    active: bool,
+    /// Viewer window and its size when created.
+    viewer: Option<Vec2>,
+    main_fullscreen: bool,
+    accept_dialog: bool,
+    /// ConfirmDialog showFocus: None (neither; Return accepts), Some(false) Cancel, Some(true)
+    /// Accept. Left and Right both toggle; it resets when the dialog closes.
+    accept_focus: Option<bool>,
+    disconnect_dialog: bool,
+    toast: Option<(String, f64)>,
+    main_size: Vec2,
+
+    /// Authentication.loggedIn: a device token is stored.
+    logged_in: bool,
+    device_missing: bool,
+    wizard: login::Wizard,
+    library: library::Library,
+    settings: sheets::Settings,
+    dialog: Option<Dialog>,
+    /// UserInfo: filled from the user token once that is read.
+    email: String,
+    client_edit: bool,
+    paper: (u32, u32),
+    hwc_language: String,
+}
+
+impl App {
+    pub fn new(cmds: UnboundedSender<Cmd>, events: Receiver<Event>, fb: SharedFb, logged_in: bool) -> Self {
+        Self {
+            cmds,
+            events,
+            requests: None,
+            fb,
+            pic: Arc::default(),
+            viewer_closed: Arc::default(),
+            viewer_is_active_window: Arc::default(),
+            main_focused: false,
+            dirty: None,
+            active: false,
+            viewer: None,
+            main_fullscreen: false,
+            accept_dialog: false,
+            accept_focus: None,
+            disconnect_dialog: false,
+            toast: None,
+            main_size: Vec2::new(1270.0, 875.0),
+            logged_in,
+            device_missing: false,
+            wizard: login::Wizard::new(logged_in),
+            library: library::Library::default(),
+            settings: sheets::Settings::default(),
+            dialog: None,
+            email: String::new(),
+            client_edit: false,
+            // Settings.paperSize default: not traced; the Paper Pro Move's size for now.
+            paper: (954, 1696),
+            hwc_language: "en_US".into(),
+        }
+    }
+
+    /// Where login, token and logout requests go.
+    pub fn with_requests(mut self, tx: UnboundedSender<Request>) -> Self {
+        self.requests = Some(tx);
+        self
+    }
+
+    fn send(&self, c: Cmd) {
+        self.cmds.send(c).ok();
+    }
+
+    fn request(&self, r: Request) {
+        match &self.requests {
+            Some(tx) => {
+                tx.send(r).ok();
+            }
+            None => log::warn!("no handler for {r:?} yet"),
+        }
+    }
+
+    fn toast(&mut self, ctx: &egui::Context, text: &str, secs: f64) {
+        self.toast = Some((text.into(), ctx.input(|i| i.time) + secs));
+    }
+
+    fn open_url(&self, url: &str) {
+        // PlatformHelpers.openUrl: QDesktopServices::openUrl, the system browser.
+        if let Err(e) = std::process::Command::new("xdg-open").arg(url).spawn() {
+            log::warn!("cannot open {url}: {e}");
+        }
+    }
+
+    /// The window state ActionManager reads (main.qml:105-127).
+    fn ctx(&self) -> Ctx {
+        let wizard_visible = login::Wizard::active(self.logged_in, self.device_missing);
+        // screenShareOn: active or initialized or either dialog visible (main.qml:83).
+        let screen_share_on = self.active || self.accept_dialog || self.disconnect_dialog;
+        let blocking = matches!(
+            self.dialog,
+            Some(Dialog::Export | Dialog::About | Dialog::Naming(_) | Dialog::LogoutConfirm)
+        );
+        Ctx {
+            active: !blocking && !wizard_visible && !self.settings.open() && !screen_share_on,
+            viewing: false,
+            screen_share_on,
+            search_view_visible: self.library.search_visible,
+            document_visible: false,
+            logged_in: self.logged_in,
+            can_edit_documents: self.client_edit,
+            filter: Some(self.library.filter),
+            in_trash: self.library.in_trash(),
+            at_root: !self.library.in_trash(),
+            entry_count: 0,
+            grid_zoom: self.library.grid_zoom,
+            main_fullscreen: self.main_fullscreen,
+            sel: actions::Sel { size: self.library.selection.len(), ..Default::default() },
+            moving_pages: false,
+        }
+    }
+
+    /// An action's trigger (the default handler and the instance onTriggered handlers).
+    fn run(&mut self, ctx: &egui::Context, a: A) {
+        let c = self.ctx();
+        if !actions::props(a, &c).enabled {
+            return;
+        }
+        match a {
+            A::FullScreen => self.toggle_active_fullscreen(ctx),
+            A::ZoomIn => self.library.grid_zoom += 1.0,
+            A::ZoomOut => self.library.grid_zoom -= 1.0,
+            A::ZoomReset => self.library.grid_zoom = 1.0,
+            A::SignOut => self.dialog = Some(Dialog::LogoutConfirm),
+            A::OpenSupportPage => self.open_url("https://support.remarkable.com"),
+            A::JoinScreenShare => self.send(Cmd::JoinActive),
+            A::About => self.dialog = Some(Dialog::About),
+            A::WhatsNew => self.dialog = Some(Dialog::WhatsNew),
+            A::CreateCollection => self.dialog = Some(Dialog::Naming("New folder")),
+            A::CreateNew => self.dialog = Some(Dialog::Naming("New notebook")),
+            A::Export | A::ExportRmBundle => self.dialog = Some(Dialog::Export),
+            // closeAction in the main window: hide an open document; nothing else on Windows.
+            A::Close => {}
+            // Formatting actions have no trigger in the library; Numbered list does nothing.
+            A::Title
+            | A::Subheading
+            | A::Subheading2
+            | A::Paragraph
+            | A::Bulletpoint
+            | A::NumberedList
+            | A::Checkbox
+            | A::Bold
+            | A::Italic
+            | A::HideTemplate => {}
+            other => log::info!("{other:?}: not built yet"),
+        }
+    }
+
+    fn event(&mut self, ctx: &egui::Context, e: Event) {
+        match e {
+            Event::ServerAvailable => {
+                // main.qml: on serverAvailableChanged while not active, hide the disconnect
+                // dialog and show the accept dialog.
+                if !self.active {
+                    self.disconnect_dialog = false;
+                    self.accept_dialog = true;
+                }
+            }
+            Event::RoomNotFound => self.toast(ctx, screenshare::NOT_FOUND, TOAST_SECS),
+            Event::Active(a) => {
+                self.active = a;
+                self.pic.lock().unwrap().active = a;
+                if a && self.viewer.is_none() {
+                    self.viewer = Some(self.viewer_size());
+                    self.viewer_is_active_window.store(true, Ordering::SeqCst);
+                    self.pic.lock().unwrap().fullscreen = false;
+                }
+            }
+            Event::Disconnected { .. } => {
+                // Close it now too: the main window's pass, which would drop it, may not run
+                // while a fullscreen viewer covers it.
+                if self.viewer.take().is_some() {
+                    ctx.send_viewport_cmd_to(viewer_id(), ViewportCommand::Close);
+                    // The viewer's close() runs its onClosing, which calls stop() again.
+                    self.send(Cmd::Stop);
+                }
+                self.disconnect_dialog = true;
+                *self.pic.lock().unwrap() = Picture::default();
+            }
+            Event::Resized(w, h) => {
+                let img = ColorImage::new([w as usize, h as usize], vec![Color32::WHITE; w as usize * h as usize]);
+                self.pic.lock().unwrap().tex = Some(ctx.load_texture("screenshare", img, TextureOptions::LINEAR));
+                self.dirty = None;
+            }
+            Event::Updated(x, y, w, h) => {
+                self.dirty = Some(match self.dirty {
+                    None => (x, y, w, h),
+                    Some((dx, dy, dw, dh)) => {
+                        let (x0, y0) = (x.min(dx), y.min(dy));
+                        let (x1, y1) = ((x + w).max(dx + dw), (y + h).max(dy + dh));
+                        (x0, y0, x1 - x0, y1 - y0)
+                    }
+                })
+            }
+            Event::Cursor(c) => self.pic.lock().unwrap().cursor = c,
+            Event::Rotation(r) => self.pic.lock().unwrap().rotation = r,
+        }
+    }
+
+    /// main.qml:300-310: width = main height x 1.2, height = width / (1872 / 1404); the main
+    /// window's size when it is fullscreen.
+    fn viewer_size(&self) -> Vec2 {
+        if self.main_fullscreen {
+            return self.main_size;
+        }
+        let w = (self.main_size.y * 1.2).trunc();
+        Vec2::new(w, (w / screenshare::VIEWER_ASPECT).trunc())
+    }
+
+    fn upload(&mut self) {
+        let Some((x, y, w, h)) = self.dirty.take() else { return };
+        let mut pic = self.pic.lock().unwrap();
+        let Some(tex) = pic.tex.as_mut() else { return };
+        let g = self.fb.lock().unwrap();
+        let Some(f) = g.as_ref() else { return };
+        let mut px = Vec::with_capacity(w as usize * h as usize);
+        for row in y..y + h {
+            let start = row as usize * f.width as usize + x as usize;
+            for p in &f.pixels[start..start + w as usize] {
+                let c = rgb565_to_rgb32(*p);
+                px.push(Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+            }
+        }
+        tex.set_partial([x as usize, y as usize], ColorImage::new([w as usize, h as usize], px), TextureOptions::LINEAR);
+    }
+
+    fn main_window(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let c = self.ctx();
+        let info = menu::Info {
+            has_user: !self.email.is_empty(),
+            name: &self.email,
+            email: &self.email,
+            account_type: "",
+            client_edit: self.client_edit,
+            onboarding_visible: false,
+            screen_share_active: self.active,
+        };
+        let picked = egui::Panel::top("menu").show(ui, |ui| menu::bar(ui, &c, &info)).inner;
+        match picked {
+            Some(menu::Picked::Action(a)) => self.run(&ctx, a),
+            Some(menu::Picked::Extra(menu::Extra::WhatsNew)) => self.dialog = Some(Dialog::WhatsNew),
+            Some(menu::Picked::Extra(menu::Extra::RestartTutorial)) => log::info!("onboarding: not built yet"),
+            None => {}
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(LIGHT)).show(ui, |ui| {
+            if self.accept_dialog {
+                self.accept_sheet(ui);
+            } else if self.disconnect_dialog {
+                self.disconnect_sheet(ui);
+            } else if login::Wizard::active(self.logged_in, self.device_missing) {
+                for o in self.wizard.ui(ui, self.logged_in) {
+                    match o {
+                        login::Out::OpenUrl(u) => self.open_url(u),
+                        login::Out::Login(code) => self.request(Request::Login(code)),
+                        login::Out::RefreshToken => self.request(Request::RefreshToken),
+                        login::Out::SignOut => self.run(&ctx, A::SignOut),
+                    }
+                }
+                // The log-out confirmation can open from the missing-device page.
+                if self.dialog == Some(Dialog::LogoutConfirm) {
+                    self.dialogs(ui);
+                }
+            } else if self.dialog.is_some() {
+                self.dialogs(ui);
+            } else {
+                self.library_screen(ui, &c);
+            }
+            self.paint_toast(ui);
+        });
+    }
+
+    fn library_screen(&mut self, ui: &mut egui::Ui, c: &Ctx) {
+        let ctx = ui.ctx().clone();
+        let values = sheets::Values {
+            email: &self.email,
+            subscribed: false,
+            logged_in: self.logged_in,
+            client_edit: self.client_edit,
+            language: "English",
+            hwc_language: &self.hwc_language.clone(),
+            paper: self.paper,
+        };
+        let mut settings_out = Vec::new();
+        let (settings, paper, hwc) = (&mut self.settings, &mut self.paper, &mut self.hwc_language);
+        let open = settings.open();
+        let mut draw = |ui: &mut egui::Ui| settings_out = settings.ui(ui, &values, paper, hwc);
+        let outs = self.library.ui(ui, c, if open { Some(&mut draw) } else { None });
+        for o in outs {
+            match o {
+                library::Out::Action(a) => self.run(&ctx, a),
+                library::Out::OpenSettings => self.settings.show(),
+                library::Out::TopLevel => self.settings.hide(),
+            }
+        }
+        for o in settings_out {
+            match o {
+                sheets::Out::OpenUrl(u) => self.open_url(u),
+                sheets::Out::ConfirmLogout => self.dialog = Some(Dialog::LogoutConfirm),
+                sheets::Out::WhatsNew => self.dialog = Some(Dialog::WhatsNew),
+                sheets::Out::RestartTutorial => log::info!("onboarding: not built yet"),
+                sheets::Out::Todo(what) => log::info!("{what}: not built yet"),
+            }
+        }
+    }
+
+    fn dialogs(&mut self, ui: &mut egui::Ui) {
+        let Some(d) = self.dialog else { return };
+        let close = match d {
+            Dialog::LogoutConfirm => {
+                let line = format!("Logging out {} will remove all documents from this app.", self.email);
+                match sheets::confirm(ui, "Log out?", &line, "Log out") {
+                    Some(true) => {
+                        self.request(Request::Logout);
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
+            Dialog::About => sheets::placeholder(
+                ui,
+                "About",
+                &format!("reMarkable for {}\n{}", std::env::consts::OS, sheets::version_text()),
+            ),
+            Dialog::WhatsNew => sheets::placeholder(ui, "What's new", "Release notes for rmclient are not written yet."),
+            Dialog::Naming(title) => sheets::placeholder(ui, title, "Naming comes with the library (stage 2)."),
+            Dialog::Export => sheets::placeholder(ui, "Export", "Export comes with stage 4."),
+        };
+        if close {
+            self.dialog = None;
+        }
+    }
+
+    fn paint_toast(&mut self, ui: &mut egui::Ui) {
+        let Some((text, until)) = &self.toast else { return };
+        let now = ui.input(|i| i.time);
+        if now < *until {
+            let r = ui.max_rect();
+            ui.painter().text(Pos2::new(r.center().x, r.bottom() - 40.0), Align2::CENTER_CENTER, text, FontId::proportional(15.0), DARK);
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+        } else {
+            self.toast = None;
+        }
+    }
+
+    /// fullScreenAction: showFullScreen / showNormal on activeWindow.
+    fn toggle_active_fullscreen(&mut self, ctx: &egui::Context) {
+        if self.viewer.is_some() && self.viewer_is_active_window.load(Ordering::SeqCst) {
+            let full = !self.pic.lock().unwrap().fullscreen;
+            ctx.send_viewport_cmd_to(viewer_id(), ViewportCommand::Fullscreen(full));
+        } else {
+            self.main_fullscreen = !self.main_fullscreen;
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Fullscreen(self.main_fullscreen));
+        }
+    }
+
+    fn accept_sheet(&mut self, ui: &mut egui::Ui) {
+        let (left, right, ret, esc) = ui.input(|i| {
+            (i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.key_pressed(Key::Enter), i.key_pressed(Key::Escape))
+        });
+        if left || right {
+            // setButtonFocus: Cancel if Accept had focus, otherwise Accept.
+            self.accept_focus = Some(self.accept_focus != Some(true));
+        }
+        let mut answer = None;
+        sheet(ui, screenshare::ACCEPT_TITLE, Some(screenshare::ACCEPT_TEXT), |ui| {
+            if focus_button(ui, "Cancel", self.accept_focus == Some(false)).clicked() {
+                answer = Some(Cmd::Decline);
+            }
+            if focus_button(ui, "Accept", self.accept_focus == Some(true)).clicked() {
+                answer = Some(Cmd::Accept);
+            }
+        });
+        if ret && answer.is_none() {
+            answer = Some(if self.accept_focus == Some(false) { Cmd::Decline } else { Cmd::Accept });
+        }
+        if let Some(c) = answer {
+            self.send(c);
+            self.accept_dialog = false;
+        } else if esc {
+            // SheetDialog: Escape hides without accepting or declining.
+            self.accept_dialog = false;
+        }
+        if !self.accept_dialog {
+            self.accept_focus = None;
+        }
+    }
+
+    fn disconnect_sheet(&mut self, ui: &mut egui::Ui) {
+        let mut close = ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape));
+        sheet(ui, screenshare::DISCONNECT_TITLE, None, |ui| {
+            close |= focus_button(ui, "Close", true).clicked();
+        });
+        if close {
+            self.disconnect_dialog = false;
+        }
+    }
+
+    fn viewer_window(&mut self, ctx: &egui::Context) {
+        let Some(size) = self.viewer else { return };
+        let builder = ViewportBuilder::default().with_title("Screen Share").with_app_id("rmclient").with_inner_size(size);
+        let (pic, closed, is_active) = (self.pic.clone(), self.viewer_closed.clone(), self.viewer_is_active_window.clone());
+        ctx.show_viewport_deferred(viewer_id(), builder, move |ui, _| {
+            let (req, keys, full, focused, f11) = ui.input(|i| {
+                let ctrl = |k| i.modifiers.matches_exact(Modifiers::COMMAND) && i.key_pressed(k);
+                (
+                    i.viewport().close_requested(),
+                    ctrl(Key::W) || ctrl(Key::F4),
+                    i.viewport().fullscreen,
+                    i.viewport().focused == Some(true),
+                    i.key_pressed(Key::F11),
+                )
+            });
+            // UX-FIX(main.qml:187-191, ActionManager.qml:325-338): the app sets activeWindow to
+            // the viewer only when it is created and moves it to the main window whenever that
+            // becomes active, never back, so after one visit to the main window Ctrl+W in the
+            // viewer does nothing. We make the viewer activeWindow again whenever it has focus,
+            // so the shortcut always works where it is pressed.
+            if focused {
+                is_active.store(true, Ordering::SeqCst);
+            }
+            // The viewer's Shortcut triggers closeAction, which closes activeWindow when that
+            // is not the main window.
+            let keys = keys && is_active.load(Ordering::SeqCst);
+            // UX-FIX(main.qml fullScreenAction, StandardKey.FullScreen on the main window's menu
+            // item): the app's F11 belongs to the main window, so the viewer has no key of its
+            // own for fullscreen. F11 pressed in the viewer toggles the viewer.
+            if f11 {
+                let now = pic.lock().unwrap().fullscreen;
+                ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(!now));
+            }
+            if req || keys {
+                closed.store(true, Ordering::SeqCst);
+                ui.ctx().request_repaint_of(ViewportId::ROOT);
+            }
+            let mut pic = pic.lock().unwrap();
+            if let Some(f) = full {
+                pic.fullscreen = f;
+            }
+            let bg = if pic.fullscreen { DARK } else { LIGHT };
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(bg)).show(ui, |ui| {
+                // Swallow clicks, as the app's full-window MouseArea does.
+                let area = ui.allocate_rect(ui.max_rect(), Sense::click());
+                screenshare::paint_picture(&pic, ui, area.rect);
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    /// Runs before every pass and also while the main window is hidden.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut any = false;
+        while let Ok(e) = self.events.try_recv() {
+            self.event(ctx, e);
+            any = true;
+        }
+        if self.viewer_closed.swap(false, Ordering::SeqCst) && self.viewer.is_some() {
+            // onClosing: ScreenShareClient.stop(), drop the window.
+            self.viewer = None;
+            self.send(Cmd::Stop);
+        }
+        self.upload();
+        if any {
+            ctx.request_repaint_of(viewer_id());
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        ctx.input(|i| {
+            if let Some(r) = i.viewport().inner_rect {
+                self.main_size = r.size();
+            }
+            if let Some(f) = i.viewport().fullscreen {
+                self.main_fullscreen = f;
+            }
+            // onActiveChanged: the main window becoming active makes it activeWindow.
+            let focused = i.viewport().focused.unwrap_or(false);
+            if focused && !self.main_focused {
+                self.viewer_is_active_window.store(false, Ordering::SeqCst);
+            }
+            self.main_focused = focused;
+        });
+        // Action shortcuts belong to the main window (main.md 4.4). Text fields keep their keys.
+        if self.main_focused && !ctx.egui_wants_keyboard_input() {
+            let c = self.ctx();
+            if let Some(a) = ctx.input(|i| actions::match_shortcut(i, &c)) {
+                self.run(&ctx, a);
+            }
+        }
+        self.main_window(ui);
+        self.viewer_window(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_default_size() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let app = App::new(tx, rx, SharedFb::default(), true);
+        assert_eq!(app.viewer_size(), Vec2::new(1050.0, 787.0));
+    }
+
+    #[test]
+    fn wizard_and_settings_switch_actions_off() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, rx, SharedFb::default(), false);
+        assert!(!app.ctx().active, "login wizard up");
+        app.logged_in = true;
+        assert!(app.ctx().active);
+        app.settings.show();
+        assert!(!app.ctx().active, "settings open");
+    }
+}

@@ -56,19 +56,23 @@ async fn pair(cloud: Cloud, code: &str) -> Result<()> {
 
 fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
     let p = store::load(&cloud)?;
-    if p.device_token.is_none() {
-        bail!("not paired with {}: run `rmclient pair <code>` first", store::profile_name(&cloud));
-    }
-    let mut api = Api::new(cloud, p.device_id, p.device_token)?;
-    // The app fetches the user token at login, before Screen Share starts.
-    rt.block_on(api.refresh_user_token())?;
+    let logged_in = p.device_token.is_some();
 
     let fb = SharedFb::default();
     let (ctx_tx, ctx_rx) = std::sync::mpsc::channel::<eframe::egui::Context>();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let (ui_tx, ui_rx) = std::sync::mpsc::channel();
-    rt.spawn(engine::run(api, fb.clone(), cmd_rx, ev_tx));
+    if logged_in {
+        let mut api = Api::new(cloud, p.device_id, p.device_token)?;
+        // The app fetches the user token at login, before Screen Share starts.
+        rt.block_on(api.refresh_user_token())?;
+        rt.spawn(engine::run(api, fb.clone(), cmd_rx, ev_tx));
+    } else {
+        // Not paired: the login wizard shows. Pairing from it comes with the login stage;
+        // until then `rmclient pair <code>` pairs.
+        drop((cmd_rx, ev_tx));
+    }
     // Hand events to the UI thread and wake it.
     rt.spawn_blocking(move || {
         let Ok(ctx) = ctx_rx.recv() else { return };
@@ -95,7 +99,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
         opts,
         Box::new(move |cc| {
             ctx_tx.send(cc.egui_ctx.clone()).ok();
-            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb)))
+            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;

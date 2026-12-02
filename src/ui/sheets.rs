@@ -1,0 +1,352 @@
+//! Dialogs and settings pages (docs/app/dialogs.md sections 2.11-2.13, 3, 4). Skeleton: every
+//! page exists with its title, items and navigation; actions that need services not built yet
+//! are logged and do nothing.
+
+use eframe::egui::{self, Color32, Key, RichText, Vec2};
+
+use super::{DARK, LIGHT};
+
+const GRAY6: Color32 = Color32::from_rgb(0xed, 0xe9, 0xe2);
+
+/// What a sheet asks the app to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Out {
+    OpenUrl(&'static str),
+    /// Account page and missing-device page: show LogoutConfirmDialog.
+    ConfirmLogout,
+    WhatsNew,
+    RestartTutorial,
+    /// Not built yet; the name says what.
+    Todo(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    General,
+    Account,
+    Language,
+    Handwriting,
+    Cloud,
+    PaperWidth,
+    Help,
+    Recovery,
+    About,
+    Legal,
+}
+
+impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Page::General => "General settings",
+            Page::Account => "Account",
+            Page::Language => "Language",
+            Page::Handwriting => "Handwriting conversion language",
+            Page::Cloud => "Cloud",
+            Page::PaperWidth => "Document paper width",
+            Page::Help => "Help",
+            Page::Recovery => "Recovery",
+            Page::About => "About",
+            Page::Legal => "Legal information",
+        }
+    }
+}
+
+/// Settings.paperSize choices (PaperSizeDialog.qml; labels not translated).
+pub const PAPER_SIZES: [(&str, u32, u32); 3] = [
+    ("reMarkable 1 / reMarkable 2", 1404, 1872),
+    ("reMarkable Paper Pro", 1620, 2160),
+    ("reMarkable Paper Pro Move", 954, 1696),
+];
+
+/// HandwritingLanguageModel (FUN_1403992a0), code then name, in the app's order.
+pub const HWC_LANGUAGES: [(&str, &str); 33] = [
+    ("eu_ES", "Basque"),
+    ("bg_BG", "Bulgarian"),
+    ("ca_ES", "Catalan"),
+    ("hr_HR", "Croatian"),
+    ("cs_CZ", "Czech"),
+    ("da_DK", "Danish"),
+    ("nl_BE", "Dutch (BE)"),
+    ("nl_NL", "Dutch (NL)"),
+    ("en_CA", "English (CA)"),
+    ("en_GB", "English (UK)"),
+    ("en_US", "English (US)"),
+    ("et_EE", "Estonian"),
+    ("fi_FI", "Finnish"),
+    ("fr_CA", "French (CA)"),
+    ("fr_FR", "French (FR)"),
+    ("gl_ES", "Galician"),
+    ("de_AT", "German (AT)"),
+    ("de_DE", "German (DE)"),
+    ("el_GR", "Greek"),
+    ("hu_HU", "Hungarian"),
+    ("is_IS", "Icelandic"),
+    ("ga_IE", "Irish"),
+    ("it_IT", "Italian"),
+    ("lv_LV", "Latvian"),
+    ("lt_LT", "Lithuanian"),
+    ("no_NO", "Norwegian"),
+    ("pl_PL", "Polish"),
+    ("pt_PT", "Portuguese"),
+    ("ro_RO", "Romanian"),
+    ("sk_SK", "Slovak"),
+    ("sl_SI", "Slovenian"),
+    ("es_ES", "Spanish"),
+    ("sv_SE", "Swedish"),
+];
+
+/// Values shown by the settings pages that come from services (UserInfo, Settings).
+pub struct Values<'a> {
+    pub email: &'a str,
+    pub subscribed: bool,
+    pub logged_in: bool,
+    pub client_edit: bool,
+    pub language: &'a str,
+    pub hwc_language: &'a str,
+    pub paper: (u32, u32),
+}
+
+/// The settings panel: a stack of pages over the content area (GeneralSettings at the bottom).
+#[derive(Default)]
+pub struct Settings {
+    pub stack: Vec<Page>,
+}
+
+impl Settings {
+    pub fn open(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    pub fn show(&mut self) {
+        if self.stack.is_empty() {
+            self.stack.push(Page::General);
+        }
+    }
+
+    pub fn hide(&mut self) {
+        self.stack.clear();
+    }
+
+    /// Draws the top page into `ui`. Escape is disabled on the top-level page and hides
+    /// a nested page (SettingsDialog: nested pages keep SheetDialog's default onEscape).
+    pub fn ui(&mut self, ui: &mut egui::Ui, v: &Values, v_paper: &mut (u32, u32), v_hwc: &mut String) -> Vec<Out> {
+        let mut out = Vec::new();
+        let Some(&page) = self.stack.last() else { return out };
+        let nested = self.stack.len() > 1;
+        if nested && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.stack.pop();
+            return out;
+        }
+        ui.painter().rect_filled(ui.max_rect(), 0.0, LIGHT);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(8.0);
+            if nested && ui.button("\u{2039} Back").clicked() {
+                self.stack.pop();
+                return;
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(64.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width(500.0);
+                    ui.label(RichText::new(page.title()).size(20.0).color(DARK));
+                    ui.add_space(32.0);
+                    self.page(ui, page, v, v_paper, v_hwc, &mut out);
+                });
+            });
+        });
+        out
+    }
+
+    fn page(&mut self, ui: &mut egui::Ui, page: Page, v: &Values, paper: &mut (u32, u32), hwc: &mut String, out: &mut Vec<Out>) {
+        let mut go = |ui: &mut egui::Ui, label: &str, status: &str, to: Option<Page>| -> bool {
+            let clicked = cell_row(ui, label, status);
+            if clicked && let Some(p) = to {
+                self.stack.push(p);
+            }
+            clicked
+        };
+        match page {
+            Page::General => {
+                let paper_name = PAPER_SIZES.iter().find(|p| p.1 == v.paper.0).map(|p| p.0).unwrap_or("");
+                go(ui, "Account", v.email, Some(Page::Account));
+                go(ui, "Language", v.language, Some(Page::Language));
+                let hwc_name = HWC_LANGUAGES.iter().find(|l| l.0 == v.hwc_language).map(|l| l.1).unwrap_or("English (US)");
+                go(ui, "Handwriting conversion", hwc_name, Some(Page::Handwriting));
+                ui.add_space(32.0);
+                go(ui, "Cloud", "Check sync", Some(Page::Cloud));
+                go(ui, "Document paper width", paper_name, Some(Page::PaperWidth));
+                ui.add_space(32.0);
+                go(ui, "Help", "", Some(Page::Help));
+                go(ui, "About", "", Some(Page::About));
+            }
+            Page::Account => {
+                info_box(ui, v.email, "Your login details for your reMarkable account.");
+                if ui.button("Log out").clicked() {
+                    out.push(Out::ConfirmLogout);
+                }
+                if v.logged_in && v.subscribed {
+                    ui.add_space(32.0);
+                    info_box(ui, "", "You have unlimited cloud storage, sync, and access to all note-taking features in the mobile and desktop apps.");
+                }
+            }
+            Page::Language => {
+                // LanguageSettings.availableLanguageCodes: the qrc's de, en, es, fr (inferred).
+                for name in ["Deutsch", "English", "Español", "Français"] {
+                    if ui.radio(v.language == name, name).clicked() {
+                        out.push(Out::Todo("switch the UI language"));
+                    }
+                }
+            }
+            Page::Handwriting => {
+                for (code, name) in HWC_LANGUAGES {
+                    if ui.radio(hwc.as_str() == code, name).clicked() {
+                        *hwc = code.into();
+                    }
+                }
+            }
+            Page::Cloud => {
+                ui.label(RichText::new("Check if your application is syncing:").size(16.0).color(DARK));
+                if ui.button("Check sync").clicked() {
+                    out.push(Out::Todo("sync checker (dialogs.md 4.5)"));
+                }
+            }
+            Page::PaperWidth => {
+                for (label, w, h) in PAPER_SIZES {
+                    if ui.radio(*paper == (w, h), label).clicked() {
+                        *paper = (w, h);
+                    }
+                }
+            }
+            Page::Help => {
+                if go(ui, "FAQ and support", "", None) {
+                    out.push(Out::OpenUrl("https://support.remarkable.com"));
+                }
+                if v.client_edit {
+                    if go(ui, "What's new", "", None) {
+                        out.push(Out::WhatsNew);
+                    }
+                    if go(ui, "Restart the tutorial", "", None) {
+                        out.push(Out::RestartTutorial);
+                    }
+                }
+                go(ui, "Recovery", "", Some(Page::Recovery));
+            }
+            Page::Recovery => {
+                ui.label(
+                    RichText::new("If your reMarkable is unresponsive you can reset the software by following these steps.\nMake sure your computer has a stable network connection.")
+                        .size(16.0)
+                        .color(DARK),
+                );
+                ui.add_space(32.0);
+                for t in [
+                    "Connect your device to a computer with a USB-C cable.",
+                    "Hold the power button for 30 seconds, followed by a short press.",
+                    "Start recovery. It can take up to 20 minutes to complete.",
+                ] {
+                    ui.label(RichText::new(t).size(14.0).color(DARK));
+                }
+                // rm_recover's equivalent is not built, and must never run against Steven's
+                // tablet (CLAUDE.md).
+                if ui.button("Start recovery").clicked() {
+                    out.push(Out::Todo("device recovery (rm_recover)"));
+                }
+            }
+            Page::About => about(ui, &mut self.stack),
+            Page::Legal => {
+                ui.label(RichText::new(legal_text()).size(14.0).color(DARK));
+            }
+        }
+    }
+}
+
+/// AboutSettingsDialog's one cell. `reMarkable for %1` takes Qt.platform.os.
+fn about(ui: &mut egui::Ui, stack: &mut Vec<Page>) {
+    cell_row(ui, &format!("reMarkable for {}", std::env::consts::OS), &version_text());
+    if cell_row(ui, "Show legal information", "") {
+        stack.push(Page::Legal);
+    }
+}
+
+/// `Version %1 (%2)`: ours, not the Windows build we mirror.
+pub fn version_text() -> String {
+    format!("Version {} (rmclient)", env!("CARGO_PKG_VERSION"))
+}
+
+fn legal_text() -> String {
+    "rmclient, a Linux client for reMarkable tablets.\nNot made or endorsed by reMarkable AS.".into()
+}
+
+/// An Ark cell row: label on the left, status text and an arrow on the right. Returns clicked.
+fn cell_row(ui: &mut egui::Ui, label: &str, status: &str) -> bool {
+    let w = ui.available_width().min(500.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), egui::Sense::click());
+    let fill = if resp.hovered() { Color32::from_rgb(0xe7, 0xe1, 0xd5) } else { GRAY6 };
+    ui.painter().rect_filled(rect, 4.0, fill);
+    let font = egui::FontId::proportional(16.0);
+    ui.painter().text(rect.left_center() + Vec2::new(16.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), DARK);
+    ui.painter().text(rect.right_center() - Vec2::new(16.0, 0.0), egui::Align2::RIGHT_CENTER, status, font, DARK);
+    resp.clicked()
+}
+
+/// InfoMessage: a gray6 box with a bold title and a message.
+fn info_box(ui: &mut egui::Ui, title: &str, message: &str) {
+    egui::Frame::new().fill(GRAY6).corner_radius(4.0).inner_margin(egui::Margin::symmetric(25, 16)).show(ui, |ui| {
+        ui.set_width(ui.available_width().min(575.0));
+        if !title.is_empty() {
+            ui.label(RichText::new(title).size(16.0).strong().color(DARK));
+        }
+        ui.label(RichText::new(message).size(14.0).color(DARK));
+    });
+}
+
+/// A ConfirmDialog sheet over the whole window (dialogs.md 1.4). Returns Some(true) on accept,
+/// Some(false) on Cancel, None while open; Escape gives Some(false) without the reject
+/// signal, which only matters to callers that care (none here).
+pub fn confirm(ui: &mut egui::Ui, title: &str, line: &str, accept: &str) -> Option<bool> {
+    let r = ui.max_rect();
+    ui.painter().rect_filled(r, 0.0, LIGHT);
+    let mut res = None;
+    if ui.input(|i| i.key_pressed(Key::Escape)) {
+        res = Some(false);
+    }
+    let inner = egui::Rect::from_center_size(r.center(), Vec2::new((r.width() - 64.0).max(200.0), 220.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(title).size(20.0).color(DARK));
+            ui.add_space(16.0);
+            ui.label(RichText::new(line).size(16.0).color(DARK));
+            ui.add_space(32.0);
+            ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - 2.0 * 183.0 - 16.0).max(0.0) / 2.0);
+                if ui.add(egui::Button::new(RichText::new("Cancel").size(15.0)).min_size(Vec2::new(183.0, 32.0))).clicked() {
+                    res = Some(false);
+                }
+                let b = egui::Button::new(RichText::new(accept).size(15.0).color(LIGHT)).fill(DARK).min_size(Vec2::new(183.0, 32.0));
+                if ui.add(b).clicked() {
+                    res = Some(true);
+                }
+            });
+        });
+    });
+    res
+}
+
+/// A simple stand-in sheet for dialogs not built yet: title, a line, Close. Returns closed.
+pub fn placeholder(ui: &mut egui::Ui, title: &str, line: &str) -> bool {
+    let r = ui.max_rect();
+    ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 0x88));
+    let mut close = ui.input(|i| i.key_pressed(Key::Escape));
+    let card = egui::Rect::from_center_size(r.center(), Vec2::new(456.0 + 64.0, 200.0));
+    ui.painter().rect_filled(card, 8.0, LIGHT);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(32.0)), |ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).size(20.0).color(DARK));
+            ui.add_space(16.0);
+            ui.label(RichText::new(line).size(14.0).color(DARK));
+            ui.add_space(16.0);
+            close |= ui.button("Close").clicked();
+        });
+    });
+    close
+}
