@@ -33,16 +33,10 @@ pub(crate) const DARK: Color32 = Color32::from_rgb(0x37, 0x32, 0x2f); // Colors.
 /// NotificationManager.show: default timeout 4000 ms.
 const TOAST_SECS: f64 = 4.0;
 
-/// What the UI asks of the rest of the program besides Screen Share.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Request {
-    /// Authentication.legacyLogin(code).
-    Login(String),
-    /// Authentication.refreshAuthToken().
-    RefreshToken,
-    /// PlatformApp.logout().
-    Logout,
-}
+pub use crate::auth::Request;
+use crate::auth::Event as AuthEvent;
+/// LoginWizard's toasts: NotificationManager.show with timeout 8000.
+const LOGIN_TOAST_SECS: f64 = 8.0;
 
 /// Dialogs over the main window, one at a time as the app's sheets stack in practice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +52,7 @@ pub struct App {
     cmds: UnboundedSender<Cmd>,
     events: Receiver<Event>,
     requests: Option<UnboundedSender<Request>>,
+    auth_events: Option<Receiver<AuthEvent>>,
     fb: SharedFb,
     pic: Arc<Mutex<Picture>>,
     /// Set by the viewer window when the user closes it.
@@ -88,6 +83,7 @@ pub struct App {
     dialog: Option<Dialog>,
     /// UserInfo: filled from the user token once that is read.
     email: String,
+    name: String,
     client_edit: bool,
     paper: (u32, u32),
     hwc_language: String,
@@ -99,6 +95,7 @@ impl App {
             cmds,
             events,
             requests: None,
+            auth_events: None,
             fb,
             pic: Arc::default(),
             viewer_closed: Arc::default(),
@@ -120,6 +117,7 @@ impl App {
             settings: sheets::Settings::default(),
             dialog: None,
             email: String::new(),
+            name: String::new(),
             client_edit: false,
             // Settings.paperSize default: not traced; the Paper Pro Move's size for now.
             paper: (954, 1696),
@@ -127,10 +125,55 @@ impl App {
         }
     }
 
-    /// Where login, token and logout requests go.
-    pub fn with_requests(mut self, tx: UnboundedSender<Request>) -> Self {
+    /// Where login, token and logout requests go, and where Authentication's events come from.
+    pub fn with_auth(mut self, tx: UnboundedSender<Request>, rx: Receiver<AuthEvent>) -> Self {
         self.requests = Some(tx);
+        self.auth_events = Some(rx);
         self
+    }
+
+    fn auth_event(&mut self, ctx: &egui::Context, e: AuthEvent) {
+        match e {
+            AuthEvent::LoginFinished { result, message } => {
+                if result == crate::api::LoginResult::Ok && message.is_empty() {
+                    // loggedIn: the wizard hides unless the account has no tablet.
+                    self.logged_in = true;
+                } else {
+                    // UX-FIX(authentication.cpp onDeviceTokenReceived FUN_14007cfb0,
+                    // LoginWizard.qml:123-131): a generic failure (an HTTP error with a body,
+                    // a 5xx) sets loginErrorMessage but leaves loginResult Ok, so the app never
+                    // calls handleErrorMessage and hangs on "Pairing your device." until it is
+                    // quit. We handle it like any other failure: toast the message, back to the
+                    // code page.
+                    if let Some(t) = self.wizard.handle_error(result, &message) {
+                        self.toast(ctx, &t, LOGIN_TOAST_SECS);
+                    }
+                }
+            }
+            AuthEvent::DeviceMissing(m) => {
+                self.device_missing = m;
+                self.wizard.device_missing_changed(self.logged_in, m);
+            }
+            AuthEvent::UserToken(raw) => {
+                if let Ok(t) = crate::api::UserToken::parse(&raw) {
+                    (self.name, self.email) = t.profile();
+                }
+            }
+            AuthEvent::LoggedOut => {
+                self.logged_in = false;
+                self.device_missing = false;
+                self.email.clear();
+                self.name.clear();
+                self.wizard.signed_out();
+                self.settings.hide();
+                self.library = library::Library::default();
+                self.dialog = None;
+            }
+        }
+        // UX-FIX(LoginWizard.qml:140-146): the app routes every user-token error body to
+        // handleErrorMessage, which reads the (empty) login message and so shows an empty 8 s
+        // toast and moves even a hidden wizard to the code page. We show nothing for those; the
+        // missing-tablet case still arrives as DeviceMissing.
     }
 
     fn send(&self, c: Cmd) {
@@ -196,7 +239,11 @@ impl App {
             A::ZoomIn => self.library.grid_zoom += 1.0,
             A::ZoomOut => self.library.grid_zoom -= 1.0,
             A::ZoomReset => self.library.grid_zoom = 1.0,
-            A::SignOut => self.dialog = Some(Dialog::LogoutConfirm),
+            A::SignOut => {
+                // LoginWizard clears its code field when the action triggers.
+                self.wizard.code.clear();
+                self.dialog = Some(Dialog::LogoutConfirm);
+            }
             A::OpenSupportPage => self.open_url("https://support.remarkable.com"),
             A::JoinScreenShare => self.send(Cmd::JoinActive),
             A::About => self.dialog = Some(Dialog::About),
@@ -304,7 +351,7 @@ impl App {
         let c = self.ctx();
         let info = menu::Info {
             has_user: !self.email.is_empty(),
-            name: &self.email,
+            name: &self.name,
             email: &self.email,
             account_type: "",
             client_edit: self.client_edit,
@@ -530,6 +577,9 @@ impl eframe::App for App {
         while let Ok(e) = self.events.try_recv() {
             self.event(ctx, e);
             any = true;
+        }
+        while let Some(e) = self.auth_events.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.auth_event(ctx, e);
         }
         if self.viewer_closed.swap(false, Ordering::SeqCst) && self.viewer.is_some() {
             // onClosing: ScreenShareClient.stop(), drop the window.

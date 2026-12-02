@@ -46,6 +46,16 @@ impl UserToken {
         Ok(Self { raw, exp, tectonic })
     }
 
+    /// UserInfo's fields from `auth0-profile` (tablet/docs/cloud-auth.md, parseUserToken):
+    /// (Name, Email).
+    pub fn profile(&self) -> (String, String) {
+        let claims = self.raw.split('.').nth(1).and_then(|p| B64.decode(p.trim_end_matches('=')).ok());
+        let v: Value = claims.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        let p = &v["auth0-profile"];
+        let get = |k: &str| p[k].as_str().unwrap_or_default().to_owned();
+        (get("Name"), get("Email"))
+    }
+
     /// The app refreshes 37.5 s before exp.
     pub fn needs_refresh(&self) -> bool {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
@@ -139,23 +149,109 @@ impl Api {
 
     /// Pair with a given deviceDesc (the simulated tablet uses "remarkable").
     pub async fn pair_as(&mut self, code: &str, desc: &str) -> Result<String> {
-        let mut u = self.token_base().await?;
+        match self.device_new(code, desc).await {
+            Pairing::Token(t) => Ok(t),
+            Pairing::Failed { result, message } => bail!("pairing failed: {result:?} {message}"),
+        }
+    }
+
+    /// Authentication::legacyLogin from host resolution to onDeviceTokenReceived
+    /// (docs/app/dialogs.md 2.7): POST device/new and classify the outcome as the app does.
+    /// On success the token is also kept in `self.device_token`.
+    pub async fn device_new(&mut self, code: &str, desc: &str) -> Pairing {
+        let base = match self.token_base().await {
+            Ok(u) => u,
+            Err(e) => {
+                log::warn!("No hostname received for device token request: {e:#}");
+                let (result, name) = match net_error(&e) {
+                    7 => (LoginResult::SslHandshakeError, "SslHandshakeError"),
+                    6 => (LoginResult::SslCertificateTimeError, "SslCertificateTimeError"),
+                    _ => (LoginResult::NetworkError, "NetworkError"),
+                };
+                return Pairing::Failed { result, message: format!("Could not receive hostname: {name}") };
+            }
+        };
+        let mut u = base;
         u.set_path("/token/json/2/device/new");
-        self.check(&u)?;
+        if let Err(e) = self.check(&u) {
+            return Pairing::Failed { result: LoginResult::Ok, message: format!("{e:#}") };
+        }
         let body = json!({"deviceID": self.device_id, "deviceDesc": desc, "code": code, "secret": ""});
-        let r = self.http.post(u).json(&body).send().await?;
+        let (status, text, err) = match self.http.post(u).json(&body).send().await {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                match r.text().await {
+                    Ok(t) => (Some(status), t, None),
+                    Err(e) => (Some(status), String::new(), Some(net_error(&e.into()))),
+                }
+            }
+            Err(e) => (None, String::new(), Some(net_error(&e.into()))),
+        };
+        if let (Some(st), None) = (status, err)
+            && (200..300).contains(&st)
+            && !text.is_empty()
+        {
+            let token = text.clone();
+            self.device_token = Some(token.clone());
+            return Pairing::Token(token);
+        }
+        log::warn!("Failed to fetch device token: {status:?}, {err:?}, {text}");
+        // The app's order (disassembly 0x14007d007..0x14007d225).
+        let result = if status == Some(409) {
+            LoginResult::DeviceAlreadyConnected
+        } else if text.to_lowercase().contains("invalid one-time-code") || err == Some(4) {
+            LoginResult::InvalidOneTimeCode
+        } else if err == Some(7) {
+            LoginResult::SslHandshakeError
+        } else if err == Some(6) {
+            LoginResult::SslCertificateTimeError
+        } else if err == Some(8) {
+            LoginResult::NetworkError
+        } else {
+            LoginResult::Ok
+        };
+        // loginErrorMessage was cleared before the request; only the last two rows set it.
+        let message = if result != LoginResult::Ok {
+            String::new()
+        } else if text.is_empty() || status.is_none_or(|s| s < 200) {
+            http_error_text(err.unwrap_or(10)).to_owned()
+        } else {
+            simplified(&text)
+        };
+        Pairing::Failed { result, message }
+    }
+
+    /// POST user/new with the device token as Bearer and no body (dialogs.md 2.9). Returns the
+    /// HTTP status, the body and whether the reply carries `rm-migrate-auth-v2`; Err on a
+    /// transport or discovery failure.
+    pub async fn user_new(&mut self) -> Result<(u16, String, bool)> {
+        let dt = self.device_token.clone().context("need device token to create user token")?;
+        let mut u = self.token_base().await?;
+        u.set_path("/token/json/2/user/new");
+        self.check(&u)?;
+        log::info!("POSTing user/new request");
+        let r = self.http.post(u).bearer_auth(dt).send().await?;
+        let status = r.status().as_u16();
+        let migrate = r.headers().contains_key("rm-migrate-auth-v2");
+        Ok((status, r.text().await?, migrate))
+    }
+
+    /// Authentication::logout's server half (dialogs.md 2.12): POST device/delete with the old
+    /// device token as Bearer and no body. The result changes nothing.
+    pub async fn device_delete(&mut self, device_token: &str) -> Result<()> {
+        let mut u = self.token_base().await.context("Unable to receive hostname and log out")?;
+        u.set_path("/token/json/3/device/delete");
+        self.check(&u)?;
+        let r = self.http.post(u).bearer_auth(device_token).send().await?;
         let status = r.status();
-        let text = r.text().await?;
-        if status.as_u16() == 409 {
-            bail!("this device id is already paired");
-        }
-        if text.to_lowercase().contains("invalid one-time-code") {
-            bail!("invalid one-time code");
-        }
-        ensure!(status.is_success(), "pairing failed: {status} {text}");
-        let token = text.trim().to_owned();
-        self.device_token = Some(token.clone());
-        Ok(token)
+        let text = r.text().await.unwrap_or_default();
+        ensure!(status.is_success(), "Failed to logout: {status}:{text}");
+        Ok(())
+    }
+
+    /// Install a user token fetched elsewhere (the login flow hands it to the engine's copy).
+    pub fn set_user_token(&mut self, t: Option<UserToken>) {
+        self.user = t;
     }
 
     /// Fetch a user token with the device token.
@@ -246,6 +342,68 @@ impl Api {
         let (ws, _) = tokio_tungstenite::connect_async(req).await?;
         Ok(ws)
     }
+}
+
+/// Authentication's LoginResult enum (dialogs.md 2.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginResult {
+    Ok = 0,
+    DeviceAlreadyConnected = 1,
+    InvalidOneTimeCode = 2,
+    SslCertificateTimeError = 3,
+    SslHandshakeError = 4,
+    GenericError = 5,
+    NetworkError = 6,
+}
+
+/// The outcome of device/new: a device token, or loginResult and loginErrorMessage as the app
+/// leaves them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pairing {
+    Token(String),
+    Failed { result: LoginResult, message: String },
+}
+
+/// http::Error text (FUN_140309410).
+pub fn http_error_text(code: u8) -> &'static str {
+    match code {
+        0 => "Operation cancelled",
+        1 => "Partial download error",
+        2 => "Host not found error",
+        3 => "Redirection error",
+        4 => "Token failure",
+        5 => "Error during response receipt",
+        6 => "SSL certificate time error",
+        7 => "SSL handshake failed",
+        8 => "Connecting timeout",
+        9 => "Send failed",
+        10 => "Unspecified network error",
+        _ => "Unknown error!",
+    }
+}
+
+/// The http::Error a transport failure corresponds to. Qt's network errors are mapped by the
+/// app's http layer; reqwest's are matched to the same classes here (inferred mapping: the
+/// app's QNetworkReply-to-http::Error table was not traced).
+pub fn net_error(e: &anyhow::Error) -> u8 {
+    let chain = format!("{e:#}").to_lowercase();
+    let timeout = e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout));
+    if chain.contains("certificate") && (chain.contains("expired") || chain.contains("not valid yet") || chain.contains("notvalidyet")) {
+        6
+    } else if chain.contains("certificate") || chain.contains("tls") || chain.contains("handshake") {
+        7
+    } else if timeout {
+        8
+    } else if chain.contains("dns") || chain.contains("lookup") {
+        2
+    } else {
+        10
+    }
+}
+
+/// QString::simplified: trim, and collapse each run of whitespace to one space.
+pub fn simplified(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Debug)]

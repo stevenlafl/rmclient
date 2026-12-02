@@ -5,12 +5,18 @@
 use eframe::egui::{self, Color32, Key, RichText, Vec2};
 
 use super::{DARK, LIGHT};
+use crate::api::LoginResult;
 
 /// The production login page, `"https://" + NetworkClient.loginUrl + "#desktop"`
 /// (dialogs.md 2.4).
 pub const LOGIN_URL: &str = "https://my.remarkable.com#desktop";
 /// Where every link in a help text goes; the handler ignores the href (dialogs.md 2.10).
 pub const TROUBLESHOOTING_URL: &str = "https://support.remarkable.com/s/contactsupport/troubleshooting";
+
+/// The SSL help contents; the app's `<p>` breaks are paragraphs here, and the support address
+/// is the link (dialogs.md 2.8).
+const SSL_TIME: &str = "There might be an issue with the date/time information on your device.\n\nPlease check System time and try logging in again.\n\nIf you still experience problems, contact support@remarkable.com";
+const SSL_HANDSHAKE: &str = "The connection to our servers is not secure. Please try logging in again, or connect to a different Wi-Fi.";
 
 const COMMON_ISSUES: &str = "When logging in, make sure to use the same email and password as on your\u{a0}reMarkable\u{a0}account. You'll find the correct address in Settings > General on your paper tablet.\n\nPlease contact support if this doesn't work.";
 
@@ -62,6 +68,59 @@ impl Wizard {
     /// `active: !Authentication.loggedIn || Authentication.deviceMissing` (line 13).
     pub fn active(logged_in: bool, device_missing: bool) -> bool {
         !logged_in || device_missing
+    }
+
+    /// The deviceNotConnected page forces state missing_device when it becomes active.
+    pub fn device_missing_changed(&mut self, logged_in: bool, missing: bool) {
+        if logged_in && missing {
+            self.page = Page::MissingDevice;
+        }
+    }
+
+    /// signOutAction clears the code field (lines 133-138); LogoutConfirmDialog's accept sets
+    /// the state to login, then intro.
+    pub fn signed_out(&mut self) {
+        self.code.clear();
+        self.error.clear();
+        self.page = Page::Intro;
+    }
+
+    /// handleErrorMessage (lines 41-73), after loggedInChanged with loginResult not Ok.
+    /// Returns a toast to show for 8000 ms, if any.
+    pub fn handle_error(&mut self, result: LoginResult, message: &str) -> Option<String> {
+        let message = message.trim();
+        match result {
+            LoginResult::SslCertificateTimeError => {
+                self.show_help("Unable to connect to our servers", SSL_TIME);
+                None
+            }
+            LoginResult::SslHandshakeError => {
+                self.show_help("Unable to connect to our servers", SSL_HANDSHAKE);
+                None
+            }
+            _ if message.contains("You must connect a rM device") => {
+                self.page = Page::Login;
+                Some("You must pair a reMarkable paper\u{a0}tablet with your account.".into())
+            }
+            LoginResult::InvalidOneTimeCode => {
+                self.show_help("Unable to verify account", COMMON_ISSUES);
+                None
+            }
+            _ => {
+                self.page = Page::Login;
+                // UX-FIX(authentication.cpp onDeviceTokenReceived FUN_14007cfb0, LoginWizard.qml:
+                // 41-73): a 409 or a transport failure leaves loginErrorMessage empty, so the app
+                // shows an empty toast. We name the failure instead.
+                Some(if !message.is_empty() {
+                    message.to_owned()
+                } else {
+                    match result {
+                        LoginResult::DeviceAlreadyConnected => "This computer is already paired with an account.".into(),
+                        _ => "Could not reach the reMarkable cloud. Check your connection and try again.".into(),
+                    }
+                })
+            }
+        }
     }
 
     /// handleErrorMessage for an InvalidOneTimeCode result (lines 41-73).
@@ -143,11 +202,14 @@ impl Wizard {
                 });
             }
             Page::Help => {
-                match option_page(ui, &self.help_title.clone(), &self.help_content.clone(), None, "Log in", Some("Back")) {
+                match option_page(ui, &self.help_title.clone(), &self.help_content.clone(), Some("Contact support"), "Log in", Some("Back")) {
                     Some(Button::Primary) => self.log_in(&mut out),
                     Some(Button::Secondary) => {
                         self.page = if logged_in { Page::MissingDevice } else { Page::Login };
                     }
+                    // UX-FIX(LoginWizard.qml:41-73, dialogs.md 2.10): the app's help texts are rich
+                    // text whose every link goes to the troubleshooting page; we draw plain text,
+                    // so the link is a line of its own.
                     Some(Button::Link) => out.push(Out::OpenUrl(TROUBLESHOOTING_URL)),
                     None => {}
                 }
@@ -309,6 +371,23 @@ mod tests {
     #[test]
     fn length_counts_characters_not_bytes() {
         assert_eq!(check("abcdefgé").1, "Verification code should not contain any spaces or numbers.");
+    }
+
+    #[test]
+    fn login_results_map_as_handle_error_message() {
+        let mut w = Wizard::new(false);
+        w.page = Page::Waiting;
+        assert_eq!(w.handle_error(LoginResult::InvalidOneTimeCode, ""), None);
+        assert_eq!((w.page, w.help_title.as_str()), (Page::Help, "Unable to verify account"));
+        w.handle_error(LoginResult::SslHandshakeError, "");
+        assert_eq!((w.page, w.help_content.as_str()), (Page::Help, SSL_HANDSHAKE));
+        // The rM-device message wins over the result, and goes back to the code page.
+        let t = w.handle_error(LoginResult::NetworkError, " You must connect a rM device ");
+        assert_eq!((w.page, t.as_deref()), (Page::Login, Some("You must pair a reMarkable paper\u{a0}tablet with your account.")));
+        // Other failures toast the trimmed message; UX-FIX: never an empty toast.
+        assert_eq!(w.handle_error(LoginResult::Ok, "  Bad request \n").as_deref(), Some("Bad request"));
+        assert!(!w.handle_error(LoginResult::DeviceAlreadyConnected, "").unwrap().is_empty());
+        assert!(!w.handle_error(LoginResult::NetworkError, "").unwrap().is_empty());
     }
 
     #[test]

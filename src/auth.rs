@@ -1,0 +1,231 @@
+//! Authentication: pairing, the user token and log out (docs/app/dialogs.md 2.7-2.12). One task
+//! owns the device token and the user token, as the app's Authentication object does; the UI
+//! sends it requests and gets events back. The Screen Share engine starts once a user token is
+//! in hand and stops on log out.
+
+use std::time::Duration;
+
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::time::{Instant, sleep_until};
+
+use crate::api::{Api, Cloud, DEVICE_DESC, LoginResult, Pairing, UserToken};
+use crate::store::{self, Profile};
+
+/// What the UI asks of Authentication.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    /// legacyLogin(code).
+    Login(String),
+    /// refreshAuthToken().
+    RefreshToken,
+    /// PlatformApp.logout() (the Screen Share stop is part of stopping the engine).
+    Logout,
+}
+
+/// What Authentication tells the UI.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// loggedInChanged after a login attempt, with loginResult and loginErrorMessage. A device
+    /// token was stored when the result is Ok and the message is empty.
+    LoginFinished { result: LoginResult, message: String },
+    /// deviceMissingChanged.
+    DeviceMissing(bool),
+    /// A new user token (UserInfo reads its claims).
+    UserToken(String),
+    /// loggedInChanged on log out, asked for or after a 401/403 on user/new.
+    LoggedOut,
+}
+
+/// Starts (Some) or stops (None) the Screen Share engine.
+pub type EngineSwitch = Box<dyn FnMut(Option<Api>) + Send>;
+
+/// tryRetry bases (table at 0x1412225c8), in ms.
+const RETRY_MS: [u64; 5] = [2000, 4000, 8000, 32000, 64000];
+/// UserToken schedules the refresh 5 minutes before expiry.
+const REFRESH_AHEAD: Duration = Duration::from_secs(300);
+
+struct Auth {
+    cloud: Cloud,
+    profile: Profile,
+    api: Api,
+    events: UnboundedSender<Event>,
+    engine: EngineSwitch,
+    engine_running: bool,
+    /// +0x1e9: a user-token fetch is under way (including its retries).
+    refreshing: bool,
+    /// +0x1f0, not reset on success (dialogs.md 2.9).
+    retry_count: usize,
+    /// When the next fetchUserToken runs: a retry or the refresh before expiry.
+    next_fetch: Option<Instant>,
+}
+
+pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver<Request>, events: UnboundedSender<Event>, engine: EngineSwitch) {
+    let api = match Api::new(cloud.clone(), profile.device_id.clone(), profile.device_token.clone()) {
+        Ok(a) => a,
+        Err(e) => {
+            log::error!("cannot build the HTTP client: {e:#}");
+            return;
+        }
+    };
+    let mut a = Auth { cloud, profile, api, events, engine, engine_running: false, refreshing: false, retry_count: 0, next_fetch: None };
+    // At start with a stored device token the app fetches a user token.
+    if a.api.device_token.is_some() {
+        a.refresh_auth_token().await;
+    }
+    loop {
+        let wake = a.next_fetch;
+        tokio::select! {
+            r = requests.recv() => match r {
+                Some(Request::Login(code)) => a.legacy_login(&code).await,
+                Some(Request::RefreshToken) => a.refresh_auth_token().await,
+                Some(Request::Logout) => a.logout().await,
+                None => break,
+            },
+            _ = async { sleep_until(wake.unwrap()).await }, if wake.is_some() => {
+                a.next_fetch = None;
+                a.fetch_user_token().await;
+            }
+        }
+    }
+    if a.engine_running {
+        (a.engine)(None);
+    }
+}
+
+impl Auth {
+    fn emit(&self, e: Event) {
+        self.events.send(e).ok();
+    }
+
+    async fn legacy_login(&mut self, code: &str) {
+        match self.api.device_new(code, DEVICE_DESC).await {
+            Pairing::Token(t) => {
+                log::info!("Received device token! {}...", t.chars().take(8).collect::<String>());
+                self.profile.device_token = Some(t);
+                if let Err(e) = store::save(&self.cloud, &self.profile) {
+                    log::error!("cannot store the device token: {e:#}");
+                }
+                self.emit(Event::LoginFinished { result: LoginResult::Ok, message: String::new() });
+                log::info!("New device token triggers a new user token");
+                self.refresh_auth_token().await;
+            }
+            Pairing::Failed { result, message } => self.emit(Event::LoginFinished { result, message }),
+        }
+    }
+
+    /// refreshAuthToken (FUN_14007c520).
+    async fn refresh_auth_token(&mut self) {
+        if self.api.device_token.is_none() {
+            log::warn!("Can't fetch a user token without a device token");
+            self.clear_user_token();
+            return;
+        }
+        if self.refreshing {
+            log::info!("Already refreshing user token");
+            return;
+        }
+        log::info!("Requesting user token");
+        self.refreshing = true;
+        self.fetch_user_token().await;
+    }
+
+    fn clear_user_token(&mut self) {
+        log::info!("Clearing user token");
+        self.api.set_user_token(None);
+        self.next_fetch = None;
+    }
+
+    /// fetchUserToken and onUserTokenReplyFinished (FUN_14007e590, FUN_14007e700).
+    async fn fetch_user_token(&mut self) {
+        let reply = match self.api.user_new().await {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("User token error: {e:#}");
+                return self.try_retry();
+            }
+        };
+        let (status, body, migrate) = reply;
+        if (200..300).contains(&status) {
+            let token = match UserToken::parse(&body) {
+                Ok(t) => t,
+                Err(e) => {
+                    log::warn!("User token error: {status}, {e:#}");
+                    return self.try_retry();
+                }
+            };
+            log::info!("got new usertoken: {}...", body.chars().take(8).collect::<String>());
+            if migrate {
+                // The app flips an unset user setting on (Settings::State 2 to 0); which setting
+                // is not traced (dialogs.md Open questions).
+                log::info!("Detected migration to auth v2");
+            }
+            self.refreshing = false;
+            self.emit(Event::DeviceMissing(false));
+            self.schedule_refresh(&token);
+            self.api.set_user_token(Some(token.clone()));
+            self.emit(Event::UserToken(token.raw.clone()));
+            if !self.engine_running {
+                let mut api = self.api.clone();
+                api.set_user_token(Some(token));
+                (self.engine)(Some(api));
+                self.engine_running = true;
+            }
+            return;
+        }
+        log::warn!("User token error: {status}, {body}");
+        if body.contains("You must connect a rM device") {
+            self.emit(Event::DeviceMissing(true));
+            self.refreshing = false;
+        } else if status == 401 || status == 403 {
+            log::info!("Device token timed out");
+            self.logout().await;
+            self.refreshing = false;
+        } else {
+            self.try_retry();
+        }
+    }
+
+    /// UserToken's timer: refresh 5 minutes before expiry, or at once when closer than that.
+    fn schedule_refresh(&mut self, t: &UserToken) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let left = Duration::from_secs(t.exp.saturating_sub(now));
+        self.next_fetch = Some(Instant::now() + left.saturating_sub(REFRESH_AHEAD));
+    }
+
+    /// tryRetry (FUN_14007efe0).
+    fn try_retry(&mut self) {
+        if self.retry_count < RETRY_MS.len() {
+            let jitter = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64 % 100;
+            let ms = RETRY_MS[self.retry_count] + jitter;
+            self.retry_count += 1;
+            log::info!("Retrying fetching user token in {ms}, retry count: {}", self.retry_count);
+            self.next_fetch = Some(Instant::now() + Duration::from_millis(ms));
+        } else {
+            self.refreshing = false;
+            self.retry_count = 0;
+            log::warn!("Exhausted retries for fetching user token");
+        }
+    }
+
+    /// PlatformApp::logout down to Authentication::logout (dialogs.md 2.12).
+    async fn logout(&mut self) {
+        log::info!("Logout requested");
+        if self.engine_running {
+            (self.engine)(None);
+            self.engine_running = false;
+        }
+        let old = self.api.device_token.take();
+        self.profile.device_token = None;
+        if let Err(e) = store::save(&self.cloud, &self.profile) {
+            log::error!("cannot clear the device token: {e:#}");
+        }
+        self.clear_user_token();
+        self.emit(Event::LoggedOut);
+        if let Some(t) = old {
+            match self.api.device_delete(&t).await {
+                Ok(()) => log::info!("Logged out successfully"),
+                Err(e) => log::warn!("{e:#}"),
+            }
+        }
+    }
+}

@@ -1,0 +1,135 @@
+//! Authentication against the bench: pairing from the wizard's code, the user token, the
+//! engine switch, log out with device/delete, and the failure results the wizard maps.
+use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
+
+use rmclient::api::{Api, Cloud, LoginResult};
+use rmclient::auth::{self, Event, Request};
+use rmclient::store::{self, Profile};
+use rmclient_e2e::pair_on_bench;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use url::Url;
+
+/// Profiles go to a scratch config dir, never ~/.config.
+fn config_dir() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let d = std::env::temp_dir().join(format!("rmclient-e2e-login-{}", std::process::id()));
+        // SAFETY: set once, before any test thread reads the environment.
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", d) };
+    });
+}
+
+async fn bench() -> Url {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    Url::parse(&format!("http://{addr}")).unwrap()
+}
+
+async fn otc(base: &Url) -> String {
+    let v: serde_json::Value = reqwest::Client::new().post(base.join("/bench/v1/otc").unwrap()).send().await.unwrap().json().await.unwrap();
+    v["code"].as_str().unwrap().to_owned()
+}
+
+struct Session {
+    req: UnboundedSender<Request>,
+    events: UnboundedReceiver<Event>,
+    /// Every engine switch: true for a start, false for a stop.
+    switches: Arc<Mutex<Vec<bool>>>,
+}
+
+fn start(base: &Url, profile: Profile) -> Session {
+    config_dir();
+    let (req, rrx) = unbounded_channel();
+    let (etx, events) = unbounded_channel();
+    let switches: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let sw = switches.clone();
+    tokio::spawn(auth::run(Cloud::Bench(base.clone()), profile, rrx, etx, Box::new(move |api| sw.lock().unwrap().push(api.is_some()))));
+    Session { req, events, switches }
+}
+
+impl Session {
+    async fn next(&mut self) -> Event {
+        tokio::time::timeout(Duration::from_secs(5), self.events.recv()).await.expect("no event").expect("auth stopped")
+    }
+}
+
+fn fresh(id: &str) -> Profile {
+    Profile { device_id: id.into(), device_token: None }
+}
+
+#[tokio::test]
+async fn login_pairs_gets_a_user_token_and_starts_the_engine() {
+    let base = bench().await;
+    let mut s = start(&base, fresh("login-ok"));
+    s.req.send(Request::Login(otc(&base).await)).unwrap();
+    assert_eq!(s.next().await, Event::LoginFinished { result: LoginResult::Ok, message: String::new() });
+    assert_eq!(s.next().await, Event::DeviceMissing(false));
+    let Event::UserToken(raw) = s.next().await else { panic!("no user token") };
+    let t = rmclient::api::UserToken::parse(&raw).unwrap();
+    assert_eq!(t.profile(), ("Bench".into(), "bench@localhost".into()));
+    assert_eq!(*s.switches.lock().unwrap(), vec![true]);
+    // The device token is stored for the next start.
+    let p = store::load(&Cloud::Bench(base.clone())).unwrap();
+    assert_eq!(p.device_id, "login-ok");
+    assert!(p.device_token.is_some());
+}
+
+#[tokio::test]
+async fn a_stored_device_token_fetches_a_user_token_at_start() {
+    let base = bench().await;
+    let api = pair_on_bench(&base, "login-stored", "desktop-windows").await.unwrap();
+    let mut s = start(&base, Profile { device_id: "login-stored".into(), device_token: api.device_token.clone() });
+    assert_eq!(s.next().await, Event::DeviceMissing(false));
+    assert!(matches!(s.next().await, Event::UserToken(_)));
+    assert_eq!(*s.switches.lock().unwrap(), vec![true]);
+}
+
+#[tokio::test]
+async fn a_wrong_code_is_invalid_one_time_code() {
+    let base = bench().await;
+    let mut s = start(&base, fresh("login-wrong"));
+    s.req.send(Request::Login("ABCDEFGH".into())).unwrap();
+    assert_eq!(s.next().await, Event::LoginFinished { result: LoginResult::InvalidOneTimeCode, message: String::new() });
+    assert!(s.switches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_already_paired_device_id_is_device_already_connected() {
+    let base = bench().await;
+    pair_on_bench(&base, "login-dup", "desktop-windows").await.unwrap();
+    let mut s = start(&base, fresh("login-dup"));
+    s.req.send(Request::Login(otc(&base).await)).unwrap();
+    // 409: the app leaves the message empty (the wizard's UX-FIX names it).
+    assert_eq!(s.next().await, Event::LoginFinished { result: LoginResult::DeviceAlreadyConnected, message: String::new() });
+}
+
+#[tokio::test]
+async fn an_unreachable_cloud_is_a_hostname_network_error() {
+    // Nothing listens on port 9 of loopback; bench mode skips discovery, so the POST fails.
+    let base = Url::parse("http://127.0.0.1:9").unwrap();
+    let mut s = start(&base, fresh("login-down"));
+    s.req.send(Request::Login("ABCDEFGH".into())).unwrap();
+    let Event::LoginFinished { result, message } = s.next().await else { panic!() };
+    // Connection refused is no timeout: loginResult stays Ok and the message is the
+    // http::Error text, which the app would leave the wizard hanging on (UX-FIX in the UI).
+    assert_eq!((result, message.as_str()), (LoginResult::Ok, "Unspecified network error"));
+}
+
+#[tokio::test]
+async fn logout_clears_the_token_stops_the_engine_and_deletes_the_device() {
+    let base = bench().await;
+    let mut s = start(&base, fresh("login-out"));
+    s.req.send(Request::Login(otc(&base).await)).unwrap();
+    while !matches!(s.next().await, Event::UserToken(_)) {}
+    let token = store::load(&Cloud::Bench(base.clone())).unwrap().device_token.unwrap();
+
+    s.req.send(Request::Logout).unwrap();
+    assert_eq!(s.next().await, Event::LoggedOut);
+    assert_eq!(*s.switches.lock().unwrap(), vec![true, false]);
+    let p = store::load(&Cloud::Bench(base.clone())).unwrap();
+    assert_eq!((p.device_id.as_str(), p.device_token.is_none()), ("login-out", true));
+    // device/delete reached the bench: the old token no longer gets a user token.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut api = Api::new(Cloud::Bench(base.clone()), "login-out".into(), Some(token)).unwrap();
+    assert_eq!(api.user_new().await.unwrap().0, 401);
+}

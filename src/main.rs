@@ -1,17 +1,18 @@
 //! rmclient: the reMarkable desktop app's Screen Share, on Linux.
 //!
 //!   rmclient [--bench URL] pair <one-time code>   pair this computer with the account
-//!   rmclient [--bench URL]                        run the app: main window, Screen Share
+//!   rmclient [--bench URL]                        run the app; unpaired, it shows the login
 //!
 //! Without --bench it talks to the real reMarkable cloud. Pairing adds a "desktop-windows"
 //! entry to the account, the same as installing the official app.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rmclient::api::{Api, Cloud};
 use rmclient::engine::{self, SharedFb};
-use rmclient::{store, ui};
+use rmclient::{auth, store, ui};
 use tokio::sync::mpsc;
 
 fn usage() -> ! {
@@ -56,33 +57,52 @@ async fn pair(cloud: Cloud, code: &str) -> Result<()> {
 
 fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
     let p = store::load(&cloud)?;
+    if p.device_token.is_none() {
+        // Keep the generated device id: the app keeps its deviceID across logins.
+        store::save(&cloud, &p)?;
+    }
     let logged_in = p.device_token.is_some();
 
     let fb = SharedFb::default();
     let (ctx_tx, ctx_rx) = std::sync::mpsc::channel::<eframe::egui::Context>();
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<engine::Cmd>();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (ui_tx, ui_rx) = std::sync::mpsc::channel();
-    if logged_in {
-        let mut api = Api::new(cloud, p.device_id, p.device_token)?;
-        // The app fetches the user token at login, before Screen Share starts.
-        rt.block_on(api.refresh_user_token())?;
-        rt.spawn(engine::run(api, fb.clone(), cmd_rx, ev_tx));
-    } else {
-        // Not paired: the login wizard shows. Pairing from it comes with the login stage;
-        // until then `rmclient pair <code>` pairs.
-        drop((cmd_rx, ev_tx));
-    }
-    // Hand events to the UI thread and wake it.
-    rt.spawn_blocking(move || {
-        let Ok(ctx) = ctx_rx.recv() else { return };
-        while let Some(e) = ev_rx.blocking_recv() {
-            if ui_tx.send(e).is_err() {
-                break;
+    let (req_tx, req_rx) = mpsc::unbounded_channel();
+    let (auth_tx, auth_rx) = mpsc::unbounded_channel();
+    let (auth_ui_tx, auth_ui_rx) = std::sync::mpsc::channel();
+
+    // The engine runs while logged in with a user token; the UI's commands go to whichever
+    // engine is current. Dropping its sender ends it after the Stop.
+    let current: Arc<Mutex<Option<mpsc::UnboundedSender<engine::Cmd>>>> = Arc::default();
+    let cur = current.clone();
+    rt.spawn(async move {
+        while let Some(c) = cmd_rx.recv().await {
+            if let Some(tx) = cur.lock().unwrap().as_ref() {
+                tx.send(c).ok();
             }
-            ctx.request_repaint();
         }
     });
+    let (efb, eev) = (fb.clone(), ev_tx.clone());
+    let switch: auth::EngineSwitch = Box::new(move |api| match api {
+        Some(api) => {
+            let (tx, rx) = mpsc::unbounded_channel();
+            *current.lock().unwrap() = Some(tx);
+            tokio::spawn(engine::run(api, efb.clone(), rx, eev.clone()));
+        }
+        None => {
+            if let Some(tx) = current.lock().unwrap().take() {
+                tx.send(engine::Cmd::Stop).ok();
+            }
+        }
+    });
+    drop(ev_tx);
+    rt.spawn(auth::run(cloud, p, req_rx, auth_tx, switch));
+
+    // Hand events to the UI thread and wake it.
+    let (ctx2_tx, ctx2_rx) = std::sync::mpsc::channel::<eframe::egui::Context>();
+    rt.spawn_blocking(move || forward(ctx_rx, ev_rx, ui_tx));
+    rt.spawn_blocking(move || forward(ctx2_rx, auth_rx, auth_ui_tx));
 
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -99,10 +119,21 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
         opts,
         Box::new(move |cc| {
             ctx_tx.send(cc.egui_ctx.clone()).ok();
-            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in)))
+            ctx2_tx.send(cc.egui_ctx.clone()).ok();
+            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     rt.shutdown_timeout(Duration::from_secs(1));
     Ok(())
+}
+
+fn forward<T>(ctx: std::sync::mpsc::Receiver<eframe::egui::Context>, mut rx: mpsc::UnboundedReceiver<T>, tx: std::sync::mpsc::Sender<T>) {
+    let Ok(ctx) = ctx.recv() else { return };
+    while let Some(e) = rx.blocking_recv() {
+        if tx.send(e).is_err() {
+            break;
+        }
+        ctx.request_repaint();
+    }
 }
