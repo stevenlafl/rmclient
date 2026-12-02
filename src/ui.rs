@@ -284,14 +284,34 @@ impl App {
         let builder = ViewportBuilder::default().with_title("Screen Share").with_inner_size(size);
         let (pic, closed, is_active) = (self.pic.clone(), self.viewer_closed.clone(), self.viewer_is_active_window.clone());
         ctx.show_viewport_deferred(viewer_id(), builder, move |ui, _| {
-            let (req, keys, full) = ui.input(|i| {
+            let (req, keys, full, focused, f11) = ui.input(|i| {
                 let ctrl = |k| i.modifiers.matches_exact(Modifiers::COMMAND) && i.key_pressed(k);
-                (i.viewport().close_requested(), ctrl(Key::W) || ctrl(Key::F4), i.viewport().fullscreen)
+                (
+                    i.viewport().close_requested(),
+                    ctrl(Key::W) || ctrl(Key::F4),
+                    i.viewport().fullscreen,
+                    i.viewport().focused == Some(true),
+                    i.key_pressed(Key::F11),
+                )
             });
-            // The viewer's Shortcut triggers closeAction, which closes activeWindow only when that
-            // is not the main window: after the main window has been active, Ctrl+W here does
-            // nothing (main.qml:312-315, ActionManager.qml:325-338).
+            // UX-FIX(main.qml:187-191, ActionManager.qml:325-338): the app sets activeWindow to
+            // the viewer only when it is created and moves it to the main window whenever that
+            // becomes active, never back, so after one visit to the main window Ctrl+W in the
+            // viewer does nothing. We make the viewer activeWindow again whenever it has focus,
+            // so the shortcut always works where it is pressed.
+            if focused {
+                is_active.store(true, Ordering::SeqCst);
+            }
+            // The viewer's Shortcut triggers closeAction, which closes activeWindow when that
+            // is not the main window.
             let keys = keys && is_active.load(Ordering::SeqCst);
+            // UX-FIX(main.qml fullScreenAction, StandardKey.FullScreen on the main window's menu
+            // item): the app's F11 belongs to the main window, so the viewer has no key of its
+            // own for fullscreen. F11 pressed in the viewer toggles the viewer.
+            if f11 {
+                let now = pic.lock().unwrap().fullscreen;
+                ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(!now));
+            }
             if req || keys {
                 closed.store(true, Ordering::SeqCst);
                 ui.ctx().request_repaint_of(ViewportId::ROOT);
