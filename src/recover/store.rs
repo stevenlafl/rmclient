@@ -124,19 +124,40 @@ pub async fn download(tracer: &Tracer, path: &str) -> Result<PathBuf, Error> {
     // From here the exe's progress task runs (spawned at 0x1402f9d24, its clock started by
     // FUN_140169b90). Every way out drops the watch sender (0x1402fbed3 on success, 0x1402fafef
     // on failure), and the task's changed() then fails, which is what prints the final line
-    // (0x140168e68 to 0x140169452), so a failed create, chunk or write prints it too.
+    // (0x140168e68 to 0x140169452), so a failed create, chunk or write prints it too. Its size is
+    // the total the task was built with (task+0x68), not the bytes received.
     let start = std::time::Instant::now();
     let mut got = 0u64;
     let res = body(&mut r, &target, total, &mut got).await;
-    trace::print(&format!(
+    let last = format!(
         "{}Downloaded: {} to {} in {:.1} seconds\n",
         progress_clear(),
-        size::Size::from_bytes(got),
+        size::Size::from_bytes(total),
         target.display(),
         start.elapsed().as_secs_f64()
-    ));
-    res.map_err(dl)?;
+    );
+    match res {
+        Ok(()) => trace::print(&last),
+        // On failure the exe drops the task's JoinHandle and returns, and the detached task
+        // prints after main's ERROR event: six runs out of six under Wine against a body cut
+        // short (docs/app/recovery-flash.md section 7). print_pending puts it there.
+        Err(e) => {
+            *PENDING.lock().unwrap() = Some(last);
+            return Err(dl(e));
+        }
+    }
     Ok(target)
+}
+
+/// A failed download's final progress line, held until the caller has logged its ERROR event.
+static PENDING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Prints a failed download's final line, if one is waiting (after recovery.rs:473/539 or
+/// 493/559, as the exe's detached progress task lands).
+pub fn print_pending() {
+    if let Some(l) = PENDING.lock().unwrap().take() {
+        trace::print(&l);
+    }
 }
 
 /// The target file and the body loop, with the ticks. Create and write failures are Io

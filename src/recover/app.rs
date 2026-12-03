@@ -149,6 +149,7 @@ async fn recover(t: &Tracer, cli: &Cli, op: Op) -> Result<(), Error> {
         Err(e) => {
             // recovery.rs:473 (restore) logs INFO, 539 (reset) ERROR.
             t.event(if restore { Level::Info } else { Level::Error }, RECOVERY, &format!("No uuu in path error {e}"), &[]);
+            store::print_pending();
             return Err(e);
         }
     };
@@ -157,6 +158,7 @@ async fn recover(t: &Tracer, cli: &Cli, op: Op) -> Result<(), Error> {
         Err(e) => {
             // recovery.rs:493 / 559: the message is the error's Display.
             t.event(Level::Error, RECOVERY, &e.to_string(), &[]);
+            store::print_pending();
             return Err(e);
         }
     };

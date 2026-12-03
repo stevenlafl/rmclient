@@ -368,8 +368,11 @@ fn download_failures_print_the_exes_variant() {
     mode(".ext4.verity.gz", b"short");
     let (ok, out, err) = r.run_full(&args, "");
     assert!(!ok && err == "Error: Download(Stream)\n", "{err}");
-    // The progress task still prints its final line once the sender is dropped.
-    assert!(out.contains(&format!("\rDownloaded: 6 bytes to {}", r.tmp.join("reMarkable/data").join(format!("{n}.ext4.verity.gz")).display())), "{out}");
+    // The progress task still prints its final line once the sender is dropped, with the total,
+    // after the ERROR event (as observed under Wine).
+    let last = format!("\rDownloaded: 7 bytes to {}", r.tmp.join("reMarkable/data").join(format!("{n}.ext4.verity.gz")).display());
+    let after = |out: &str, last: &str| out.find("Dowload module error").is_some_and(|e| out.find(last).is_some_and(|l| l > e));
+    assert!(after(&out, &last), "{out}");
 
     // No answer: the request fails, Anyhow with the reqwest error's Debug.
     mode(".ext4.verity.gz", b"drop");
@@ -383,7 +386,7 @@ fn download_failures_print_the_exes_variant() {
     std::fs::create_dir_all(&target).unwrap();
     let (ok, out, err) = r.run_full(&args, "");
     assert!(!ok && err == "Error: Download(Io(Os { code: 21, kind: IsADirectory, message: \"Is a directory\" }))\n", "{err}");
-    assert!(out.contains(&format!("\rDownloaded: 0 bytes to {}", target.display())), "{out}");
+    assert!(after(&out, &format!("\rDownloaded: 4 bytes to {}", target.display())), "{out}");
     std::fs::remove_dir(&target).unwrap();
 
     // A missing object is a 404, saved like any other (no status check), and the run goes on.
