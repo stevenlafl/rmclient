@@ -9,8 +9,10 @@ pub mod store;
 pub mod usb;
 
 /// rm_recover's Error (Debug names at 0x1406bf298, Display FUN_140158a60 through the jump table
-/// at 0x1406200c8). main returns it: stderr `Error: <Debug>`, exit 1. The payloads of Download,
-/// Io and USBError are the exe's inner errors, not traced; rmclient carries its own.
+/// at 0x1406200c8). main returns it: stderr `Error: <Debug>`, exit 1. Io carries std::io::Error
+/// as the exe's does (Debug 0x140112980). The exe's Download payload is its own download error
+/// enum and USBError's a USB-tree error enum (docs/app/recovery-flash.md section 5); which
+/// variant each download failure builds is not fully traced, so rmclient carries the text.
 #[derive(Debug)]
 pub enum Error {
     NoDeviceInRecovery,

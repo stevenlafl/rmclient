@@ -107,8 +107,8 @@ impl Flash<'_> {
 
     /// The routine from the mode check to the restart wait.
     pub async fn run(&self) -> Result<(), FlashError> {
-        // The lookup by path again at the start (0x1402ef3bc); which error a missing device gives
-        // there was not traced.
+        // The lookup by path again at the start (0x1402ef3bc); nothing there is NoDevice (r12d = 1
+        // at 0x1402ef3c5, stored as the error's discriminant at 0x1402f39b6).
         let Some(dev) = usb::lookup(self.tracer, &self.usbpath) else { return Err(FlashError::NoDevice) };
         let family = match (dev.mode, dev.family) {
             (Mode::ImxSdp, Some(f)) if [1, 2, 4, 5].contains(&f) => f,
@@ -226,7 +226,9 @@ impl Flash<'_> {
             }
         }
         trace::print(".\n");
-        Err(FlashError::DeviceNotRestarted(self.usbpath.clone()))
+        // A clone of the FlashArgs' command name (args+0x58 through state+0x950, 0x1402f337f), the
+        // String the 333 and 351 events carry as their message.
+        Err(FlashError::DeviceNotRestarted(command.to_string()))
     }
 }
 

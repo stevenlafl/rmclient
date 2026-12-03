@@ -69,8 +69,21 @@ pub fn clear(dir: &Path) -> std::io::Result<usize> {
     Ok(n)
 }
 
+/// The host config's display name. The exe's only config is `Windows x86_64` (0x14062260d);
+/// this Linux one is rmclient's own, named the same way.
+pub fn host_display() -> String {
+    format!("Linux {}", std::env::consts::ARCH)
+}
+
+/// `rm_recover/{} ({})` (pieces 0x1406b78c0): the version string and the host config's display
+/// name (FUN_1402f8f50 at 0x1402f907a, from the callers' &version and &display name), so the
+/// exe sends `rm_recover/1.14.1-runneradmin (Windows x86_64)`.
+pub fn user_agent() -> String {
+    format!("rm_recover/{VERSION} ({})", host_display())
+}
+
 fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().user_agent(format!("rm_recover/{VERSION}")).build()?)
+    Ok(reqwest::Client::builder().user_agent(user_agent()).build()?)
 }
 
 /// GET of a small text object, trimmed (`host/release-latest`, `device/release-latest`).
@@ -95,16 +108,18 @@ pub async fn download(tracer: &Tracer, path: &str, dir: &Path) -> Result<PathBuf
     let target = dir.join(name);
     let mut f = tokio::fs::File::create(&target).await.map_err(Error::Io)?;
     let start = std::time::Instant::now();
-    let mut last = start;
+    // The last print starts unset (nanos 1e9 at +0x58, FUN_140169b90), so the first chunk prints
+    // at once; after that a tick needs more than 100 ms (0x140168fb7, `jbe` skips at exactly 100).
+    let mut last: Option<std::time::Instant> = None;
     let mut got = 0u64;
-    let mut avg = RunningAverage::new(start);
+    let mut avg = RunningAverage::new();
     while let Some(chunk) = r.chunk().await.map_err(|e| dl(&e))? {
         got += chunk.len() as u64;
         let now = std::time::Instant::now();
         avg.insert(now, chunk.len() as u64);
         f.write_all(&chunk).await.map_err(Error::Io)?;
-        if now.duration_since(last) >= std::time::Duration::from_millis(100) {
-            last = now;
+        if last.is_none_or(|l| now.duration_since(l) > std::time::Duration::from_millis(100)) {
+            last = Some(now);
             trace::print(&progress_line(got, total.max(got), avg.rate(now)));
         }
     }
@@ -133,19 +148,21 @@ fn progress_line(done: u64, total: u64, rate: u64) -> String {
 
 /// The download rate: bytes in a 3 s window of 16 buckets, divided by the window's width, as
 /// the running-average 0.1.0 crate the exe links computes it (its measurement is the window's
-/// sum over its duration). The 3 s width is inferred from the capture: 16.0 KiB gave 5.33 KiB/s
-/// (docs/traces/recovery-runtime.md Q5); the constructor call was not found.
+/// sum over its duration). The window is RunningAverage::new(Duration::from_secs(3)): the
+/// constructor FUN_140169b90 allocates 16 zeroed f64 buckets and takes the seconds from its third
+/// argument, 3 at 0x14015f328 (docs/traces/recovery-runtime.md Q5).
 struct RunningAverage {
     buckets: std::collections::VecDeque<u64>,
-    front: std::time::Instant,
+    /// When the front bucket opened; unset until the first insert, as in the crate.
+    front: Option<std::time::Instant>,
 }
 
 impl RunningAverage {
     const WIDTH: std::time::Duration = std::time::Duration::from_secs(3);
     const BUCKETS: u32 = 16;
 
-    fn new(now: std::time::Instant) -> Self {
-        RunningAverage { buckets: std::iter::repeat_n(0, Self::BUCKETS as usize).collect(), front: now }
+    fn new() -> Self {
+        RunningAverage { buckets: std::iter::repeat_n(0, Self::BUCKETS as usize).collect(), front: None }
     }
 
     /// Moves the window to `now`: each whole bucket width since the front bucket opened starts a
@@ -153,14 +170,15 @@ impl RunningAverage {
     fn shift(&mut self, now: std::time::Instant) {
         let slot = Self::WIDTH / Self::BUCKETS;
         let mut left = Self::BUCKETS;
-        while now.duration_since(self.front) >= slot {
+        let front = self.front.get_or_insert(now);
+        while now.duration_since(*front) >= slot {
             if left == 0 {
-                self.front = now;
+                *front = now;
                 break;
             }
             self.buckets.pop_back();
             self.buckets.push_front(0);
-            self.front += slot;
+            *front += slot;
             left -= 1;
         }
     }
@@ -191,8 +209,9 @@ pub fn host_triple() -> String {
 /// uuu: `--uuu` when that path exists, else `host/<major.minor.patch of VERSION>/<triple>-
 /// public/bin/uuu` into the artifacts folder: the exe fetches its own version's uuu, with no
 /// release-latest lookup (docs/traces/recovery-usb.md row 4; the Linux 1.14.1 object exists).
-/// A `--uuu` that does not exist falls back to the download (recovery-runtime.md Q5; the std
-/// call the exe probes with was not identified, metadata stands in).
+/// A `--uuu` that does not exist falls back to the download (recovery-runtime.md Q5): the exe
+/// probes it with std::fs::metadata (FUN_1404360f0) and drops the error, so any path whose
+/// metadata reads, a directory included, counts.
 pub async fn uuu(tracer: &Tracer, over: Option<&str>, dir: &Path) -> Result<PathBuf, Error> {
     if let Some(p) = over.filter(|p| std::fs::metadata(p).is_ok()) {
         tracer.event(Level::Debug, trace::RECOVERY, &format!("Will use uuu from override: {p}"), &[]);
@@ -262,7 +281,9 @@ pub fn image_path(version: &str, product: &str, suffix: &str) -> String {
 
 /// FUN_1402f54f0: the device check (docs/traces/recovery-runtime.md Q2), then the version
 /// (`device/release-latest`), then the product's files. Returns the device, the image and the
-/// imx-boot file.
+/// imx-boot file. The exe takes the version from an Option first (future+0x618), but that is a
+/// Restore/Reset field the subcommand parser always fills with None (FUN_140150870), with no
+/// flag behind it, so the GET always happens.
 pub async fn images(tracer: &Tracer, reset: bool, usbpath: Option<&str>, dir: &Path) -> Result<(usb::Device, PathBuf, PathBuf), Error> {
     let dev = usb::recovery_device(tracer, usbpath)?;
     let product = dev.family.and_then(usb::product).ok_or(Error::NoDeviceInRecovery)?;
@@ -288,7 +309,7 @@ mod tests {
         // docs/traces/captures/rm_recover-vv-json-uuu-missing-restore-nodevice.txt, piped (no
         // ESC[2K): 119 spaces, \r, then the tick.
         let t0 = std::time::Instant::now();
-        let mut a = RunningAverage::new(t0);
+        let mut a = RunningAverage::new();
         a.insert(t0, 16384);
         let rate = a.rate(t0 + std::time::Duration::from_millis(100));
         assert_eq!(progress_line(16384, 1347072, rate), format!("{}\r\rDownloaded 16.0 KiB / 1.28 MiB [5.33 KiB/s]", " ".repeat(119)));

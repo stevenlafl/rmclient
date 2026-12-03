@@ -17,7 +17,8 @@ struct Rig {
     log: PathBuf,
 }
 
-fn serve(dir: PathBuf) -> String {
+/// A bucket serving `dir`; each request's User-Agent is appended to `agents`.
+fn serve(dir: PathBuf, agents: PathBuf) -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -31,6 +32,10 @@ fn serve(dir: PathBuf) -> String {
                 let mut h = String::new();
                 if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
                     break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().starts_with("user-agent:").then(|| h[11..].trim().to_string()) {
+                    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&agents).unwrap();
+                    let _ = writeln!(f, "{v}");
                 }
             }
             let path = line.split(' ').nth(1).unwrap_or("/").trim_start_matches('/').to_string();
@@ -96,7 +101,7 @@ fn rig(tag: &str) -> Rig {
         )
         .as_bytes(),
     );
-    Rig { bucket: serve(b), root, sysfs, tmp, uuu, log }
+    Rig { bucket: serve(b, root.join("agents.log")), root, sysfs, tmp, uuu, log }
 }
 
 impl Rig {
@@ -174,6 +179,25 @@ fn restore_runs_the_tatsu_family_sequence_and_waits_for_restart() {
     assert!(ev.iter().any(|e| e["level"] == "INFO" && e["fields"]["message"].as_str().unwrap_or("").starts_with("uuu call failed")));
     let last = ev.last().unwrap();
     assert_eq!((&last["fields"]["status"], &last["fields"]["progress"]), (&"OK".into(), &100.0.into()));
+    // `rm_recover/{version} ({host display name})` on every request (pieces 0x1406b78c0).
+    let agents = std::fs::read_to_string(r.root.join("agents.log")).unwrap();
+    let ua = format!("rm_recover/1.14.1-rmclient (Linux {})", std::env::consts::ARCH);
+    assert!(agents.lines().count() == 3 && agents.lines().all(|l| l == ua), "{agents}");
+    let _ = std::fs::remove_dir_all(&r.root);
+}
+
+/// A tablet that never comes back in Linux mode: ten polls, then DeviceNotRestarted carrying the
+/// command name (args+0x58, 0x1402f337f), not the usb path.
+#[test]
+fn restore_without_a_restart_is_device_not_restarted() {
+    let r = rig("norestart");
+    // The fake uuu flips 3-1.4 on `acmd reset`; a device at 3-2 stays in boot ROM mode.
+    device(&r.sysfs, "3-2", "2edd", "0140");
+    let uuu = r.uuu.to_string_lossy().into_owned();
+    let (ok, out, err) = r.run_full(&["--delay", "0", "--uuu", &uuu, "restore"], "");
+    assert!(!ok && err == "Error: Flash(DeviceNotRestarted(\"restore\"))\n", "{err}\n{out}");
+    assert_eq!(r.calls().len(), 7);
+    assert!(out.ends_with(&format!("{}.\n", ".".repeat(55))), "{out}");
     let _ = std::fs::remove_dir_all(&r.root);
 }
 
