@@ -35,6 +35,9 @@ pub struct Library {
     /// The walk up from `dir` ended at the trash collection.
     under_trash: bool,
     pub selection: Vec<String>,
+    /// selection.firstSelected (Navigator.qml:109): the Shift range anchor. Set on a Ctrl
+    /// select and when a range starts from a single selection; never cleared.
+    first_selected: String,
     pub search_visible: bool,
     pub grid_zoom: f32,
     /// The grid's last available width, for the zoom rule (library.md 3.2).
@@ -57,6 +60,7 @@ impl Default for Library {
             path: Vec::new(),
             under_trash: false,
             selection: Vec::new(),
+            first_selected: String::new(),
             search_visible: false,
             grid_zoom: 1.0,
             grid_avail: 0.0,
@@ -537,8 +541,8 @@ impl Library {
             let n = ((ui.available_width() - 32.0) / FOLDER_W).floor().max(1.0);
             (n, (avail / n).floor())
         };
-        let ctrl = ui.input(|i| i.modifiers.command);
-        let mut clicked: Option<(String, bool)> = None;
+        let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        let mut clicked: Option<(String, bool, bool)> = None;
         let mut right: Option<String> = None;
         let mut enter: Option<Entry> = None;
         let selection = self.selection.clone();
@@ -599,7 +603,7 @@ impl Library {
                                 out.push(Out::Open);
                             }
                         } else if resp.clicked() {
-                            clicked = Some((e.id.clone(), ctrl));
+                            clicked = Some((e.id.clone(), ctrl, shift));
                         }
                     }
                     ui.allocate_space(Vec2::new(ui.available_width(), h));
@@ -617,12 +621,67 @@ impl Library {
         }
         if let Some(e) = enter {
             self.enter(&e);
-        } else if let Some((id, ctrl)) = clicked {
-            self.click(id, ctrl);
+        } else if let Some((id, ctrl, shift)) = clicked {
+            if shift && !ctrl {
+                let items: Vec<String> = folders.iter().chain(files).map(|e| e.id.clone()).collect();
+                self.select_range(&items, id);
+            } else {
+                self.click(id, ctrl);
+            }
         } else if let Some(id) = right {
             // openContextMenu: select it if not selected.
             if !self.selection.contains(&id) {
                 self.selection = vec![id];
+            }
+        }
+    }
+
+    /// selectRangeFromFirstSelected (ContentEntriesBase.qml:256-293) over `items`, the folders
+    /// then the files in display order. JavaScript's slice and splice with an index of -1 are
+    /// kept as they behave there. DocumentSelection.add appending ids not yet selected is
+    /// inferred.
+    fn select_range(&mut self, items: &[String], id: String) {
+        let Some(first) = self.selection.first().cloned() else {
+            self.selection.push(id);
+            return;
+        };
+        if self.selection.len() == 1 {
+            self.first_selected = first.clone();
+        }
+        let initial = if self.first_selected.is_empty() { first } else { self.first_selected.clone() };
+        let index = |x: &str| items.iter().position(|i| i == x).map_or(-1, |i| i as i64);
+        let (mut a, mut b) = (index(&initial), index(&id));
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let len = items.len() as i64;
+        let start = if a < 0 { (len + a).max(0) } else { a.min(len) };
+        let end = (b + 1).clamp(0, len);
+        let mut re: Vec<String> = if start < end { items[start as usize..end as usize].to_vec() } else { Vec::new() };
+        // splice(indexOf(initial), 1): -1 removes the last element.
+        match re.iter().position(|x| *x == initial) {
+            Some(i) => {
+                re.remove(i);
+            }
+            None => {
+                re.pop();
+            }
+        }
+        re.insert(0, initial.clone());
+        if self.selection.contains(&initial) {
+            let i0 = index(&initial);
+            for step in [1i64, -1] {
+                let mut k = i0 + step;
+                while k >= 0 && k < len && self.selection.contains(&items[k as usize]) {
+                    let x = items[k as usize].clone();
+                    self.selection.retain(|s| *s != x);
+                    k += step;
+                }
+            }
+        }
+        for x in re {
+            if !self.selection.contains(&x) {
+                self.selection.push(x);
             }
         }
     }
@@ -633,6 +692,7 @@ impl Library {
             if let Some(i) = self.selection.iter().position(|s| *s == id) {
                 self.selection.remove(i);
             } else {
+                self.first_selected = id.clone();
                 self.selection.push(id);
             }
         } else if self.selection.len() == 1 && self.selection[0] == id {
@@ -752,6 +812,22 @@ fn sidebar_item(ui: &mut egui::Ui, label: &str, highlighted: bool, width: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shift_selects_a_range_around_the_anchor() {
+        let items: Vec<String> = ["f", "a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
+        let mut l = Library::default();
+        l.select_range(&items, "b".into());
+        assert_eq!(l.selection, ["b"], "nothing selected: just this one");
+        l.select_range(&items, "d".into());
+        assert_eq!(l.selection, ["b", "c", "d"], "anchor first");
+        l.select_range(&items, "a".into());
+        assert_eq!(l.selection, ["b", "a"], "the old run next to the anchor goes");
+        l.click("e".into(), true);
+        assert_eq!(l.selection, ["b", "a", "e"]);
+        l.select_range(&items, "c".into());
+        assert_eq!(l.selection, ["b", "a", "e", "c", "d"], "a Ctrl select moves the anchor; the rest stays");
+    }
 
     #[test]
     fn zoom_stops_at_two_and_sixteen_columns() {
