@@ -394,9 +394,15 @@ impl App {
         }
         match a {
             A::FullScreen => self.toggle_active_fullscreen(ctx),
-            A::ZoomIn => self.library.grid_zoom += 1.0,
-            A::ZoomOut => self.library.grid_zoom -= 1.0,
-            A::ZoomReset => self.library.grid_zoom = 1.0,
+            A::ZoomIn => {
+                self.library.set_zoom(self.library.grid_zoom + 1.0);
+            }
+            A::ZoomOut => {
+                self.library.set_zoom(self.library.grid_zoom - 1.0);
+            }
+            A::ZoomReset => {
+                self.library.set_zoom(1.0);
+            }
             A::SignOut => {
                 // LoginWizard clears its code field when the action triggers.
                 self.wizard.code.clear();

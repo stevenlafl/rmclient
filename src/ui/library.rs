@@ -37,6 +37,10 @@ pub struct Library {
     pub selection: Vec<String>,
     pub search_visible: bool,
     pub grid_zoom: f32,
+    /// The grid's last available width, for the zoom rule (library.md 3.2).
+    grid_avail: f32,
+    /// positionViewAtBeginning after a zoom change.
+    scroll_top: bool,
     /// entryModel.sortOrder, copied from Settings HomeSortOrder (ContentEntries.qml:47).
     pub sort_order: lib::SortOrder,
     /// selection.renameId and the tile's text field (library.md 4.1, Rename).
@@ -55,6 +59,8 @@ impl Default for Library {
             selection: Vec::new(),
             search_visible: false,
             grid_zoom: 1.0,
+            grid_avail: 0.0,
+            scroll_top: false,
             sort_order: lib::SortOrder::default(),
             rename_id: None,
             rename_text: String::new(),
@@ -118,6 +124,13 @@ pub enum Out {
     SortOrder(lib::SortOrder),
 }
 
+/// The zoom rule of library.md 3.2: no change once the columns sit at 2 (zooming in) or 16
+/// (zooming out).
+fn zoom_allowed(avail: f32, old: f32, new: f32) -> bool {
+    let columns = ((avail / GRID_ITEM).round() - old).clamp(2.0, 16.0);
+    new != old && !(columns <= 2.0 && new > old) && !(columns >= 16.0 && new < old)
+}
+
 /// Tile sizes (library.md 3.2).
 const GRID_ITEM: f32 = 180.0;
 const BOTTOM: f32 = 48.0;
@@ -130,7 +143,25 @@ const GRAY1: Color32 = Color32::from_rgb(0x37, 0x32, 0x2f);
 impl Library {
     /// A fresh library view with the saved HomeSortOrder.
     pub fn with_settings() -> Self {
-        Self { sort_order: lib::SortOrder::from_i64(crate::store::load_settings().home_sort_order), ..Self::default() }
+        let s = crate::store::load_settings();
+        Self { sort_order: lib::SortOrder::from_i64(s.home_sort_order), grid_zoom: s.grid_zoom, ..Self::default() }
+    }
+
+    /// onGridZoomFactorChanged (EntryGridView.qml:42-62): a change that would push the columns
+    /// past 2 or 16 is put back; otherwise it is kept, the view scrolls to the top and the
+    /// value is saved as GridViewZoomFactor. Returns whether it was kept.
+    pub fn set_zoom(&mut self, z: f32) -> bool {
+        if !zoom_allowed(self.grid_avail, self.grid_zoom, z) {
+            return false;
+        }
+        self.grid_zoom = z;
+        self.scroll_top = true;
+        let mut s = crate::store::load_settings();
+        s.grid_zoom = z;
+        if let Err(e) = crate::store::save_settings(&s) {
+            log::warn!("saving settings: {e:#}");
+        }
+        true
     }
 
     pub fn in_trash(&self) -> bool {
@@ -475,6 +506,28 @@ impl Library {
     fn grid(&mut self, ui: &mut egui::Ui, c: &Ctx, all: &[Entry], folders: &[&Entry], files: &[&Entry], out: &mut Vec<Out>) {
         let margin = 21.0;
         let avail = ui.available_width() - 2.0 * margin - 1.0;
+        self.grid_avail = avail;
+        // WheelHandler with Ctrl: gridZoomFactor += angleDelta.y / 120. A wheel line is one
+        // 120 step; pixel deltas are taken as angleDelta units (approximate: Qt's angleDelta
+        // for touchpads is platform-dependent).
+        if ui.rect_contains_pointer(ui.max_rect()) {
+            let steps: f32 = ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::MouseWheel { unit, delta, modifiers, .. } if modifiers.command => Some(match unit {
+                            egui::MouseWheelUnit::Line => delta.y,
+                            egui::MouseWheelUnit::Page => delta.y * 3.0,
+                            egui::MouseWheelUnit::Point => delta.y / 120.0,
+                        }),
+                        _ => None,
+                    })
+                    .sum()
+            });
+            if steps != 0.0 {
+                self.set_zoom(self.grid_zoom + steps);
+            }
+        }
         let columns = ((avail / GRID_ITEM).round() - self.grid_zoom).clamp(2.0, 16.0);
         let tile_w = (avail / columns).floor();
         let tile_h = (tile_w * 1872.0 / 1404.0 + BOTTOM).round();
@@ -492,7 +545,11 @@ impl Library {
         let renaming = self.rename_id.clone();
         let (rename_text, rename_focus) = (&mut self.rename_text, &mut self.rename_focus);
         let mut rename_done: Option<(String, String)> = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+        if std::mem::take(&mut self.scroll_top) {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let left = ui.cursor().left() + margin;
             let mut row = |ui: &mut egui::Ui, items: &[&Entry], cols: f32, w: f32, h: f32, folder: bool| {
@@ -695,6 +752,16 @@ fn sidebar_item(ui: &mut egui::Ui, label: &str, highlighted: bool, width: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_stops_at_two_and_sixteen_columns() {
+        // 1260 px: round(7) - 1 = 6 columns.
+        assert!(zoom_allowed(1260.0, 1.0, 2.0));
+        assert!(!zoom_allowed(1260.0, 5.0, 6.0), "already 2 columns");
+        assert!(zoom_allowed(1260.0, 5.0, 4.0));
+        assert!(!zoom_allowed(4000.0, 6.0, 5.0), "already 16 columns");
+        assert!(!zoom_allowed(1260.0, 1.0, 1.0));
+    }
 
     #[test]
     fn highlight_rules() {

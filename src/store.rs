@@ -73,11 +73,24 @@ pub fn save(cloud: &Cloud, p: &Profile) -> Result<()> {
 
 /// App settings the app keeps in QSettings, shared by every cloud profile:
 /// $XDG_CONFIG_HOME/rmclient/settings.json, keyed by the app's setting names.
-#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct Settings {
     /// Settings key 8 (getter FUN_14038abc0, setter FUN_14038ac40), a LibraryView.SortOrder.
     #[serde(rename = "HomeSortOrder", default)]
     pub home_sort_order: i64,
+    /// "GridViewZoomFactor" (getter FUN_14038b270, setter FUN_14038b2f0), default 1.
+    #[serde(rename = "GridViewZoomFactor", default = "one")]
+    pub grid_zoom: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { home_sort_order: 0, grid_zoom: 1.0 }
+    }
 }
 
 fn settings_path() -> Result<PathBuf> {
