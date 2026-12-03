@@ -47,8 +47,8 @@ impl Format {
 }
 
 /// Content bounds (scene bounds with flags 7): line points grown by half their width, glyph
-/// rects, each moved by its anchor offset. How Qt pads a path item's bounding rect was not
-/// traced (inferred: half the widest point).
+/// rects, each moved by its anchor offset, and the root text's box (flag 2). How Qt pads a
+/// path item's bounding rect was not traced (inferred: half the widest point).
 pub fn content_bounds(scene: &Scene) -> Option<(f64, f64, f64, f64)> {
     let mut b: Option<(f64, f64, f64, f64)> = None;
     let mut add = |l: f64, t: f64, r: f64, bt: f64| {
@@ -73,6 +73,9 @@ pub fn content_bounds(scene: &Scene) -> Option<(f64, f64, f64, f64)> {
         }
         _ => {}
     });
+    if let Some((l, t, r, bt)) = scene.text.as_ref().and_then(|t| t.bounds) {
+        add(l, t, r, bt);
+    }
     b
 }
 
@@ -490,8 +493,8 @@ pub fn svg_page(page: &Page, landscape: bool, name: &str) -> Result<String> {
     );
     let bg = page.scene.as_ref().is_none_or(|s| s.background_visible);
     if bg {
-        // lambda_3: the background without items (the PDF page and the template; typed text not
-        // drawn yet), antialias off (the template renderer sets its own, FUN_140a0cc70).
+        // lambda_3: the background without items (the PDF page, the template and the typed
+        // text), antialias off (the template renderer sets its own, FUN_140a0cc70).
         let mut c = Canvas::new(w.max(1) as usize, h.max(1) as usize, 0xffffffff);
         let xf = Xform { m11: 1.0, m22: 1.0, dx: -x as f64, dy: -y as f64 };
         if let Some(p) = &page.pdf {
@@ -499,6 +502,9 @@ pub fn svg_page(page: &Page, landscape: bool, name: &str) -> Result<String> {
         }
         if let Some(t) = &page.template {
             t.draw(&mut c, xf, page.scene.as_ref().map_or(crate::scene::DEFAULT_PAPER, |s| s.paper()));
+        }
+        if let Some(t) = page.scene.as_ref().and_then(|s| s.text.as_ref()) {
+            crate::template::raster(&mut c, xf, &t.prims);
         }
         let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes(&c)?);
         s += &format!("<image x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" xlink:href=\"data:image/png;base64,{b64}\"/>\n");
@@ -670,6 +676,13 @@ pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_pa
                     let paper = page.scene.as_ref().map_or(crate::scene::DEFAULT_PAPER, |s| s.paper());
                     add_template(b, target, pg, &t.prims(rect, paper), &xf, &mut fonts);
                 }
+                // Root text visible: FUN_14093bb80(text, painter, 0), drawn by QPainter into the
+                // note page, so real text. Not on PDF pages (section 1.2).
+                if src.is_none()
+                    && let Some(t) = page.scene.as_ref().and_then(|s| s.text.as_ref())
+                {
+                    add_template(b, target, pg, &t.prims, &xf, &mut fonts);
+                }
                 if let Some(sc) = &page.scene {
                     // Grow the page boxes by 5 mm around ink that overflows (PDF pages only).
                     if src.is_some()
@@ -790,8 +803,8 @@ unsafe fn add_template(
                     trace(obj, segs);
                     b.FPDFPage_InsertObject(pg, obj);
                 }
-                Prim::Text { text, size, color, x, y, rot, bold, italic } => {
-                    let file = crate::template::font_file(*bold, *italic);
+                Prim::Text { text, size, color, x, y, rot, file } => {
+                    let file = *file;
                     let font = *fonts.entry(file).or_insert_with(|| {
                         let bytes = std::fs::read(crate::text::resources_dir()?.join(file)).ok()?;
                         // FPDF_FONT_TRUETYPE, CID font (the text is any Unicode).
@@ -799,7 +812,7 @@ unsafe fn add_template(
                         (!f.is_null()).then_some(f)
                     });
                     let Some(font) = font else { continue };
-                    let obj = b.FPDFPageObj_CreateTextObj(doc, font, (f64::from(*size) * k) as f32);
+                    let obj = b.FPDFPageObj_CreateTextObj(doc, font, (*size * k) as f32);
                     if obj.is_null() {
                         continue;
                     }

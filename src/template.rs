@@ -572,8 +572,9 @@ pub enum Prim {
     Stroke { segs: Vec<Seg>, color: u32, width: f64, aa: bool, dash: bool },
     /// An odd-even fill (QPainterPath's default fill rule).
     Fill { segs: Vec<Seg>, color: u32, aa: bool },
-    /// A text run with its baseline start at (x, y), rotated `rot` degrees about it.
-    Text { text: String, size: i32, color: u32, x: f64, y: f64, rot: f64, bold: bool, italic: bool },
+    /// A text run with its baseline start at (x, y), rotated `rot` degrees about it, in the
+    /// app's font `file` at pixel size `size`.
+    Text { text: String, size: f64, color: u32, x: f64, y: f64, rot: f64, file: &'static str },
 }
 
 fn moved(segs: &[Seg], dx: f64, dy: f64) -> Vec<Seg> {
@@ -675,7 +676,7 @@ fn items(out: &mut Vec<Prim>, list: &[Item], o: (f64, f64), clip: Rect) {
                 }
             }
             Item::Text { text, size, color, x, y, bold, italic, rot } => {
-                out.push(Prim::Text { text: text.clone(), size: *size, color: *color, x: x + o.0, y: y + o.1, rot: *rot, bold: *bold, italic: *italic });
+                out.push(Prim::Text { text: text.clone(), size: f64::from(*size), color: *color, x: x + o.0, y: y + o.1, rot: *rot, file: font_file(*bold, *italic) });
             }
         }
     }
@@ -809,9 +810,8 @@ fn skia_path(segs: &[Seg], map: &dyn Fn(f64, f64) -> (f32, f32)) -> Option<tiny_
 }
 
 /// A shaped text run's glyph outlines, origin at the baseline start, y down.
-pub fn text_path(text: &str, size: i32, bold: bool, italic: bool) -> Option<tiny_skia::Path> {
-    let f = PaintFont::get(font_file(bold, italic))?;
-    let px = f64::from(size);
+pub fn text_path(text: &str, px: f64, file: &str) -> Option<tiny_skia::Path> {
+    let f = PaintFont::get(file)?;
     let mut pb = PathBuilder::new();
     for g in f.shape(text, px) {
         let mut last: Option<(f32, f32)> = None;
@@ -843,7 +843,7 @@ pub fn text_path(text: &str, size: i32, bold: bool, italic: bool) -> Option<tiny
 }
 
 /// Rasterizes `prims` onto `tile` through `xf` (QPainter on the tile image).
-fn raster(tile: &mut Canvas, xf: Xform, prims: &[Prim]) {
+pub fn raster(tile: &mut Canvas, xf: Xform, prims: &[Prim]) {
     if prims.is_empty() {
         return;
     }
@@ -876,8 +876,8 @@ fn raster(tile: &mut Canvas, xf: Xform, prims: &[Prim]) {
                         pm.fill_path(&path, &paint(*color, *aa), FillRule::EvenOdd, tr, None);
                     }
                 }
-                Prim::Text { text, size, color, x, y, rot, bold, italic } => {
-                    if let Some(path) = text_path(text, *size, *bold, *italic) {
+                Prim::Text { text, size, color, x, y, rot, file } => {
+                    if let Some(path) = text_path(text, *size, file) {
                         let t = tr.pre_translate(*x as f32, *y as f32).pre_concat(Transform::from_rotate(*rot as f32));
                         pm.fill_path(&path, &paint(*color, true), FillRule::Winding, t, None);
                     }

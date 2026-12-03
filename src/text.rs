@@ -1,5 +1,6 @@
-//! A page's root text, laid out the way the app's QTextDocument does, for character positions
-//! (docs/traces/anchors.md sections 3 and 5). Anchored groups are placed from these.
+//! A page's root text (the typed text), laid out the way the app's QTextDocument does: for
+//! character positions, which place anchored groups (docs/traces/anchors.md sections 3 and 5),
+//! and for drawing it (docs/traces/root-text.md).
 //!
 //! The fonts are the app's own (reMarkable Sans and Serif Small). They are not part of this
 //! repo: they are read at run time from the installer scripts/extract.sh unpacks, or from
@@ -87,24 +88,19 @@ impl Face {
     }
 }
 
-pub struct Fonts {
-    sans: Face,
-    sans_medium: Face,
-    serif: Face,
-}
+/// The app's fonts are on this machine.
+pub struct Fonts;
 
-/// The app's fonts, loaded once. None when they are not on this machine.
+/// The app's fonts, checked once. None when they are not on this machine.
 pub fn fonts() -> Option<&'static Fonts> {
     static F: OnceLock<Option<Fonts>> = OnceLock::new();
     F.get_or_init(|| {
         let dir = resources_dir()?;
-        let f = Fonts {
-            sans: Face::load(&dir.join("reMarkableSans-Regular.ttf"))?,
-            sans_medium: Face::load(&dir.join("reMarkableSans-Medium.ttf"))?,
-            serif: Face::load(&dir.join("reMarkableSerifSmall-Regular.ttf"))?,
-        };
+        for f in ["reMarkableSans-Regular.ttf", "reMarkableSans-Medium.ttf", "reMarkableSerifSmall-Regular.ttf"] {
+            PaintFont::get(f)?;
+        }
         log::info!("text layout fonts from {}", dir.display());
-        Some(f)
+        Some(Fonts)
     })
     .as_ref()
 }
@@ -165,6 +161,16 @@ impl PaintFont {
         Some((f64::from(b.min.x) * k, f64::from(b.max.x) * k))
     }
 
+    /// QFontMetrics::boundingRect(s).width(): qRound(advances - the first inked glyph's left
+    /// bearing - the last glyph's right bearing) (root-text.md 3.3).
+    pub fn bounding_width(&self, s: &str, px: f64) -> i32 {
+        let g = self.shape(s, px);
+        let total: f64 = g.iter().map(|g| g.adv).sum();
+        let lb = g.iter().find_map(|g| self.bounds(g.id, px).filter(|b| b.1 > b.0).map(|b| b.0)).unwrap_or(0.0);
+        let rb = g.last().map_or(0.0, |l| self.bounds(l.id, px).map_or(0.0, |b| self.advance(l.id, px) - b.1));
+        (total - lb - rb).round() as i32
+    }
+
     /// The glyph's nominal advance at pixel size `px` (hmtx).
     pub fn advance(&self, id: u16, px: f64) -> f64 {
         use ab_glyph::Font as _;
@@ -218,36 +224,150 @@ enum LineHeight {
     Single,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Family {
+    Sans,
+    Serif,
+}
+
+/// A list paragraph's props (document-open.md 9): kind 0 bullet, 1 checkbox, 2 numbered; the
+/// indent level; the checked state.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct List {
+    kind: u8,
+    level: u8,
+    state: u8,
+}
+
+impl List {
+    fn of(props: u32) -> List {
+        List { kind: ((props >> 4) & 0xf) as u8, level: (props & 0xf) as u8, state: ((props >> 8) & 7) as u8 }
+    }
+
+    /// Checkbox state 1 or 3 is checked (root-text.md 3.1).
+    fn checked(&self) -> bool {
+        self.kind == 1 && (self.state == 1 || self.state == 3)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Style {
-    face: u8, // 0 Sans, 1 Sans Medium, 2 Serif Small
+    family: Family,
+    /// The block char format's weight: 300, 400 or 500.
+    weight: u16,
     px: f64,
     top: f64,
     line: LineHeight,
+    list: Option<List>,
+    /// BlockIndent: 48 px per step (root-text.md 3.2).
+    indent: u8,
 }
 
-/// The paragraph style table (FUN_140a3c480), keyed by the older u8 paragraph code
-/// (FUN_140a92600). Inline bold and italic fonts are not traced; runs use the block's font.
-fn style(code: Option<u8>, h_plain: f64) -> Style {
-    let plain = Style { face: 0, px: 32.0, top: 24.0, line: LineHeight::Distance(0.2 * h_plain) };
+/// A paragraph format value (FUN_140917460): with field 2 = 0 the field 1 byte is an older
+/// paragraph code (FUN_140a92600); otherwise the style is (kind = field 2, level = field 1,
+/// props = field 3), inferred from the field order (anchors.md 5).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Para {
+    Old(u8),
+    New { kind: u8, level: u8, props: u32 },
+}
+
+/// FUN_140a92600's list props for old codes 4 to 11: indent | kind << 4 | state << 8.
+fn old_list(code: u8) -> u32 {
     match code {
-        Some(2) => Style { face: 2, px: 64.0, top: 88.0, line: LineHeight::Single },
-        Some(3) => Style { face: 1, px: 36.0, top: 40.0, line: LineHeight::Single },
-        Some(12) => Style { line: LineHeight::Distance(20.0), ..plain },
+        4 => 0,
+        5 => 1,
+        6 => 1 << 4,
+        7 => 1 << 4 | 1 << 8,
+        8 => 1 | 1 << 4,
+        9 => 1 | 1 << 4 | 1 << 8,
+        10 => 2 << 4,
+        _ => 1 | 2 << 4,
+    }
+}
+
+/// The paragraph style table (FUN_140a3c480, anchors.md 5, root-text.md 3).
+fn style(p: Option<Para>, h_plain: f64) -> Style {
+    let plain = Style { family: Family::Sans, weight: 400, px: 32.0, top: 24.0, line: LineHeight::Distance(0.2 * h_plain), list: None, indent: 0 };
+    let text = |level: u8| match level {
+        1 => Style { family: Family::Serif, weight: 300, px: 64.0, top: 88.0, line: LineHeight::Single, ..plain },
+        2 => Style { weight: 500, px: 36.0, top: 40.0, line: LineHeight::Single, ..plain },
+        3 => Style { family: Family::Serif, px: 46.0, top: 56.0, line: LineHeight::Single, ..plain },
         _ => plain,
+    };
+    let list = |props: u32| Style { list: Some(List::of(props)), indent: (props & 0xf) as u8 + 1, ..plain };
+    let image = Style { line: LineHeight::Distance(20.0), ..plain };
+    match p {
+        Some(Para::Old(2)) => text(1),
+        Some(Para::Old(3)) => text(2),
+        Some(Para::Old(c @ 4..=11)) => list(old_list(c)),
+        Some(Para::Old(12)) => image,
+        Some(Para::New { kind: 2, level, props }) => Style { indent: ((props >> 8) & 0xf) as u8, ..text(level) },
+        Some(Para::New { kind: 3, props, .. }) => list(props),
+        Some(Para::New { kind: 4, .. }) => image,
+        _ => plain,
+    }
+}
+
+/// The registered face Qt's bestStyle picks for a run (root-text.md 2.4): bold is 700, or 800
+/// in the Sans 36 heading (weight 500); italic has no Light or Medium face, so it falls back to
+/// RegularItalic; Serif Small has no 300 face.
+fn face_file(st: &Style, bold: bool, italic: bool) -> &'static str {
+    match (st.family, bold, italic) {
+        (Family::Sans, false, false) if st.weight == 500 => "reMarkableSans-Medium.ttf",
+        (Family::Sans, false, false) => "reMarkableSans-Regular.ttf",
+        (Family::Sans, true, false) if st.weight == 500 => "reMarkableSans-ExtraBold.ttf",
+        (Family::Sans, true, false) => "reMarkableSans-Bold.ttf",
+        (Family::Sans, false, true) => "reMarkableSans-RegularItalic.ttf",
+        (Family::Sans, true, true) if st.weight == 500 => "reMarkableSans-ExtraBoldItalic.ttf",
+        (Family::Sans, true, true) => "reMarkableSans-BoldItalic.ttf",
+        (Family::Serif, false, false) => "reMarkableSerifSmall-Regular.ttf",
+        (Family::Serif, true, false) => "reMarkableSerifSmall-Bold.ttf",
+        (Family::Serif, false, true) => "reMarkableSerifSmall-RegularItalic.ttf",
+        (Family::Serif, true, true) => "reMarkableSerifSmall-BoldItalic.ttf",
     }
 }
 
 /// The text in document order: UTF-16 units with the ID of each, and where each known ID sits.
 pub struct Doc {
     units: Vec<u16>,
+    /// Each unit's (bold, italic): the FormatState counts above 0 (root-text.md 2.2).
+    fmt: Vec<(bool, bool)>,
     /// ID to its visual index (deleted IDs: the count of live units before their run).
     pos: HashMap<Id, usize>,
-    /// Block starts (index of the first unit) and each block's paragraph code.
-    blocks: Vec<(usize, Option<u8>)>,
+    /// Block starts (index of the first unit) and each block's paragraph format.
+    blocks: Vec<(usize, Option<Para>)>,
     pub text_pos: (f64, f64),
     pub width: f64,
     pub text_width: f64,
+}
+
+struct LineL {
+    /// Block-relative unit range.
+    ls: usize,
+    le: usize,
+    /// Left edge and top in text coordinates (origin at the text item's origin).
+    x: f64,
+    top: f64,
+    ascent: f64,
+}
+
+struct BlockL {
+    start: usize,
+    st: Style,
+    adv: Vec<f64>,
+    /// Block-relative runs of one face.
+    runs: Vec<(usize, usize, &'static str)>,
+    lines: Vec<LineL>,
+    /// The numbered list item's userState (FUN_140943ca0), else -1.
+    number: i32,
+}
+
+/// The root text laid out as QTextDocumentLayout does (anchors.md 5, root-text.md 3).
+pub struct Layout {
+    blocks: Vec<BlockL>,
+    /// The document's height: the last line's bottom plus documentMargin.
+    pub height: f64,
 }
 
 impl Doc {
@@ -276,12 +396,25 @@ impl Doc {
             entries.iter().enumerate().map(|(i, e)| crdt::Seg { entry: i, off: 0, len: e.len }).collect()
         };
         let mut units = Vec::new();
+        let mut fmt = Vec::new();
         let mut ids = Vec::new();
         let mut pos = HashMap::new();
+        // FormatState (b, i, a) as nesting counts: codes 1/2 bold +/-, 3/4 italic +/-, 5/6
+        // link (no visible effect in this build), FUN_140a9b2a0.
+        let (mut bold, mut italic) = (0i32, 0i32);
         for s in segs {
             let e = entries[s.entry];
             let it = items[idx[s.entry]];
             let text = units_of(it);
+            if !e.deleted && text.is_empty() {
+                match it.value.as_ref().and_then(|v| v.format) {
+                    Some(1) => bold += 1,
+                    Some(2) => bold -= 1,
+                    Some(3) => italic += 1,
+                    Some(4) => italic -= 1,
+                    _ => {}
+                }
+            }
             for k in s.off..s.off + s.len {
                 let id = Id { author: e.id.author, counter: e.id.counter + k };
                 // Format items hold no character (inferred: findVisualPositions' non-string
@@ -291,25 +424,29 @@ impl Doc {
                 } else if let Some(&u) = text.get(k as usize) {
                     pos.insert(id, units.len());
                     units.push(u);
+                    fmt.push((bold > 0, italic > 0));
                     ids.push(id);
                 }
             }
         }
         // Paragraph formats name the '\n' that starts their block; the first block is 0:0
         // (inferred from the fixtures).
-        let mut fmt: HashMap<Id, u8> = HashMap::new();
+        let mut paras: HashMap<Id, Para> = HashMap::new();
         for e in rt.text.as_ref().and_then(|t| t.formats.as_ref()).map(|f| f.entries.as_slice()).unwrap_or_default() {
-            if let Some(f) = &e.format
-                && f.field2.unwrap_or(0) == 0
-                && let Some(s) = f.style
-            {
-                fmt.insert(e.char_id, s);
+            if let Some(f) = &e.format {
+                let p = match f.field2.unwrap_or(0) {
+                    0 => f.style.map(Para::Old),
+                    kind => Some(Para::New { kind, level: f.style.unwrap_or(0), props: f.field3.unwrap_or(0) }),
+                };
+                if let Some(p) = p {
+                    paras.insert(e.char_id, p);
+                }
             }
         }
-        let mut blocks = vec![(0, fmt.get(&Id::default()).copied())];
+        let mut blocks = vec![(0, paras.get(&Id::default()).copied())];
         for (i, &u) in units.iter().enumerate() {
             if u == u16::from(b'\n') {
-                blocks.push((i + 1, fmt.get(&ids[i]).copied()));
+                blocks.push((i + 1, paras.get(&ids[i]).copied()));
             }
         }
         let width = match rt.field5.as_ref().and_then(|f| f.value.as_ref()).and_then(|v| v.value) {
@@ -320,7 +457,7 @@ impl Doc {
         // read here, so Narrow is assumed.
         let text_width = if width > 0.0 { width } else { 936.0 };
         let text_pos = rt.pos.as_ref().map(|p| (p.v[0], p.v[1])).unwrap_or((0.0, 0.0));
-        Doc { units, pos, blocks, text_pos, width, text_width }
+        Doc { units, fmt, pos, blocks, text_pos, width, text_width }
     }
 
     /// FUN_140972cf0: 0xfffffffffffe is -1, 0xffffffffffff the length, else the ID's index.
@@ -336,48 +473,334 @@ impl Doc {
         self.index_of(id).is_some()
     }
 
-    /// Lays the text out and returns the position of character `i` (FUN_1409342a0): its left
-    /// edge and the baseline of its line, in scene units. `i` is clamped to [0, len - 1],
-    /// with len = characterCount() - 1 = the unit count.
-    pub fn char_pos(&self, f: &Fonts, i: i64) -> (f64, f64) {
-        let len = self.units.len() as i64;
-        let i = i.min(len - 1).max(0) as usize;
-        let x0 = self.text_pos.0 + (self.width - self.text_width) * 0.5;
-        let h_plain = f.sans.height(32.0);
+    pub fn is_empty(&self) -> bool {
+        self.units.is_empty()
+    }
+
+    /// The text origin in scene units (FUN_14093bb80's translate).
+    fn origin(&self) -> (f64, f64) {
+        (self.text_pos.0 + (self.width - self.text_width) * 0.5, self.text_pos.1)
+    }
+
+    /// Lays the text out; None without the app's fonts.
+    pub fn layout(&self) -> Option<Layout> {
+        fonts()?;
+        let h_plain = PaintFont::get("reMarkableSans-Regular.ttf")?.face.height(32.0);
         let wrap = self.text_width - 2.0 * MARGIN;
         let mut y = MARGIN;
-        for (b, &(start, code)) in self.blocks.iter().enumerate() {
+        let mut blocks: Vec<BlockL> = Vec::new();
+        for (b, &(start, para)) in self.blocks.iter().enumerate() {
             let end = self.blocks.get(b + 1).map(|n| n.0 - 1).unwrap_or(self.units.len());
-            let st = style(code, h_plain);
-            let face = match st.face {
-                1 => &f.sans_medium,
-                2 => &f.serif,
-                _ => &f.sans,
-            };
+            let st = style(para, h_plain);
             if b > 0 {
                 y += st.top;
             }
             let text = &self.units[start..end];
-            let adv = face.advances(text, st.px);
-            let lines = wrap_lines(text, &adv, wrap);
-            let raw = (face.height(st.px) + face.leading(st.px)).ceil();
+            let mut runs = Vec::new();
+            let mut k = 0;
+            while k < text.len() {
+                let f = self.fmt[start + k];
+                let mut e = k + 1;
+                while e < text.len() && self.fmt[start + e] == f {
+                    e += 1;
+                }
+                runs.push((k, e, face_file(&st, f.0, f.1)));
+                k = e;
+            }
+            let mut adv = vec![0.0; text.len()];
+            for &(a, e, file) in &runs {
+                let v = PaintFont::get(file)?.face.advances(&text[a..e], st.px);
+                adv[a..e].copy_from_slice(&v);
+            }
+            let indent = 48.0 * f64::from(st.indent);
+            let base = &PaintFont::get(face_file(&st, false, false))?.face;
+            let raw = (base.height(st.px) + base.leading(st.px)).ceil();
             let lh = match st.line {
                 LineHeight::Distance(d) => raw + d,
                 LineHeight::Single => raw,
             };
+            let ascent = base.ascent(st.px);
+            let lines = wrap_lines(text, &adv, wrap - indent)
+                .into_iter()
+                .map(|(ls, le)| {
+                    let l = LineL { ls, le, x: MARGIN + indent, top: y, ascent };
+                    y += lh;
+                    l
+                })
+                .collect();
+            blocks.push(BlockL { start, st, adv, runs, lines, number: -1 });
+        }
+        // FUN_140943ca0: a numbered item continues the nearest earlier numbered item at its
+        // level, skipping deeper ones; anything else restarts at 1. 1000 or more becomes 1.
+        for b in 0..blocks.len() {
+            let Some(l) = blocks[b].st.list.filter(|l| l.kind == 2) else { continue };
+            let mut n = 1;
+            for j in (0..b).rev() {
+                match blocks[j].st.list.filter(|p| p.kind == 2) {
+                    Some(p) if p.level > l.level => continue,
+                    Some(p) if p.level == l.level => {
+                        n = blocks[j].number + 1;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            blocks[b].number = if n >= 1000 { 1 } else { n };
+        }
+        Some(Layout { blocks, height: y + MARGIN })
+    }
+
+    /// The position of character `i` (FUN_1409342a0): its left edge and the baseline of its
+    /// line, in scene units. `i` is clamped to [0, len - 1], with len = characterCount() - 1 =
+    /// the unit count.
+    pub fn char_pos(&self, lay: &Layout, i: i64) -> (f64, f64) {
+        let len = self.units.len() as i64;
+        let i = i.min(len - 1).max(0) as usize;
+        let (x0, y0) = self.origin();
+        for (b, bl) in lay.blocks.iter().enumerate() {
+            let start = bl.start;
+            let end = lay.blocks.get(b + 1).map(|n| n.start - 1).unwrap_or(self.units.len());
             // The block holds its text and its separator (the '\n' at `end`).
             let in_block = i >= start && i <= end;
-            for (n, &(ls, le)) in lines.iter().enumerate() {
+            for (n, l) in bl.lines.iter().enumerate() {
                 let j = i.wrapping_sub(start);
-                if in_block && (j < le || n == lines.len() - 1) && j >= ls {
-                    let x: f64 = adv[ls..j.min(adv.len())].iter().sum();
-                    return (x0 + MARGIN + x, self.text_pos.1 + y + face.ascent(st.px));
+                if in_block && (j < l.le || n == bl.lines.len() - 1) && j >= l.ls {
+                    let x: f64 = bl.adv[l.ls..j.min(bl.adv.len())].iter().sum();
+                    return (x0 + l.x + x, y0 + l.top + l.ascent);
                 }
-                y += lh;
             }
         }
-        (x0, self.text_pos.1)
+        (x0, y0)
     }
+
+    /// The text item's box (FUN_14092e220): the origin, textWidth wide, the document's height
+    /// tall; None for an empty text (inferred: an empty root text adds no content bounds).
+    pub fn bounds(&self, lay: &Layout) -> Option<(f64, f64, f64, f64)> {
+        if self.units.is_empty() {
+            return None;
+        }
+        let (x0, y0) = self.origin();
+        Some((x0, y0, x0 + self.text_width, y0 + lay.height))
+    }
+
+    /// The text as FUN_14093bb80 paints it, in scene units: black glyph runs (Qt's layout
+    /// draw), the strike-out of checked checkbox items, then the list markers the app paints
+    /// itself (root-text.md 1.2, 3.3). APPROX: the strike-out is 2 px thick (Qt's ad hoc
+    /// lineThickness for Sans 32 at 400; the font engine's own value was not checked), and
+    /// tabs advance as glyphs instead of to the 48 px tab stops.
+    pub fn prims(&self, lay: &Layout) -> Vec<crate::template::Prim> {
+        use crate::template::{Prim, Seg};
+        const BLACK: u32 = 0xff000000;
+        let (x0, y0) = self.origin();
+        let mut out = Vec::new();
+        for bl in &lay.blocks {
+            let text = &self.units[bl.start..bl.start + bl.adv.len()];
+            for l in &bl.lines {
+                let base = y0 + l.top + l.ascent;
+                for &(ra, re, file) in &bl.runs {
+                    let (a, e) = (ra.max(l.ls), re.min(l.le));
+                    if a >= e {
+                        continue;
+                    }
+                    let s = String::from_utf16_lossy(&text[a..e]);
+                    if s.trim().is_empty() {
+                        continue;
+                    }
+                    let x = x0 + l.x + bl.adv[l.ls..a].iter().sum::<f64>();
+                    out.push(Prim::Text { text: s, size: bl.st.px, color: BLACK, x, y: base, rot: 0.0, file });
+                }
+                if bl.st.list.is_some_and(|li| li.checked()) {
+                    // Spaces at the line's end hang outside it.
+                    let mut le = l.le;
+                    while le > l.ls && (text[le - 1] == u16::from(b' ') || text[le - 1] == u16::from(b'\t')) {
+                        le -= 1;
+                    }
+                    let w: f64 = bl.adv[l.ls..le].iter().sum();
+                    if w > 0.0 {
+                        let (xa, xb) = ((x0 + l.x).floor(), (x0 + l.x + w).floor());
+                        let yc = base - l.ascent / 3.0;
+                        out.push(Prim::Fill { segs: vec![Seg::M(xa, yc - 1.0), Seg::L(xb, yc - 1.0), Seg::L(xb, yc + 1.0), Seg::L(xa, yc + 1.0), Seg::Z], color: BLACK, aa: true });
+                    }
+                }
+            }
+            let (Some(li), Some(first)) = (bl.st.list, bl.lines.first()) else { continue };
+            // R.left = documentMargin, R.top = the first line's top, I = 48 x level, asc =
+            // QFontMetrics(Sans 32).ascent() rounded.
+            let marker = "reMarkableSans-Regular.ttf";
+            let Some(mf) = PaintFont::get(marker) else { continue };
+            let asc = mf.face.ascent(32.0).round();
+            let i = 48.0 * f64::from(li.level);
+            let (rl, rt) = (x0 + MARGIN, y0 + first.top);
+            match li.kind {
+                0 => {
+                    let t = match li.level {
+                        1 => "\u{25e6}",
+                        2 => "-",
+                        _ => "\u{2022}",
+                    };
+                    out.push(Prim::Text { text: t.into(), size: 32.0, color: BLACK, x: rl + i.trunc() + 20.0, y: rt + asc, rot: 0.0, file: marker });
+                }
+                1 => {
+                    let name = match li.state {
+                        1 | 3 => "checkbox_checked.svg",
+                        2 => "checkbox_indeterminate.svg",
+                        _ => "checkbox_unchecked.svg",
+                    };
+                    if let Some(segs) = checkbox(name) {
+                        // The 48 x 48 viewBox into (R.left + I, R.top - 2, 40, 40).
+                        let k = 40.0 / 48.0;
+                        let (ox, oy) = (rl + i, rt - 2.0);
+                        let map = |x: f64, y: f64| (ox + x * k, oy + y * k);
+                        let segs = segs
+                            .iter()
+                            .map(|s| match *s {
+                                Seg::M(x, y) => {
+                                    let p = map(x, y);
+                                    Seg::M(p.0, p.1)
+                                }
+                                Seg::L(x, y) => {
+                                    let p = map(x, y);
+                                    Seg::L(p.0, p.1)
+                                }
+                                Seg::C(a, b, c, d, e, f) => {
+                                    let (p, q, r) = (map(a, b), map(c, d), map(e, f));
+                                    Seg::C(p.0, p.1, q.0, q.1, r.0, r.1)
+                                }
+                                Seg::Z => Seg::Z,
+                            })
+                            .collect();
+                        out.push(Prim::Fill { segs, color: BLACK, aa: true });
+                    }
+                }
+                _ if bl.number > 0 => {
+                    let t = format!("{}.", list_number(bl.number, li.level % 3).to_lowercase());
+                    let tw = f64::from(mf.bounding_width(&t, 32.0));
+                    // R.width: the indented line width (the layout's lines are as wide as the
+                    // wrap width less the indent).
+                    let rw = self.text_width - 2.0 * MARGIN - 48.0 * f64::from(bl.st.indent);
+                    let x = rl + rw + (30.0 - (tw - i.trunc() + rw.trunc()));
+                    out.push(Prim::Text { text: t, size: 32.0, color: BLACK, x, y: rt + asc, rot: 0.0, file: marker });
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// A numbered item's label by style (FUN_140943ca0's caller): 0 decimal, 1 letters (bijective
+/// base 26 from A), 2 Roman numerals.
+fn list_number(n: i32, style: u8) -> String {
+    match style {
+        1 => {
+            let mut n = n;
+            let mut s = Vec::new();
+            while n > 0 {
+                n -= 1;
+                s.push(b'A' + (n % 26) as u8);
+                n /= 26;
+            }
+            s.reverse();
+            String::from_utf8(s).unwrap_or_default()
+        }
+        2 => {
+            let mut n = n;
+            let mut s = String::new();
+            for (v, r) in [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")] {
+                while n >= v {
+                    s += r;
+                    n -= v;
+                }
+            }
+            s
+        }
+        _ => n.to_string(),
+    }
+}
+
+/// The app's checkbox image (`:/images/<name>`, a single 48 x 48 path) as path segments, read
+/// from the extracted resources once.
+fn checkbox(name: &str) -> Option<&'static [crate::template::Seg]> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, Option<&'static [crate::template::Seg]>>>> = OnceLock::new();
+    let mut m = CACHE.get_or_init(Default::default).lock().unwrap();
+    *m.entry(name.to_owned()).or_insert_with(|| {
+        let svg = std::fs::read_to_string(resources_dir()?.join("images").join(name)).ok()?;
+        let d = svg.split(" d=\"").nth(1)?.split('"').next()?;
+        Some(Box::leak(svg_path(d)?.into_boxed_slice()))
+    })
+}
+
+/// SVG path data with absolute M, L, H, V, C and Z commands (what the checkbox images use).
+fn svg_path(d: &str) -> Option<Vec<crate::template::Seg>> {
+    use crate::template::Seg;
+    let mut toks = Vec::new();
+    let mut num = String::new();
+    let flush = |num: &mut String, toks: &mut Vec<String>| {
+        if !num.is_empty() {
+            toks.push(std::mem::take(num));
+        }
+    };
+    for c in d.chars() {
+        if c.is_ascii_alphabetic() && c != 'e' {
+            flush(&mut num, &mut toks);
+            toks.push(c.to_string());
+        } else if c == ',' || c.is_whitespace() {
+            flush(&mut num, &mut toks);
+        } else if c == '-' && !num.is_empty() && !num.ends_with('e') {
+            flush(&mut num, &mut toks);
+            num.push(c);
+        } else {
+            num.push(c);
+        }
+    }
+    flush(&mut num, &mut toks);
+    let mut out = Vec::new();
+    let (mut x, mut y) = (0.0, 0.0);
+    let mut cmd = 'M';
+    let mut i = 0;
+    let n = |i: &mut usize| -> Option<f64> {
+        let v = toks.get(*i)?.parse().ok();
+        *i += 1;
+        v
+    };
+    let toks_len = toks.len();
+    while i < toks_len {
+        let t = toks[i].clone();
+        if t.len() == 1 && t.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            cmd = t.chars().next()?;
+            i += 1;
+            if cmd == 'Z' || cmd == 'z' {
+                out.push(Seg::Z);
+                continue;
+            }
+        }
+        match cmd {
+            'M' => {
+                (x, y) = (n(&mut i)?, n(&mut i)?);
+                out.push(Seg::M(x, y));
+                cmd = 'L';
+            }
+            'L' => {
+                (x, y) = (n(&mut i)?, n(&mut i)?);
+                out.push(Seg::L(x, y));
+            }
+            'H' => {
+                x = n(&mut i)?;
+                out.push(Seg::L(x, y));
+            }
+            'V' => {
+                y = n(&mut i)?;
+                out.push(Seg::L(x, y));
+            }
+            'C' => {
+                let (a, b, c, d) = (n(&mut i)?, n(&mut i)?, n(&mut i)?, n(&mut i)?);
+                (x, y) = (n(&mut i)?, n(&mut i)?);
+                out.push(Seg::C(a, b, c, d, x, y));
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// Greedy wrapping at word boundaries (QTextOption::WrapAtWordBoundaryOrAnywhere): a line
@@ -418,6 +841,96 @@ fn wrap_lines(text: &[u16], adv: &[f64], width: f64) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_labels() {
+        assert_eq!(list_number(1, 0), "1");
+        assert_eq!(list_number(26, 1), "Z");
+        assert_eq!(list_number(28, 1), "AB");
+        assert_eq!(list_number(14, 2), "XIV");
+        assert_eq!(list_number(1994, 2), "MCMXCIV");
+    }
+
+    #[test]
+    fn checkbox_path_data() {
+        use crate::template::Seg;
+        let p = svg_path("M8 8H40V40H8V8ZM11 11V26.5C11 32.299 15.701 37 21.5 37H37V11H11Z").unwrap();
+        assert_eq!(p[0], Seg::M(8.0, 8.0));
+        assert_eq!(p[1], Seg::L(40.0, 8.0));
+        assert_eq!(p[4], Seg::L(8.0, 8.0));
+        assert_eq!(p[5], Seg::Z);
+        assert!(p.contains(&Seg::C(11.0, 32.299, 15.701, 37.0, 21.5, 37.0)));
+        assert!(svg_path("M1-2L3 4").is_some_and(|p| p[0] == Seg::M(1.0, -2.0)));
+    }
+
+    #[test]
+    fn faces_follow_qt_best_style() {
+        let h = 40.0;
+        let heading = style(Some(Para::Old(3)), h);
+        assert_eq!(face_file(&heading, false, false), "reMarkableSans-Medium.ttf");
+        assert_eq!(face_file(&heading, true, false), "reMarkableSans-ExtraBold.ttf");
+        assert_eq!(face_file(&heading, false, true), "reMarkableSans-RegularItalic.ttf");
+        let title = style(Some(Para::Old(2)), h);
+        assert_eq!(face_file(&title, false, false), "reMarkableSerifSmall-Regular.ttf");
+        assert_eq!(face_file(&style(None, h), true, true), "reMarkableSans-BoldItalic.ttf");
+        // Old list codes: indent 1 for the odd ones, checked for 7 and 9.
+        let l = style(Some(Para::Old(9)), h);
+        assert_eq!((l.indent, l.list.unwrap().checked()), (2, true));
+        assert_eq!(style(Some(Para::Old(10)), h).list, Some(List { kind: 2, level: 0, state: 0 }));
+        assert_eq!(style(Some(Para::New { kind: 3, level: 0, props: 0x21 }), h).indent, 2);
+    }
+
+    /// FUN_140943ca0's numbering over levels, and the drawn labels. Needs the app's fonts.
+    #[test]
+    fn numbered_items_count_per_level() {
+        if fonts().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        let num = |level: u32| Some(Para::New { kind: 3, level: 0, props: 2 << 4 | level });
+        let paras = [num(0), num(0), num(1), num(1), num(0), None, num(0)];
+        let text: String = paras.iter().map(|_| "x").collect::<Vec<_>>().join("\n");
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let blocks = paras.iter().enumerate().map(|(i, p)| (i * 2, *p)).collect();
+        let doc = Doc { fmt: vec![(false, false); units.len()], units, pos: HashMap::new(), blocks, text_pos: (-468.0, 234.0), width: 936.0, text_width: 936.0 };
+        let lay = doc.layout().unwrap();
+        assert_eq!(lay.blocks.iter().map(|b| b.number).collect::<Vec<_>>(), [1, 2, 1, 2, 3, -1, 1]);
+        let labels: Vec<String> = doc
+            .prims(&lay)
+            .into_iter()
+            .filter_map(|p| match p {
+                crate::template::Prim::Text { text, .. } if text.ends_with('.') => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, ["1.", "2.", "a.", "b.", "3.", "1."]);
+    }
+
+    /// rmscene's Bold_Heading_Bullet_Normal: a Sans 36 heading, a Serif 64 title, a bullet item
+    /// with its marker, plain text. Needs the app's fonts.
+    #[test]
+    fn styled_paragraphs_draw_in_their_faces() {
+        if fonts().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Bold_Heading_Bullet_Normal.rm");
+        let s = crate::scene::Scene::from_file(&lines::File::read(&std::fs::read(p).unwrap()).unwrap());
+        let t = s.text.as_ref().expect("root text");
+        let runs: Vec<(&str, &str)> = t
+            .prims
+            .iter()
+            .filter_map(|p| match p {
+                crate::template::Prim::Text { text, file, .. } => Some((text.as_str(), *file)),
+                _ => None,
+            })
+            .collect();
+        assert!(runs.contains(&("A", "reMarkableSans-Medium.ttf")), "{runs:?}");
+        assert!(runs.contains(&("new line", "reMarkableSerifSmall-Regular.ttf")), "{runs:?}");
+        assert!(runs.contains(&("\u{2022}", "reMarkableSans-Regular.ttf")), "{runs:?}");
+        let b = t.bounds.unwrap();
+        assert_eq!((b.0, b.1, b.2), (-468.0, 234.0, 468.0));
+    }
 
     #[test]
     fn wrapping_breaks_after_spaces_and_hangs_them() {

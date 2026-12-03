@@ -23,6 +23,15 @@ pub struct Scene {
     pub paper_size: Option<(f64, f64)>,
     /// Anchored groups' offsets (SceneTreeNode +0x1f0/+0x1f8), docs/traces/anchors.md.
     offsets: HashMap<Id, (f64, f64)>,
+    /// The root text as drawn (root-text.md), when the page has text and the app's fonts are
+    /// here.
+    pub text: Option<RootText>,
+}
+
+/// A page's typed text, laid out: what to draw and its box (the root text bounds).
+pub struct RootText {
+    pub prims: Vec<crate::template::Prim>,
+    pub bounds: Option<(f64, f64, f64, f64)>,
 }
 
 /// A tree node's anchor: ID, type, and origin_x when its LWW has a timestamp.
@@ -89,14 +98,18 @@ impl Scene {
         let uuid = |a: u16| uuids.get(&a).copied().unwrap_or([0; 16]);
         let children = by_parent.into_iter().map(|(p, items)| (p, crate::crdt::order(items, &uuid))).collect();
         let mut offsets = HashMap::new();
-        if !anchors.is_empty()
-            && let (Some(rt), Some(fonts)) = (root_text, crate::text::fonts())
+        let mut text = None;
+        if let Some(rt) = root_text
+            && let Some(doc) = Some(crate::text::Doc::from_root(rt, &uuid))
+            && let Some(lay) = doc.layout()
         {
-            let doc = crate::text::Doc::from_root(rt, &uuid);
+            if !doc.is_empty() {
+                text = Some(RootText { prims: doc.prims(&lay), bounds: doc.bounds(&lay) });
+            }
             for (node, a) in anchors {
                 // An ID the text does not hold drops the entry: the offset stays (0, 0).
                 let Some(i) = doc.index_of(a.id) else { continue };
-                let (px, py) = doc.char_pos(fonts, i);
+                let (px, py) = doc.char_pos(&lay, i);
                 // Type 2 (Vertical) keeps its origin_x; without one the app falls back to
                 // the character's x (and stores it, in memory only here).
                 let x = match (a.kind, a.origin_x) {
@@ -106,7 +119,7 @@ impl Scene {
                 offsets.insert(node, (x, py));
             }
         }
-        Scene { visible, children, background_visible, paper_size, offsets }
+        Scene { visible, children, background_visible, paper_size, offsets, text }
     }
 
     /// The note page's paper rect in scene units: QRectF(-pw/2, 0, pw, ph).
@@ -332,6 +345,10 @@ impl Page {
             t.draw(tile, xf, paper);
         }
         if let Some(s) = &self.scene {
+            // The rootDoc phase of FUN_1408a98a0: after the template, before the tree.
+            if let Some(t) = &s.text {
+                crate::template::raster(tile, xf, &t.prims);
+            }
             s.draw_tree(tile, xf);
         }
         Ok(())
