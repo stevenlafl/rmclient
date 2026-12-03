@@ -433,6 +433,61 @@ pub mod edit {
         Ok(id)
     }
 
+    /// cloneEntry(docId, collectionId) (FUN_1404dc640, Document::clone FUN_14065a590): a new
+    /// document with a new id, named `tr("%1 copy")` through uniqueVisibleName, in `target`.
+    /// The app builds the new Document from the source's .content (so page ids are kept) and
+    /// copies the page files through DocumentCopyHelper; here every file of the entry is
+    /// copied as is. The metadata is the new Document's own: only visibleName and parent come
+    /// from the clone (setVisibleName FUN_1406843c0, setParent FUN_140684270, then the move to
+    /// `target`); the writer (FUN_14084d720) always adds lastOpened and lastOpenedPage for a
+    /// document. createdTime = now and the zeroed lastOpened are inferred. Folders cannot be copied (canCopy).
+    pub fn clone(dir: &Path, all: &[super::Entry], id: &str, target: &str) -> Result<String> {
+        let src = all.iter().find(|e| e.id == id).with_context(|| format!("Invalid source document {id}"))?;
+        ensure!(src.kind == super::Kind::Document, "Invalid source document {id}");
+        let new = uuid::Uuid::new_v4().to_string();
+        let name = super::unique_visible_name(all, &format!("{} copy", src.name));
+        for f in std::fs::read_dir(dir)?.flatten() {
+            let n = f.file_name().to_string_lossy().into_owned();
+            let Some(rest) = n.strip_prefix(id) else { continue };
+            if !(rest.starts_with('.') || rest.is_empty()) || [".metadata", ".tombstone", ".remote", ".local"].iter().any(|x| rest.ends_with(x)) {
+                continue;
+            }
+            copy_tree(&f.path(), &dir.join(format!("{new}{rest}")))?;
+        }
+        let now = now_ms();
+        let m = json!({
+            "createdTime": now,
+            "lastModified": now,
+            "lastOpened": "0",
+            "lastOpenedPage": 0,
+            "new": false,
+            "parent": src.parent,
+            "pinned": false,
+            "source": "",
+            "type": "DocumentType",
+            "visibleName": name,
+        });
+        let Value::Object(m) = m else { unreachable!() };
+        write_json(&dir.join(format!("{new}.metadata")), &m)?;
+        if src.parent != target {
+            move_entry(dir, &new, target)?;
+        }
+        log::info!("Cloning {id:?} to {new:?}");
+        Ok(new)
+    }
+
+    fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+        if from.is_dir() {
+            std::fs::create_dir_all(to)?;
+            for f in std::fs::read_dir(from)?.flatten() {
+                copy_tree(&f.path(), &to.join(f.file_name()))?;
+            }
+        } else {
+            std::fs::copy(from, to)?;
+        }
+        Ok(())
+    }
+
     /// deleteEntries (FUN_1404df200): only entries in the trash ("Tried to delete an entry not
     /// located under trash {}"), folders with everything under them. Each gets `<id>.tombstone`
     /// (deleteEntry FUN_1404ce1b0; the content, the entry id, is inferred) and loses its
@@ -598,6 +653,24 @@ mod tests {
         edit::trash(&dir, std::slice::from_ref(&a)).unwrap();
         std::fs::create_dir_all(dir.join(format!("{b}.highlights"))).unwrap();
         std::fs::write(dir.join(format!("{b}.highlights/p.json")), b"{}").unwrap();
+        // Copy and paste: "X copy", unique, files copied, fresh metadata in the target.
+        let doc = uuid::Uuid::new_v4().to_string();
+        std::fs::write(dir.join(format!("{doc}.metadata")), br#"{"type":"DocumentType","visibleName":"Notes","parent":"","pinned":true,"lastModified":"1","tags":["x"]}"#).unwrap();
+        std::fs::write(dir.join(format!("{doc}.content")), b"{}").unwrap();
+        std::fs::create_dir_all(dir.join(&doc)).unwrap();
+        std::fs::write(dir.join(format!("{doc}/p1.rm")), b"page").unwrap();
+        std::fs::write(dir.join(format!("{doc}.tombstone")), b"").unwrap();
+        let c1 = edit::clone(&dir, &load(&dir), &doc, &odd).unwrap();
+        let c2 = edit::clone(&dir, &load(&dir), &doc, &odd).unwrap();
+        let all = load(&dir);
+        let get = |id: &str| all.iter().find(|e| e.id == id).unwrap().clone();
+        assert_eq!((get(&c1).name, get(&c1).parent.clone(), get(&c1).pinned), ("Notes copy".into(), odd.clone(), false));
+        assert_eq!(get(&c2).name, "Notes copy 2");
+        assert_eq!(std::fs::read(dir.join(format!("{c1}/p1.rm"))).unwrap(), b"page");
+        assert!(dir.join(format!("{c1}.content")).exists() && !dir.join(format!("{c1}.tombstone")).exists());
+        assert!(!std::fs::read_to_string(dir.join(format!("{c1}.metadata"))).unwrap().contains("tags"));
+        assert!(edit::clone(&dir, &all, &odd, "").is_err(), "folders cannot be copied");
+
         // A batch keeps going past an id it cannot move.
         edit::trash(&dir, &["missing".to_string(), odd.clone()]).unwrap();
         edit::restore(&dir, std::slice::from_ref(&odd)).unwrap();

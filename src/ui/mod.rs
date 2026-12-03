@@ -386,7 +386,15 @@ impl App {
                         self.edit("moveEntries", |d, _| crate::library::edit::move_entries(d, &clip.ids, &target));
                     }
                 } else {
-                    log::info!("paste of a copy (cloneEntry): not built yet");
+                    // cloneEntry(id, current folder) per id.
+                    self.edit("cloneEntry", |d, all| {
+                        for id in &clip.ids {
+                            if let Err(e) = crate::library::edit::clone(d, all, id, &target) {
+                                log::warn!("Failed to clone entry {id:?}: {e:#}");
+                            }
+                        }
+                        Ok(())
+                    });
                 }
                 self.clip = Some(Clip { cut: false, ..clip });
             }
