@@ -1139,7 +1139,7 @@ mod tests {
         assert_eq!((app.tag_popup.partial.clone(), app.tag_popup.visible_tags[0].clone()), (vec!["A".to_string()], "A".to_string()));
         let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
         let frame = |app: &mut App, events: Vec<egui::Event>| {
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui));
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
         };
         let esc = || egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
         // Escape cancels: nothing applied, selection cleared.
@@ -1191,7 +1191,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| app.main_window(ui));
+            ctx.run_ui(input, |ui| app.main_window(ui)).textures_delta.clear();
         };
 
         app.run(&ctx, A::CreateCollection);
@@ -1303,7 +1303,7 @@ mod tests {
             dropped_files: vec![std::sync::Arc::new(Dropped(base.join("From bundle.rmdoc")))],
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest()));
+        ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest())).textures_delta.clear();
         assert_eq!(app.entries.len(), before + 1);
         std::fs::remove_dir_all(&base).ok();
     }
@@ -1328,16 +1328,16 @@ mod tests {
             input
         };
         app.recovery.visible = true;
-        let _ = ctx.run_ui(escape(), |ui| {
+        ctx.run_ui(escape(), |ui| {
             let c = app.ctx();
             app.library_screen(ui, &c);
-        });
+        }).textures_delta.clear();
         assert_eq!(app.settings.stack.len(), 2, "popup up: Escape ignored");
         app.recovery.visible = false;
-        let _ = ctx.run_ui(escape(), |ui| {
+        ctx.run_ui(escape(), |ui| {
             let c = app.ctx();
             app.library_screen(ui, &c);
-        });
+        }).textures_delta.clear();
         assert_eq!(app.settings.stack.len(), 1, "no popup: Escape pops the page");
     }
 

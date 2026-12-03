@@ -335,9 +335,9 @@ mod tests {
                     repeat: false,
                     modifiers: Default::default(),
                 });
-                let _ = ctx.run_ui(input, |ui| {
+                ctx.run_ui(input, |ui| {
                     r.ui(ui);
-                });
+                }).textures_delta.clear();
                 assert!(r.visible && r.popup == popup, "{popup:?} {kind:?}");
             }
         }
