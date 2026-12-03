@@ -109,6 +109,11 @@ pub struct App {
     hwc_language: String,
     clip: Option<Clip>,
     sync_kick: Option<SyncKick>,
+    /// sync::writes_allowed for this cloud. Off, the library is read-only: an edit could not
+    /// go up, and would only wait to conflict.
+    writable: bool,
+    /// A toast set where the frame time is not at hand; its timeout starts when drawn.
+    toast_pending: bool,
     /// The naming dialog's text field and whether it just opened (select all, focus).
     naming_text: String,
     naming_fresh: bool,
@@ -153,6 +158,8 @@ impl App {
             hwc_language: "en_US".into(),
             clip: None,
             sync_kick: None,
+            writable: true,
+            toast_pending: false,
             naming_text: String::new(),
             naming_fresh: false,
         }
@@ -163,10 +170,22 @@ impl App {
         self
     }
 
+    pub fn with_writable(mut self, w: bool) -> Self {
+        self.writable = w;
+        self
+    }
+
     /// Runs a library edit, reloads the entries and asks for a sync run so the change goes up.
     /// When the app syncs after a local edit was not traced (inferred: soon after).
     fn edit(&mut self, what: &str, f: impl FnOnce(&std::path::Path, &[crate::library::Entry]) -> anyhow::Result<()>) {
         let Some(dir) = self.library_dir.clone() else { return };
+        if !self.writable {
+            // Not the app's behaviour: rmclient's own gate until cloud writes are turned on.
+            log::warn!("{what}: refused, cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            self.toast = Some(("Editing is off until cloud writes are turned on".into(), 0.0));
+            self.toast_pending = true;
+            return;
+        }
         if let Err(e) = f(&dir, &self.entries) {
             log::warn!("{what}: {e:#}");
         }
@@ -651,8 +670,13 @@ impl App {
     }
 
     fn paint_toast(&mut self, ui: &mut egui::Ui) {
-        let Some((text, until)) = &self.toast else { return };
         let now = ui.input(|i| i.time);
+        if std::mem::take(&mut self.toast_pending)
+            && let Some((_, until)) = self.toast.as_mut()
+        {
+            *until = now + TOAST_SECS;
+        }
+        let Some((text, until)) = &self.toast else { return };
         if now < *until {
             let r = ui.max_rect();
             ui.painter().text(Pos2::new(r.center().x, r.bottom() - 40.0), Align2::CENTER_CENTER, text, FontId::proportional(15.0), DARK);
@@ -771,6 +795,10 @@ impl App {
 fn self_screenshot(ctx: &egui::Context, frames: &mut u32) {
     let Some(path) = std::env::var_os("RMCLIENT_SCREENSHOT") else { return };
     *frames += 1;
+    // egui repaints only on input; keep frames coming until the shot is taken.
+    if *frames <= 30 {
+        ctx.request_repaint();
+    }
     if *frames == 30 {
         let c = ctx.clone();
         let cb = egui::ScreenshotCallback::new(move |img: std::sync::Arc<egui::ColorImage>| {
@@ -945,6 +973,71 @@ mod tests {
         app.library.navigate_to("");
         app.run(&ctx, A::CreateCollection);
         assert_eq!((app.dialog, app.naming_text.as_str()), (Some(Dialog::Naming("New folder")), "Folder"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The dialogs and the rename field, driven through real frames: New folder with Return,
+    /// rename by typing over the selected name, Escape on the delete confirmation, and the
+    /// read-only gate.
+    #[test]
+    fn edit_dialogs_through_frames() {
+        use crate::library::edit;
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-frames-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let a = edit::create_collection(&dir, "", "Folder").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        let key = |k: egui::Key| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| app.main_window(ui));
+        };
+
+        app.run(&ctx, A::CreateCollection);
+        assert_eq!(app.naming_text, "Folder 2", "the name is taken library-wide");
+        for _ in 0..2 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![key(egui::Key::Enter)]);
+        assert!(app.dialog.is_none(), "Return creates");
+        let made = app.entries.iter().find(|e| e.name == "Folder 2").expect("created").id.clone();
+        assert_eq!(app.library.dir, made, "and opens the new folder");
+
+        // Inline rename: the field opens with the name selected; typing replaces it.
+        app.library.navigate_to("");
+        app.library.selection = vec![a.clone()];
+        app.run(&ctx, A::Rename);
+        for _ in 0..2 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![egui::Event::Text("Projects".into())]);
+        frame(&mut app, vec![key(egui::Key::Enter)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.entries.iter().find(|e| e.id == a).unwrap().name, "Projects");
+        assert!(app.library.rename_id.is_none());
+
+        // The confirmation in the trash: Escape rejects and clears the selection.
+        app.library.selection = vec![a.clone()];
+        app.run(&ctx, A::Delete);
+        app.library.navigate_to("trash");
+        app.library.selection = vec![a.clone()];
+        app.run(&ctx, A::Delete);
+        assert!(matches!(app.dialog, Some(Dialog::ConfirmDelete(_))));
+        frame(&mut app, vec![key(egui::Key::Escape)]);
+        assert!(app.dialog.is_none() && app.library.selection.is_empty());
+        assert!(dir.join(format!("{a}.metadata")).exists(), "nothing deleted");
+
+        // Read-only: edits are refused before touching a file.
+        app.writable = false;
+        app.library.selection = vec![a.clone()];
+        app.run(&ctx, A::Restore);
+        assert_eq!(app.entries.iter().find(|e| e.id == a).unwrap().parent, "trash");
         std::fs::remove_dir_all(&dir).ok();
     }
 

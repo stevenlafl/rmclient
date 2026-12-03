@@ -642,6 +642,18 @@ pub struct Outcome {
     pub hash_mismatches: Vec<String>,
 }
 
+/// A local file changed between hashing and upload.
+#[derive(Debug)]
+struct ChangedDuringSync(String);
+
+impl std::fmt::Display for ChangedDuringSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} changed during sync", self.0)
+    }
+}
+
+impl std::error::Error for ChangedDuringSync {}
+
 /// One sync run over a library folder (sync.md, Sync run).
 pub struct Syncer {
     pub t: Transport,
@@ -822,16 +834,20 @@ impl Syncer {
     /// beside the entry and everything under `<id>/`, sorted by name.
     fn entry_files(&self, id: &str) -> Vec<String> {
         let mut v = Vec::new();
+        let mut stack = vec![id.to_owned()];
         for f in std::fs::read_dir(&self.library).into_iter().flatten().flatten() {
             if let Some(n) = f.file_name().to_str()
                 && n.strip_prefix(id).is_some_and(|r| r.starts_with('.'))
                 && !n.ends_with(".tombstone")
-                && f.file_type().is_ok_and(|t| t.is_file())
             {
-                v.push(n.to_owned());
+                match f.file_type() {
+                    Ok(t) if t.is_file() => v.push(n.to_owned()),
+                    // `<id>.<x>/...` belongs to the entry too (FUN_14081b300).
+                    Ok(t) if t.is_dir() => stack.push(n.to_owned()),
+                    _ => {}
+                }
             }
         }
-        let mut stack = vec![id.to_owned()];
         while let Some(rel) = stack.pop() {
             for f in std::fs::read_dir(self.library.join(&rel)).into_iter().flatten().flatten() {
                 let Some(n) = f.file_name().to_str().map(str::to_owned) else { continue };
@@ -871,6 +887,10 @@ impl Syncer {
             match self.run_once(user).await {
                 Err(e) if tries < 3 && e.downcast_ref::<SyncError>() == Some(&SyncError::RootHashGenerationMismatch) => {
                     log::info!("Root Hash Upload failed, requesting resync");
+                    tries += 1;
+                }
+                Err(e) if tries < 3 && e.downcast_ref::<ChangedDuringSync>().is_some() => {
+                    log::info!("{e}, starting over");
                     tries += 1;
                 }
                 r => return r,
@@ -1093,6 +1113,9 @@ impl Syncer {
                 // for the file, so their schema is the server's own and needs no upload.
                 for f in &uploads {
                     let body = std::fs::read(self.library.join(&f.name))?;
+                    // Edited since it was hashed: start over rather than send new bytes under
+                    // the old hash.
+                    ensure!(hex::encode(Sha256::digest(&body)) == f.hash, ChangedDuringSync(f.name.clone()));
                     self.put_file(&f.hash, &f.name, body).await?;
                 }
                 for (name, hash, text) in &schema_uploads {

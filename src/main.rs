@@ -133,6 +133,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
         }
     });
     let data = store::data_dir(&cloud)?;
+    let writable = rmclient::sync::writes_allowed(&cloud);
     let (efb, eev, sev, sdata) = (fb.clone(), engine_tx, ev_tx.clone(), data.clone());
     let sync_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
     let switch: auth::EngineSwitch = Box::new(move |api| match api {
@@ -185,7 +186,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
         Box::new(move |cc| {
             ctx_tx.send(cc.egui_ctx.clone()).ok();
             ctx2_tx.send(cc.egui_ctx.clone()).ok();
-            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library")).with_sync_kick(ui_kick)))
+            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library")).with_sync_kick(ui_kick).with_writable(writable)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;

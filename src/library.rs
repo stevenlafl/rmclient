@@ -378,10 +378,19 @@ pub mod edit {
         write_json(&dir.join(format!("{id}.metadata")), &m)
     }
 
+    /// Entry by entry, as the batch helper (FUN_1404dfa80) does: a failure is logged and the
+    /// rest still move. Fails only if none moved.
     pub fn move_entries(dir: &Path, ids: &[String], target: &str) -> Result<()> {
+        let mut moved = 0;
         for id in ids {
-            move_entry(dir, id, target)?;
+            match move_entry(dir, id, target) {
+                Ok(()) => moved += 1,
+                Err(e) if target == TRASH_ID => log::warn!("Failed to move to trash: {e:#}"),
+                Err(e) if target.is_empty() => log::warn!("Failed to restore from trash: {e:#}"),
+                Err(e) => log::warn!("Failed to move {id}: {e:#}"),
+            }
         }
+        ensure!(moved > 0 || ids.is_empty(), "nothing moved");
         Ok(())
     }
 
@@ -435,7 +444,14 @@ pub mod edit {
                 log::warn!("Trying to delete an entry which does not exist {id}");
                 continue;
             };
-            if e.parent != TRASH_ID {
+            // Any ancestor may be the trash (FUN_1404df200 walks the parents).
+            let mut up = e.parent.clone();
+            let mut hops = 0;
+            while !up.is_empty() && up != TRASH_ID && hops <= all.len() {
+                up = all.iter().find(|x| x.id == up).map(|x| x.parent.clone()).unwrap_or_default();
+                hops += 1;
+            }
+            if up != TRASH_ID {
                 log::warn!("Tried to delete an entry not located under trash {id}");
                 continue;
             }
@@ -449,11 +465,14 @@ pub mod edit {
         }
         for id in &doomed {
             std::fs::write(dir.join(format!("{id}.tombstone")), id.as_bytes())?;
+            // Everything that belongs to the entry (FUN_14081b300: `<id>.` or `<id>/`).
             for f in std::fs::read_dir(dir)?.flatten() {
                 let n = f.file_name().to_string_lossy().into_owned();
                 let mine = n.strip_prefix(id).is_some_and(|r| r.starts_with('.')) && !n.ends_with(".tombstone");
                 if mine && f.path().is_file() {
                     std::fs::remove_file(f.path())?;
+                } else if mine && f.path().is_dir() {
+                    std::fs::remove_dir_all(f.path())?;
                 }
             }
             let sub = dir.join(id);
@@ -577,8 +596,17 @@ mod tests {
         let all = load(&dir);
         assert_eq!(edit::delete(&dir, &all, std::slice::from_ref(&a)).unwrap(), 0, "not in trash");
         edit::trash(&dir, std::slice::from_ref(&a)).unwrap();
+        std::fs::create_dir_all(dir.join(format!("{b}.highlights"))).unwrap();
+        std::fs::write(dir.join(format!("{b}.highlights/p.json")), b"{}").unwrap();
+        // A batch keeps going past an id it cannot move.
+        edit::trash(&dir, &["missing".to_string(), odd.clone()]).unwrap();
+        edit::restore(&dir, std::slice::from_ref(&odd)).unwrap();
+        // Nested under a trashed folder counts as in the trash.
         let all = load(&dir);
-        assert_eq!(edit::empty_trash(&dir, &all).unwrap(), 2);
+        assert_eq!(edit::delete(&dir, &all, std::slice::from_ref(&b)).unwrap(), 1);
+        assert!(!dir.join(format!("{b}.highlights")).exists(), "<id>.<x>/ directories go too");
+        let all = load(&dir);
+        assert_eq!(edit::empty_trash(&dir, &all).unwrap(), 1);
         for id in [&a, &b] {
             assert!(!dir.join(format!("{id}.metadata")).exists());
             assert!(dir.join(format!("{id}.tombstone")).exists());
