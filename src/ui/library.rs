@@ -7,17 +7,11 @@ use eframe::egui::{self, Color32, FontId, RichText, Sense, Vec2};
 
 use super::actions::{self, A, Ctx, Filter};
 use crate::library::{self as lib, Entry, filter as fb};
-use super::{DARK, LIGHT};
+use super::pal;
 
 /// Library.trashId (library.md: the literal "trash").
 pub const TRASH_ID: &str = "trash";
 
-const SIDEBAR_FILL: Color32 = LIGHT;
-const DIVIDER: Color32 = Color32::from_rgb(0xd2, 0xca, 0xbc);
-const ITEM_HOVER: Color32 = Color32::from_rgb(0xe7, 0xe1, 0xd5);
-const ITEM_DOWN: Color32 = Color32::from_rgb(0xd9, 0xd2, 0xc4);
-const ITEM_SELECTED: Color32 = Color32::from_rgb(0xe0, 0xda, 0xcc);
-const ITEM_TEXT: Color32 = Color32::from_rgb(0x2c, 0x28, 0x26);
 /// SidebarItem: 24 padding + (24 icon or 16 px label over an empty 18 px description) + 24
 /// (ark.md 4.13). An empty FixedHeight Text is one 18 px line (qquicktext.cpp:456-478).
 const ITEM_HEIGHT: f32 = 90.0;
@@ -289,9 +283,6 @@ const GRID_ITEM: f32 = 180.0;
 const BOTTOM: f32 = 48.0;
 const FOLDER_H: f32 = 56.0;
 const FOLDER_W: f32 = 163.0;
-const GRAY3: Color32 = Color32::from_rgb(0xe0, 0xda, 0xcc);
-const GRAY4: Color32 = Color32::from_rgb(0xec, 0xe6, 0xda);
-const GRAY1: Color32 = Color32::from_rgb(0x37, 0x32, 0x2f);
 
 impl Library {
     /// A fresh library view with the saved HomeSortOrder.
@@ -509,7 +500,7 @@ impl Library {
         let slots = [Slot::MyFiles, Slot::Notebooks, Slot::Pdfs, Slot::Ebooks, Slot::Favorites, Slot::Tags, Slot::Trash, Slot::Settings];
         let widest = slots
             .iter()
-            .map(|s| ui.fonts_mut(|f| f.layout_no_wrap(s.label().into(), font.clone(), DARK).size().x))
+            .map(|s| ui.fonts_mut(|f| f.layout_no_wrap(s.label().into(), font.clone(), pal().dark).size().x))
             .fold(0.0, f32::max);
         let width = (24.0 + 24.0 + 8.0 + widest + 48.0).ceil();
         self.sidebar_width = width;
@@ -517,7 +508,7 @@ impl Library {
         egui::Panel::left("sidebar")
             .exact_size(width)
             .resizable(false)
-            .frame(egui::Frame::new().fill(SIDEBAR_FILL).stroke(egui::Stroke::new(1.0, DIVIDER)))
+            .frame(egui::Frame::new().fill(pal().light).stroke(egui::Stroke::new(1.0, pal().divider)))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -534,7 +525,7 @@ impl Library {
                     };
                     click(ui, Slot::MyFiles, &mut out);
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Filters").size(12.0).color(DARK));
+                    ui.label(RichText::new("Filters").size(12.0).color(pal().dark));
                     ui.add_space(4.0);
                     for s in [Slot::Notebooks, Slot::Pdfs, Slot::Ebooks, Slot::Favorites, Slot::Tags] {
                         click(ui, s, &mut out);
@@ -544,13 +535,13 @@ impl Library {
                         ui.add_space(left);
                     }
                     click(ui, Slot::Trash, &mut out);
-                    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, DIVIDER));
+                    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, pal().divider));
                     click(ui, Slot::Settings, &mut out);
                 });
             });
 
         self.drop_targets.clear();
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(LIGHT)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal().light)).show(ui, |ui| {
             // SyncNotification (Navigator.qml:193): a dark bar along the navigator's bottom.
             let now = ui.input(|i| i.time);
             if self.syncing || now < self.sync_complete_until {
@@ -560,8 +551,8 @@ impl Library {
                 let full = ui.max_rect();
                 let bar = egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - HEADER_HEIGHT), full.max);
                 let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("sync-bar")));
-                p.rect_filled(bar, 0.0, DARK);
-                let r = p.text(egui::pos2(bar.left() + 24.0, bar.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(18.0), LIGHT);
+                p.rect_filled(bar, 0.0, pal().dark);
+                let r = p.text(egui::pos2(bar.left() + 24.0, bar.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(18.0), pal().light);
                 // ArkControls.ProgressBar after the text, Row spacing contentMargin (16), width
                 // min(syncProgressBarWidth 183, the space left). The track and fill are drawn
                 // thin, approximating the Ark bar.
@@ -570,8 +561,8 @@ impl Library {
                     let w = (bar.right() - 16.0 - left).min(183.0);
                     if w > 0.0 {
                         let track = egui::Rect::from_min_size(egui::pos2(left, bar.center().y - 2.0), egui::vec2(w, 4.0));
-                        p.rect_filled(track, 2.0, LIGHT.gamma_multiply(0.3));
-                        p.rect_filled(egui::Rect::from_min_size(track.min, egui::vec2(w * v as f32, 4.0)), 2.0, LIGHT);
+                        p.rect_filled(track, 2.0, pal().light.gamma_multiply(0.3));
+                        p.rect_filled(egui::Rect::from_min_size(track.min, egui::vec2(w * v as f32, 4.0)), 2.0, pal().light);
                     }
                 }
             }
@@ -673,7 +664,7 @@ impl Library {
                 let last = crumbs.len() - 1;
                 for (i, (id, name)) in crumbs.iter().enumerate() {
                     let size = if i == 0 { 20.0 } else { 16.0 };
-                    let label = egui::Label::new(RichText::new(name).size(size).color(DARK)).sense(if i < last { Sense::click() } else { Sense::hover() });
+                    let label = egui::Label::new(RichText::new(name).size(size).color(pal().dark)).sense(if i < last { Sense::click() } else { Sense::hover() });
                     let lr = ui.add(label);
                     if i < last {
                         let target = if i == 0 { if self.in_trash() { TRASH_ID.to_string() } else { String::new() } } else { id.clone() };
@@ -684,7 +675,7 @@ impl Library {
                         self.dir = if i == 0 { if self.in_trash() { TRASH_ID.into() } else { String::new() } } else { id.clone() };
                     }
                     if i < last {
-                        ui.label(RichText::new("\u{203a}").size(16.0).color(DARK));
+                        ui.label(RichText::new("\u{203a}").size(16.0).color(pal().dark));
                     }
                 }
                 // SortOrderButton (library.md 6): hidden in the Tags view and while empty.
@@ -693,7 +684,7 @@ impl Library {
                         ui.add_space(16.0);
                         let trash = self.in_trash();
                         let cur = self.sort_order;
-                        ui.menu_button(RichText::new(format!("{} \u{2304}", cur.label(trash))).size(16.0).color(DARK), |ui| {
+                        ui.menu_button(RichText::new(format!("{} \u{2304}", cur.label(trash))).size(16.0).color(pal().dark), |ui| {
                             ui.set_min_width(195.0);
                             ui.label(RichText::new("Sort by").strong());
                             for o in lib::SortOrder::MENU {
@@ -716,9 +707,9 @@ impl Library {
                 let inner = egui::Rect::from_center_size(r.center(), Vec2::new(w, 160.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(title).size(20.0).color(DARK));
+                        ui.label(RichText::new(title).size(20.0).color(pal().dark));
                         ui.add_space(16.0);
-                        ui.label(RichText::new(desc).size(16.0).color(DARK));
+                        ui.label(RichText::new(desc).size(16.0).color(pal().dark));
                     });
                 });
             }
@@ -932,7 +923,7 @@ impl Library {
         }
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("drag")));
         if let Some((t, r)) = &target {
-            painter.rect_filled(*r, 2.0, DARK.gamma_multiply(0.4));
+            painter.rect_filled(*r, 2.0, pal().dark.gamma_multiply(0.4));
             // Only folder tiles open on hover; breadcrumbs are the folders above.
             let folder = !t.is_empty() && t != TRASH_ID && self.path.iter().all(|(p, _)| p != t);
             match &self.drag_hover {
@@ -978,7 +969,7 @@ impl Library {
             ui.add_space(24.0);
             let titles = ["All".to_string(), format!("Pages ({})", pages.len()), format!("Documents ({})", docs.len())];
             for (i, t) in titles.iter().enumerate() {
-                if ui.selectable_label(self.tags_tab == i, RichText::new(t).size(16.0).color(DARK)).clicked() && self.tags_tab != i {
+                if ui.selectable_label(self.tags_tab == i, RichText::new(t).size(16.0).color(pal().dark)).clicked() && self.tags_tab != i {
                     self.tags_tab = i;
                     self.selection.clear();
                     self.page_selection.clear();
@@ -1031,7 +1022,7 @@ impl Library {
                     ui.label(
                         RichText::new("You can sort your pages after combination of tags. \nSelect one that matches what you're looking for.")
                             .size(16.0)
-                            .color(GRAY1),
+                            .color(pal().dark),
                     );
                 });
             }
@@ -1114,12 +1105,12 @@ impl Library {
                             {
                                 super::covers::paint(ui, cover, &t);
                             }
-                            let edge = if picked { egui::Stroke::new(3.0, DARK) } else { egui::Stroke::new(1.0, GRAY3) };
+                            let edge = if picked { egui::Stroke::new(3.0, pal().dark) } else { egui::Stroke::new(1.0, pal().gray3) };
                             p_.rect_stroke(cover, 2.0, edge, egui::StrokeKind::Inside);
                             let total = doc.map_or(0, |d| d.page_ids.len());
                             let name = doc.map_or("", |d| d.name.as_str());
-                            p_.text(egui::pos2(r.left(), cover.bottom() + 6.0), egui::Align2::LEFT_TOP, format!("Page {} of {}", p.page + 1, total), egui::FontId::proportional(14.0), DARK);
-                            p_.text(egui::pos2(r.left(), cover.bottom() + 24.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(12.0), GRAY1);
+                            p_.text(egui::pos2(r.left(), cover.bottom() + 6.0), egui::Align2::LEFT_TOP, format!("Page {} of {}", p.page + 1, total), egui::FontId::proportional(14.0), pal().dark);
+                            p_.text(egui::pos2(r.left(), cover.bottom() + 24.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(12.0), pal().dark);
                         }
                     }
                 }
@@ -1271,7 +1262,7 @@ impl Library {
             ui.set_height(HEADER_HEIGHT);
             ui.add_space(16.0);
             let field = egui::TextEdit::singleline(&mut self.search_text)
-                .hint_text(RichText::new("Search for an item").color(DARK.gamma_multiply(0.5)))
+                .hint_text(RichText::new("Search for an item").color(pal().dark.gamma_multiply(0.5)))
                 .desired_width(ui.available_width() - 80.0);
             let r = ui.add(field);
             if std::mem::take(&mut self.search_focus) {
@@ -1306,16 +1297,16 @@ impl Library {
             let inner = egui::Rect::from_center_size(r.center(), Vec2::new((r.width() - 224.0).max(100.0), 160.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("Find what you're looking for").size(20.0).color(DARK));
+                    ui.label(RichText::new("Find what you're looking for").size(20.0).color(pal().dark));
                     ui.add_space(16.0);
-                    ui.label(RichText::new("Please try again with different spelling, or try a new search.").size(16.0).color(DARK));
+                    ui.label(RichText::new("Please try again with different spelling, or try a new search.").size(16.0).color(pal().dark));
                 });
             });
             return;
         }
         ui.horizontal(|ui| {
             ui.add_space(24.0);
-            ui.label(RichText::new("Search results").size(20.0).color(DARK));
+            ui.label(RichText::new("Search results").size(20.0).color(pal().dark));
         });
         self.grid(ui, c, all, &folders, &files, out);
     }
@@ -1485,10 +1476,10 @@ fn context_menu(ui: &mut egui::Ui, c: &Ctx, out: &mut Vec<Out>) {
 }
 
 fn folder_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool) {
-    let fill = if selected { DARK } else if hovered { GRAY3 } else { GRAY4 };
+    let fill = if selected { pal().dark } else if hovered { pal().gray3 } else { pal().gray4 };
     let p = ui.painter();
     p.rect_filled(r, 2.0, fill);
-    let text = if selected { LIGHT } else { GRAY1 };
+    let text = if selected { pal().light } else { pal().dark };
     // folder_inverted when it has children and is not selected (4.2); drawn as filled/outline.
     let full = all.iter().any(|c| c.parent == e.id) && !selected;
     let icon = egui::Rect::from_center_size(egui::pos2(r.left() + 11.0 + 8.0, r.center().y), Vec2::new(16.0, 12.0));
@@ -1543,16 +1534,16 @@ fn thumbnail_tags(ui: &egui::Ui, cover: egui::Rect, tags: &[(String, i64)]) {
             maxw -= hidden_w;
         }
         let text = elide(ui, t, font.clone(), maxw - 20.0);
-        let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), GRAY1).size().x);
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), pal().dark).size().x);
         let pill = egui::Rect::from_min_size(egui::pos2(cover.left() + 10.0, bottom - h), Vec2::new((tw + 20.0).min(maxw), h));
-        p.rect_filled(pill, h / 2.0, GRAY4);
-        p.text(pill.center(), egui::Align2::CENTER_CENTER, text, font.clone(), GRAY1);
+        p.rect_filled(pill, h / 2.0, pal().gray4);
+        p.text(pill.center(), egui::Align2::CENTER_CENTER, text, font.clone(), pal().dark);
         bottom -= h + 4.0;
     }
     if hidden > 0 {
         let pill = egui::Rect::from_min_size(egui::pos2(cover.right() - 10.0 - hidden_w, cover.bottom() - 10.0 - h), Vec2::new(hidden_w, h));
-        p.rect_filled(pill, h / 2.0, GRAY4);
-        p.text(pill.center(), egui::Align2::CENTER_CENTER, format!("+{hidden}"), font, GRAY1);
+        p.rect_filled(pill, h / 2.0, pal().gray4);
+        p.text(pill.center(), egui::Align2::CENTER_CENTER, format!("+{hidden}"), font, pal().dark);
     }
 }
 
@@ -1604,37 +1595,37 @@ fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovere
     if inactive {
         inactive_warning(ui, cover);
     }
-    let edge = if selected { egui::Stroke::new(3.0, DARK) } else { egui::Stroke::new(1.0, GRAY3) };
+    let edge = if selected { egui::Stroke::new(3.0, pal().dark) } else { egui::Stroke::new(1.0, pal().gray3) };
     p.rect_stroke(cover, 2.0, edge, egui::StrokeKind::Inside);
     thumbnail_tags(ui, cover, &e.tags);
     if !editing {
         let name = elide(ui, &e.name, FontId::proportional(16.0), r.width() - if e.pinned { 20.0 } else { 0.0 });
-        p.text(egui::pos2(r.left(), cover.bottom() + 6.0), egui::Align2::LEFT_TOP, name, FontId::proportional(16.0), DARK);
+        p.text(egui::pos2(r.left(), cover.bottom() + 6.0), egui::Align2::LEFT_TOP, name, FontId::proportional(16.0), pal().dark);
     }
     // The status item hides the pin and the sublabel while active.
     match status {
         TileStatus::None => {
             if e.pinned {
-                p.text(egui::pos2(r.right(), cover.bottom() + 6.0), egui::Align2::RIGHT_TOP, "\u{2605}", FontId::proportional(16.0), DARK);
+                p.text(egui::pos2(r.right(), cover.bottom() + 6.0), egui::Align2::RIGHT_TOP, "\u{2605}", FontId::proportional(16.0), pal().dark);
             }
             let sub = elide(ui, &lib::subtext(all, e), FontId::proportional(14.0), r.width());
-            p.text(egui::pos2(r.left(), cover.bottom() + 28.0), egui::Align2::LEFT_TOP, sub, FontId::proportional(14.0), GRAY1);
+            p.text(egui::pos2(r.left(), cover.bottom() + 28.0), egui::Align2::LEFT_TOP, sub, FontId::proportional(14.0), pal().dark);
         }
         TileStatus::Exporting(v) => {
             // x_small, then RMProgressBar under the label (baseMargin / 2 below it), outlineSize
             // * 3 high, as wide as the label row times the progress.
             let ic = status_rect(r);
-            let st = egui::Stroke::new(1.5, DARK);
+            let st = egui::Stroke::new(1.5, pal().dark);
             let d = 4.0;
             p.line_segment([ic.center() - Vec2::splat(d), ic.center() + Vec2::splat(d)], st);
             p.line_segment([ic.center() + Vec2::new(-d, d), ic.center() + Vec2::new(d, -d)], st);
             let top = cover.bottom() + 6.0 + 20.0 + 4.0;
             let w = (r.width() - 11.0) * v.clamp(0.0, 1.0) as f32;
-            p.rect_filled(egui::Rect::from_min_size(egui::pos2(r.left(), top), Vec2::new(w, 3.0)), 0.0, DARK);
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(r.left(), top), Vec2::new(w, 3.0)), 0.0, pal().dark);
         }
         TileStatus::Done => {
             let ic = status_rect(r);
-            let st = egui::Stroke::new(1.5, DARK);
+            let st = egui::Stroke::new(1.5, pal().dark);
             let c = ic.center();
             p.line_segment([c + Vec2::new(-5.0, 0.0), c + Vec2::new(-1.5, 3.5)], st);
             p.line_segment([c + Vec2::new(-1.5, 3.5), c + Vec2::new(5.0, -4.0)], st);
@@ -1646,7 +1637,7 @@ fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovere
 /// gray1); drawn as shapes (looks only).
 fn padlock(ui: &egui::Ui, c: egui::Pos2) {
     let p = ui.painter();
-    let st = egui::Stroke::new(2.0, GRAY1);
+    let st = egui::Stroke::new(2.0, pal().dark);
     let body = egui::Rect::from_center_size(c + Vec2::new(0.0, 4.0), Vec2::new(20.0, 15.0));
     p.rect_stroke(body, 2.0, st, egui::StrokeKind::Middle);
     let r = 6.0;
@@ -1658,7 +1649,7 @@ fn padlock(ui: &egui::Ui, c: egui::Pos2) {
         egui::pos2(c.x - r * a.cos(), top - 5.0 - r * a.sin())
     }).collect();
     p.add(egui::Shape::line(arc, st));
-    p.circle_filled(body.center(), 1.8, GRAY1);
+    p.circle_filled(body.center(), 1.8, pal().dark);
 }
 
 /// InactiveWarning on a tile (ContentEntriesGridItem.qml:302-315, document.md 5.4): a white
@@ -1671,18 +1662,18 @@ fn inactive_warning(ui: &egui::Ui, cover: egui::Rect) {
     p.rect_filled(band, 0.0, Color32::WHITE);
     let icon = egui::pos2(band.right() - 20.0 - 8.0, band.center().y - 4.0 + 1.0);
     // A cloud outline (three bumps on a flat base) with a slash through it.
-    let st = egui::Stroke::new(1.3, GRAY1);
+    let st = egui::Stroke::new(1.3, super::palette::LIGHT.dark);
     p.circle_stroke(icon + Vec2::new(-3.5, 1.0), 3.5, st);
     p.circle_stroke(icon + Vec2::new(1.0, -1.5), 4.5, st);
     p.circle_stroke(icon + Vec2::new(5.0, 1.5), 3.0, st);
     p.line_segment([icon + Vec2::new(-7.0, 4.5), icon + Vec2::new(8.0, 4.5)], st);
-    p.line_segment([icon + Vec2::new(-7.0, 7.0), icon + Vec2::new(8.0, -7.0)], egui::Stroke::new(1.5, GRAY1));
-    p.text(egui::pos2(icon.x - 8.0 - 14.0, band.center().y), egui::Align2::RIGHT_CENTER, "Not syncing", FontId::proportional(13.0), GRAY1);
+    p.line_segment([icon + Vec2::new(-7.0, 7.0), icon + Vec2::new(8.0, -7.0)], egui::Stroke::new(1.5, super::palette::LIGHT.dark));
+    p.text(egui::pos2(icon.x - 8.0 - 14.0, band.center().y), egui::Align2::RIGHT_CENTER, "Not syncing", FontId::proportional(13.0), super::palette::LIGHT.dark);
 }
 
 /// Elides at the end (the app elides names in the middle; looks only).
 fn elide(ui: &egui::Ui, s: &str, font: FontId, width: f32) -> String {
-    let fits = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.into(), font.clone(), DARK).size().x) <= width;
+    let fits = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.into(), font.clone(), pal().dark).size().x) <= width;
     if fits(s) {
         return s.into();
     }
@@ -1698,18 +1689,18 @@ fn sidebar_item(ui: &mut egui::Ui, label: &str, highlighted: bool, width: f32) -
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ITEM_HEIGHT), Sense::click());
     // State order active, hover, selected (ark.md 3.1): hover shows even when highlighted.
     let fill = if resp.is_pointer_button_down_on() {
-        Some(ITEM_DOWN)
+        Some(pal().item_down)
     } else if resp.hovered() {
-        Some(ITEM_HOVER)
+        Some(pal().item_hover)
     } else if highlighted {
-        Some(ITEM_SELECTED)
+        Some(pal().item_selected)
     } else {
         None
     };
     if let Some(f) = fill {
         ui.painter().rect_filled(rect, 0.0, f);
     }
-    let colour = if fill.is_some() { DARK } else { ITEM_TEXT };
+    let colour = if fill.is_some() { pal().dark } else { pal().item_text };
     ui.painter().text(
         egui::pos2(rect.left() + 24.0 + 24.0 + 8.0, rect.center().y),
         egui::Align2::LEFT_CENTER,

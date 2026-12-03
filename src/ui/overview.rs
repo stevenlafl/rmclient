@@ -7,12 +7,10 @@
 //! conversion, the drag image and the auto-scroll strips (ISSUES.md, Page overview).
 
 use super::covers::Covers;
-use super::{DARK, LIGHT};
+use super::pal;
 use crate::library::Entry;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
 
-const GRAY1: Color32 = Color32::from_rgb(0x37, 0x32, 0x2f);
-const GRAY3: Color32 = Color32::from_rgb(0xe0, 0xda, 0xcc);
 /// Values.navigatorContentGridItemWidth, as the library grid.
 const GRID_ITEM: f32 = 180.0;
 /// Values.navigatorGridBottomItemHeight: fontSizeLarge + fontSizeSmall + margin * 5 / 2.
@@ -234,14 +232,14 @@ impl PageOverview {
             }
             return out;
         }
-        ui.painter().rect_filled(rect, 0.0, LIGHT);
+        ui.painter().rect_filled(rect, 0.0, pal().light);
         let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), BAR_H));
         self.header(ui, bar, can_edit, en, &mut out);
         let title = Rect::from_min_size(Pos2::new(rect.min.x, bar.max.y), Vec2::new(rect.width(), TITLE_H));
         let p = ui.painter();
-        let name_g = p.layout_no_wrap(name.to_string(), FontId::proportional(20.0), DARK);
-        p.galley(Pos2::new(title.min.x + MARGIN, title.min.y), name_g, DARK);
-        p.text(Pos2::new(title.min.x + MARGIN, title.min.y + 20.0 + MARGIN), Align2::LEFT_TOP, count_line(count), FontId::proportional(16.0), DARK);
+        let name_g = p.layout_no_wrap(name.to_string(), FontId::proportional(20.0), pal().dark);
+        p.galley(Pos2::new(title.min.x + MARGIN, title.min.y), name_g, pal().dark);
+        p.text(Pos2::new(title.min.x + MARGIN, title.min.y + 20.0 + MARGIN), Align2::LEFT_TOP, count_line(count), FontId::proportional(16.0), pal().dark);
 
         // PageGridView with 16 px margins.
         let grid = Rect::from_min_max(Pos2::new(rect.min.x + 2.0 * MARGIN, title.max.y), Pos2::new(rect.max.x - 2.0 * MARGIN, rect.max.y));
@@ -314,7 +312,7 @@ impl PageOverview {
                     _ => None,
                 };
                 if let Some(x) = marker {
-                    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(x, cellr.top() + MARGIN), Vec2::new(3.0, cellr.height() - 2.0 * MARGIN)), 1.5, DARK);
+                    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(x, cellr.top() + MARGIN), Vec2::new(3.0, cellr.height() - 2.0 * MARGIN)), 1.5, pal().dark);
                 }
                 if resp.double_clicked() {
                     out.push(Out::Open(page));
@@ -374,23 +372,23 @@ impl PageOverview {
     /// while pages are selected: Cancel and the buttons whose action is enabled.
     fn header(&mut self, ui: &mut egui::Ui, r: Rect, can_edit: bool, en: Enabled, out: &mut Vec<Out>) {
         let p = ui.painter().clone();
-        p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, GRAY3));
+        p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, pal().gray3));
         let button = |ui: &mut egui::Ui, b: Rect, id: &str, tip: &str, glyph: &str| {
             let resp = ui.interact(b, ui.scope_id().with(("ov-btn", id)), Sense::click()).on_hover_text(tip);
             if resp.hovered() {
-                ui.painter().rect_filled(b, 4.0, GRAY3);
+                ui.painter().rect_filled(b, 4.0, pal().gray3);
             }
-            ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), Color32::BLACK);
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), pal().ink);
             resp.clicked()
         };
         if !self.selection.is_empty() {
-            p.rect_filled(r, 0.0, LIGHT);
+            p.rect_filled(r, 0.0, pal().light);
             let cancel = Rect::from_min_size(r.min + Vec2::new(8.0, 4.0), Vec2::new(72.0, 40.0));
             let resp = ui.interact(cancel, ui.scope_id().with("ov-cancel"), Sense::click());
             if resp.hovered() {
-                p.rect_filled(cancel, 4.0, GRAY3);
+                p.rect_filled(cancel, 4.0, pal().gray3);
             }
-            p.text(cancel.center(), Align2::CENTER_CENTER, "Cancel", FontId::proportional(15.0), DARK);
+            p.text(cancel.center(), Align2::CENTER_CENTER, "Cancel", FontId::proportional(15.0), pal().dark);
             if resp.clicked() {
                 self.selection.clear();
             }
@@ -474,7 +472,7 @@ fn card(ui: &egui::Ui, cell: Rect, page: usize, current: bool, selected: bool, p
         p.multiply_opacity(0.3);
     }
     if selected {
-        p.rect_filled(cell, 0.0, DARK);
+        p.rect_filled(cell, 0.0, pal().dark);
     }
     let top_h = if portrait { cell.width() * ASPECT } else { cell.width() / ASPECT };
     let thumb = Rect::from_min_size(cell.min + Vec2::splat(MARGIN), Vec2::new(cell.width() - 2.0 * MARGIN, top_h - 2.0 * MARGIN));
@@ -485,15 +483,15 @@ fn card(ui: &egui::Ui, cell: Rect, page: usize, current: bool, selected: bool, p
         let r = Rect::from_center_size(thumb.center(), Vec2::new(w as f32 * k, h as f32 * k));
         p.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     }
-    p.rect_stroke(thumb, 0.0, Stroke::new(1.0, GRAY3), egui::StrokeKind::Inside);
+    p.rect_stroke(thumb, 0.0, Stroke::new(1.0, pal().gray3), egui::StrokeKind::Inside);
     // A page in a Cut clipboard of this document, nothing selected: a light 50% cover.
     if covered {
-        p.rect_filled(thumb, 0.0, LIGHT.gamma_multiply(0.5));
+        p.rect_filled(thumb, 0.0, pal().light.gamma_multiply(0.5));
     }
     if current && !selected {
-        p.rect_filled(Rect::from_min_max(Pos2::new(thumb.min.x, thumb.max.y - 4.0), thumb.max), 0.0, DARK);
+        p.rect_filled(Rect::from_min_max(Pos2::new(thumb.min.x, thumb.max.y - 4.0), thumb.max), 0.0, pal().dark);
     }
-    let colour = if selected { LIGHT } else { GRAY1 };
+    let colour = if selected { pal().light } else { pal().dark };
     let x = (cell.min.x + MARGIN + cell.max.x) / 2.0;
     p.text(Pos2::new(x, cell.min.y + top_h), Align2::CENTER_TOP, label(page, current), FontId::proportional(16.0), colour);
 }

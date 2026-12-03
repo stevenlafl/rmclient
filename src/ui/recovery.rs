@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui::{self, Color32, RichText, Vec2};
 
-use super::{DARK, LIGHT};
+use super::pal;
 use crate::recovery::{self as rec, Event, Outcome};
 
 const SUPPORT: &str = "https://support.remarkable.com";
@@ -164,7 +164,7 @@ impl Recovery {
         ui.allocate_rect(r, egui::Sense::click());
         let w = 570.0_f32.min(r.width() - 32.0);
         let card = egui::Rect::from_center_size(r.center(), Vec2::new(w, 380.0_f32.min(r.height() - 32.0)));
-        ui.painter().rect_filled(card, 8.0, LIGHT);
+        ui.painter().rect_filled(card, 8.0, pal().light);
         let ctx = ui.ctx().clone();
         ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(32.0)), |ui| {
             ui.vertical(|ui| self.body(ui, &ctx, &mut out));
@@ -174,24 +174,24 @@ impl Recovery {
 
     fn body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, out: &mut Vec<Out>) {
         let text = |ui: &mut egui::Ui, s: &str| {
-            ui.add(egui::Label::new(RichText::new(s).size(14.0).color(DARK)).wrap());
+            ui.add(egui::Label::new(RichText::new(s).size(14.0).color(pal().dark)).wrap());
         };
         let link_line = |ui: &mut egui::Ui, out: &mut Vec<Out>, before: &str| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(before).size(14.0).color(DARK));
-                if ui.link(RichText::new("support.remarkable.com").size(14.0).color(DARK)).clicked() {
+                ui.label(RichText::new(before).size(14.0).color(pal().dark));
+                if ui.link(RichText::new("support.remarkable.com").size(14.0).color(pal().dark)).clicked() {
                     out.push(Out::OpenUrl(SUPPORT));
                 }
             });
         };
         let title = |ui: &mut egui::Ui, s: &str| {
-            ui.label(RichText::new(s).size(20.0).color(DARK));
+            ui.label(RichText::new(s).size(20.0).color(pal().dark));
             ui.add_space(16.0);
         };
         let button = |ui: &mut egui::Ui, s: &str, primary: bool| {
-            let t = RichText::new(s).size(15.0).color(if primary { LIGHT } else { DARK });
+            let t = RichText::new(s).size(15.0).color(if primary { pal().light } else { pal().dark });
             let b = egui::Button::new(t).min_size(Vec2::new(183.0, 32.0));
-            ui.add(if primary { b.fill(DARK) } else { b }).clicked()
+            ui.add(if primary { b.fill(pal().dark) } else { b }).clicked()
         };
         let progress = |ui: &mut egui::Ui, label: &str, s: &rec::State| {
             ui.add_space(16.0);
@@ -220,11 +220,11 @@ impl Recovery {
                 title(ui, "Restore or reset");
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.label(RichText::new("Choose to restore the existing content and settings on your device, or reset your reMarkable to its ").size(14.0).color(DARK));
-                    if ui.link(RichText::new("factory settings").size(14.0).color(DARK)).clicked() {
+                    ui.label(RichText::new("Choose to restore the existing content and settings on your device, or reset your reMarkable to its ").size(14.0).color(pal().dark));
+                    if ui.link(RichText::new("factory settings").size(14.0).color(pal().dark)).clicked() {
                         out.push(Out::OpenUrl(FACTORY_RESET));
                     }
-                    ui.label(RichText::new(".").size(14.0).color(DARK));
+                    ui.label(RichText::new(".").size(14.0).color(pal().dark));
                 });
                 ui.add_space(16.0);
                 ui.radio_value(&mut self.restore, true, "Restore data");

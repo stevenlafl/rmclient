@@ -7,6 +7,7 @@ use crate::ink::{Canvas, Xform};
 use crate::scene;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use std::path::Path;
+use super::pal;
 
 const TOP_PADDING: f32 = 10.0;
 const BOTTOM_PADDING: f32 = 100.0;
@@ -14,7 +15,6 @@ const MIN_SCALE: f64 = 0.5;
 const MAX_SCALE: f64 = 6.0;
 const PAGE_LABEL_MS: f64 = 3.0;
 const HEADER_H: f32 = 48.0;
-const GRAY3: Color32 = Color32::from_rgb(0xd9, 0xd9, 0xd9);
 
 /// What the shell must do after a frame.
 #[derive(Debug, PartialEq)]
@@ -166,7 +166,7 @@ impl DocumentView {
     pub fn ui(&mut self, ui: &mut egui::Ui, now: f64, can_edit: bool) -> Vec<Out> {
         let mut out = Vec::new();
         let rect = ui.max_rect();
-        ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+        ui.painter().rect_filled(rect, 0.0, pal().surface);
         let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEADER_H));
         self.header(ui, header, can_edit, &mut out);
         let view = Rect::from_min_max(Pos2::new(rect.min.x, header.max.y), rect.max);
@@ -197,11 +197,11 @@ impl DocumentView {
     fn error_overlay(&self, ui: &egui::Ui, view: Rect, details: &str) {
         let p = ui.painter();
         let w = view.width() - 2.0 * 18.0;
-        let title = p.layout("Unable to view page".into(), FontId::proportional(18.0), Color32::BLACK, w);
+        let title = p.layout("Unable to view page".into(), FontId::proportional(18.0), pal().ink, w);
         let text = p.layout(
             "Try restarting your application or contact support if the problem persists".into(),
             FontId::proportional(15.0),
-            Color32::BLACK,
+            pal().ink,
             w,
         );
         let total = title.size().y + text.size().y;
@@ -209,7 +209,7 @@ impl DocumentView {
         for g in [title, text] {
             let x = view.center().x - g.size().x / 2.0;
             let h = g.size().y;
-            p.galley(Pos2::new(x, y), g, Color32::BLACK);
+            p.galley(Pos2::new(x, y), g, pal().ink);
             y += h;
         }
         let page = self.doc.pages.get(self.current).map(|(id, _)| id.as_str()).unwrap_or("<pageid>");
@@ -226,32 +226,32 @@ impl DocumentView {
             .map(|(t, bold)| {
                 // The title line is bold in the app; rmclient has no bold face loaded (ISSUES).
                 let _ = bold;
-                p.layout(t, FontId::proportional(12.0), Color32::BLACK, view.width())
+                p.layout(t, FontId::proportional(12.0), pal().ink, view.width())
             })
             .collect();
         let mut y = view.max.y - gal.iter().map(|g| g.size().y).sum::<f32>();
         for g in gal {
             let x = view.center().x - g.size().x / 2.0;
             let h = g.size().y;
-            p.galley(Pos2::new(x, y), g, Color32::BLACK);
+            p.galley(Pos2::new(x, y), g, pal().ink);
             y += h;
         }
     }
 
     fn header(&mut self, ui: &mut egui::Ui, r: Rect, can_edit: bool, out: &mut Vec<Out>) {
         let p = ui.painter();
-        p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, GRAY3));
+        p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, pal().toolbar_gray));
         let font = FontId::proportional(15.0);
         let back = Rect::from_min_size(r.min + Vec2::new(8.0, 4.0), Vec2::new(40.0, 40.0));
         let resp = ui.interact(back, ui.scope_id().with("doc-back"), Sense::click()).on_hover_text("Back");
         if resp.hovered() {
-            p.rect_filled(back, 4.0, GRAY3);
+            p.rect_filled(back, 4.0, pal().toolbar_gray);
         }
-        p.text(back.center(), Align2::CENTER_CENTER, "\u{2039}", FontId::proportional(28.0), Color32::BLACK);
+        p.text(back.center(), Align2::CENTER_CENTER, "\u{2039}", FontId::proportional(28.0), pal().ink);
         if resp.clicked() {
             out.push(Out::Close);
         }
-        p.text(back.right_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, &self.name, font, Color32::BLACK);
+        p.text(back.right_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, &self.name, font, pal().ink);
         // Right side, right to left (main.md 10.1 header table, search bar hidden).
         let note = self.note_page();
         let buttons: [(&'static str, &'static str, bool); 7] = [
@@ -272,9 +272,9 @@ impl DocumentView {
             x -= 44.0;
             let resp = ui.interact(b, ui.scope_id().with(("doc-btn", tip)), Sense::click()).on_hover_text(tip);
             if resp.hovered() {
-                ui.painter().rect_filled(b, 4.0, GRAY3);
+                ui.painter().rect_filled(b, 4.0, pal().toolbar_gray);
             }
-            ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), Color32::BLACK);
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), pal().ink);
             if resp.clicked() {
                 out.push(if tip == "Page overview" { Out::Overview } else { Out::NotBuilt(tip) });
             }
@@ -419,18 +419,18 @@ impl DocumentView {
         let tw = if wide { 110.0 } else { 0.0 };
         let r = Rect::from_min_size(Pos2::new(view.min.x + 24.0, view.max.y - 24.0 - 44.0), Vec2::new(84.0 + tw, 44.0));
         let p = ui.painter();
-        p.rect(r, 4.0, Color32::from_rgb(0xf5, 0xf5, 0xf5), Stroke::new(1.0, GRAY3), egui::StrokeKind::Inside);
+        p.rect(r, 4.0, pal().button_face, Stroke::new(1.0, pal().toolbar_gray), egui::StrokeKind::Inside);
         let prev = Rect::from_min_size(r.min + Vec2::new(2.0, 2.0), Vec2::new(40.0, 40.0));
         let next = Rect::from_min_size(Pos2::new(r.max.x - 42.0, r.min.y + 2.0), Vec2::new(40.0, 40.0));
         if wide {
-            p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), Color32::BLACK);
+            p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), pal().ink);
         }
         for (b, glyph, enabled, step) in [(prev, "\u{2039}", self.current > 0, -1i64), (next, "\u{203a}", self.current + 1 < self.doc.pages.len(), 1)] {
             let resp = ui.interact(b, ui.scope_id().with(("doc-page", step)), Sense::click());
             if enabled && resp.hovered() {
-                ui.painter().rect_filled(b, 4.0, GRAY3);
+                ui.painter().rect_filled(b, 4.0, pal().toolbar_gray);
             }
-            let col = if enabled { Color32::BLACK } else { Color32::GRAY };
+            let col = if enabled { pal().ink } else { Color32::GRAY };
             ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(24.0), col);
             if enabled && resp.clicked() {
                 self.go_to_page((self.current as i64 + step) as usize, now);

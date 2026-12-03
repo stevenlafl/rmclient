@@ -13,6 +13,7 @@ mod library;
 mod login;
 mod menu;
 mod overview;
+mod palette;
 mod recovery;
 mod screenshare;
 mod sheets;
@@ -33,8 +34,7 @@ use crate::rfb::rgb565_to_rgb32;
 use actions::{A, Ctx};
 use screenshare::{Picture, focus_button, sheet, viewer_id};
 
-pub(crate) const LIGHT: Color32 = Color32::from_rgb(0xf9, 0xf6, 0xf1); // Colors.light
-pub(crate) const DARK: Color32 = Color32::from_rgb(0x37, 0x32, 0x2f); // Colors.dark / gray1
+pub(crate) use palette::pal;
 /// NotificationManager.show: default timeout 4000 ms.
 const TOAST_SECS: f64 = 4.0;
 
@@ -312,6 +312,7 @@ pub fn use_windows_wheel(ctx: &egui::Context) {
     ctx.options_mut(|o| o.input_options.line_scroll_speed = ANGLE_PER_NOTCH);
 }
 
+
 pub const ANGLE_PER_NOTCH: f32 = 120.0;
 
 /// One wheel event's vertical delta in Windows angle units.
@@ -419,13 +420,13 @@ impl App {
         let pages = self.export_pages.clone();
         let locked = self.export_ids.iter().any(|id| self.entries.iter().any(|e| &e.id == id && e.locked_by_password));
         let card = egui::Rect::from_center_size(r.center(), Vec2::new(119.0 * 2.0 + 137.0 + 80.0 + 64.0, 300.0));
-        ui.painter().rect_filled(card, 8.0, LIGHT);
+        ui.painter().rect_filled(card, 8.0, pal().light);
         let (fmt, keep) = &mut self.export_dialog;
         ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(32.0)), |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Export").size(20.0).color(DARK));
+                ui.label(egui::RichText::new("Export").size(20.0).color(pal().dark));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(egui::RichText::new("\u{2715}").color(DARK)).frame(false)).clicked() {
+                    if ui.add(egui::Button::new(egui::RichText::new("\u{2715}").color(pal().dark)).frame(false)).clicked() {
                         close = true;
                     }
                 });
@@ -435,29 +436,29 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 40.0;
                 ui.vertical(|ui| {
                     ui.set_width(119.0);
-                    ui.label(egui::RichText::new("Selected").strong().color(DARK));
+                    ui.label(egui::RichText::new("Selected").strong().color(pal().dark));
                     if !pages.is_empty() {
-                        ui.label(egui::RichText::new(page_selection_string(&pages)).color(DARK));
+                        ui.label(egui::RichText::new(page_selection_string(&pages)).color(pal().dark));
                     }
                     // getDocumentTitles(ids, 5): long names cut to 6 + "..." + 6.
                     for (i, n) in names.iter().enumerate().filter(|_| pages.is_empty()) {
                         if i == 5 {
-                            ui.label(egui::RichText::new("...").color(DARK));
+                            ui.label(egui::RichText::new("...").color(pal().dark));
                             break;
                         }
                         let c: Vec<char> = n.chars().collect();
                         let t = if c.len() > 16 { format!("{}...{}", c[..6].iter().collect::<String>(), c[c.len() - 6..].iter().collect::<String>()) } else { n.clone() };
-                        ui.label(egui::RichText::new(t).color(DARK));
+                        ui.label(egui::RichText::new(t).color(pal().dark));
                     }
                 });
                 ui.vertical(|ui| {
                     ui.set_width(119.0);
-                    ui.label(egui::RichText::new("File format").strong().color(DARK));
+                    ui.label(egui::RichText::new("File format").strong().color(pal().dark));
                     for f in [Format::Pdf, Format::Png, Format::Svg] {
                         // PNG and SVG only for exactly one document.
                         let enabled = f == Format::Pdf || one;
                         ui.add_enabled_ui(enabled, |ui| {
-                            if ui.radio(*fmt == f, egui::RichText::new(f.label()).color(DARK)).clicked() {
+                            if ui.radio(*fmt == f, egui::RichText::new(f.label()).color(pal().dark)).clicked() {
                                 *fmt = f;
                             }
                         });
@@ -465,14 +466,14 @@ impl App {
                 });
                 ui.vertical(|ui| {
                     ui.set_width(137.0);
-                    ui.label(egui::RichText::new("Options").strong().color(DARK));
+                    ui.label(egui::RichText::new("Options").strong().color(pal().dark));
                     if locked && *fmt == Format::Pdf {
-                        ui.checkbox(keep, egui::RichText::new("Keep password\nprotection").color(DARK));
+                        ui.checkbox(keep, egui::RichText::new("Keep password\nprotection").color(pal().dark));
                     }
                 });
             });
             ui.add_space(32.0);
-            if ui.add_sized([ui.available_width(), 48.0], egui::Button::new(egui::RichText::new("Export").size(16.0).color(LIGHT)).fill(DARK)).clicked() {
+            if ui.add_sized([ui.available_width(), 48.0], egui::Button::new(egui::RichText::new("Export").size(16.0).color(pal().light)).fill(pal().dark)).clicked() {
                 go = true;
             }
         });
@@ -556,22 +557,22 @@ impl App {
         }
         let w = 455.0;
         let card = egui::Rect::from_center_size(r.center(), Vec2::new(w + 64.0, 330.0));
-        ui.painter().rect_filled(card, 8.0, LIGHT);
+        ui.painter().rect_filled(card, 8.0, pal().light);
         let c: Vec<char> = d.name.chars().collect();
         let name = if c.len() > 30 { format!("{}...{}", c[..15].iter().collect::<String>(), c[c.len() - 15..].iter().collect::<String>()) } else { d.name.clone() };
         ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(32.0)), |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Password protected PDF").size(24.0).color(DARK));
+                ui.label(egui::RichText::new("Password protected PDF").size(24.0).color(pal().dark));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(egui::RichText::new("\u{2715}").color(DARK)).frame(false)).on_hover_text("Close").clicked() {
+                    if ui.add(egui::Button::new(egui::RichText::new("\u{2715}").color(pal().dark)).frame(false)).on_hover_text("Close").clicked() {
                         action = Some(false);
                     }
                 });
             });
             ui.add_space(24.0);
-            ui.label(egui::RichText::new(format!("Enter password to export \"{name}\"")).size(15.0).color(DARK));
+            ui.label(egui::RichText::new(format!("Enter password to export \"{name}\"")).size(15.0).color(pal().dark));
             ui.horizontal(|ui| {
-                let field = egui::TextEdit::singleline(&mut d.text).password(!d.show).desired_width(w - 48.0).min_size(Vec2::new(0.0, 48.0)).font(egui::FontId::proportional(20.0)).text_color(DARK).background_color(Color32::WHITE);
+                let field = egui::TextEdit::singleline(&mut d.text).password(!d.show).desired_width(w - 48.0).min_size(Vec2::new(0.0, 48.0)).font(egui::FontId::proportional(20.0)).text_color(pal().dark).background_color(pal().surface);
                 let resp = ui.add(field);
                 if d.fresh {
                     resp.request_focus();
@@ -589,10 +590,10 @@ impl App {
                 }
             });
             if d.invalid {
-                ui.label(egui::RichText::new("Incorrect password. Please try again.").size(15.0).color(DARK));
+                ui.label(egui::RichText::new("Incorrect password. Please try again.").size(15.0).color(pal().dark));
             }
             ui.add_space(24.0);
-            if ui.add_sized([w, 48.0], egui::Button::new(egui::RichText::new("Next").size(16.0).color(LIGHT)).fill(DARK)).clicked() {
+            if ui.add_sized([w, 48.0], egui::Button::new(egui::RichText::new("Next").size(16.0).color(pal().light)).fill(pal().dark)).clicked() {
                 action = Some(true);
             }
         });
@@ -820,8 +821,8 @@ impl App {
         let r = egui::Rect::from_min_max(egui::pos2(full.left() + self.library.sidebar_width, full.bottom() - 365.0), full.max);
         let mut close = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
-            ui.painter().rect_filled(r, 0.0, DARK);
-            let light = LIGHT;
+            ui.painter().rect_filled(r, 0.0, pal().dark);
+            let light = pal().light;
             let icon = egui::pos2(r.left() + 95.0, r.top() + 23.0);
             ui.painter().circle_stroke(icon + Vec2::splat(16.0), 14.0, egui::Stroke::new(2.0, light));
             ui.painter().text(icon + Vec2::splat(16.0), egui::Align2::CENTER_CENTER, "i", egui::FontId::proportional(18.0), light);
@@ -851,7 +852,7 @@ impl App {
                 let b = egui::Rect::from_min_size(egui::pos2(left + i as f32 * (bw + 15.0), y), Vec2::new(bw, 48.0));
                 let resp = ui.interact(b, ui.scope_id().with(("inactive-btn", i)), egui::Sense::click());
                 // Confirm is the plain (light on dark) button, Cancel the inverted one.
-                let (fill, fg) = if i == 1 { (light, DARK) } else { (DARK, light) };
+                let (fill, fg) = if i == 1 { (light, pal().dark) } else { (pal().dark, light) };
                 ui.painter().rect_filled(b, 4.0, fill);
                 ui.painter().rect_stroke(b, 4.0, egui::Stroke::new(1.0, light), egui::StrokeKind::Inside);
                 ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(16.0), fg);
@@ -1433,7 +1434,7 @@ impl App {
             Some(menu::Picked::Extra(menu::Extra::RestartTutorial)) => log::info!("onboarding: not built yet"),
             None => {}
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(LIGHT)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal().light)).show(ui, |ui| {
             if self.accept_dialog {
                 self.accept_sheet(ui);
             } else if self.disconnect_dialog {
@@ -1519,7 +1520,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let Some(d) = self.password.as_mut() else { return };
         let r = ui.max_rect();
-        ui.painter().rect_filled(r, 0.0, LIGHT);
+        ui.painter().rect_filled(r, 0.0, pal().light);
         let mut action = None;
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             // Escape: the default hide, no rejected signal.
@@ -1529,13 +1530,13 @@ impl App {
         let col = egui::Rect::from_min_size(egui::pos2(r.center().x - w / 2.0, r.top() + r.height() / 3.0), Vec2::new(w, r.height() * 2.0 / 3.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(col), |ui| {
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new("Password protected PDF").size(24.0).color(DARK));
-                ui.label(egui::RichText::new(format!("Enter password to open \"{}\"", d.name)).size(20.0).color(DARK));
+                ui.label(egui::RichText::new("Password protected PDF").size(24.0).color(pal().dark));
+                ui.label(egui::RichText::new(format!("Enter password to open \"{}\"", d.name)).size(20.0).color(pal().dark));
             });
             ui.add_space(16.0);
-            ui.label(egui::RichText::new("Password").size(15.0).color(DARK));
+            ui.label(egui::RichText::new("Password").size(15.0).color(pal().dark));
             ui.horizontal(|ui| {
-                let field = egui::TextEdit::singleline(&mut d.text).password(!d.show).desired_width(w - 48.0).min_size(Vec2::new(0.0, 48.0)).font(egui::FontId::proportional(20.0)).text_color(DARK).background_color(Color32::WHITE);
+                let field = egui::TextEdit::singleline(&mut d.text).password(!d.show).desired_width(w - 48.0).min_size(Vec2::new(0.0, 48.0)).font(egui::FontId::proportional(20.0)).text_color(pal().dark).background_color(pal().surface);
                 let resp = ui.add(field);
                 if d.fresh {
                     resp.request_focus();
@@ -1554,15 +1555,15 @@ impl App {
                 }
             });
             if d.invalid {
-                ui.label(egui::RichText::new("Incorrect password. Please try again.").size(15.0).color(DARK));
+                ui.label(egui::RichText::new("Incorrect password. Please try again.").size(15.0).color(pal().dark));
             }
             ui.add_space(24.0);
             ui.horizontal(|ui| {
-                if ui.add_sized([183.0, 48.0], egui::Button::new(egui::RichText::new("Cancel").size(16.0).color(DARK)).fill(LIGHT).stroke(egui::Stroke::new(1.0, DARK))).clicked() {
+                if ui.add_sized([183.0, 48.0], egui::Button::new(egui::RichText::new("Cancel").size(16.0).color(pal().dark)).fill(pal().light).stroke(egui::Stroke::new(1.0, pal().dark))).clicked() {
                     action = Some(false);
                 }
                 ui.add_space(16.0);
-                if ui.add_sized([183.0, 48.0], egui::Button::new(egui::RichText::new("Open").size(16.0).color(LIGHT)).fill(DARK)).clicked() {
+                if ui.add_sized([183.0, 48.0], egui::Button::new(egui::RichText::new("Open").size(16.0).color(pal().light)).fill(pal().dark)).clicked() {
                     action = Some(true);
                 }
             });
@@ -2092,7 +2093,7 @@ impl App {
         let Some((text, until)) = &self.toast else { return };
         if now < *until {
             let r = ui.max_rect();
-            ui.painter().text(Pos2::new(r.center().x, r.bottom() - 40.0), Align2::CENTER_CENTER, text, FontId::proportional(15.0), DARK);
+            ui.painter().text(Pos2::new(r.center().x, r.bottom() - 40.0), Align2::CENTER_CENTER, text, FontId::proportional(15.0), pal().dark);
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(until - now));
         } else {
             self.toast = None;
@@ -2194,7 +2195,7 @@ impl App {
             if let Some(f) = full {
                 pic.fullscreen = f;
             }
-            let bg = if pic.fullscreen { DARK } else { LIGHT };
+            let bg = if pic.fullscreen { pal().dark } else { pal().light };
             egui::CentralPanel::default().frame(egui::Frame::new().fill(bg)).show(ui, |ui| {
                 // Swallow clicks, as the app's full-window MouseArea does.
                 let area = ui.allocate_rect(ui.max_rect(), Sense::click());
@@ -2243,6 +2244,7 @@ fn self_screenshot(ctx: &egui::Context, frames: &mut u32) {
 impl eframe::App for App {
     /// Runs before every pass and also while the main window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        palette::follow(ctx);
         let mut any = false;
         // SparkleWindows' init at start: automatic checks every 3600 s.
         self.updater.start(ctx);

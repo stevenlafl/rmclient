@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui::{self, Color32, Key, RichText, Vec2};
 
 use crate::update::{self, Checker, Found, Item};
+use super::pal;
 
 const APP_NAME: &str = "rmclient";
 
@@ -155,14 +156,14 @@ impl Updater {
         ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 0x88));
         let height = if matches!(phase, Phase::Available(_)) { 360.0 } else { 200.0 };
         let card = egui::Rect::from_center_size(r.center(), Vec2::new(520.0, height));
-        ui.painter().rect_filled(card, 8.0, Color32::WHITE);
+        ui.painter().rect_filled(card, 8.0, pal().surface);
         let mut close = ui.input(|i| i.key_pressed(Key::Escape));
         ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(24.0)), |ui| {
             ui.vertical(|ui| {
                 ui.label(RichText::new("Software Update").size(12.0).color(Color32::GRAY));
                 ui.add_space(8.0);
-                let heading = |ui: &mut egui::Ui, s: &str| ui.label(RichText::new(s).size(18.0).strong().color(Color32::BLACK));
-                let text = |ui: &mut egui::Ui, s: &str| ui.label(RichText::new(s).size(14.0).color(Color32::BLACK));
+                let heading = |ui: &mut egui::Ui, s: &str| ui.label(RichText::new(s).size(18.0).strong().color(pal().ink));
+                let text = |ui: &mut egui::Ui, s: &str| ui.label(RichText::new(s).size(14.0).color(pal().ink));
                 match &phase {
                     Phase::Hidden => {}
                     Phase::Checking => {

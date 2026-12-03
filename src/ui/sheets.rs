@@ -4,9 +4,8 @@
 
 use eframe::egui::{self, Color32, Key, RichText, Sense, Vec2};
 
-use super::{DARK, LIGHT};
+use super::pal;
 
-const GRAY6: Color32 = Color32::from_rgb(0xed, 0xe9, 0xe2);
 
 /// What a sheet asks the app to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -139,7 +138,7 @@ impl Settings {
             self.stack.pop();
             return out;
         }
-        ui.painter().rect_filled(ui.max_rect(), 0.0, LIGHT);
+        ui.painter().rect_filled(ui.max_rect(), 0.0, pal().light);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(8.0);
             if nested && ui.button("\u{2039} Back").clicked() {
@@ -151,7 +150,7 @@ impl Settings {
                 ui.add_space(64.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(500.0);
-                    ui.label(RichText::new(page.title()).size(20.0).color(DARK));
+                    ui.label(RichText::new(page.title()).size(20.0).color(pal().dark));
                     ui.add_space(32.0);
                     self.page(ui, page, v, v_paper, v_hwc, &mut out);
                 });
@@ -208,7 +207,7 @@ impl Settings {
                 }
             }
             Page::Cloud => {
-                ui.label(RichText::new("Check if your application is syncing:").size(16.0).color(DARK));
+                ui.label(RichText::new("Check if your application is syncing:").size(16.0).color(pal().dark));
                 if ui.button("Check sync").clicked() {
                     out.push(Out::Todo("sync checker (dialogs.md 4.5)"));
                 }
@@ -238,7 +237,7 @@ impl Settings {
                 ui.label(
                     RichText::new("If your reMarkable is unresponsive you can reset the software by following these steps.\nMake sure your computer has a stable network connection.")
                         .size(16.0)
-                        .color(DARK),
+                        .color(pal().dark),
                 );
                 ui.add_space(32.0);
                 for t in [
@@ -246,11 +245,11 @@ impl Settings {
                     "Hold the power button for 30 seconds, followed by a short press.",
                     "Start recovery. It can take up to 20 minutes to complete.",
                 ] {
-                    ui.label(RichText::new(t).size(14.0).color(DARK));
+                    ui.label(RichText::new(t).size(14.0).color(pal().dark));
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Read more on ").size(14.0).color(DARK));
-                    if ui.link(RichText::new("support.remarkable.com").size(14.0).color(DARK)).clicked() {
+                    ui.label(RichText::new("Read more on ").size(14.0).color(pal().dark));
+                    if ui.link(RichText::new("support.remarkable.com").size(14.0).color(pal().dark)).clicked() {
                         out.push(Out::OpenUrl("https://support.remarkable.com"));
                     }
                 });
@@ -260,7 +259,7 @@ impl Settings {
             }
             Page::About => about(ui, &mut self.stack),
             Page::Legal => {
-                ui.label(RichText::new(legal_text()).size(14.0).color(DARK));
+                ui.label(RichText::new(legal_text()).size(14.0).color(pal().dark));
             }
         }
     }
@@ -287,22 +286,22 @@ fn legal_text() -> String {
 fn cell_row(ui: &mut egui::Ui, label: &str, status: &str) -> bool {
     let w = ui.available_width().min(500.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), egui::Sense::click());
-    let fill = if resp.hovered() { Color32::from_rgb(0xe7, 0xe1, 0xd5) } else { GRAY6 };
+    let fill = if resp.hovered() { Color32::from_rgb(0xe7, 0xe1, 0xd5) } else { pal().gray6 };
     ui.painter().rect_filled(rect, 4.0, fill);
     let font = egui::FontId::proportional(16.0);
-    ui.painter().text(rect.left_center() + Vec2::new(16.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), DARK);
-    ui.painter().text(rect.right_center() - Vec2::new(16.0, 0.0), egui::Align2::RIGHT_CENTER, status, font, DARK);
+    ui.painter().text(rect.left_center() + Vec2::new(16.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), pal().dark);
+    ui.painter().text(rect.right_center() - Vec2::new(16.0, 0.0), egui::Align2::RIGHT_CENTER, status, font, pal().dark);
     resp.clicked()
 }
 
 /// InfoMessage: a gray6 box with a bold title and a message.
 fn info_box(ui: &mut egui::Ui, title: &str, message: &str) {
-    egui::Frame::new().fill(GRAY6).corner_radius(4.0).inner_margin(egui::Margin::symmetric(25, 16)).show(ui, |ui| {
+    egui::Frame::new().fill(pal().gray6).corner_radius(4.0).inner_margin(egui::Margin::symmetric(25, 16)).show(ui, |ui| {
         ui.set_width(ui.available_width().min(575.0));
         if !title.is_empty() {
-            ui.label(RichText::new(title).size(16.0).strong().color(DARK));
+            ui.label(RichText::new(title).size(16.0).strong().color(pal().dark));
         }
-        ui.label(RichText::new(message).size(14.0).color(DARK));
+        ui.label(RichText::new(message).size(14.0).color(pal().dark));
     });
 }
 
@@ -311,7 +310,7 @@ fn info_box(ui: &mut egui::Ui, title: &str, message: &str) {
 /// signal, which only matters to callers that care (none here).
 pub fn confirm(ui: &mut egui::Ui, title: &str, line: &str, accept: &str) -> Option<bool> {
     let r = ui.max_rect();
-    ui.painter().rect_filled(r, 0.0, LIGHT);
+    ui.painter().rect_filled(r, 0.0, pal().light);
     let mut res = None;
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         res = Some(false);
@@ -319,16 +318,16 @@ pub fn confirm(ui: &mut egui::Ui, title: &str, line: &str, accept: &str) -> Opti
     let inner = egui::Rect::from_center_size(r.center(), Vec2::new((r.width() - 64.0).max(200.0), 220.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(title).size(20.0).color(DARK));
+            ui.label(RichText::new(title).size(20.0).color(pal().dark));
             ui.add_space(16.0);
-            ui.label(RichText::new(line).size(16.0).color(DARK));
+            ui.label(RichText::new(line).size(16.0).color(pal().dark));
             ui.add_space(32.0);
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - 2.0 * 183.0 - 16.0).max(0.0) / 2.0);
                 if ui.add(egui::Button::new(RichText::new("Cancel").size(15.0)).min_size(Vec2::new(183.0, 32.0))).clicked() {
                     res = Some(false);
                 }
-                let b = egui::Button::new(RichText::new(accept).size(15.0).color(LIGHT)).fill(DARK).min_size(Vec2::new(183.0, 32.0));
+                let b = egui::Button::new(RichText::new(accept).size(15.0).color(pal().light)).fill(pal().dark).min_size(Vec2::new(183.0, 32.0));
                 if ui.add(b).clicked() {
                     res = Some(true);
                 }
@@ -432,7 +431,7 @@ pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<
     }
     let outside = ui.interact(r, ui.scope_id().with("tag-outside"), Sense::click());
     let card = egui::Rect::from_center_size(r.center(), Vec2::new(350.0, if p.create_mode { 180.0 } else { 320.0 }));
-    ui.painter().rect_filled(card, 4.0, LIGHT);
+    ui.painter().rect_filled(card, 4.0, pal().light);
     ui.painter().rect_stroke(card, 4.0, egui::Stroke::new(1.0, Color32::from_gray(0xbb)), egui::StrokeKind::Outside);
     let mut res = None;
     let inside = ui.input(|i| i.pointer.interact_pos()).is_some_and(|q| card.contains(q));
@@ -452,7 +451,7 @@ pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             ui.add_space(20.0);
             ui.horizontal(|ui| {
-                let create = ui.add(egui::Button::new(RichText::new("Create").color(LIGHT)).fill(DARK).min_size(Vec2::new(150.0, 32.0))).clicked();
+                let create = ui.add(egui::Button::new(RichText::new("Create").color(pal().light)).fill(pal().dark).min_size(Vec2::new(150.0, 32.0))).clicked();
                 if (create || enter) && p.create(all) {
                     p.create_mode = false;
                     res = Some(true);
@@ -502,12 +501,12 @@ pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<
 fn all_tags(ui: &mut egui::Ui, p: &mut TagPopup, r: egui::Rect) {
     // Swallow clicks so nothing behind the page gets them.
     ui.interact(r, ui.scope_id().with("all-tags"), Sense::click());
-    ui.painter().rect_filled(r, 0.0, LIGHT);
+    ui.painter().rect_filled(r, 0.0, pal().light);
     let head = egui::Rect::from_min_size(r.min, Vec2::new(r.width(), 64.0));
-    ui.painter().rect_filled(head, 0.0, DARK);
-    ui.painter().text(head.center(), egui::Align2::CENTER_CENTER, "Your tags", egui::FontId::proportional(18.0), LIGHT);
+    ui.painter().rect_filled(head, 0.0, pal().dark);
+    ui.painter().text(head.center(), egui::Align2::CENTER_CENTER, "Your tags", egui::FontId::proportional(18.0), pal().light);
     ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(head.min + Vec2::new(16.0, 16.0), Vec2::new(120.0, 32.0))), |ui| {
-        if ui.add(egui::Button::new(RichText::new("Close").color(LIGHT)).frame(false)).clicked() {
+        if ui.add(egui::Button::new(RichText::new("Close").color(pal().light)).frame(false)).clicked() {
             p.show_all = false;
         }
     });
@@ -546,16 +545,16 @@ pub fn naming(ui: &mut egui::Ui, title: &str, text: &mut String, fresh: bool) ->
         res = Some(false);
     }
     let card = egui::Rect::from_center_size(r.center(), Vec2::new(456.0 + 64.0, 230.0));
-    ui.painter().rect_filled(card, 8.0, LIGHT);
+    ui.painter().rect_filled(card, 8.0, pal().light);
     let inside = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| card.contains(p));
     if backdrop.clicked() && !inside {
         res = Some(false);
     }
     ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(32.0)), |ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new(title).size(20.0).color(DARK));
+            ui.label(RichText::new(title).size(20.0).color(pal().dark));
             ui.add_space(16.0);
-            ui.label(RichText::new("Name").size(18.0).color(DARK));
+            ui.label(RichText::new("Name").size(18.0).color(pal().dark));
             let id = ui.scope_id().with("naming-field");
             let field = ui.add(egui::TextEdit::singleline(text).id(id).font(egui::FontId::proportional(18.0)).desired_width(f32::INFINITY));
             if fresh {
@@ -567,7 +566,7 @@ pub fn naming(ui: &mut egui::Ui, title: &str, text: &mut String, fresh: bool) ->
             }
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             ui.add_space(24.0);
-            let b = egui::Button::new(RichText::new("Create").size(15.0).color(LIGHT)).fill(DARK).min_size(Vec2::new(183.0, 32.0));
+            let b = egui::Button::new(RichText::new("Create").size(15.0).color(pal().light)).fill(pal().dark).min_size(Vec2::new(183.0, 32.0));
             if (ui.add(b).clicked() || enter) && !text.trim().is_empty() {
                 res = Some(true);
             }
@@ -582,12 +581,12 @@ pub fn placeholder(ui: &mut egui::Ui, title: &str, line: &str) -> bool {
     ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 0x88));
     let mut close = ui.input(|i| i.key_pressed(Key::Escape));
     let card = egui::Rect::from_center_size(r.center(), Vec2::new(456.0 + 64.0, 200.0));
-    ui.painter().rect_filled(card, 8.0, LIGHT);
+    ui.painter().rect_filled(card, 8.0, pal().light);
     ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(32.0)), |ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new(title).size(20.0).color(DARK));
+            ui.label(RichText::new(title).size(20.0).color(pal().dark));
             ui.add_space(16.0);
-            ui.label(RichText::new(line).size(14.0).color(DARK));
+            ui.label(RichText::new(line).size(14.0).color(pal().dark));
             ui.add_space(16.0);
             close |= ui.button("Close").clicked();
         });

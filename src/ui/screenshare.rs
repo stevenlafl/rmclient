@@ -8,7 +8,7 @@
 
 use eframe::egui::{self, Align2, Color32, FontId, Rect, TextureHandle, Vec2, ViewportId};
 
-use super::{DARK, LIGHT};
+use super::pal;
 
 const CURSOR: Color32 = Color32::from_rgba_unmultiplied_const(0xf4, 0x15, 0x15, 0xcc);
 const CURSOR_SIZE: f32 = 15.0;
@@ -35,7 +35,7 @@ pub struct Picture {
 
 pub fn paint_picture(pic: &Picture, ui: &egui::Ui, win: Rect) {
     let p = ui.painter();
-    p.text(win.center(), Align2::CENTER_CENTER, CONNECTING, FontId::proportional(15.0), DARK);
+    p.text(win.center(), Align2::CENTER_CENTER, CONNECTING, FontId::proportional(15.0), pal().dark);
     let (Some(tex), true) = (&pic.tex, pic.active) else { return };
     let [fw, fh] = tex.resolution().map(|v| v as f32);
     let dpr = ui.ctx().pixels_per_point().clamp(1.0, 2.0);
@@ -78,14 +78,14 @@ pub fn viewer_id() -> ViewportId {
 /// A sheet over the whole main window, as the app's SheetDialog: title, optional text, buttons.
 pub fn sheet(ui: &mut egui::Ui, title: &str, text: Option<&str>, buttons: impl FnOnce(&mut egui::Ui)) {
     let r = ui.max_rect();
-    ui.painter().rect_filled(r, 0.0, LIGHT);
+    ui.painter().rect_filled(r, 0.0, pal().light);
     let inner = Rect::from_center_size(r.center(), Vec2::new(r.width().min(480.0), 220.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
         ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new(title).size(22.0).color(DARK));
+            ui.label(egui::RichText::new(title).size(22.0).color(pal().dark));
             ui.add_space(12.0);
             if let Some(t) = text {
-                ui.label(egui::RichText::new(t).size(15.0).color(DARK));
+                ui.label(egui::RichText::new(t).size(15.0).color(pal().dark));
                 ui.add_space(20.0);
             }
             ui.horizontal(|ui| {
@@ -98,7 +98,7 @@ pub fn sheet(ui: &mut egui::Ui, title: &str, text: Option<&str>, buttons: impl F
 
 pub fn focus_button(ui: &mut egui::Ui, text: &str, focused: bool) -> egui::Response {
     let b = egui::Button::new(egui::RichText::new(text).size(15.0)).min_size(Vec2::new(100.0, 32.0));
-    let b = if focused { b.stroke(egui::Stroke::new(2.0, DARK)) } else { b };
+    let b = if focused { b.stroke(egui::Stroke::new(2.0, pal().dark)) } else { b };
     ui.add(b)
 }
 
