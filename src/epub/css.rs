@@ -1,6 +1,7 @@
 //! Book stylesheet preprocessing, FUN_1406e7440 (docs/traces/epub.md section 3.4): the seven
 //! regex rewrites the app applies, in order, to every manifest stylesheet before Qt sees it.
-//! The @font-face loading (step 1 there) and the alias replacement (step 3) are not here yet.
+//! Also the @font-face parsing (step 1 there) and the alias replacement (step 3); loading the
+//! font file and naming its family is the caller's.
 //!
 //! The app uses QRegularExpression (PCRE2 with UTF but without Unicode properties), so `\d`,
 //! `\s` and `\w` are ASCII; the patterns here are built the same way. Each rewrite matches,
@@ -158,6 +159,114 @@ pub fn preprocess(css: &mut String, text_scale: f64) {
     });
 }
 
+/// One @font-face block as FUN_140703e40 reads it: the alias is the last `-family:` value up to
+/// its `;` (quotes and trailing spaces kept; the colon must follow directly), the source the
+/// first `url(...)` with every `"` and `'` removed, untrimmed and undecoded
+/// (epub-svg-toc.md section 5.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontFace {
+    pub alias: String,
+    pub src: String,
+}
+
+fn pcre(p: &str, multiline: bool) -> pcre2::bytes::Regex {
+    pcre2::bytes::RegexBuilder::new().utf(true).ucp(false).multi_line(multiline).build(p).expect("pattern")
+}
+
+fn cap_str<'a>(c: &'a pcre2::bytes::Captures, i: usize) -> &'a str {
+    c.get(i).map_or("", |m| std::str::from_utf8(m.as_bytes()).unwrap_or(""))
+}
+
+static FONT_FACE: LazyLock<pcre2::bytes::Regex> = LazyLock::new(|| pcre(r"@font-face\s*{([^}]+)}", true));
+static FONT_FAMILY: LazyLock<pcre2::bytes::Regex> = LazyLock::new(|| pcre(r"(-family):\s*([^\;]+)\s*\;", true));
+static FONT_SRC: LazyLock<pcre2::bytes::Regex> = LazyLock::new(|| pcre(r"url\s*\(([^\)]+)\)", false));
+
+/// The @font-face blocks of a stylesheet's text as read (before the rewrites), the pairs kept
+/// only when both alias and source are non-empty (FUN_1406d9330).
+pub fn font_faces(css: &str) -> Vec<FontFace> {
+    let mut out = Vec::new();
+    for block in FONT_FACE.captures_iter(css.as_bytes()).flatten() {
+        let body = cap_str(&block, 1);
+        let alias = FONT_FAMILY.captures_iter(body.as_bytes()).flatten().last().map(|c| cap_str(&c, 2).to_string()).unwrap_or_default();
+        let src = match FONT_SRC.captures(body.as_bytes()) {
+            Ok(Some(c)) => cap_str(&c, 1).replace(['"', '\''], ""),
+            _ => String::new(),
+        };
+        if !alias.is_empty() && !src.is_empty() {
+            out.push(FontFace { alias, src });
+        }
+    }
+    out
+}
+
+/// The font file's archive path: cleanPath(QFileInfo(stylesheet path).path() + "/" + src)
+/// (FUN_1406e7440, line 1181545-1181617). The stylesheet path is its manifest href.
+pub fn font_path(css_path: &str, src: &str) -> String {
+    super::path::clean_path(&format!("{}/{src}", super::path::file_info_path(css_path)))
+}
+
+/// FUN_1406e7ca0's last step on applicationFontFamilies()[0]: in double quotes when it has a
+/// space and does not already start with one.
+pub fn quote_family(family: &str) -> String {
+    if family.contains(' ') && !family.starts_with('"') { format!("\"{family}\"") } else { family.to_string() }
+}
+
+/// A loaded book font (context +0xe0): the alias, the file's archive path, the family to use.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedFont {
+    pub alias: String,
+    pub path: String,
+    pub family: String,
+}
+
+/// FUN_140706930: every `font-family:` naming `alias` (inserted into the pattern unescaped) gets
+/// `family` instead, each search going on after the replacement. Nothing when they are equal or
+/// the pattern does not compile. Returns the count.
+pub fn replace_alias(css: &mut String, alias: &str, family: &str) -> i32 {
+    if alias == family {
+        return 0;
+    }
+    let pattern = format!(r"(?:font-family\:\s*)({alias})(?:\s*!important)?(?:\s*;|,)");
+    let Ok(re) = pcre2::bytes::RegexBuilder::new().utf(true).ucp(false).multi_line(true).build(&pattern) else {
+        log::warn!("invalid font alias pattern for {alias:?}");
+        return 0;
+    };
+    let mut count = 0;
+    let mut from = 0;
+    loop {
+        let mut locs = re.capture_locations();
+        let (start, end) = match re.captures_read_at(&mut locs, css.as_bytes(), from) {
+            Ok(Some(_)) => locs.get(1).expect("group 1"),
+            _ => break,
+        };
+        css.replace_range(start..end, family);
+        from = start + family.len();
+        count += 1;
+    }
+    count
+}
+
+/// FUN_140705a00 on one processed stylesheet: the loaded fonts in order, an alias already
+/// replaced in this stylesheet skipped, a record with an empty alias or family skipped with
+/// "Missing alias:". FUN_1406e94b0 runs it on every stylesheet, in list order, only when some
+/// font loaded.
+pub fn replace_aliases(css: &mut String, fonts: &[LoadedFont]) -> i32 {
+    let mut done: Vec<&str> = Vec::new();
+    let mut count = 0;
+    for f in fonts {
+        if done.contains(&f.alias.as_str()) {
+            continue;
+        }
+        if f.alias.is_empty() || f.family.is_empty() {
+            log::warn!("Missing alias: {:?} - resolved family: {:?}", f.alias, f.family);
+            continue;
+        }
+        count += replace_alias(css, &f.alias, &f.family);
+        done.push(&f.alias);
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +312,43 @@ mod tests {
         // The space after the semicolon stays.
         assert_eq!(run("p { background-color: initial; color: red }"), "p {  color: red }");
         assert_eq!(run("p { text-align: justify }"), "p { text-align: left }");
+    }
+
+    #[test]
+    fn font_face_blocks() {
+        // epub-svg-toc.md 5.1.
+        let f = font_faces("@font-face { font-family: \"Charis SIL\"; src: url(../Fonts/x.ttf); }");
+        assert_eq!(f, vec![FontFace { alias: "\"Charis SIL\"".into(), src: "../Fonts/x.ttf".into() }]);
+        let f = font_faces("@font-face {font-family: Foo ;src: url( \"a.ttf\" ), url(b.woff2)}");
+        assert_eq!(f, vec![FontFace { alias: "Foo ".into(), src: " a.ttf ".into() }]);
+        // The colon must follow -family; the last declaration needs its ;.
+        assert!(font_faces("@font-face { font-family : Foo; src: url(a.ttf) }").is_empty());
+        assert!(font_faces("@font-face { src: url(a.ttf); font-family: Foo }").is_empty());
+        // The last -family wins.
+        assert_eq!(font_faces("@font-face{font-family:A;x-family:B;src:url(a)}")[0].alias, "B");
+        assert_eq!(font_path("OEBPS/Styles/main.css", "../Fonts/a.ttf"), "OEBPS/Fonts/a.ttf");
+        assert_eq!(font_path("main.css", "./fonts/a.ttf"), "fonts/a.ttf");
+        assert_eq!(quote_family("Charis SIL"), "\"Charis SIL\"");
+        assert_eq!(quote_family("Gentium"), "Gentium");
+    }
+
+    #[test]
+    fn alias_replacement() {
+        let mut c = "p { font-family: \"MyFont\"; } h1 { font-family:\"MyFont\" !important; } b { font-family: \"MyFont\", serif }".to_string();
+        assert_eq!(replace_alias(&mut c, "\"MyFont\"", "\"Charis SIL\""), 3);
+        assert_eq!(c, "p { font-family: \"Charis SIL\"; } h1 { font-family:\"Charis SIL\" !important; } b { font-family: \"Charis SIL\", serif }");
+        // Not at the end of a value list, and not without a delimiter.
+        let mut c = "p { font-family: serif, MyFont; } q { font-family: MyFont }".to_string();
+        assert_eq!(replace_alias(&mut c, "MyFont", "X"), 0);
+        // The same alias twice in the records is replaced once; an empty family is skipped.
+        let fonts = [
+            LoadedFont { alias: "A".into(), path: "a".into(), family: "B".into() },
+            LoadedFont { alias: "A".into(), path: "a2".into(), family: "C".into() },
+            LoadedFont { alias: "D".into(), path: "d".into(), family: String::new() },
+        ];
+        let mut c = "p{font-family:A;}q{font-family:D;}".to_string();
+        assert_eq!(replace_aliases(&mut c, &fonts), 1);
+        assert_eq!(c, "p{font-family:B;}q{font-family:D;}");
     }
 
     #[test]
