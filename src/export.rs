@@ -844,6 +844,28 @@ mod tests {
     }
 
     #[test]
+    fn the_render_matrix_follows_page_rotation() {
+        // A 100 x 200 pt box; the scene's top-left corner (x = -dx, y = 0) lands on the
+        // displayed top-left for each /Rotate, and +x runs along the displayed width.
+        let bx = (0.0, 0.0, 100.0, 200.0);
+        let at = |rot, x: f64, y: f64| PdfXf { dx: 50.0, rot, bx }.map(x, y);
+        let k = PdfXf::K;
+        assert_eq!(at(0, -50.0, 0.0), (0.0, 200.0));
+        assert_eq!(at(1, -50.0, 0.0), (0.0, 0.0));
+        assert_eq!(at(2, -50.0, 0.0), (100.0, 0.0));
+        assert_eq!(at(3, -50.0, 0.0), (100.0, 200.0));
+        let step = |rot| {
+            let (a, b) = (at(rot, -50.0, 0.0), at(rot, 50.0, 0.0));
+            ((b.0 - a.0) / k, (b.1 - a.1) / k)
+        };
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+        assert!(near(step(0), (100.0, 0.0)));
+        assert!(near(step(1), (0.0, 100.0)));
+        assert!(near(step(2), (-100.0, 0.0)));
+        assert!(near(step(3), (0.0, -100.0)));
+    }
+
+    #[test]
     fn contours_trace_a_square_with_a_hole() {
         let (w, h) = (4, 4);
         let mut l = vec![u32::MAX; 16];

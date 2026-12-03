@@ -28,7 +28,7 @@ pub enum Out {
 pub struct DocumentView {
     pub id: String,
     pub name: String,
-    doc: scene::Doc,
+    pub(crate) doc: scene::Doc,
     pub current: usize,
     /// lastOpenedPage when the document was opened, to tell whether close changes it.
     pub opened_page: usize,

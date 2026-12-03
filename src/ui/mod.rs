@@ -164,7 +164,8 @@ pub struct App {
     /// The DocumentView sheet over the library, while a document is open (main.md 10.1).
     document: Option<document::DocumentView>,
     /// Dev hook RMCLIENT_OPEN_DOCUMENT=<id>: opens that document once it is in the library;
-    /// `export:<id>` selects it and opens the Export dialog instead.
+    /// `export:<id>` selects it and opens the Export dialog instead; `select:<id>` only selects
+    /// its tile.
     auto_open: Option<String>,
 }
 
@@ -260,8 +261,8 @@ impl App {
     }
 
     /// ExportDialog (dialogs.md 3.3): Selected, File format and Options columns and an Export
-    /// button. Returns true when it closes. Not built: page mode, the export PasswordDialog for
-    /// locked documents, and PDF itself (its export logs and reports the failure).
+    /// button. Returns true when it closes. Not built: page mode and the export PasswordDialog
+    /// for locked documents (their export fails without the password).
     fn export_dialog_ui(&mut self, ui: &mut egui::Ui) -> bool {
         use crate::export::Format;
         let r = ui.max_rect();
@@ -382,7 +383,9 @@ impl App {
             // as validUniqueFilePath(folder, name, "pdf").
             let target = if folder.is_dir() { crate::library::edit::unique_file_path(folder, &e.name, "pdf") } else { folder.to_owned() };
             let doc = crate::scene::Doc::open(dir, &e.id);
-            let bytes = crate::export::pdf_document(&doc, crate::export::is_landscape(dir, &e.id), None, false)?;
+            // keepPassword is set only for a locked document (exportFile).
+            let keep = e.locked_by_password && self.export_dialog.1;
+            let bytes = crate::export::pdf_document(&doc, crate::export::is_landscape(dir, &e.id), None, keep)?;
             std::fs::write(&target, bytes).map_err(|err| anyhow::anyhow!("failed to open output file {} for writing: {err}", target.display()))?;
             return Ok(target);
         }
@@ -1047,13 +1050,15 @@ impl App {
         let ctx = ui.ctx().clone();
         let hook = self.auto_open.clone();
         if let Some(h) = hook {
-            let (export, id) = match h.strip_prefix("export:") {
-                Some(i) => (true, i.to_owned()),
-                None => (false, h.clone()),
+            let (mode, id) = match h.split_once(':') {
+                Some((m @ ("export" | "select"), i)) => (m, i.to_owned()),
+                _ => ("open", h.clone()),
             };
             if self.entries.iter().any(|e| e.id == id) {
                 self.auto_open = None;
-                if export {
+                if mode == "select" {
+                    self.library.selection = vec![id];
+                } else if mode == "export" {
                     self.library.selection = vec![id];
                     self.run(&ctx, A::Export);
                 } else {
@@ -1229,6 +1234,9 @@ impl App {
                     self.open_unlocked(&ctx, &id, page, Some(pw));
                 } else if let Some(d) = self.password.as_mut() {
                     d.invalid = true;
+                    // The dialog stays up for another try with the field focused (egui drops
+                    // focus on Return).
+                    d.fresh = true;
                 }
             }
             None => {}
@@ -1894,6 +1902,50 @@ mod tests {
     /// The dialogs and the rename field, driven through real frames: New folder with Return,
     /// rename by typing over the selected name, Escape on the delete confirmation, and the
     /// read-only gate.
+    #[test]
+    fn password_dialog_through_frames() {
+        crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-pwframes-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "55555555-5555-4555-8555-555555555555";
+        std::fs::write(dir.join(format!("{id}.metadata")), r#"{"visibleName":"Locked PDF","type":"DocumentType","parent":"","lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{id}.content")), r#"{"fileType":"pdf","formatVersion":1,"lockedByPassword":true,"originalPageCount":1,"pageCount":1,"pages":["l1"],"redirectionPageMap":[0]}"#).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pdf/locked-secret.pdf"), dir.join(format!("{id}.pdf"))).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        let key = |k: egui::Key| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        app.open_document(&ctx, id, None);
+        assert!(app.password.is_some() && app.document.is_none(), "a locked document asks first");
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("nope".into())]);
+        frame(&mut app, vec![key(egui::Key::Enter)]);
+        let d = app.password.as_ref().expect("a wrong password keeps the dialog");
+        assert!(d.invalid, "and shows Incorrect password");
+        assert!(app.document.is_none());
+        // Typing clears the error; the right password opens the document with it.
+        frame(&mut app, vec![]);
+        let backspaces = (0..4).map(|_| key(egui::Key::Backspace)).collect();
+        frame(&mut app, backspaces);
+        assert!(!app.password.as_ref().unwrap().invalid);
+        frame(&mut app, vec![egui::Event::Text("secret".into())]);
+        frame(&mut app, vec![key(egui::Key::Enter)]);
+        assert!(app.password.is_none(), "closed");
+        let doc = app.document.as_ref().expect("opened");
+        assert_eq!(doc.doc.password.as_deref(), Some("secret"));
+        // Every open asks again (the flag is never cleared).
+        app.document = None;
+        app.open_document(&ctx, id, None);
+        assert!(app.password.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn edit_dialogs_through_frames() {
         use crate::library::edit;
