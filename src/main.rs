@@ -197,6 +197,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
         "reMarkable",
         opts,
         Box::new(move |cc| {
+            ui::use_windows_wheel(&cc.egui_ctx);
             ctx_tx.send(cc.egui_ctx.clone()).ok();
             ctx2_tx.send(cc.egui_ctx.clone()).ok();
             Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library")).with_sync_kick(ui_kick).with_writable(writable)))

@@ -325,26 +325,24 @@ fn props_default(a: A, c: &Ctx) -> Props {
     }
 }
 
-/// Shortcuts as Windows maps them (main.md 4.4). The first is the one menus show.
+/// Shortcuts as Windows maps them (main.md 4.4). An Action's `shortcut: StandardKey.X` binds
+/// only the primary key of Qt's Windows list (qquickaction.cpp:91-96, QKeySequence(StandardKey)
+/// keeps the first binding), so Ctrl+W, Ctrl+Shift+Z, Alt+Enter, Ctrl+Insert, Shift+Insert,
+/// Shift+Del and Alt+Backspace are not app shortcuts (docs/traces/qt-runtime.md 2). Text fields
+/// keep their own editing keys.
 pub fn shortcuts(a: A, c: &Ctx) -> Vec<KeyboardShortcut> {
     use A::*;
     let ctrl = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
     let ctrl_shift = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
-    let shift = |k| KeyboardShortcut::new(Modifiers::SHIFT, k);
-    let alt = |k| KeyboardShortcut::new(Modifiers::ALT, k);
     let plain = |k| KeyboardShortcut::new(Modifiers::NONE, k);
     match a {
-        Copy => vec![ctrl(Key::C), ctrl(Key::Insert)],
-        Cut => vec![ctrl(Key::X), shift(Key::Delete)],
-        Paste => vec![ctrl(Key::V), shift(Key::Insert)],
+        Copy => vec![ctrl(Key::C)],
+        Cut => vec![ctrl(Key::X)],
+        Paste => vec![ctrl(Key::V)],
         Move => vec![ctrl_shift(Key::M)],
         PasteWithoutFormatting => vec![ctrl_shift(Key::V)],
-        Undo => vec![ctrl(Key::Z), alt(Key::Backspace)],
-        Redo => vec![
-            ctrl(Key::Y),
-            ctrl_shift(Key::Z),
-            KeyboardShortcut::new(Modifiers::ALT | Modifiers::SHIFT, Key::Backspace),
-        ],
+        Undo => vec![ctrl(Key::Z)],
+        Redo => vec![ctrl(Key::Y)],
         Title => vec![ctrl(Key::Num1)],
         Subheading => vec![ctrl(Key::Num2)],
         Subheading2 => vec![ctrl(Key::Num3)],
@@ -354,7 +352,7 @@ pub fn shortcuts(a: A, c: &Ctx) -> Vec<KeyboardShortcut> {
         Checkbox => vec![ctrl(Key::Num7)],
         Bold => vec![ctrl(Key::B)],
         Italic => vec![ctrl(Key::I)],
-        FullScreen => vec![plain(Key::F11), alt(Key::Enter)],
+        FullScreen => vec![plain(Key::F11)],
         ZoomIn => vec![ctrl(Key::Plus), ctrl(Key::Equals)],
         ZoomOut => vec![ctrl(Key::Minus)],
         ZoomReset => vec![ctrl(Key::Num0)],
@@ -365,7 +363,7 @@ pub fn shortcuts(a: A, c: &Ctx) -> Vec<KeyboardShortcut> {
             let _ = c;
             vec![plain(Key::Delete)]
         }
-        Close => vec![ctrl(Key::F4), ctrl(Key::W)],
+        Close => vec![ctrl(Key::F4)],
         ImportFiles => vec![ctrl(Key::I)],
         CreateCollection => vec![ctrl_shift(Key::N)],
         CreateQuicksheet => vec![ctrl(Key::O)],
@@ -458,6 +456,17 @@ mod tests {
         assert!(n.visible && n.enabled);
         assert!(props(A::ZoomIn, &c).enabled && !props(A::ZoomReset, &c).enabled);
         assert!(!props(A::FitToWidth, &c).enabled);
+    }
+
+    #[test]
+    fn standard_keys_bind_only_their_primary_key() {
+        let c = Ctx::default();
+        let ctrl = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
+        assert_eq!(shortcuts(A::Close, &c), vec![ctrl(Key::F4)]);
+        assert_eq!(shortcuts(A::Redo, &c), vec![ctrl(Key::Y)]);
+        assert_eq!(shortcuts(A::Undo, &c), vec![ctrl(Key::Z)]);
+        assert_eq!(shortcuts(A::Copy, &c), vec![ctrl(Key::C)]);
+        assert_eq!(shortcuts(A::FullScreen, &c), vec![KeyboardShortcut::new(Modifiers::NONE, Key::F11)]);
     }
 
     #[test]

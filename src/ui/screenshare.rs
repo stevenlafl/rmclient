@@ -2,7 +2,7 @@
 //!
 //! - The accept dialog and the "no longer active" dialog are sheets over the main window.
 //! - The viewer is a separate window "Screen Share", created when the channel opens and closed
-//!   on disconnect. Closing it (title bar, Ctrl+W, Ctrl+F4) stops the session.
+//!   on disconnect. Closing it (title bar or Ctrl+F4) stops the session.
 //! - Picture: the largest framebuffer-shaped box that fits once rotated, smooth-scaled, turned
 //!   counter-clockwise by the tablet's rotation. Pen cursor: 15 px disc, #F41515 at 80% alpha.
 

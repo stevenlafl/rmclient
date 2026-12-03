@@ -19,7 +19,7 @@ const ITEM_DOWN: Color32 = Color32::from_rgb(0xd9, 0xd2, 0xc4);
 const ITEM_SELECTED: Color32 = Color32::from_rgb(0xe0, 0xda, 0xcc);
 const ITEM_TEXT: Color32 = Color32::from_rgb(0x2c, 0x28, 0x26);
 /// SidebarItem: 24 padding + (24 icon or 16 px label over an empty 18 px description) + 24
-/// (ark.md 4.13; the empty description line is inferred, ark.md open question).
+/// (ark.md 4.13). An empty FixedHeight Text is one 18 px line (qquicktext.cpp:456-478).
 const ITEM_HEIGHT: f32 = 90.0;
 /// navigationHeaderBarHeight 128 x 0.5.
 const HEADER_HEIGHT: f32 = 64.0;
@@ -681,19 +681,16 @@ impl Library {
         let margin = 21.0;
         let avail = ui.available_width() - 2.0 * margin - 1.0;
         self.grid_avail = avail;
-        // WheelHandler with Ctrl: gridZoomFactor += angleDelta.y / 120. A wheel line is one
-        // 120 step; pixel deltas are taken as angleDelta units (approximate: Qt's angleDelta
-        // for touchpads is platform-dependent).
+        // WheelHandler with Ctrl: gridZoomFactor += angleDelta.y / 120 (EntryGridView.qml:174),
+        // so a touchpad gives fractional steps.
         if ui.rect_contains_pointer(ui.max_rect()) {
             let steps: f32 = ui.input(|i| {
                 i.events
                     .iter()
                     .filter_map(|e| match e {
-                        egui::Event::MouseWheel { unit, delta, modifiers, .. } if modifiers.command => Some(match unit {
-                            egui::MouseWheelUnit::Line => delta.y,
-                            egui::MouseWheelUnit::Page => delta.y * 3.0,
-                            egui::MouseWheelUnit::Point => delta.y / 120.0,
-                        }),
+                        egui::Event::MouseWheel { unit, delta, modifiers, .. } if modifiers.command => {
+                            Some(super::angle_delta_y(*unit, *delta) / super::ANGLE_PER_NOTCH)
+                        }
                         _ => None,
                     })
                     .sum()

@@ -76,7 +76,7 @@ pub struct App {
     /// Set by the viewer window when the user closes it.
     viewer_closed: Arc<AtomicBool>,
     /// main.qml activeWindow is the viewer: set when the viewer is created, cleared when the main
-    /// window becomes active. Ctrl+W in the viewer and View > fullscreen depend on it.
+    /// window becomes active. Ctrl+F4 in the viewer and View > fullscreen depend on it.
     viewer_is_active_window: Arc<AtomicBool>,
     main_focused: bool,
     dirty: Option<(u16, u16, u16, u16)>,
@@ -128,6 +128,29 @@ pub struct App {
     export_folder: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// WinSparkle's updater (PlatformApp +0x1d8): its own window over everything.
     updater: update::Updater,
+}
+
+/// Windows wheel units (docs/traces/qt-runtime.md 4, 7): pixelDelta is always 0 and angleDelta
+/// is 120 per notch, and the app's QML scrolls by angleDelta as pixels
+/// (MouseWheelScrollHandler: contentY += -angleDelta.y). With a line worth 120 points, egui's
+/// scroll delta is already in angle units; touchpad point deltas pass through, as Windows
+/// precision touchpads arrive in 1/120-notch units (approximate). egui spreads a notch over
+/// about 0.1 s where the app jumps (WheelState::after_events has no off switch); the distance
+/// is the same.
+pub fn use_windows_wheel(ctx: &egui::Context) {
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = ANGLE_PER_NOTCH);
+}
+
+pub const ANGLE_PER_NOTCH: f32 = 120.0;
+
+/// One wheel event's vertical delta in Windows angle units.
+pub fn angle_delta_y(unit: egui::MouseWheelUnit, delta: egui::Vec2) -> f32 {
+    match unit {
+        egui::MouseWheelUnit::Line => delta.y * ANGLE_PER_NOTCH,
+        // Windows has no page unit; three lines per notch is its default.
+        egui::MouseWheelUnit::Page => delta.y * 3.0 * ANGLE_PER_NOTCH,
+        egui::MouseWheelUnit::Point => delta.y,
+    }
 }
 
 impl App {
@@ -985,7 +1008,8 @@ impl App {
                 let ctrl = |k| i.modifiers.matches_exact(Modifiers::COMMAND) && i.key_pressed(k);
                 (
                     i.viewport().close_requested(),
-                    ctrl(Key::W) || ctrl(Key::F4),
+                    // Shortcut { sequence: StandardKey.Close } binds Ctrl+F4 only on Windows.
+                    ctrl(Key::F4),
                     i.viewport().fullscreen,
                     i.viewport().focused == Some(true),
                     i.key_pressed(Key::F11),
@@ -993,7 +1017,7 @@ impl App {
             });
             // UX-FIX(main.qml:187-191, ActionManager.qml:325-338): the app sets activeWindow to
             // the viewer only when it is created and moves it to the main window whenever that
-            // becomes active, never back, so after one visit to the main window Ctrl+W in the
+            // becomes active, never back, so after one visit to the main window Ctrl+F4 in the
             // viewer does nothing. We make the viewer activeWindow again whenever it has focus,
             // so the shortcut always works where it is pressed.
             if focused {
@@ -1171,6 +1195,16 @@ mod tests {
     /// A dialog over the library takes the keyboard: Enter under the delete confirmation does
     /// not open the focused folder behind it, and does once the dialog is gone.
     #[test]
+    fn wheel_notch_is_120_angle_units() {
+        let d = egui::vec2(0.0, 1.0);
+        assert_eq!(angle_delta_y(egui::MouseWheelUnit::Line, d), 120.0);
+        assert_eq!(angle_delta_y(egui::MouseWheelUnit::Point, d * 30.0), 30.0);
+        let ctx = egui::Context::default();
+        use_windows_wheel(&ctx);
+        assert_eq!(ctx.options(|o| o.input_options.line_scroll_speed), 120.0);
+    }
+
+    #[test]
     fn grid_keys_are_inert_under_a_dialog() {
         use crate::library::edit;
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
@@ -1183,7 +1217,7 @@ mod tests {
         app.library.selection = vec![a.clone()];
         app.library.focus = Some(a.clone());
         let ctx = egui::Context::default();
-        let mut enter = |app: &mut App| {
+        let enter = |app: &mut App| {
             let mut input = egui::RawInput::default();
             input.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
             ctx.run_ui(input, |ui| {
