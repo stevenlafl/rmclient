@@ -616,7 +616,7 @@ fn safe_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().context("no parent")?;
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".rmclient-{}.tmp", uuid::Uuid::new_v4().simple()));

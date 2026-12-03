@@ -120,7 +120,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
     // The engine's events go to the UI, except SyncComplete, which kicks the sync task.
     let (engine_tx, mut engine_rx) = mpsc::unbounded_channel::<engine::Event>();
     let kick: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>> = Arc::default();
-    let (k, ui_ev) = (kick.clone(), ev_tx.clone());
+    let (k, ui_ev, ui_kick) = (kick.clone(), ev_tx.clone(), kick.clone());
     rt.spawn(async move {
         while let Some(e) = engine_rx.recv().await {
             if e == engine::Event::SyncComplete {
@@ -185,7 +185,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
         Box::new(move |cc| {
             ctx_tx.send(cc.egui_ctx.clone()).ok();
             ctx2_tx.send(cc.egui_ctx.clone()).ok();
-            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library"))))
+            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library")).with_sync_kick(ui_kick)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;

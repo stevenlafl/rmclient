@@ -37,11 +37,26 @@ pub struct Library {
     pub selection: Vec<String>,
     pub search_visible: bool,
     pub grid_zoom: f32,
+    /// selection.renameId and the tile's text field (library.md 4.1, Rename).
+    pub rename_id: Option<String>,
+    rename_text: String,
+    rename_focus: bool,
 }
 
 impl Default for Library {
     fn default() -> Self {
-        Self { filter: Filter::Documents, dir: String::new(), path: Vec::new(), under_trash: false, selection: Vec::new(), search_visible: false, grid_zoom: 1.0 }
+        Self {
+            filter: Filter::Documents,
+            dir: String::new(),
+            path: Vec::new(),
+            under_trash: false,
+            selection: Vec::new(),
+            search_visible: false,
+            grid_zoom: 1.0,
+            rename_id: None,
+            rename_text: String::new(),
+            rename_focus: false,
+        }
     }
 }
 
@@ -86,7 +101,7 @@ impl Slot {
 }
 
 /// What the library asks the app to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Out {
     Action(A),
     OpenSettings,
@@ -94,6 +109,8 @@ pub enum Out {
     TopLevel,
     /// Double-click on a document: openEntry (the viewer is stage 3).
     Open,
+    /// updateVisibleName: LibraryController.setVisibleName(id, text).
+    Rename(String, String),
 }
 
 /// Tile sizes (library.md 3.2).
@@ -179,9 +196,31 @@ impl Library {
 
     /// LibraryNavigator::navigateTo for a collection: into the folder, path extended.
     fn enter(&mut self, e: &Entry) {
+        self.navigate_to(&e.id);
+    }
+
+    pub fn navigate_to(&mut self, id: &str) {
         self.selection.clear();
         self.filter = Filter::Documents;
-        self.dir = e.id.clone();
+        self.dir = id.into();
+    }
+
+    /// NavigatorSelection.rename(): the tile's text field opens with the current name, all of
+    /// it selected, when exactly one entry is selected.
+    pub fn start_rename(&mut self, all: &[Entry]) {
+        if let [id] = self.selection.as_slice()
+            && let Some(e) = all.iter().find(|e| &e.id == id)
+        {
+            self.rename_id = Some(id.clone());
+            self.rename_text = e.name.clone();
+            self.rename_focus = true;
+        }
+    }
+
+    /// The Cancel button and Escape on a selection: renameId cleared, then the selection.
+    fn cancel_selection(&mut self) {
+        self.rename_id = None;
+        self.selection.clear();
     }
 
     /// updatePath: for the Documents and Collections filters, walk from the current folder to
@@ -252,6 +291,13 @@ impl Library {
         self.update_path(entries);
         let settings_open = settings.is_some();
         let mut out = Vec::new();
+        // Deselecting the tile while renaming commits the typed text (onSelectedChanged).
+        if let Some(id) = self.rename_id.clone()
+            && !self.selection.contains(&id)
+        {
+            self.rename_id = None;
+            out.push(Out::Rename(id, self.rename_text.clone()));
+        }
         let font = FontId::proportional(16.0);
         let slots = [Slot::MyFiles, Slot::Notebooks, Slot::Pdfs, Slot::Ebooks, Slot::Favorites, Slot::Tags, Slot::Trash, Slot::Settings];
         let widest = slots
@@ -300,7 +346,32 @@ impl Library {
                 draw(ui);
                 return;
             }
-            // ActionHeader: the NavigationBar (no selection yet, so the ActionBar never shows).
+            // ActionHeader: the ActionBar while something is selected (main.md 9.5), else the
+            // NavigationBar.
+            if !self.selection.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.set_height(HEADER_HEIGHT);
+                    ui.add_space(16.0);
+                    if ui.button("Cancel").clicked() {
+                        self.cancel_selection();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(16.0);
+                        for (a, text) in [
+                            (A::Delete, "Delete"),
+                            (A::Restore, "Restore"),
+                            (A::Export, "Export"),
+                            (A::Rename, "Rename"),
+                            (A::Bookmark, "Favorite"),
+                            (A::Tag, "Tag"),
+                        ] {
+                            if actions::props(a, c).enabled && ui.button(text).clicked() {
+                                out.push(Out::Action(a));
+                            }
+                        }
+                    });
+                });
+            } else {
             ui.horizontal(|ui| {
                 ui.set_height(HEADER_HEIGHT);
                 if !self.path.is_empty() && ui.button("Back").clicked() {
@@ -325,6 +396,7 @@ impl Library {
                     }
                 });
             });
+            }
             ui.add_space(10.0);
             // ContentEntriesHeader: breadcrumbs (the sort button hides while the view is empty).
             ui.horizontal(|ui| {
@@ -347,7 +419,7 @@ impl Library {
             });
             let (folders, files) = self.view(entries);
             if !folders.is_empty() || !files.is_empty() {
-                self.grid(ui, entries, &folders, &files, &mut out);
+                self.grid(ui, c, entries, &folders, &files, &mut out);
             } else if let Some((title, desc)) = self.empty_view() {
                 let r = ui.available_rect_before_wrap();
                 let w = (r.width() - 2.0 * 112.0).max(100.0);
@@ -367,7 +439,7 @@ impl Library {
 
 impl Library {
     /// GridViewHeader folder rows over the EntryGridView files (library.md 3, 4).
-    fn grid(&mut self, ui: &mut egui::Ui, all: &[Entry], folders: &[&Entry], files: &[&Entry], out: &mut Vec<Out>) {
+    fn grid(&mut self, ui: &mut egui::Ui, c: &Ctx, all: &[Entry], folders: &[&Entry], files: &[&Entry], out: &mut Vec<Out>) {
         let margin = 21.0;
         let avail = ui.available_width() - 2.0 * margin - 1.0;
         let columns = ((avail / GRID_ITEM).round() - self.grid_zoom).clamp(2.0, 16.0);
@@ -381,8 +453,12 @@ impl Library {
         };
         let ctrl = ui.input(|i| i.modifiers.command);
         let mut clicked: Option<(String, bool)> = None;
+        let mut right: Option<String> = None;
         let mut enter: Option<Entry> = None;
         let selection = self.selection.clone();
+        let renaming = self.rename_id.clone();
+        let (rename_text, rename_focus) = (&mut self.rename_text, &mut self.rename_focus);
+        let mut rename_done: Option<(String, String)> = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let left = ui.cursor().left() + margin;
@@ -393,11 +469,39 @@ impl Library {
                         let rect = egui::Rect::from_min_size(egui::pos2(left + i as f32 * w, top), Vec2::new(w, h));
                         let resp = ui.interact(rect, ui.scope_id().with(&e.id), Sense::click());
                         let selected = selection.contains(&e.id);
-                        if folder {
-                            folder_tile(ui, rect.shrink(8.0), e, selected, resp.hovered(), all);
+                        let r = rect.shrink(8.0);
+                        let editing = renaming.as_deref() == Some(e.id.as_str());
+                        let name_rect = if folder {
+                            folder_tile(ui, r, e, selected, resp.hovered(), all, editing);
+                            egui::Rect::from_min_size(egui::pos2(r.left() + 35.0, r.center().y - 12.0), Vec2::new(r.width() - 46.0, 24.0))
                         } else {
-                            document_tile(ui, rect.shrink(8.0), e, selected, resp.hovered(), all);
+                            document_tile(ui, r, e, selected, resp.hovered(), all, editing);
+                            egui::Rect::from_min_size(egui::pos2(r.left(), r.bottom() - BOTTOM + 4.0), Vec2::new(r.width(), 24.0))
+                        };
+                        if editing {
+                            let id = ui.scope_id().with(("rename", &e.id));
+                            let size = if folder { 16.0 } else { 16.0 };
+                            let te = egui::TextEdit::singleline(rename_text).id(id).font(FontId::proportional(size));
+                            let r = ui.put(name_rect, te);
+                            if std::mem::take(rename_focus) {
+                                r.request_focus();
+                                if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                                    st.cursor.set_char_range(Some(egui::text_selection::CCursorRange::select_all_str(rename_text)));
+                                    st.store(ui.ctx(), id);
+                                }
+                            }
+                            let (enter_key, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                            if r.lost_focus() && enter_key {
+                                rename_done = Some((e.id.clone(), rename_text.clone()));
+                            } else if r.has_focus() && esc {
+                                // Escape resets the text only; the field stays open.
+                                *rename_text = e.name.clone();
+                            }
                         }
+                        if resp.secondary_clicked() {
+                            right = Some(e.id.clone());
+                        }
+                        resp.context_menu(|ui| context_menu(ui, c, out));
                         if resp.double_clicked() {
                             if folder {
                                 enter = Some((*e).clone());
@@ -417,10 +521,19 @@ impl Library {
             }
             row(ui, files, columns, tile_w, tile_h, false);
         });
+        if let Some((id, text)) = rename_done {
+            self.rename_id = None;
+            out.push(Out::Rename(id, text));
+        }
         if let Some(e) = enter {
             self.enter(&e);
         } else if let Some((id, ctrl)) = clicked {
             self.click(id, ctrl);
+        } else if let Some(id) = right {
+            // openContextMenu: select it if not selected.
+            if !self.selection.contains(&id) {
+                self.selection = vec![id];
+            }
         }
     }
 
@@ -440,7 +553,31 @@ impl Library {
     }
 }
 
-fn folder_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry]) {
+/// The tile's context menu (library.md 5): Open in a new window; Export...; Favorite; Rename;
+/// Restore (Trash only); Cut; Copy; Tag; Delete.
+fn context_menu(ui: &mut egui::Ui, c: &Ctx, out: &mut Vec<Out>) {
+    let mut item = |ui: &mut egui::Ui, a: A, visible: bool| {
+        let pr = actions::props(a, c);
+        if visible && ui.add_enabled(pr.enabled, egui::Button::new(pr.text)).clicked() {
+            out.push(Out::Action(a));
+            ui.close();
+        }
+    };
+    item(ui, A::OpenWindow, true);
+    item(ui, A::Export, true);
+    ui.separator();
+    item(ui, A::Bookmark, true);
+    item(ui, A::Rename, true);
+    item(ui, A::Restore, c.is_trash());
+    ui.separator();
+    item(ui, A::Cut, true);
+    item(ui, A::Copy, true);
+    ui.separator();
+    item(ui, A::Tag, true);
+    item(ui, A::Delete, true);
+}
+
+fn folder_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool) {
     let fill = if selected { DARK } else if hovered { GRAY3 } else { GRAY4 };
     let p = ui.painter();
     p.rect_filled(r, 2.0, fill);
@@ -453,14 +590,16 @@ fn folder_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered:
     } else {
         p.rect_stroke(icon, 1.0, egui::Stroke::new(1.5, text), egui::StrokeKind::Inside);
     }
-    let name = elide(ui, &e.name, FontId::proportional(14.0), r.width() - 11.0 * 2.0 - 24.0);
-    p.text(egui::pos2(r.left() + 11.0 + 24.0, r.center().y), egui::Align2::LEFT_CENTER, name, FontId::proportional(14.0), text);
+    if !editing {
+        let name = elide(ui, &e.name, FontId::proportional(14.0), r.width() - 11.0 * 2.0 - 24.0);
+        p.text(egui::pos2(r.left() + 11.0 + 24.0, r.center().y), egui::Align2::LEFT_CENTER, name, FontId::proportional(14.0), text);
+    }
     if e.pinned {
         p.text(egui::pos2(r.right() - 11.0, r.center().y), egui::Align2::RIGHT_CENTER, "\u{2605}", FontId::proportional(14.0), text);
     }
 }
 
-fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry]) {
+fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool) {
     let p = ui.painter();
     let cover = egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.bottom() - BOTTOM));
     if hovered {
@@ -469,8 +608,10 @@ fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovere
     p.rect_filled(cover, 2.0, Color32::WHITE);
     let edge = if selected { egui::Stroke::new(3.0, DARK) } else { egui::Stroke::new(1.0, GRAY3) };
     p.rect_stroke(cover, 2.0, edge, egui::StrokeKind::Inside);
-    let name = elide(ui, &e.name, FontId::proportional(16.0), r.width() - if e.pinned { 20.0 } else { 0.0 });
-    p.text(egui::pos2(r.left(), cover.bottom() + 6.0), egui::Align2::LEFT_TOP, name, FontId::proportional(16.0), DARK);
+    if !editing {
+        let name = elide(ui, &e.name, FontId::proportional(16.0), r.width() - if e.pinned { 20.0 } else { 0.0 });
+        p.text(egui::pos2(r.left(), cover.bottom() + 6.0), egui::Align2::LEFT_TOP, name, FontId::proportional(16.0), DARK);
+    }
     if e.pinned {
         p.text(egui::pos2(r.right(), cover.bottom() + 6.0), egui::Align2::RIGHT_TOP, "\u{2605}", FontId::proportional(16.0), DARK);
     }

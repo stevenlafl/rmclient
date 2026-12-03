@@ -47,7 +47,21 @@ enum Dialog {
     WhatsNew,
     Naming(&'static str),
     Export,
+    /// navigator._confirmDeleteDialog with its title (main.md 9.9).
+    ConfirmDelete(&'static str),
 }
+
+/// NavigatorSelection.copyData (library.md 5): ids, the folder they came from, and whether
+/// they were cut (moved on paste) or copied (cloned on paste).
+#[derive(Debug, Clone)]
+struct Clip {
+    ids: Vec<String>,
+    parent: String,
+    cut: bool,
+}
+
+/// Where library edits ask the sync task for a run (main.rs fills it per login).
+pub type SyncKick = Arc<Mutex<Option<UnboundedSender<()>>>>;
 
 pub struct App {
     cmds: UnboundedSender<Cmd>,
@@ -93,6 +107,11 @@ pub struct App {
     client_edit: bool,
     paper: (u32, u32),
     hwc_language: String,
+    clip: Option<Clip>,
+    sync_kick: Option<SyncKick>,
+    /// The naming dialog's text field and whether it just opened (select all, focus).
+    naming_text: String,
+    naming_fresh: bool,
 }
 
 impl App {
@@ -132,6 +151,28 @@ impl App {
             // Settings.paperSize default: not traced; the Paper Pro Move's size for now.
             paper: (954, 1696),
             hwc_language: "en_US".into(),
+            clip: None,
+            sync_kick: None,
+            naming_text: String::new(),
+            naming_fresh: false,
+        }
+    }
+
+    pub fn with_sync_kick(mut self, k: SyncKick) -> Self {
+        self.sync_kick = Some(k);
+        self
+    }
+
+    /// Runs a library edit, reloads the entries and asks for a sync run so the change goes up.
+    /// When the app syncs after a local edit was not traced (inferred: soon after).
+    fn edit(&mut self, what: &str, f: impl FnOnce(&std::path::Path, &[crate::library::Entry]) -> anyhow::Result<()>) {
+        let Some(dir) = self.library_dir.clone() else { return };
+        if let Err(e) = f(&dir, &self.entries) {
+            log::warn!("{what}: {e:#}");
+        }
+        self.entries = crate::library::load(&dir);
+        if let Some(tx) = self.sync_kick.as_ref().and_then(|k| k.lock().unwrap().clone()) {
+            tx.send(()).ok();
         }
     }
 
@@ -232,10 +273,24 @@ impl App {
             filter: Some(self.library.filter),
             in_trash: self.library.in_trash(),
             at_root: !self.library.in_trash(),
-            entry_count: 0,
+            // entryIds: collectionModel's and entryModel's ids.
+            entry_count: {
+                let (f, d) = self.library.view(&self.entries);
+                f.len() + d.len()
+            },
             grid_zoom: self.library.grid_zoom,
             main_fullscreen: self.main_fullscreen,
-            sel: actions::Sel { size: self.library.selection.len(), ..Default::default() },
+            sel: actions::Sel {
+                size: self.library.selection.len(),
+                includes_folders: self
+                    .library
+                    .selection
+                    .iter()
+                    .any(|id| self.entries.iter().any(|e| &e.id == id && e.kind == crate::library::Kind::Collection)),
+                copy_count: self.clip.as_ref().map_or(0, |c| c.ids.len()),
+                moving_into_own_folder: self.clip.as_ref().is_some_and(|c| c.cut && c.parent == self.library.dir),
+                ..Default::default()
+            },
             moving_pages: false,
         }
     }
@@ -260,7 +315,62 @@ impl App {
             A::JoinScreenShare => self.send(Cmd::JoinActive),
             A::About => self.dialog = Some(Dialog::About),
             A::WhatsNew => self.dialog = Some(Dialog::WhatsNew),
-            A::CreateCollection => self.dialog = Some(Dialog::Naming("New folder")),
+            A::CreateCollection => {
+                self.naming_text = crate::library::unique_visible_name(&self.entries, "Folder");
+                self.naming_fresh = true;
+                self.dialog = Some(Dialog::Naming("New folder"));
+            }
+            // NavigatorSelection.bookmark(): togglePinned, then clear only in the Favorites view.
+            A::Bookmark => {
+                let ids = self.library.selection.clone();
+                self.edit("togglePinned", |d, all| crate::library::edit::toggle_pinned(d, all, &ids));
+                if self.library.filter == actions::Filter::Favorites {
+                    self.library.selection.clear();
+                }
+            }
+            A::Rename => self.library.start_rename(&self.entries),
+            A::Restore => {
+                let ids = std::mem::take(&mut self.library.selection);
+                self.edit("restoreEntriesFromTrash", |d, _| crate::library::edit::restore(d, &ids));
+            }
+            // deleteAction: in Trash ask first, elsewhere move to the trash.
+            A::Delete => {
+                if c.is_trash() {
+                    let many = self.library.selection.len() > 1;
+                    self.dialog = Some(Dialog::ConfirmDelete(if many { "Delete items permanently?" } else { "Delete item permanently?" }));
+                } else {
+                    let ids = std::mem::take(&mut self.library.selection);
+                    self.edit("moveEntriesToTrash", |d, _| crate::library::edit::trash(d, &ids));
+                }
+            }
+            A::EmptyTrash => {
+                let (f, d) = self.library.view(&self.entries);
+                self.library.selection = f.iter().chain(d.iter()).map(|e| e.id.clone()).collect();
+                self.dialog = Some(Dialog::ConfirmDelete("Empty trash?"));
+            }
+            A::Cut => {
+                self.clip = Some(Clip { ids: std::mem::take(&mut self.library.selection), parent: self.library.dir.clone(), cut: true });
+            }
+            A::Copy => {
+                self.clip = Some(Clip { ids: self.library.selection.clone(), parent: self.library.dir.clone(), cut: false });
+            }
+            // paste(): a Cut moves the ids here once; then the clipboard becomes a Copy of them
+            // (clearOrCopyClipboard). Pasting a Copy clones (cloneEntry, not built yet).
+            A::Paste => {
+                let Some(clip) = self.clip.clone() else {
+                    log::warn!("Invalid paste(): No data");
+                    return;
+                };
+                let target = self.library.dir.clone();
+                if clip.cut {
+                    if clip.parent != target {
+                        self.edit("moveEntries", |d, _| crate::library::edit::move_entries(d, &clip.ids, &target));
+                    }
+                } else {
+                    log::info!("paste of a copy (cloneEntry): not built yet");
+                }
+                self.clip = Some(Clip { cut: false, ..clip });
+            }
             A::CreateNew => self.dialog = Some(Dialog::Naming("New notebook")),
             A::Export | A::ExportRmBundle => self.dialog = Some(Dialog::Export),
             // closeAction in the main window: hide an open document; nothing else on Windows.
@@ -455,6 +565,14 @@ impl App {
                 library::Out::OpenSettings => self.settings.show(),
                 library::Out::TopLevel => self.settings.hide(),
                 library::Out::Open => log::info!("open document: the viewer is not built yet"),
+                library::Out::Rename(id, name) => {
+                    // setVisibleName refuses a name that is empty after trimming, silently.
+                    if name.trim().is_empty() {
+                        log::warn!("Invalid entry name");
+                    } else {
+                        self.edit("setVisibleName", |d, _| crate::library::edit::rename(d, &id, &name).map(|_| ()));
+                    }
+                }
             }
         }
         for o in settings_out {
@@ -489,7 +607,42 @@ impl App {
                 &format!("reMarkable for {}\n{}", std::env::consts::OS, sheets::version_text()),
             ),
             Dialog::WhatsNew => sheets::placeholder(ui, "What's new", "Release notes for rmclient are not written yet."),
-            Dialog::Naming(title) => sheets::placeholder(ui, title, "Naming comes with the library (stage 2)."),
+            Dialog::Naming("New folder") => match sheets::naming(ui, "New folder", &mut self.naming_text, std::mem::take(&mut self.naming_fresh)) {
+                Some(true) => {
+                    let (name, parent) = (self.naming_text.clone(), self.library.dir.clone());
+                    let mut made = None;
+                    self.edit("createCollection", |d, _| {
+                        made = Some(crate::library::edit::create_collection(d, &parent, &name)?);
+                        Ok(())
+                    });
+                    if let Some(id) = made {
+                        self.library.navigate_to(&id);
+                    }
+                    true
+                }
+                Some(false) => true,
+                None => false,
+            },
+            Dialog::Naming(title) => sheets::placeholder(ui, title, "Notebooks come with the editor (stage 4)."),
+            Dialog::ConfirmDelete(title) => {
+                let line = if self.library.selection.len() > 1 {
+                    "The items will be deleted permanently across all your synced devices."
+                } else {
+                    "The item will be deleted permanently across all your synced devices."
+                };
+                match sheets::confirm(ui, title, line, "Delete") {
+                    Some(true) => {
+                        let ids = std::mem::take(&mut self.library.selection);
+                        self.edit("deleteEntries", |d, all| crate::library::edit::delete(d, all, &ids).map(|_| ()));
+                        true
+                    }
+                    Some(false) => {
+                        self.library.selection.clear();
+                        true
+                    }
+                    None => false,
+                }
+            }
             Dialog::Export => sheets::placeholder(ui, "Export", "Export comes with stage 4."),
         };
         if close {
@@ -736,6 +889,63 @@ mod tests {
         assert!(!app.logged_in && !app.settings.open());
         assert!(app.entries.is_empty(), "the old user's library is gone");
         assert_eq!(app.wizard.page, login::Page::Intro);
+    }
+
+    /// The library actions go through LibraryController's edits, follow the app's enable
+    /// rules, and ask the sync task for a run.
+    #[test]
+    fn library_actions_edit_and_kick_sync() {
+        use crate::library::edit;
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-actions-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let a = edit::create_collection(&dir, "", "A").unwrap();
+        let b = edit::create_collection(&dir, "", "B").unwrap();
+        let kick: SyncKick = Arc::default();
+        let (ktx, mut krx) = tokio::sync::mpsc::unbounded_channel();
+        *kick.lock().unwrap() = Some(ktx);
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_sync_kick(kick);
+        let parent = |app: &App, id: &str| app.entries.iter().find(|e| e.id == id).map(|e| e.parent.clone());
+
+        // Favorite pins; the second toggle unpins.
+        app.library.selection = vec![a.clone()];
+        app.run(&ctx, A::Bookmark);
+        assert!(app.entries.iter().any(|e| e.id == a && e.pinned));
+        assert!(krx.try_recv().is_ok(), "an edit asks for a sync run");
+
+        // Cut B, paste into A: B moves; pasting again would clone, so nothing moves.
+        app.library.selection = vec![b.clone()];
+        app.run(&ctx, A::Cut);
+        assert!(app.library.selection.is_empty());
+        app.library.navigate_to(&a);
+        app.run(&ctx, A::Paste);
+        assert_eq!(parent(&app, &b).as_deref(), Some(a.as_str()));
+
+        // Delete outside the trash moves to the trash, without asking.
+        app.library.navigate_to("");
+        app.library.selection = vec![a.clone()];
+        app.run(&ctx, A::Delete);
+        assert_eq!(parent(&app, &a).as_deref(), Some("trash"));
+        assert!(app.dialog.is_none());
+
+        // In the trash: Rename and Favorite are off, Delete asks first.
+        app.library.navigate_to("trash");
+        app.library.selection = vec![a.clone()];
+        app.run(&ctx, A::Rename);
+        assert!(app.library.rename_id.is_none(), "no rename in the trash");
+        app.run(&ctx, A::Delete);
+        assert_eq!(app.dialog, Some(Dialog::ConfirmDelete("Delete item permanently?")));
+        app.dialog = None;
+        app.run(&ctx, A::Restore);
+        assert_eq!(parent(&app, &a).as_deref(), Some(""));
+
+        // New folder's default name is unique library-wide.
+        app.library.navigate_to("");
+        app.run(&ctx, A::CreateCollection);
+        assert_eq!((app.dialog, app.naming_text.as_str()), (Some(Dialog::Naming("New folder")), "Folder"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// RecoveryPopup ignores Escape, so the Recovery page under it must stay.

@@ -2,7 +2,7 @@
 //! page exists with its title, items and navigation; actions that need services not built yet
 //! are logged and do nothing.
 
-use eframe::egui::{self, Color32, Key, RichText, Vec2};
+use eframe::egui::{self, Color32, Key, RichText, Sense, Vec2};
 
 use super::{DARK, LIGHT};
 
@@ -333,6 +333,49 @@ pub fn confirm(ui: &mut egui::Ui, title: &str, line: &str, accept: &str) -> Opti
                     res = Some(true);
                 }
             });
+        });
+    });
+    res
+}
+
+/// NamingDialog (dialogs.md 3.5): title, `Name`, the field, and a `Create` button. Returns
+/// Some(true) to create (button, Return or Enter, only when the trimmed name is not empty),
+/// Some(false) on Escape or a click on the backdrop, None while open. `fresh` selects the
+/// whole text and focuses the field, as the dialog does each time it becomes visible.
+pub fn naming(ui: &mut egui::Ui, title: &str, text: &mut String, fresh: bool) -> Option<bool> {
+    let r = ui.max_rect();
+    let backdrop = ui.interact(r, ui.scope_id().with("naming-backdrop"), Sense::click());
+    ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 0x88));
+    let mut res = None;
+    if ui.input(|i| i.key_pressed(Key::Escape)) {
+        res = Some(false);
+    }
+    let card = egui::Rect::from_center_size(r.center(), Vec2::new(456.0 + 64.0, 230.0));
+    ui.painter().rect_filled(card, 8.0, LIGHT);
+    let inside = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| card.contains(p));
+    if backdrop.clicked() && !inside {
+        res = Some(false);
+    }
+    ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(32.0)), |ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).size(20.0).color(DARK));
+            ui.add_space(16.0);
+            ui.label(RichText::new("Name").size(18.0).color(DARK));
+            let id = ui.scope_id().with("naming-field");
+            let field = ui.add(egui::TextEdit::singleline(text).id(id).font(egui::FontId::proportional(18.0)).desired_width(f32::INFINITY));
+            if fresh {
+                field.request_focus();
+                if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                    st.cursor.set_char_range(Some(egui::text_selection::CCursorRange::select_all_str(text)));
+                    st.store(ui.ctx(), id);
+                }
+            }
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.add_space(24.0);
+            let b = egui::Button::new(RichText::new("Create").size(15.0).color(LIGHT)).fill(DARK).min_size(Vec2::new(183.0, 32.0));
+            if (ui.add(b).clicked() || enter) && !text.trim().is_empty() {
+                res = Some(true);
+            }
         });
     });
     res

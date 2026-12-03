@@ -278,6 +278,200 @@ pub fn subtext(all: &[Entry], e: &Entry) -> String {
     }
 }
 
+/// uniqueVisibleName (FUN_1404ad780): `name` if no entry in the library has it, else
+/// "name 2", "name 3", ... (library-wide, not per folder; library.md 2.11).
+pub fn unique_visible_name(all: &[Entry], name: &str) -> String {
+    let used = |n: &str| all.iter().any(|e| e.name == n);
+    if !used(name) {
+        return name.into();
+    }
+    (2..).map(|i| format!("{name} {i}")).find(|n| !used(n)).unwrap()
+}
+
+/// Library edits, as LibraryController does them (librarycontroller.cpp; sync.md has the sync
+/// side). Each one rewrites `<id>.metadata` in place, keeping keys it does not set; the next sync
+/// uploads the change.
+pub mod edit {
+    use std::path::Path;
+
+    use anyhow::{Context, Result, bail, ensure};
+    use serde_json::{Map, Value, json};
+
+    use super::TRASH_ID;
+
+    fn now_ms() -> String {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()).to_string()
+    }
+
+    /// The app writes .metadata with QJsonDocument::Indented: keys sorted, four-space indent.
+    fn write_json(path: &Path, v: &Map<String, Value>) -> Result<()> {
+        let mut out = Vec::new();
+        let mut ser = serde_json::Serializer::with_formatter(&mut out, serde_json::ser::PrettyFormatter::with_indent(b"    "));
+        serde::Serialize::serialize(v, &mut ser)?;
+        out.push(b'\n');
+        crate::sync::write_atomic(path, &out)
+    }
+
+    fn read_meta(dir: &Path, id: &str) -> Result<Map<String, Value>> {
+        let p = dir.join(format!("{id}.metadata"));
+        let b = std::fs::read(&p).with_context(|| format!("Invalid entry {id}"))?;
+        match serde_json::from_slice(&b)? {
+            Value::Object(m) => Ok(m),
+            _ => bail!("Invalid entry {id}"),
+        }
+    }
+
+    /// Sets one field; when the value changed, lastModified becomes now (setVisibleName
+    /// FUN_1406843c0, setPinned FUN_1406842c0). Returns whether it changed.
+    fn set_field(dir: &Path, id: &str, key: &str, v: Value) -> Result<bool> {
+        let mut m = read_meta(dir, id)?;
+        if m.get(key) == Some(&v) {
+            return Ok(false);
+        }
+        m.insert(key.into(), v);
+        m.insert("lastModified".into(), Value::String(now_ms()));
+        write_json(&dir.join(format!("{id}.metadata")), &m)?;
+        Ok(true)
+    }
+
+    pub fn rename(dir: &Path, id: &str, name: &str) -> Result<bool> {
+        set_field(dir, id, "visibleName", Value::String(name.into()))
+    }
+
+    pub fn set_pinned(dir: &Path, id: &str, pinned: bool) -> Result<bool> {
+        set_field(dir, id, "pinned", Value::Bool(pinned))
+    }
+
+    /// togglePinned: every entry pinned unless all already are (library.md).
+    pub fn toggle_pinned(dir: &Path, all: &[super::Entry], ids: &[String]) -> Result<()> {
+        let pin = !ids.iter().all(|id| all.iter().any(|e| &e.id == id && e.pinned));
+        for id in ids {
+            set_pinned(dir, id, pin)?;
+        }
+        Ok(())
+    }
+
+    fn parent_of(dir: &Path, id: &str) -> Option<String> {
+        read_meta(dir, id).ok()?.get("parent")?.as_str().map(str::to_owned)
+    }
+
+    /// moveEntry_helper (FUN_1404e0c10): parent becomes the target and lastModified now. The
+    /// target must be the top level, the trash or a folder, and not the entry or one of its
+    /// folders' descendants ("Invalid move, target is an ancestor of source.").
+    pub fn move_entry(dir: &Path, id: &str, target: &str) -> Result<()> {
+        if !(target.is_empty() || target == TRASH_ID) {
+            let t = read_meta(dir, target).with_context(|| format!("Invalid target {target}"))?;
+            ensure!(t.get("type").and_then(Value::as_str) == Some("CollectionType"), "Invalid target {target}");
+            let mut cur = Some(target.to_owned());
+            let mut hops = 0;
+            while let Some(c) = cur.filter(|c| !c.is_empty() && c != TRASH_ID) {
+                ensure!(c != id, "Invalid move, target is an ancestor of source.");
+                hops += 1;
+                ensure!(hops < 10_000, "parent loop at {c}");
+                cur = parent_of(dir, &c);
+            }
+        }
+        log::info!("Moving {id} to {target}");
+        let mut m = read_meta(dir, id)?;
+        m.insert("parent".into(), Value::String(target.into()));
+        m.insert("lastModified".into(), Value::String(now_ms()));
+        write_json(&dir.join(format!("{id}.metadata")), &m)
+    }
+
+    pub fn move_entries(dir: &Path, ids: &[String], target: &str) -> Result<()> {
+        for id in ids {
+            move_entry(dir, id, target)?;
+        }
+        Ok(())
+    }
+
+    /// moveEntryToTrash (FUN_1404e0b80): a move to the trash ("moving {:?} to trash").
+    pub fn trash(dir: &Path, ids: &[String]) -> Result<()> {
+        move_entries(dir, ids, TRASH_ID)
+    }
+
+    /// restoreEntriesFromTrash (FUN_1404e18a0): a move to the top level, not the old folder.
+    pub fn restore(dir: &Path, ids: &[String]) -> Result<()> {
+        move_entries(dir, ids, "")
+    }
+
+    /// createCollection (FUN_1404dcfc0): a new folder is only its .metadata; its .content
+    /// (CollectionContentFile) starts clean and is not written. An unknown parent becomes the
+    /// top level ("Trying to create collection with invalid parent, defaulting to toplevel").
+    pub fn create_collection(dir: &Path, parent: &str, name: &str) -> Result<String> {
+        let parent = if parent.is_empty() || dir.join(format!("{parent}.metadata")).is_file() {
+            parent
+        } else {
+            log::warn!("Trying to create collection with invalid parent, defaulting to toplevel");
+            ""
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_ms();
+        // The keys the app's metadata writer (FUN_14084d720) sets for a collection.
+        let m = json!({
+            "createdTime": now,
+            "lastModified": now,
+            "new": false,
+            "parent": parent,
+            "pinned": false,
+            "source": "",
+            "type": "CollectionType",
+            "visibleName": name,
+        });
+        let Value::Object(m) = m else { unreachable!() };
+        std::fs::create_dir_all(dir)?;
+        write_json(&dir.join(format!("{id}.metadata")), &m)?;
+        Ok(id)
+    }
+
+    /// deleteEntries (FUN_1404df200): only entries in the trash ("Tried to delete an entry not
+    /// located under trash {}"), folders with everything under them. Each gets `<id>.tombstone`
+    /// (deleteEntry FUN_1404ce1b0; the content, the entry id, is inferred) and loses its
+    /// files, so the next sync removes it on the server. Returns how many were deleted.
+    pub fn delete(dir: &Path, all: &[super::Entry], ids: &[String]) -> Result<usize> {
+        let mut doomed: Vec<&str> = Vec::new();
+        for id in ids {
+            let Some(e) = all.iter().find(|e| &e.id == id) else {
+                log::warn!("Trying to delete an entry which does not exist {id}");
+                continue;
+            };
+            if e.parent != TRASH_ID {
+                log::warn!("Tried to delete an entry not located under trash {id}");
+                continue;
+            }
+            let mut stack = vec![e.id.as_str()];
+            while let Some(x) = stack.pop() {
+                if !doomed.contains(&x) {
+                    doomed.push(x);
+                    stack.extend(all.iter().filter(|c| c.parent == x).map(|c| c.id.as_str()));
+                }
+            }
+        }
+        for id in &doomed {
+            std::fs::write(dir.join(format!("{id}.tombstone")), id.as_bytes())?;
+            for f in std::fs::read_dir(dir)?.flatten() {
+                let n = f.file_name().to_string_lossy().into_owned();
+                let mine = n.strip_prefix(id).is_some_and(|r| r.starts_with('.')) && !n.ends_with(".tombstone");
+                if mine && f.path().is_file() {
+                    std::fs::remove_file(f.path())?;
+                }
+            }
+            let sub = dir.join(id);
+            if sub.is_dir() {
+                std::fs::remove_dir_all(&sub)?;
+            }
+        }
+        log::info!("Requested: {} To delete: {} Deleted: {}", ids.len(), doomed.len(), doomed.len());
+        Ok(doomed.len())
+    }
+
+    /// deleteAllEntriesFromTrash: everything directly in the trash.
+    pub fn empty_trash(dir: &Path, all: &[super::Entry]) -> Result<usize> {
+        let ids: Vec<String> = all.iter().filter(|e| e.parent == TRASH_ID).map(|e| e.id.clone()).collect();
+        delete(dir, all, &ids)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +532,59 @@ mod tests {
         assert_eq!(pc(r#"{"pageCount":0,"cPages":{"pages":[1,2,3]}}"#), 3);
         assert_eq!(pc(r#"{"pages":["a","b"]}"#), 2);
         assert_eq!(pc("{}"), 0);
+    }
+
+    #[test]
+    fn edits() {
+        let dir = std::env::temp_dir().join(format!("rmclient-edit-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let a = edit::create_collection(&dir, "", "A").unwrap();
+        let b = edit::create_collection(&dir, &a, "B").unwrap();
+        let odd = edit::create_collection(&dir, "nope", "C").unwrap();
+        let files: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(files.len(), 3, "only .metadata: {files:?}");
+        let m = |id: &str| serde_json::from_slice::<Value>(&std::fs::read(dir.join(format!("{id}.metadata"))).unwrap()).unwrap();
+        assert_eq!(m(&b)["parent"], a.as_str());
+        assert_eq!(m(&odd)["parent"], "");
+        assert_eq!(m(&a)["type"], "CollectionType");
+        assert!(std::fs::read_to_string(dir.join(format!("{a}.metadata"))).unwrap().starts_with("{\n    \"createdTime\""));
+
+        // Rename and pin bump lastModified only on a change.
+        let mut v = m(&a);
+        v["lastModified"] = "1".into();
+        v["somethingElse"] = 7.into();
+        std::fs::write(dir.join(format!("{a}.metadata")), v.to_string()).unwrap();
+        assert!(!edit::rename(&dir, &a, "A").unwrap());
+        assert_eq!(m(&a)["lastModified"], "1");
+        assert!(edit::rename(&dir, &a, "Renamed").unwrap());
+        assert_ne!(m(&a)["lastModified"], "1");
+        assert_eq!(m(&a)["somethingElse"], 7, "unknown keys kept");
+        assert!(edit::set_pinned(&dir, &a, true).unwrap());
+
+        // No moving a folder into itself or below.
+        assert!(edit::move_entry(&dir, &a, &b).is_err());
+        assert!(edit::move_entry(&dir, &a, &a).is_err());
+        edit::move_entry(&dir, &b, "").unwrap();
+        edit::trash(&dir, std::slice::from_ref(&a)).unwrap();
+        assert_eq!(m(&a)["parent"], TRASH_ID);
+        edit::restore(&dir, std::slice::from_ref(&a)).unwrap();
+        assert_eq!(m(&a)["parent"], "");
+
+        // Delete only from the trash, folders with their contents, leaving tombstones.
+        edit::move_entry(&dir, &b, &a).unwrap();
+        std::fs::create_dir_all(dir.join(&b)).unwrap();
+        std::fs::write(dir.join(format!("{b}/p.rm")), b"x").unwrap();
+        let all = load(&dir);
+        assert_eq!(edit::delete(&dir, &all, std::slice::from_ref(&a)).unwrap(), 0, "not in trash");
+        edit::trash(&dir, std::slice::from_ref(&a)).unwrap();
+        let all = load(&dir);
+        assert_eq!(edit::empty_trash(&dir, &all).unwrap(), 2);
+        for id in [&a, &b] {
+            assert!(!dir.join(format!("{id}.metadata")).exists());
+            assert!(dir.join(format!("{id}.tombstone")).exists());
+        }
+        assert!(!dir.join(&b).exists());
+        assert!(dir.join(format!("{odd}.metadata")).exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
