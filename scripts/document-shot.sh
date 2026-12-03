@@ -4,11 +4,13 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
 # whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
-# the library under a `sync:fox` token, where documents untouched for 50 days show "Not syncing".
+# the library under a `sync:fox` token, where documents untouched for 50 days show "Not syncing";
+# locked shows the library with a password-protected PDF (password "secret", made with mutool)
+# and password opens it, which shows the password dialog.
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -87,8 +89,14 @@ meta "Anchored" >"$LIB/$ANC.metadata"
 content notebook s1 >"$LIB/$ANC.content"
 mkdir -p "$LIB/$ANC"
 cp "$C/tests/data/rm/Normal_A_stroke_2_layers_v3.3.2.rm" "$LIB/$ANC/s1.rm"
+if [ "$WHICH" = locked ] || [ "$WHICH" = password ]; then
+  LOCK=55555555-5555-4555-8555-555555555555
+  meta "Locked PDF" >"$LIB/$LOCK.metadata"
+  printf '{"fileType":"pdf","formatVersion":1,"lockedByPassword":true,"pageCount":1,"pages":["l1"]}' >"$LIB/$LOCK.content"
+  mutool clean -E aes-128 -U secret -O owner "$LIB/$PDF.pdf" "$LIB/$LOCK.pdf"
+fi
 prof b sync >/dev/null
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK
 kwin_wayland --virtual --socket wayland-rmdoc --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
 KP=$!
 trap 'kill $BP $KP 2>/dev/null; sleep 0.5; rm -rf "${W:?}"' EXIT

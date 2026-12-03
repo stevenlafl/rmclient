@@ -40,6 +40,8 @@ pub struct DocumentView {
     loaded: Option<(usize, scene::Page)>,
     load_error: Option<String>,
     pub user_id: String,
+    /// The PDF refused this view's password (or none): the shell locks the document.
+    pub invalid_password: bool,
     tex: Option<(TextureHandle, (usize, u64, [i64; 4]))>,
     label_until: f64,
     viewport: Rect,
@@ -48,11 +50,13 @@ pub struct DocumentView {
 impl DocumentView {
     /// open(document) (DocumentView.qml:83-91, DocumentViewport open): goToPage(lastOpenedPage),
     /// scaleFactor 1, centre the focal point.
-    pub fn open(dir: &Path, id: &str, name: &str, last_opened_page: i64, now: f64) -> DocumentView {
+    pub fn open(dir: &Path, id: &str, name: &str, last_opened_page: i64, now: f64, password: Option<String>) -> DocumentView {
+        let mut doc = scene::Doc::open(dir, id);
+        doc.password = password;
         let mut v = DocumentView {
             id: id.into(),
             name: name.into(),
-            doc: scene::Doc::open(dir, id),
+            doc,
             current: 0,
             opened_page: 0,
             scale_factor: 1.0,
@@ -61,6 +65,7 @@ impl DocumentView {
             loaded: None,
             load_error: None,
             user_id: String::new(),
+            invalid_password: false,
             tex: None,
             label_until: now + PAGE_LABEL_MS,
             viewport: Rect::NOTHING,
@@ -91,7 +96,14 @@ impl DocumentView {
     fn page(&mut self) -> Option<&scene::Page> {
         if self.loaded.as_ref().is_none_or(|(i, _)| *i != self.current) {
             let (page, err) = self.doc.page(self.current);
-            self.load_error = err;
+            // A password failure is not a load error: the Document locks itself instead
+            // (onInvalidPassword, pdf-password.md 1).
+            if err.as_deref() == Some("incorrect password") {
+                self.invalid_password = true;
+                self.load_error = None;
+            } else {
+                self.load_error = err;
+            }
             self.loaded = Some((self.current, page));
             self.tex = None;
         }

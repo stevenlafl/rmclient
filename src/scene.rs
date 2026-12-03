@@ -207,6 +207,8 @@ pub struct Doc {
     pub pages: Vec<(String, Option<i64>)>,
     pub is_pdf: bool,
     pub pdf: Option<std::sync::Arc<Vec<u8>>>,
+    /// The password a locked PDF was unlocked with (memory only, pdf-password.md 2).
+    pub password: Option<String>,
 }
 
 impl Doc {
@@ -220,7 +222,7 @@ impl Doc {
             .unwrap_or_default();
         let is_pdf = crate::library::file_type(dir, id, &read_type) == crate::library::FileType::Pdf;
         let pdf = if is_pdf { std::fs::read(dir.join(format!("{id}.pdf"))).ok().map(std::sync::Arc::new) } else { None };
-        Doc { dir: dir.into(), id: id.into(), pages, is_pdf, pdf }
+        Doc { dir: dir.into(), id: id.into(), pages, is_pdf, pdf, password: None }
     }
 
     /// The source PDF page behind page `i`, if any. An unset redir on a PDF page is read as
@@ -252,7 +254,7 @@ impl Doc {
             }
         });
         let pdf = match (self.source_index(i), &self.pdf) {
-            (Some(n), Some(b)) => match crate::pdf::OpenPage::open(b.clone(), n, None) {
+            (Some(n), Some(b)) => match crate::pdf::OpenPage::open(b.clone(), n, self.password.as_deref()) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     err = Some(format!("{e:#}"));

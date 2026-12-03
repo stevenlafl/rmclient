@@ -1531,6 +1531,9 @@ fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovere
     if let Some(t) = cover_tex {
         super::covers::paint(ui, cover, t);
     }
+    if e.locked_by_password {
+        padlock(ui, cover.center());
+    }
     if inactive {
         inactive_warning(ui, cover);
     }
@@ -1546,6 +1549,25 @@ fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovere
     }
     let sub = elide(ui, &lib::subtext(all, e), FontId::proportional(14.0), r.width());
     p.text(egui::pos2(r.left(), cover.bottom() + 28.0), egui::Align2::LEFT_TOP, sub, FontId::proportional(14.0), GRAY1);
+}
+
+/// The centred padlock on a locked document's tile (ContentEntriesGridItem.qml, iconSizeMedium,
+/// gray1); drawn as shapes (looks only).
+fn padlock(ui: &egui::Ui, c: egui::Pos2) {
+    let p = ui.painter();
+    let st = egui::Stroke::new(2.0, GRAY1);
+    let body = egui::Rect::from_center_size(c + Vec2::new(0.0, 4.0), Vec2::new(20.0, 15.0));
+    p.rect_stroke(body, 2.0, st, egui::StrokeKind::Middle);
+    let r = 6.0;
+    let top = body.top();
+    p.line_segment([egui::pos2(c.x - r, top), egui::pos2(c.x - r, top - 5.0)], st);
+    p.line_segment([egui::pos2(c.x + r, top), egui::pos2(c.x + r, top - 5.0)], st);
+    let arc: Vec<egui::Pos2> = (0..=12).map(|i| {
+        let a = std::f32::consts::PI * (i as f32 / 12.0);
+        egui::pos2(c.x - r * a.cos(), top - 5.0 - r * a.sin())
+    }).collect();
+    p.add(egui::Shape::line(arc, st));
+    p.circle_filled(body.center(), 1.8, GRAY1);
 }
 
 /// InactiveWarning on a tile (ContentEntriesGridItem.qml:302-315, document.md 5.4): a white
@@ -1616,7 +1638,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let e = |id: &str, name: &str, kind, parent: &str| Entry {
             id: id.into(), name: name.into(), kind, file_type: FileType::Notebook, parent: parent.into(), pinned: false,
-            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1,
+            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1, locked_by_password: false,
         };
         let all = vec![
             e("d", "Drafts", Kind::Collection, ""),
@@ -1762,7 +1784,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let e = |id: &str, kind, ft, parent: &str, pinned| Entry {
             id: id.into(), name: id.into(), kind, file_type: ft, parent: parent.into(), pinned,
-            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1,
+            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1, locked_by_password: false,
         };
         let all = vec![
             e("dir", Kind::Collection, FileType::Undefined, "", true),
@@ -1793,7 +1815,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let dir = |id: &str, parent: &str, pinned| Entry {
             id: id.into(), name: id.to_uppercase(), kind: Kind::Collection, file_type: FileType::Undefined,
-            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1,
+            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1, locked_by_password: false,
         };
         let mut all = vec![dir("a", "", false), dir("b", "a", true), dir("t", TRASH_ID, false)];
         let mut l = Library::default();

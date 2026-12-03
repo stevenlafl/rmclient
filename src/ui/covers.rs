@@ -35,6 +35,10 @@ impl Covers {
 
     /// The thumbnail of `e`'s page `index`, if its file exists; queues it otherwise.
     pub fn page(&mut self, ctx: &egui::Context, e: &Entry, index: usize) -> Option<TextureHandle> {
+        // A locked document has no cover: PageThumbnail gets a null document (pdf-password.md 4).
+        if e.locked_by_password {
+            return None;
+        }
         let dir = self.dir.clone()?;
         let pid = e.page_ids.get(index).map(String::as_str);
         let Some(path) = crate::thumbs::existing(&dir, &e.id, index, pid, e.file_type == FileType::Ebook) else {

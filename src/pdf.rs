@@ -209,4 +209,16 @@ mod tests {
         assert_eq!(px(10, 190), [0, 0, 0, 255], "square drawn at the bottom left");
         assert_eq!(px(90, 10), [255, 255, 255, 255], "rest of the page white");
     }
+
+    #[test]
+    fn a_locked_pdf_opens_only_with_its_password() {
+        // locked-secret.pdf: a one-page PDF encrypted by `mutool clean -E aes-128 -U secret`.
+        pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        let b = std::sync::Arc::new(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pdf/locked-secret.pdf")).unwrap());
+        for pw in [None, Some("wrong")] {
+            let e = OpenPage::open(b.clone(), 0, pw).err().expect("no password should fail");
+            assert_eq!(e.to_string(), "incorrect password");
+        }
+        assert!(OpenPage::open(b, 0, Some("secret")).is_ok());
+    }
 }

@@ -60,6 +60,9 @@ pub struct Entry {
     /// `.content` coverPageNumber, read with toInt(-1) (FUN_1406cda70): below 0 the cover is
     /// the last opened page (ContentEntriesBase.qml:43-49).
     pub cover_page_number: i64,
+    /// .content `lockedByPassword`: the key's presence locks, whatever its value
+    /// (setContentMetadata FUN_1406669f0, docs/traces/pdf-password.md 1).
+    pub locked_by_password: bool,
     pub pinned: bool,
     /// `.content` tags: name and timestamp (ms), as Tag's fromJson (FUN_14087b800) reads them.
     pub tags: Vec<(String, i64)>,
@@ -114,7 +117,7 @@ pub fn parse_metadata(id: &str, text: &[u8]) -> Option<Entry> {
         pinned: v["pinned"].as_bool().unwrap_or(false),
         tags: Vec::new(),
         page_tags: Vec::new(),
-        page_ids: Vec::new(), cover_page_number: -1,
+        page_ids: Vec::new(), cover_page_number: -1, locked_by_password: false,
     })
 }
 
@@ -310,6 +313,7 @@ pub fn load(dir: &Path) -> Vec<Entry> {
                 e.page_tags = content_page_tags(&c);
                 e.page_ids = page_ids(&c);
                 e.cover_page_number = c.get("coverPageNumber").map_or(-1, qt_to_int_or_minus1);
+                e.locked_by_password = c.get("lockedByPassword").is_some();
                 out.push(e)
             }
             None => log::warn!("cannot read {name}"),
@@ -491,6 +495,16 @@ pub fn dir_exists(all: &[Entry], dir: &str) -> bool {
 /// Document subtext (FUN_140668ef0 / progressText FUN_140664b50), without the password and
 /// transfer cases; folder text from ContentEntriesBase.qml:58.
 pub fn subtext(all: &[Entry], e: &Entry) -> String {
+    // FUN_140668ef0: "Password protected %1" with the file type upper-cased comes first.
+    if e.kind == Kind::Document && e.locked_by_password {
+        let t = match e.file_type {
+            FileType::Pdf => "PDF",
+            FileType::Ebook => "EPUB",
+            FileType::Notebook => "NOTEBOOK",
+            _ => "UNDEFINED",
+        };
+        return format!("Password protected {t}");
+    }
     match e.kind {
         Kind::Collection => match all.iter().filter(|c| c.parent == e.id).count() {
             1 => "1 item".into(),
@@ -975,6 +989,22 @@ pub mod edit {
     /// `.metadata` lastOpened = now (ms) and `new` = false; lastModified is untouched. The app
     /// sets them in memory and they reach disk with the entry's next store (inferred); here they
     /// are written at once.
+    /// onInvalidPassword: a load that fails on the password locks the document; the next store
+    /// writes `"lockedByPassword": true` to .content (FUN_1406ce210 writes the key only when
+    /// set). lastModified is not touched (inferred: storeChangesAndUpload was not read for it).
+    pub fn set_locked_by_password(dir: &Path, id: &str) -> Result<()> {
+        let p = dir.join(format!("{id}.content"));
+        let mut c: Map<String, Value> = match std::fs::read(&p).ok().map(|b| serde_json::from_slice::<Value>(&b)) {
+            Some(Ok(Value::Object(m))) => m,
+            _ => bail!("Invalid content for {id}"),
+        };
+        if c.get("lockedByPassword") == Some(&Value::Bool(true)) {
+            return Ok(());
+        }
+        c.insert("lockedByPassword".into(), Value::Bool(true));
+        write_json(&p, &c)
+    }
+
     pub fn document_opened(dir: &Path, id: &str) -> Result<()> {
         let mut meta = read_meta(dir, id).with_context(|| format!("entry {id} does not exist"))?;
         meta.insert("lastOpened".into(), Value::String(now_ms()));
@@ -1045,7 +1075,33 @@ mod tests {
     use super::*;
 
     fn ent(id: &str, name: &str, kind: Kind, ft: FileType, parent: &str, lm: i64, pinned: bool) -> Entry {
-        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1 }
+        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1, locked_by_password: false }
+    }
+
+    #[test]
+    fn locked_by_password_is_a_presence_test() {
+        let dir = std::env::temp_dir().join(format!("rmclient-locked-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222");
+        for id in [a, b] {
+            std::fs::write(dir.join(format!("{id}.metadata")), r#"{"visibleName":"D","type":"DocumentType","parent":"","lastModified":"1"}"#).unwrap();
+        }
+        // The key's presence locks, even as false (setContentMetadata).
+        std::fs::write(dir.join(format!("{a}.content")), r#"{"fileType":"pdf","lockedByPassword":false}"#).unwrap();
+        std::fs::write(dir.join(format!("{b}.content")), r#"{"fileType":"pdf"}"#).unwrap();
+        let es = load(&dir);
+        let get = |es: &[Entry], id: &str| es.iter().find(|e| e.id == id).unwrap().clone();
+        assert!(get(&es, a).locked_by_password);
+        assert!(!get(&es, b).locked_by_password);
+        assert_eq!(subtext(&es, &get(&es, a)), "Password protected PDF");
+        // A failed password load stores the flag; lastModified is left alone.
+        edit::set_locked_by_password(&dir, b).unwrap();
+        let c: Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{b}.content"))).unwrap()).unwrap();
+        assert_eq!(c["lockedByPassword"], Value::Bool(true));
+        assert_eq!(c["fileType"], "pdf");
+        assert!(get(&load(&dir), b).locked_by_password);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

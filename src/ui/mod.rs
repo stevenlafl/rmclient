@@ -66,6 +66,17 @@ struct Clip {
 }
 
 /// Where library edits ask the sync task for a run (main.rs fills it per login).
+/// The open-document password dialog's state; the text is cleared when it closes.
+struct PasswordDialog {
+    id: String,
+    page: Option<usize>,
+    name: String,
+    text: String,
+    show: bool,
+    invalid: bool,
+    fresh: bool,
+}
+
 pub type SyncKick = Arc<Mutex<Option<UnboundedSender<crate::sync::Request>>>>;
 
 pub struct App {
@@ -117,6 +128,8 @@ pub struct App {
     /// SelectedInactiveWarning shown, and its checkbox.
     inactive_sheet: Option<bool>,
     last_selection: Vec<String>,
+    /// PasswordDialog for opening a locked PDF (dialogs.md 3.4, main.md requestOpenDocument).
+    password: Option<PasswordDialog>,
     name: String,
     client_edit: bool,
     /// egui's input time at the last frame, for timers started outside a frame's input.
@@ -210,6 +223,7 @@ impl App {
             inactive_timer: None,
             inactive_sheet: None,
             last_selection: Vec::new(),
+            password: None,
             name: String::new(),
             client_edit: false,
             ui_time: 0.0,
@@ -920,6 +934,8 @@ impl App {
                 }
             } else if self.dialog.is_some() {
                 self.dialogs(ui);
+            } else if self.password.is_some() {
+                self.password_screen(ui);
             } else if self.document.is_some() {
                 self.document_screen(ui);
             } else {
@@ -944,6 +960,19 @@ impl App {
         let Some(e) = self.entries.iter().find(|e| e.id == id && e.kind != crate::library::Kind::Collection).cloned() else {
             return;
         };
+        // requestOpenDocument: a locked document shows the password dialog first, on every
+        // open (the flag is never cleared, pdf-password.md 3).
+        if e.locked_by_password {
+            self.password = Some(PasswordDialog { id: id.into(), page, name: e.name.clone(), text: String::new(), show: false, invalid: false, fresh: true });
+            return;
+        }
+        self.open_unlocked(ctx, id, page, None);
+    }
+
+    fn open_unlocked(&mut self, ctx: &egui::Context, id: &str, page: Option<usize>, password: Option<String>) {
+        let Some(e) = self.entries.iter().find(|e| e.id == id && e.kind != crate::library::Kind::Collection).cloned() else {
+            return;
+        };
         let Some(dir) = self.library_dir.clone() else { return };
         let mut last = e.last_opened_page;
         if let Some(p) = page {
@@ -952,9 +981,88 @@ impl App {
         }
         self.quiet_edit("updateLastOpened", |d| crate::library::edit::document_opened(d, id));
         let now = ctx.input(|i| i.time);
-        let mut view = document::DocumentView::open(&dir, id, &e.name, last, now);
+        let mut view = document::DocumentView::open(&dir, id, &e.name, last, now, password);
         view.user_id = self.user_id.clone();
         self.document = Some(view);
+    }
+
+    /// PasswordDialog, normal layout (dialogs.md 3.4): a full-window sheet with a column a third
+    /// of the way down. Open (or Return) tries the password: a wrong one shows "Incorrect
+    /// password. Please try again." and keeps the dialog; a right one opens the document with
+    /// it. The password stays in memory with the open document only.
+    fn password_screen(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let Some(d) = self.password.as_mut() else { return };
+        let r = ui.max_rect();
+        ui.painter().rect_filled(r, 0.0, LIGHT);
+        let mut action = None;
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Escape: the default hide, no rejected signal.
+            action = Some(false);
+        }
+        let w = 183.0 * 2.0 + 16.0;
+        let col = egui::Rect::from_min_size(egui::pos2(r.center().x - w / 2.0, r.top() + r.height() / 3.0), Vec2::new(w, r.height() * 2.0 / 3.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(col), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new("Password protected PDF").size(24.0).color(DARK));
+                ui.label(egui::RichText::new(format!("Enter password to open \"{}\"", d.name)).size(20.0).color(DARK));
+            });
+            ui.add_space(16.0);
+            ui.label(egui::RichText::new("Password").size(15.0).color(DARK));
+            ui.horizontal(|ui| {
+                let field = egui::TextEdit::singleline(&mut d.text).password(!d.show).desired_width(w - 48.0).min_size(Vec2::new(0.0, 48.0)).font(egui::FontId::proportional(20.0)).text_color(DARK).background_color(Color32::WHITE);
+                let resp = ui.add(field);
+                if d.fresh {
+                    resp.request_focus();
+                    d.fresh = false;
+                }
+                // Typing any character clears the error.
+                if resp.changed() {
+                    d.invalid = false;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    action = Some(true);
+                }
+                let eye = if d.show { "\u{25C9}" } else { "\u{25CE}" };
+                if ui.add(egui::Button::new(egui::RichText::new(eye).size(20.0)).frame(false)).on_hover_text(if d.show { "eye_closed" } else { "eye" }).clicked() {
+                    d.show = !d.show;
+                }
+            });
+            if d.invalid {
+                ui.label(egui::RichText::new("Incorrect password. Please try again.").size(15.0).color(DARK));
+            }
+            ui.add_space(24.0);
+            ui.horizontal(|ui| {
+                if ui.add_sized([183.0, 48.0], egui::Button::new(egui::RichText::new("Cancel").size(16.0).color(DARK)).fill(LIGHT).stroke(egui::Stroke::new(1.0, DARK))).clicked() {
+                    action = Some(false);
+                }
+                ui.add_space(16.0);
+                if ui.add_sized([183.0, 48.0], egui::Button::new(egui::RichText::new("Open").size(16.0).color(LIGHT)).fill(DARK)).clicked() {
+                    action = Some(true);
+                }
+            });
+        });
+        match action {
+            Some(false) => self.password = None,
+            Some(true) => {
+                let (id, page, pw) = (d.id.clone(), d.page, d.text.clone());
+                let bytes = self.library_dir.as_ref().and_then(|dir| std::fs::read(dir.join(format!("{id}.pdf"))).ok());
+                // unlockWithPassword: the worker loads the PDF with it; result 2 is
+                // invalidPassword, anything else counts as loaded (a real load error then shows
+                // in the view).
+                let ok = match bytes.map(|b| crate::pdf::OpenPage::open(std::sync::Arc::new(b), 0, Some(&pw))) {
+                    Some(Err(e)) => e.to_string() != "incorrect password",
+                    _ => true,
+                };
+                if ok {
+                    self.password = None;
+                    self.open_unlocked(&ctx, &id, page, Some(pw));
+                } else if let Some(d) = self.password.as_mut() {
+                    d.invalid = true;
+                }
+            }
+            None => {}
+        }
     }
 
     /// The document's own writes (open, close). With cloud writes off they are skipped
@@ -971,7 +1079,16 @@ impl App {
         let now = ui.input(|i| i.time);
         let can_edit = self.client_edit;
         let Some(doc) = self.document.as_mut() else { return };
-        for o in doc.ui(ui, now, can_edit) {
+        let outs = doc.ui(ui, now, can_edit);
+        // onInvalidPassword: the document locks itself and the flag is stored.
+        if std::mem::take(&mut doc.invalid_password) {
+            let id = doc.id.clone();
+            if self.entries.iter().any(|e| e.id == id && !e.locked_by_password) {
+                self.quiet_edit("setLockedByPassword", |d| crate::library::edit::set_locked_by_password(d, &id));
+            }
+        }
+        let Some(doc) = self.document.as_mut() else { return };
+        for o in outs {
             match o {
                 document::Out::Close => {
                     // onDeactivated: viewport.close(), LibraryController.setLastOpenedPage(id,

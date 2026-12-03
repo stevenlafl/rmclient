@@ -163,6 +163,7 @@ mod tests {
             last_opened: opened,
             size_bytes: 0,
             cover_page_number: -1,
+            locked_by_password: false,
             pinned: false,
             tags: vec![],
             page_tags: vec![],
