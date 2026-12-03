@@ -8,7 +8,7 @@
 # <repo> is the GitHub owner/name. The build bakes in
 # RMCLIENT_UPDATE_FEED=https://github.com/<repo>/releases/latest/download/appcast.xml, and the
 # appcast's enclosure points at https://github.com/<repo>/releases/download/v<version>/.
-# Writes <out dir>/rmclient-<version>-linux-<arch>.tar.gz (rmclient and rm_recover) and
+# Writes <out dir>/rmclient-<version>-linux-<arch>.tar.gz (rmclient, rm_recover and libpdfium) and
 # <out dir>/appcast.xml.
 # Fails if <version> is not the version in Cargo.toml.
 set -euo pipefail
@@ -32,7 +32,11 @@ mkdir -p "$out"
 tarball="rmclient-$version-linux-$arch.tar.gz"
 # rm_recover ships beside rmclient, where its Recovery page looks. Its uuu scripts are built
 # into it (src/recover/uuu, under NXP's BSD-3-Clause notice there).
-tar -czf "$out/$tarball" -C "$here/target/release" rmclient rm_recover -C "$here/src/recover/uuu" NOTICE
+# libpdfium ships beside rmclient too, where src/pdf.rs looks first, with pdfium's LICENSE.
+"$here/scripts/fetch-pdfium.sh" "linux-$arch"
+pdfium="$here/vendor/pdfium/linux-$arch"
+cp "$pdfium/LICENSE" "$here/target/release/PDFIUM-LICENSE"
+tar -czf "$out/$tarball" -C "$here/target/release" rmclient rm_recover PDFIUM-LICENSE -C "$pdfium/lib" libpdfium.so -C "$here/src/recover/uuu" NOTICE
 length=$(stat -c %s "$out/$tarball")
 
 python3 -I - "$version" "https://github.com/$repo/releases/download/v$version/$tarball" "$os_arch" "$length" "$notes" "$out/appcast.xml" <<'PY'

@@ -26,6 +26,8 @@ crc32c = "0.6.9"
 sha2 = "0.11.3"
 hex = "0.4.3"
 png = "0.18"
+# The app's pdfium (scripts/fetch-pdfium.sh), loaded at runtime; bindings for its chromium/6996.
+pdfium-render = { version = "0.9.6", default-features = false, features = ["pdfium_6996", "thread_safe"] }
 md-5 = "0.11"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
