@@ -357,12 +357,57 @@ async fn local_edits_upload() {
     assert!(o.conflicts.is_empty(), "{o:?}");
     assert_eq!(o.files_uploaded, 0);
 
-    // Removal: delete the folder locally, with a 412 on the first root PUT (another device got
-    // there first); the run starts over and succeeds.
+    // A page the tablet drops while it renames stays dropped: the entry is live on both sides,
+    // so the removal is not turned into an upload.
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()),
+            (format!("{doc}.metadata"), meta("Tablet name 2", "DocumentType", "")),
+            (format!("{doc}/p1.rm"), b"page one, tablet".to_vec()),
+        ],
+    );
+    w.publish(&docs).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.files_uploaded, 0, "{o:?}");
+    assert!(!lib.join(format!("{doc}/p2.rm")).exists());
+    let tablet_name = meta("Tablet name 2", "DocumentType", "");
+
+    // A file both sides added with different content (no previous record) stays a conflict.
+    std::fs::write(lib.join(format!("{doc}/p3.rm")), b"desktop p3").unwrap();
+    docs.get_mut(doc).unwrap().push((format!("{doc}/p3.rm"), b"tablet p3".to_vec()));
+    w.publish(&docs).await;
+    for _ in 0..2 {
+        let o = a.run(&user).await.unwrap();
+        assert_eq!((o.conflicts.clone(), o.files_uploaded), (vec![format!("{doc}/p3.rm")], 0), "{o:?}");
+        assert_eq!(read(&lib, &format!("{doc}/p3.rm")), b"desktop p3");
+    }
+    std::fs::write(lib.join(format!("{doc}/p3.rm")), b"tablet p3").unwrap();
+    assert!(a.run(&user).await.unwrap().conflicts.is_empty());
+
+    // An emptied library (tree kept) is not a delete: no tombstones, so it all comes back and
+    // the root does not move.
+    let before = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json::<Vec<[String; 5]>>().await.unwrap().len();
+    for f in std::fs::read_dir(&lib).unwrap().flatten() {
+        let p = f.path();
+        if p.is_dir() { std::fs::remove_dir_all(&p).unwrap() } else { std::fs::remove_file(&p).unwrap() }
+    }
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.entries_removed), (0, 0), "{o:?}");
+    assert_eq!(read(&lib, &format!("{doc}.metadata")), tablet_name);
+    assert_eq!(read(&lib, &format!("{folder}.metadata")), fmeta);
+    let log: Vec<[String; 5]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    assert!(!log[before..].iter().any(|l| l[0] == "PUT"), "no writes after an emptied library");
+
+    // Removal: delete the folder with its tombstone, as the app's delete does, with a 412 on
+    // the first root PUT (another device got there first); the run starts over and succeeds,
+    // and the tombstone is cleared.
     std::fs::remove_file(lib.join(format!("{folder}.metadata"))).unwrap();
+    std::fs::write(lib.join(format!("{folder}.tombstone")), b"").unwrap();
     c.post(base.join("/bench/v1/sync/fault").unwrap()).json(&json!({"path": "/sync/v3/root", "status": 412})).send().await.unwrap();
     let o = a.run(&user).await.unwrap();
     assert_eq!(o.entries_removed, 1, "{o:?}");
+    assert!(!lib.join(format!("{folder}.tombstone")).exists(), "tombstone cleared");
     let log: Vec<[String; 5]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
     let root_puts = log.iter().filter(|l| l[0] == "PUT" && l[1] == "/sync/v3/root").count();
     assert!(root_puts >= 3, "first upload, the 412, the retry: {root_puts}");

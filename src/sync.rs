@@ -460,29 +460,109 @@ pub fn resolve(server: Option<&str>, local: Option<&str>, prev: Option<&str>) ->
     }
 }
 
-/// overrideRemoveOfEntry (FUN_1402b8a60): an entry one side removed while the other changed it
-/// stays whole: with uploads, removals turn into uploads ("Resolver got local remove for entry
-/// {}, but not all files were removed. Uploading instead"); with downloads, into downloads
-/// ("Resolver got server remove ... Downloading instead"). A file with no local copy can only be
-/// restored by download and one with no server copy only by upload.
-fn override_remove(id: &str, res: &mut [(String, Res)]) {
-    let removes = res.iter().any(|(_, r)| matches!(r, Res::RemoveLocally | Res::RemoveOnServer));
-    let ups = res.iter().any(|(_, r)| *r == Res::Upload);
-    let downs = res.iter().any(|(_, r)| *r == Res::Download);
-    if !removes || !(ups || downs) {
+/// sha256 of empty content (DAT_140ff4880).
+const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// isResource (FUN_1402c8f70 -> FUN_14081b4f0): a file path with exactly two slashes.
+fn is_resource(name: &str) -> bool {
+    name.matches('/').count() == 2
+}
+
+/// The local tombstone of a file or entry: `<path>.tombstone` (tombstoneResourcePath
+/// FUN_140843110; for an entry, `<id>.tombstone` beside its .metadata).
+fn tombstone_name(name: &str) -> String {
+    format!("{name}.tombstone")
+}
+
+/// One file's resolution: FUN_1402b9100 (rules FUN_1402b9dc0, then adjustResourceResolution
+/// FUN_1402b7930 for resources).
+pub fn resolve_file(name: &str, server: Option<&str>, local: Option<&str>, prev: Option<&str>, tombstone: bool, entry_removed_locally: bool) -> Res {
+    // FUN_1402b7d30: when both sides have the file and exactly one copy is empty, the non-empty
+    // copy wins, for .metadata, .content and .rm.
+    if let (Some(s), Some(l)) = (server, local)
+        && (s == EMPTY_SHA) != (l == EMPTY_SHA)
+        && [".metadata", ".content", ".rm"].iter().any(|x| name.ends_with(x))
+    {
+        return if l == EMPTY_SHA { Res::Download } else { Res::Upload };
+    }
+    let r = resolve(server, local, prev);
+    if !is_resource(name) {
+        return r;
+    }
+    match r {
+        Res::Conflict => {
+            log::info!("Resource {name} is marked as conflict, indicating a corrupt file, re-download from server");
+            Res::Download
+        }
+        Res::Upload if server.is_some() => {
+            log::info!("Resource {name} has changed locally, resolution changed: Local -> Server");
+            Res::Download
+        }
+        Res::Download if local.is_some() => {
+            log::info!("Resource {name} has changed on server, resolution changed: Server -> Local");
+            Res::Upload
+        }
+        // checkImageDeletion FUN_1402b7780, when the entry itself is not being removed.
+        Res::RemoveOnServer if !tombstone && !entry_removed_locally => {
+            log::info!("Resource {name} is deleted locally, but without tombstone marker, resolution changed: RemoveServer -> Server");
+            Res::Download
+        }
+        r => r,
+    }
+}
+
+/// What overrideRemoveOfEntry needs to know about one file.
+pub struct FileSides {
+    pub server: bool,
+    pub local: bool,
+}
+
+/// overrideRemoveOfEntry (FUN_1402b8a60), for an entry with a previous record that one side no
+/// longer has (no server entry, or no local .metadata):
+/// - undeleteEntryWithoutTombstone (FUN_1402b8460): a local removal without `<id>.tombstone`
+///   is not trusted; the entry is downloaded again ("Entry {} is deleted locally, but no
+///   tombstone marker found. Will try to un-delete entry with {} files").
+/// - a removal on one side while the other still has files keeps the entry whole: "Resolver got
+///   local remove for entry {}, but not all files were removed. Uploading instead", and the
+///   server-side mirror, "... Downloading instead".
+/// deleteEntryWithMetafileOnly (FUN_1402b8920) is not traced and not applied.
+pub fn override_entry(id: &str, prev: bool, server_entry: bool, local_entry: bool, tombstone: bool, sides: &[FileSides], res: &mut [(String, Res)]) {
+    if !prev || (server_entry && local_entry) {
         return;
     }
-    if ups {
-        log::info!("Resolver got local remove for entry {id}, but not all files were removed. Uploading instead");
-    } else {
-        log::info!("Resolver got server remove for entry {id}, but all files were not removed. Downloading instead");
+    if !tombstone && res.iter().any(|(_, r)| *r == Res::RemoveOnServer) {
+        let n = sides.iter().filter(|f| f.server).count();
+        log::info!("Entry {id} is deleted locally, but no tombstone marker found. Will try to un-delete entry with {n} files");
+        for (_, r) in res.iter_mut() {
+            if *r == Res::RemoveOnServer {
+                *r = Res::Download;
+            }
+        }
+        return;
     }
-    for (_, r) in res.iter_mut() {
-        *r = match *r {
-            Res::RemoveLocally => Res::Upload,
-            Res::RemoveOnServer => Res::Download,
-            other => other,
-        };
+    // FUN_1401e99c0(entry, 3): files with a final hash, i.e. kept by their resolution.
+    if !res.iter().any(|(_, r)| matches!(r, Res::Upload | Res::Download | Res::Either | Res::Conflict)) {
+        return;
+    }
+    let on_server = sides.iter().filter(|f| f.server).count();
+    let on_local = sides.iter().filter(|f| f.local).count();
+    if on_server > 0 && on_local > 0 {
+        return;
+    }
+    if on_server == 0 && on_local > 0 {
+        log::info!("Resolver got local remove for entry {id}, but not all files were removed. Uploading instead");
+        for (_, r) in res.iter_mut() {
+            if *r == Res::RemoveLocally {
+                *r = Res::Upload;
+            }
+        }
+    } else if on_server > 0 && on_local == 0 {
+        log::info!("Resolver got server remove for entry {id}, but all files were not removed. Downloading instead");
+        for (_, r) in res.iter_mut() {
+            if *r == Res::RemoveOnServer {
+                *r = Res::Download;
+            }
+        }
     }
 }
 
@@ -745,6 +825,7 @@ impl Syncer {
         for f in std::fs::read_dir(&self.library).into_iter().flatten().flatten() {
             if let Some(n) = f.file_name().to_str()
                 && n.strip_prefix(id).is_some_and(|r| r.starts_with('.'))
+                && !n.ends_with(".tombstone")
                 && f.file_type().is_ok_and(|t| t.is_file())
             {
                 v.push(n.to_owned());
@@ -754,7 +835,7 @@ impl Syncer {
         while let Some(rel) = stack.pop() {
             for f in std::fs::read_dir(self.library.join(&rel)).into_iter().flatten().flatten() {
                 let Some(n) = f.file_name().to_str().map(str::to_owned) else { continue };
-                if n.starts_with(".rmclient-") {
+                if n.starts_with(".rmclient-") || n.ends_with(".tombstone") {
                     continue;
                 }
                 let child = format!("{rel}/{n}");
@@ -820,6 +901,9 @@ impl Syncer {
         let mut final_entries: Vec<(String, Entry)> = Vec::new();
         // final_entries as the tree records them after an upload (conflicts marked, see below).
         let mut tree_entries: Vec<(String, Entry)> = Vec::new();
+        // Tombstones of removals this run sends to the server, cleared once the root moved
+        // (removeTombstones FUN_140283ea0, "Removing tombstone for {}").
+        let mut tombstones: Vec<String> = Vec::new();
         let mut kept_entries: Vec<(String, Entry)> = Vec::new();
         let mut uploads: Vec<FileRec> = Vec::new();
         let mut schema_uploads: Vec<(String, String, String)> = Vec::new();
@@ -847,14 +931,30 @@ impl Syncer {
                     local.insert(n.clone(), h);
                 }
             }
+            let entry_tomb = self.library.join(tombstone_name(id)).is_file();
+            let local_entry = local.contains_key(&format!("{id}.metadata"));
             let mut res: Vec<(String, Res)> = names
                 .iter()
                 .map(|n| {
-                    let r = resolve(s.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), local.get(n).map(|l| l.0.as_str()), p.and_then(|e| e.get(n)).map(|f| f.hash.as_str()));
+                    let tomb = self.library.join(tombstone_name(n)).is_file();
+                    let r = resolve_file(n, s.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), local.get(n).map(|l| l.0.as_str()), p.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), tomb, !local_entry);
                     (n.clone(), r)
                 })
                 .collect();
-            override_remove(id, &mut res);
+            let sides: Vec<FileSides> = names
+                .iter()
+                .map(|n| FileSides { server: s.is_some_and(|e| e.get(n).is_some()), local: local.contains_key(n) })
+                .collect();
+            override_entry(id, p.is_some(), s.is_some(), local_entry, entry_tomb, &sides, &mut res);
+            for (n, r) in &res {
+                if *r == Res::RemoveOnServer {
+                    if n.ends_with(".metadata") && !entry_tomb {
+                        log::warn!("Deleting {n} without a tombstone {}", tombstone_name(id));
+                    }
+                    let t = if n.ends_with(".metadata") { tombstone_name(id) } else { tombstone_name(n) };
+                    tombstones.push(t);
+                }
+            }
 
             let mut final_files = Vec::new();
             // What the server holds after this run's downloads, for the tree when nothing is
@@ -906,12 +1006,13 @@ impl Syncer {
                         log::warn!(" - resolve: conflict in file: {n}");
                         out.conflicts.push(n.clone());
                         conflict = true;
-                        let f = sf.cloned().unwrap();
-                        final_files.push(f.clone());
-                        server_files.push(match pf {
-                            Some(pf) => pf.clone(),
-                            None => f,
-                        });
+                        // With no previous record the file is left out of the tree, so the next
+                        // run sees (server, local, none) and a conflict again rather than an
+                        // upload over the server's copy.
+                        final_files.push(sf.cloned().unwrap());
+                        if let Some(pf) = pf {
+                            server_files.push(pf.clone());
+                        }
                     }
                 }
             }
@@ -945,12 +1046,17 @@ impl Syncer {
             };
             final_entries.push((id.clone(), e.clone()));
             if conflict {
-                // Record the previous hash for the conflicting files (see above).
-                for f in e.files.iter_mut() {
-                    if let Some(pf) = p.and_then(|p| p.get(&f.name)).filter(|_| out.conflicts.contains(&f.name)) {
-                        *f = pf.clone();
-                    }
-                }
+                // Record the previous hash for the conflicting files, or none (see above).
+                e.files = e
+                    .files
+                    .into_iter()
+                    .filter_map(|f| {
+                        if !out.conflicts.contains(&f.name) {
+                            return Some(f);
+                        }
+                        p.and_then(|p| p.get(&f.name)).cloned()
+                    })
+                    .collect();
                 e.hash = String::new();
             }
             tree_entries.push((id.clone(), e));
@@ -998,6 +1104,12 @@ impl Syncer {
                 self.put_file(&root_hash, "root.docSchema", text.into_bytes()).await?;
                 let generation = self.put_root(&root_hash, server.generation).await?;
                 log::info!(" - uploaded new root hash {root_hash}, got generation {generation}");
+                for t in &tombstones {
+                    if self.library.join(t).is_file() {
+                        log::info!("Removing tombstone for {t}");
+                        remove_file(&self.library, t)?;
+                    }
+                }
                 out.generation = generation;
                 out.root = Some(root_hash.clone());
                 next = Tree {
@@ -1232,17 +1344,47 @@ mod tests {
         }
     }
 
+    fn sides(v: &[(bool, bool, bool)]) -> Vec<FileSides> {
+        v.iter().map(|&(server, local, _prev)| FileSides { server, local }).collect()
+    }
+
     #[test]
-    fn removal_with_changes_keeps_the_entry() {
-        let mut r = vec![("m".to_string(), Res::Upload), ("p".to_string(), Res::RemoveLocally)];
-        override_remove("e", &mut r);
-        assert_eq!(r[1].1, Res::Upload);
-        let mut r = vec![("m".to_string(), Res::Download), ("p".to_string(), Res::RemoveOnServer)];
-        override_remove("e", &mut r);
-        assert_eq!(r[1].1, Res::Download);
-        let mut r = vec![("m".to_string(), Res::RemoveOnServer), ("p".to_string(), Res::RemoveOnServer)];
-        override_remove("e", &mut r);
-        assert_eq!(r[1].1, Res::RemoveOnServer);
+    fn entry_overrides() {
+        let r = |v: &[Res]| v.iter().enumerate().map(|(i, r)| (i.to_string(), *r)).collect::<Vec<_>>();
+        // Gone locally without a tombstone: undeleted.
+        let mut x = r(&[Res::RemoveOnServer, Res::RemoveOnServer]);
+        override_entry("e", true, true, false, false, &sides(&[(true, false, true), (true, false, true)]), &mut x);
+        assert!(x.iter().all(|(_, r)| *r == Res::Download));
+        // With the tombstone it goes.
+        let mut x = r(&[Res::RemoveOnServer, Res::RemoveOnServer]);
+        override_entry("e", true, true, false, true, &sides(&[(true, false, true), (true, false, true)]), &mut x);
+        assert!(x.iter().all(|(_, r)| *r == Res::RemoveOnServer));
+        // Live on both sides: a page removed on the server stays removed.
+        let mut x = r(&[Res::Download, Res::RemoveLocally]);
+        override_entry("e", true, true, true, false, &sides(&[(true, true, true), (false, true, true)]), &mut x);
+        assert_eq!(x[1].1, Res::RemoveLocally);
+        // Removed on the server while local files changed: uploaded instead.
+        let mut x = r(&[Res::Upload, Res::RemoveLocally]);
+        override_entry("e", true, false, true, false, &sides(&[(false, true, true), (false, true, true)]), &mut x);
+        assert_eq!(x[1].1, Res::Upload);
+        // New entries are never overridden.
+        let mut x = r(&[Res::RemoveOnServer]);
+        override_entry("e", false, true, false, false, &sides(&[(true, false, false)]), &mut x);
+        assert_eq!(x[0].1, Res::RemoveOnServer);
+    }
+
+    #[test]
+    fn file_rules() {
+        let (a, e) = (Some("a"), Some(EMPTY_SHA));
+        // An empty copy loses to a non-empty one.
+        assert_eq!(resolve_file("x.metadata", a, e, a, false, false), Res::Download);
+        assert_eq!(resolve_file("x/p.rm", e, a, None, false, false), Res::Upload);
+        assert_eq!(resolve_file("x.pdf", e, a, Some(EMPTY_SHA), false, false), Res::Upload, "plain table for other files");
+        // Resources (two slashes) are not edited in place.
+        assert_eq!(resolve_file("x/r/i.png", a, Some("b"), a, false, false), Res::Download);
+        assert_eq!(resolve_file("x/r/i.png", a, None, a, false, false), Res::Download, "no tombstone");
+        assert_eq!(resolve_file("x/r/i.png", a, None, a, true, false), Res::RemoveOnServer);
+        assert_eq!(resolve_file("x/p.rm", a, None, a, false, false), Res::RemoveOnServer, "pages need no tombstone");
     }
 
     #[test]
@@ -1254,6 +1396,19 @@ mod tests {
             assert_eq!(s.children.len(), 1);
             assert_eq!(node_hash(&s, &text), hash);
         }
+    }
+
+    #[test]
+    fn send_refuses_production_writes_before_any_request() {
+        // SAFETY: tests in this module do not read this variable concurrently.
+        unsafe { std::env::remove_var("RMCLIENT_CLOUD_WRITES") };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // No token: if the guard did not come first, this would fail later on the token or
+        // the network instead, with another message.
+        let api = Api::new(Cloud::Production, "dev".into(), None).unwrap();
+        let mut t = Transport::new(api).unwrap();
+        let Err(e) = rt.block_on(t.send(Method::PUT, "/sync/v3/root", Some("roothash"), &[], Some(b"{}".to_vec()))) else { panic!("PUT went out") };
+        assert!(format!("{e:#}").contains("cloud writes are off"), "{e:#}");
     }
 
     #[test]
