@@ -3,3 +3,4 @@
 //! before Qt's QTextDocument lays them out, and client/qtext ports that Qt side.
 
 pub mod css;
+pub mod xhtml;
