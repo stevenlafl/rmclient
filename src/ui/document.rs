@@ -83,6 +83,17 @@ impl DocumentView {
         v
     }
 
+    /// The page list again after a page edit, with `current` as the current page; the
+    /// loaded scene and texture are dropped so the page is drawn from disk.
+    pub fn reload(&mut self, current: usize) {
+        let password = self.doc.password.take();
+        self.doc = scene::Doc::open(&self.doc.dir.clone(), &self.id);
+        self.doc.password = password;
+        self.current = current.min(self.doc.pages.len().saturating_sub(1));
+        self.loaded = None;
+        self.tex = None;
+    }
+
     /// isNotepage: no source page behind the current page.
     pub fn note_page(&self) -> bool {
         self.doc.source_index(self.current).is_none()

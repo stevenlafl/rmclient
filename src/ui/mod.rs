@@ -257,6 +257,10 @@ pub struct App {
     paper: (u32, u32),
     hwc_language: String,
     clip: Option<Clip>,
+    /// movePageSelection, the page overview's page clipboard (main.md 11.2).
+    page_clip: Option<overview::Clip>,
+    /// The library authorId: the CRDT author of this install's page edits (library.md 10).
+    author: [u8; 16],
     sync_kick: Option<SyncKick>,
     /// sync::writes_allowed for this cloud. Off, the library is read-only: an edit could not
     /// go up, and would only wait to conflict.
@@ -292,7 +296,8 @@ pub struct App {
     /// Dev hook RMCLIENT_OPEN_DOCUMENT=<id>: opens that document once it is in the library;
     /// `export:<id>` selects it and opens the Export dialog instead; `select:<id>` only selects
     /// its tile; `view-export:<id>` opens it and then Export (page mode); `overview:<id>` opens
-    /// it and its page overview with page 1 selected.
+    /// it and its page overview with page 1 selected; `overview-dup:<id>` then duplicates that
+    /// page and `overview-delete:<id>` asks to delete it.
     auto_open: Option<String>,
 }
 
@@ -365,6 +370,8 @@ impl App {
             paper: crate::store::load_settings().paper_size(),
             hwc_language: "en_US".into(),
             clip: None,
+            page_clip: None,
+            author: crate::pageedit::uuid_v5(&crate::pageedit::X500, b""),
             sync_kick: None,
             writable: true,
             toast_pending: false,
@@ -740,6 +747,13 @@ impl App {
         self
     }
 
+    /// The client id the authorId derives from: UUIDv5 in the X.500 namespace (setDeviceId
+    /// FUN_1404d6290).
+    pub fn with_client_id(mut self, id: &str) -> Self {
+        self.author = crate::pageedit::uuid_v5(&crate::pageedit::X500, id.as_bytes());
+        self
+    }
+
     /// Runs a library edit, reloads the entries and asks for a sync run so the change goes up.
     /// When the app syncs after a local edit was not traced (inferred: soon after).
     fn edit(&mut self, what: &str, f: impl FnOnce(&std::path::Path, &[crate::library::Entry]) -> anyhow::Result<()>) {
@@ -1013,6 +1027,7 @@ impl App {
             // shows (main.qml:111).
             viewing: self.document.as_ref().is_some_and(|d| d.overview.is_none()),
             page_overview: self.document.as_ref().is_some_and(|d| d.overview.is_some()),
+            overview: self.overview_enabled(screen_share_on),
             screen_share_on,
             search_view_visible: self.library.search_visible,
             document_visible: self.document.is_some(),
@@ -1054,6 +1069,19 @@ impl App {
         }
         match a {
             A::FullScreen => self.toggle_active_fullscreen(ctx),
+            // PageOverview.handleAction's page edits (main.md 11.1, 11.2).
+            A::CreateNew if c.page_overview => self.page_add(ctx),
+            A::Duplicate if c.page_overview => self.page_duplicate(),
+            A::Cut if c.page_overview => self.page_clip_set(overview::ClipAction::Cut),
+            A::Copy if c.page_overview => self.page_clip_set(overview::ClipAction::Copy),
+            A::Delete if c.page_overview => self.page_delete_asked(),
+            A::Paste if c.page_overview => {
+                let index = self.document.as_ref().map_or(0, |d| {
+                    let ov = d.overview.as_ref().unwrap();
+                    ov.selection.last().map_or(d.doc.pages.len(), |l| l + 1)
+                });
+                self.page_move_to(index);
+            }
             // PageOverview.handleAction: the grid zoom, select all (main.md 11.1).
             A::ZoomIn | A::ZoomOut | A::ZoomReset | A::SelectAll if c.page_overview => {
                 let z = self.library.grid_zoom;
@@ -1358,19 +1386,24 @@ impl App {
         let hook = self.auto_open.clone();
         if let Some(h) = hook {
             let (mode, id) = match h.split_once(':') {
-                Some((m @ ("export" | "select" | "view-export" | "overview"), i)) => (m, i.to_owned()),
+                Some((m @ ("export" | "select" | "view-export" | "overview" | "overview-dup" | "overview-delete"), i)) => (m, i.to_owned()),
                 _ => ("open", h.clone()),
             };
             if self.entries.iter().any(|e| e.id == id) {
                 self.auto_open = None;
                 if mode == "select" {
                     self.library.selection = vec![id];
-                } else if mode == "overview" {
+                } else if mode.starts_with("overview") {
                     self.open_document(&ctx, &id, None);
                     if let Some(d) = self.document.as_mut() {
                         let mut o = overview::PageOverview::open(d.current);
                         o.selection = vec![1.min(d.doc.pages.len().saturating_sub(1))];
                         d.overview = Some(o);
+                    }
+                    match mode {
+                        "overview-dup" => self.page_duplicate(),
+                        "overview-delete" => self.page_delete_asked(),
+                        _ => {}
                     }
                 } else if mode == "view-export" {
                     self.open_document(&ctx, &id, None);
@@ -1624,13 +1657,18 @@ impl App {
 
     /// PageOverview over the document (main.md 11).
     fn overview_screen(&mut self, ui: &mut egui::Ui, now: f64, can_edit: bool) {
+        let en = self.overview_enabled(self.active || self.accept_dialog || self.disconnect_dialog);
         let Some(doc) = self.document.as_mut() else { return };
         let entry = self.entries.iter().find(|e| e.id == doc.id);
         let portrait = !crate::export::is_landscape(&doc.doc.dir, &doc.id);
         let count = doc.doc.pages.len();
         let zoom = self.library.grid_zoom;
+        let cut: Vec<usize> = match &self.page_clip {
+            Some(c) if c.action == overview::ClipAction::Cut && c.doc == doc.id => c.pages.clone(),
+            _ => Vec::new(),
+        };
         let Some(ov) = doc.overview.as_mut() else { return };
-        let outs = ov.ui(ui, &doc.name, count, portrait, entry, self.library.covers.get_mut(), zoom, can_edit);
+        let outs = ov.ui(ui, &doc.name, count, portrait, entry, self.library.covers.get_mut(), zoom, can_edit, en, &cut);
         self.library.set_grid_avail(ov.avail);
         for o in outs {
             let Some(doc) = self.document.as_mut() else { return };
@@ -1649,8 +1687,206 @@ impl App {
                 overview::Out::Zoom(steps) => {
                     self.library.set_zoom(self.library.grid_zoom + steps);
                 }
-                overview::Out::NotBuilt(what) => log::info!("page overview: {what} is not built yet"),
+                overview::Out::Add => self.page_add(&ui.ctx().clone()),
+                overview::Out::Duplicate => self.page_duplicate(),
+                overview::Out::Cut => self.page_clip_set(overview::ClipAction::Cut),
+                overview::Out::Copy => self.page_clip_set(overview::ClipAction::Copy),
+                overview::Out::Paste => {
+                    let ov = doc.overview.as_ref().unwrap();
+                    let index = ov.selection.last().map_or(doc.doc.pages.len(), |l| l + 1);
+                    self.page_move_to(index);
+                }
+                overview::Out::DeleteAsked => self.page_delete_asked(),
+                overview::Out::Delete(pages) => self.page_delete(pages),
+                overview::Out::Drop(index) => {
+                    // movePageAction, then moveTo(index, false).
+                    self.page_clip_set(overview::ClipAction::Move);
+                    self.page_move_to(index);
+                }
             }
+        }
+    }
+
+    /// PageOverview's conditions (main.md 11.1): pageActionsEnabled, canEditPageMap,
+    /// canPastePages.
+    fn overview_enabled(&self, screen_share_on: bool) -> overview::Enabled {
+        let Some(d) = self.document.as_ref() else { return overview::Enabled::default() };
+        let Some(ov) = d.overview.as_ref() else { return overview::Enabled::default() };
+        let on = !ov.confirm_delete && !screen_share_on;
+        let can_edit = self.client_edit;
+        let ft = self.entries.iter().find(|e| e.id == d.id).map(|e| e.file_type).unwrap_or_default();
+        let notebook = !matches!(ft, crate::library::FileType::Pdf | crate::library::FileType::Ebook);
+        let note = |i: usize| d.doc.source_index(i).is_none();
+        // onlyNotePagesSelected: the move clipboard's pages while moving, else the selection.
+        let only_notes = notebook
+            || match &self.page_clip {
+                Some(c) if c.action == overview::ClipAction::Move && c.doc == d.id => c.pages.iter().all(|p| note(*p)),
+                _ => ov.selection.iter().all(|p| note(*p)),
+            };
+        let map = (notebook || ft == crate::library::FileType::Pdf || only_notes) && can_edit;
+        let paste = self.page_clip.as_ref().is_some_and(|c| !c.pages.is_empty() && (!c.moving_pdf || c.doc == d.id));
+        overview::Enabled {
+            on,
+            add: on && can_edit,
+            edit: on && map && !ov.selection.is_empty(),
+            paste: on && can_edit && paste,
+            drag: on && can_edit && ft != crate::library::FileType::Ebook,
+        }
+    }
+
+    fn page_toast(&mut self, text: &str) {
+        self.toast = Some((text.into(), 0.0));
+        self.toast_pending = true;
+    }
+
+    /// One page edit through the library edit gate; then the open document's pages are read
+    /// again. None when it was refused or failed (logged).
+    fn page_op<T>(&mut self, what: &str, f: impl FnOnce(&crate::pageedit::Library) -> anyhow::Result<T>) -> Option<T> {
+        let author = self.author;
+        let mut out = None;
+        self.edit(what, |dir, _| {
+            let lib = crate::pageedit::Library { dir, author };
+            out = Some(f(&lib)?);
+            Ok(())
+        });
+        if let Some(d) = self.document.as_mut() {
+            let cur = d.current;
+            d.reload(cur);
+            self.library.covers.get_mut().forget(&d.id);
+        }
+        out
+    }
+
+    /// The open document's id, current page and page overview selection.
+    fn page_target(&self) -> Option<(String, usize, Vec<usize>)> {
+        let d = self.document.as_ref()?;
+        Some((d.id.clone(), d.current, d.overview.as_ref()?.selection.clone()))
+    }
+
+    fn set_page_after_edit(&mut self, current: usize, select: Option<Vec<usize>>) {
+        if let Some(d) = self.document.as_mut() {
+            d.reload(current);
+            if let Some(ov) = d.overview.as_mut() {
+                ov.current = d.current;
+                if let Some(s) = select {
+                    ov.select(s);
+                }
+            }
+        }
+    }
+
+    /// PageActions.addNoteAction.
+    fn page_add(&mut self, ctx: &egui::Context) {
+        let Some((id, _, sel)) = self.page_target() else { return };
+        if self.is_exporting(&id) {
+            return self.page_toast("Unable to add page while file is being exported");
+        }
+        let count = self.document.as_ref().map_or(0, |d| d.doc.pages.len());
+        let pos = sel.last().map_or(count, |l| l + 1);
+        let Some(cur) = self.page_op("addPage", |lib| crate::pageedit::add(lib, &id, pos)) else { return };
+        if sel.is_empty() {
+            // openPage(new, true): the overview hides and the document goes to the new page.
+            let now = ctx.input(|i| i.time);
+            if let Some(d) = self.document.as_mut() {
+                d.reload(cur);
+                d.overview = None;
+                d.go_to_page(cur, now);
+            }
+        } else {
+            self.set_page_after_edit(cur, Some(vec![cur]));
+        }
+    }
+
+    /// PageActions.deletePageAction: the confirmation, or a toast.
+    fn page_delete_asked(&mut self) {
+        let Some((id, _, sel)) = self.page_target() else { return };
+        if self.is_exporting(&id) {
+            return self.page_toast("Unable to delete page while file is being exported");
+        }
+        if sel.is_empty() {
+            return self.page_toast("Unable to delete page");
+        }
+        if let Some(ov) = self.document.as_mut().and_then(|d| d.overview.as_mut()) {
+            ov.confirm_delete = true;
+        }
+    }
+
+    /// The confirmation's accept: DocumentController.deletePages.
+    fn page_delete(&mut self, pages: Vec<usize>) {
+        let Some((id, current, _)) = self.page_target() else { return };
+        let blank = crate::pageedit::blank_page();
+        if let Some(cur) = self.page_op("deletePages", |lib| crate::pageedit::delete(lib, &id, &pages, current, blank.as_deref())) {
+            self.set_page_after_edit(cur, None);
+        }
+    }
+
+    /// PageActions.duplicatePageAction: copyPages(doc, pages, doc, last selected + 1), then
+    /// the copies are selected even when the copy was refused.
+    fn page_duplicate(&mut self) {
+        let Some((id, current, sel)) = self.page_target() else { return };
+        if self.is_exporting(&id) {
+            return self.page_toast("Unable to duplicate while the document is being exported");
+        }
+        let Some(&last) = sel.last() else { return self.page_toast("Unable to duplicate page") };
+        let pos = last + 1;
+        let r = self.page_op("copyPages", |lib| crate::pageedit::copy(lib, &id, &sel, &id, pos, current));
+        let cur = match r {
+            Some((cur, _)) => cur,
+            None => {
+                self.page_toast("Unable to duplicate page");
+                current
+            }
+        };
+        self.set_page_after_edit(cur, Some((pos..pos + sel.len()).collect()));
+    }
+
+    /// cutPageAction, copyPageAction, movePageAction.
+    fn page_clip_set(&mut self, action: overview::ClipAction) {
+        let Some((id, _, sel)) = self.page_target() else { return };
+        let moving_pdf = self.document.as_ref().is_some_and(|d| (0..sel.len()).any(|i| d.doc.source_index(i).is_some()));
+        self.page_clip = Some(overview::Clip { action, doc: id, pages: sel, moving_pdf });
+        if action != overview::ClipAction::Copy
+            && let Some(ov) = self.document.as_mut().and_then(|d| d.overview.as_mut())
+        {
+            ov.selection.clear();
+        }
+    }
+
+    /// PageActions.moveTo(index): Move and Cut through movePages, Copy through copyPages.
+    fn page_move_to(&mut self, index: usize) {
+        let Some((here, current, _)) = self.page_target() else { return };
+        let clip = self.page_clip.clone().filter(|c| !c.pages.is_empty() && self.entries.iter().any(|e| e.id == c.doc));
+        let Some(clip) = clip else {
+            let moving = self.page_clip.as_ref().is_some_and(|c| c.action == overview::ClipAction::Move);
+            return self.page_toast(if moving { "Unable to move pages" } else { "Unable to paste pages" });
+        };
+        let select = overview::moved_selection(&clip, &here, index);
+        let src_current = self.entries.iter().find(|e| e.id == clip.doc).map_or(0, |e| e.last_opened_page.max(0) as usize);
+        let same = clip.doc == here;
+        let r = match clip.action {
+            overview::ClipAction::Copy => self.page_op("copyPages", |lib| crate::pageedit::copy(lib, &clip.doc, &clip.pages, &here, index, current).map(|r| r.0)),
+            _ if same => self.page_op("movePages", |lib| crate::pageedit::move_pages(lib, &here, &clip.pages, index, current)),
+            _ => {
+                let blank = crate::pageedit::blank_page();
+                self.page_op("movePages", |lib| crate::pageedit::move_across(lib, &clip.doc, &clip.pages, &here, index, (src_current, current), blank.as_deref()))
+            }
+        };
+        let Some(cur) = r else {
+            let text = match clip.action {
+                overview::ClipAction::Move if clip.pages.len() == 1 => "Unable to move page",
+                overview::ClipAction::Move => "Unable to move pages",
+                _ => "Unable to paste pages",
+            };
+            return self.page_toast(text);
+        };
+        self.page_clip = match clip.action {
+            overview::ClipAction::Move => None,
+            // Cut becomes a Copy of the pasted pages; a Copy points at the new pages.
+            _ => Some(overview::Clip { action: overview::ClipAction::Copy, doc: here.clone(), pages: select.clone(), moving_pdf: false }),
+        };
+        self.set_page_after_edit(cur, Some(select));
+        if let (Some(c), Some(d)) = (self.page_clip.as_mut(), self.document.as_ref()) {
+            c.moving_pdf = (0..c.pages.len()).any(|i| d.doc.source_index(i).is_some());
         }
     }
 

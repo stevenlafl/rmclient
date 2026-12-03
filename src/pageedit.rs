@@ -135,11 +135,14 @@ fn delete_page_files(lib: &Library, doc: &str, page: &str) -> Result<()> {
 
 /// deletePages (page-edits.md 3.2). `blank_rm` is the `.rm` storePage writes for the page added
 /// when none is left. Returns the new current page.
-pub fn delete(lib: &Library, id: &str, indexes: &[usize], current: usize, blank_rm: &[u8]) -> Result<usize> {
+pub fn delete(lib: &Library, id: &str, indexes: &[usize], current: usize, blank_rm: Option<&[u8]>) -> Result<usize> {
     let mut d = Open::new(lib, id).context("Cannot delete page, unable to ensure correct format version")?;
+    let n = d.edit.live().len();
+    if blank_rm.is_none() && (0..n).all(|i| indexes.contains(&i)) {
+        bail!("deleting every page needs the replacement page's .rm, not traced yet");
+    }
     log::info!("Deleting pages {indexes:?} from {id}");
     let before = d.edit.last_opened();
-    let n = d.edit.live().len();
     let ids = d.edit.delete(indexes);
     for p in &ids {
         if let Err(e) = delete_page_files(lib, id, p) {
@@ -151,7 +154,7 @@ pub fn delete(lib: &Library, id: &str, indexes: &[usize], current: usize, blank_
         d.edit.insert(0, &page, "Blank", -1);
         let folder = d.folder(lib);
         std::fs::create_dir_all(&folder)?;
-        crate::sync::write_atomic(&folder.join(format!("{page}.rm")), blank_rm)?;
+        crate::sync::write_atomic(&folder.join(format!("{page}.rm")), blank_rm.unwrap_or_default())?;
     }
     d.edit.fix_last_opened(before);
     d.edit.drop_page_tags(&ids);
@@ -283,7 +286,7 @@ pub fn copy(lib: &Library, src: &str, indexes: &[usize], dst: &str, position: us
 
 /// movePages across documents (page-edits.md 3.3): CopyExternalPagesTask on the target, then
 /// DeletePagesTask on the source. Returns the target's current page.
-pub fn move_across(lib: &Library, src: &str, indexes: &[usize], dst: &str, position: usize, current: (usize, usize), blank_rm: &[u8]) -> Result<usize> {
+pub fn move_across(lib: &Library, src: &str, indexes: &[usize], dst: &str, position: usize, current: (usize, usize), blank_rm: Option<&[u8]>) -> Result<usize> {
     let ft = std::fs::read(lib.dir.join(format!("{dst}.content"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     ensure!(ft.is_some(), "Invalid source and/or target while moving..");
     let (page, copied) = copy(lib, src, indexes, dst, position, current.1)?;
@@ -293,6 +296,13 @@ pub fn move_across(lib: &Library, src: &str, indexes: &[usize], dst: &str, posit
     let gone: Vec<usize> = copied.iter().filter_map(|c| live.iter().position(|x| x == c)).collect();
     delete(lib, src, &gone, current.0, blank_rm)?;
     Ok(page)
+}
+
+/// The `.rm` storePage writes for the replacement page of a full delete. Not traced yet
+/// (ISSUES.md, Page overview), so None: a delete that would leave no page is refused rather
+/// than writing a file the app would not.
+pub fn blank_page() -> Option<Vec<u8>> {
+    None
 }
 
 /// QUuid::createUuidV5 (SHA-1, RFC 4122 section 4.3) of `name` in `ns`.
@@ -377,14 +387,15 @@ mod tests {
     fn delete_removes_files_and_refills() {
         let (t, author) = library();
         let lib = Library { dir: &t.0, author };
-        assert_eq!(delete(&lib, "D", &[1], 2, b"blank").unwrap(), 1);
+        assert_eq!(delete(&lib, "D", &[1], 2, Some(b"blank")).unwrap(), 1);
         assert!(!t.0.join("D/B.rm").exists());
         assert!(!t.0.join("D.thumbnails/B.png").exists());
         assert_eq!(live(&t.0), ["A", "C"]);
-        delete(&lib, "D", &[0, 1], 1, b"blank").unwrap();
+        delete(&lib, "D", &[0, 1], 1, Some(b"blank")).unwrap();
         let l = live(&t.0);
         assert_eq!(l.len(), 1);
         assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[0]))).unwrap(), b"blank");
+        assert!(delete(&lib, "D", &[0], 0, None).is_err(), "no replacement page, no full delete");
     }
 
     #[test]

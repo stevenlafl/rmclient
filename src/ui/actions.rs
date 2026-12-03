@@ -58,6 +58,8 @@ pub struct Ctx {
     pub tag_pages_selected: bool,
     /// PageOverview is visible and so the action handler (main.md 11.1).
     pub page_overview: bool,
+    /// Its page edit conditions, while it shows.
+    pub overview: super::overview::Enabled,
 }
 
 /// NavigatorSelection's members the conditions use (library.md).
@@ -250,14 +252,16 @@ const fn p(text: &'static str, visible: bool, enabled: bool) -> Props {
 pub fn props(a: A, c: &Ctx) -> Props {
     use A::*;
     // PageOverview.handleAction (main.md 11.1). pageActionsEnabled: visible, no delete
-    // confirmation (not built) and Screen Share off. The page edits (Add page, Duplicate, Cut,
-    // Copy, Paste, Delete, Tag, Convert) are not built and stay disabled.
+    // confirmation and Screen Share off. Tag and Convert are not built and stay disabled.
     if c.page_overview {
-        let on = !c.screen_share_on;
+        let o = c.overview;
+        let on = o.on && !c.screen_share_on;
         match a {
             Export | SelectAll | ZoomIn | ZoomOut | ZoomReset => return Props { enabled: on, ..props_default(a, c) },
-            CreateNew => return p("Add page", true, false),
-            Duplicate | Cut | Copy | Paste | Delete | Tag | ConvertPageToText | OpenWindow => {
+            CreateNew => return p("Add page", true, on && o.add),
+            Duplicate | Cut | Copy | Delete => return Props { enabled: on && o.edit, ..props_default(a, c) },
+            Paste => return Props { enabled: on && o.paste, ..props_default(a, c) },
+            Tag | ConvertPageToText | OpenWindow => {
                 return Props { enabled: false, ..props_default(a, c) };
             }
             _ => {}
@@ -464,15 +468,25 @@ mod tests {
     fn page_overview_handles_its_actions() {
         use super::*;
         let doc = Some(DocCtx { scale_factor: 1.0, note_page: true });
-        let mut c = Ctx { active: true, logged_in: true, can_edit_documents: true, document_visible: true, page_overview: true, doc, ..Ctx::default() };
-        for a in [A::Export, A::SelectAll, A::ZoomIn, A::ZoomOut, A::ZoomReset] {
+        let overview = super::super::overview::Enabled { on: true, add: true, ..Default::default() };
+        let mut c = Ctx { active: true, logged_in: true, can_edit_documents: true, document_visible: true, page_overview: true, doc, overview, ..Ctx::default() };
+        for a in [A::Export, A::SelectAll, A::ZoomIn, A::ZoomOut, A::ZoomReset, A::CreateNew] {
             assert!(props(a, &c).enabled, "{a:?} is on in the overview");
         }
-        // Not the document's fit actions, and the unbuilt page edits stay off.
-        for a in [A::Duplicate, A::Cut, A::Copy, A::Paste, A::Delete, A::Tag, A::CreateNew] {
-            assert!(!props(a, &c).enabled, "{a:?} is off until the page edits are built");
+        // With nothing selected the edits are off; Tag is not built.
+        for a in [A::Duplicate, A::Cut, A::Copy, A::Paste, A::Delete, A::Tag] {
+            assert!(!props(a, &c).enabled, "{a:?} is off with no selection");
         }
+        c.overview.edit = true;
+        for a in [A::Duplicate, A::Cut, A::Copy, A::Delete] {
+            assert!(props(a, &c).enabled, "{a:?} follows canEditPageMap and the selection");
+        }
+        assert!(!props(A::Tag, &c).enabled);
         assert_eq!(props(A::CreateNew, &c).text, "Add page");
+        // The delete confirmation turns pageActionsEnabled off.
+        c.overview.on = false;
+        assert!(!props(A::Export, &c).enabled);
+        c.overview.on = true;
         c.screen_share_on = true;
         assert!(!props(A::Export, &c).enabled, "pageActionsEnabled needs Screen Share off");
     }

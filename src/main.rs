@@ -105,6 +105,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
         store::save(&cloud, &p)?;
     }
     let logged_in = p.device_token.is_some();
+    let client_id = p.device_id.clone();
 
     let fb = SharedFb::default();
     let (ctx_tx, ctx_rx) = std::sync::mpsc::channel::<eframe::egui::Context>();
@@ -204,7 +205,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
             ui::use_windows_wheel(&cc.egui_ctx);
             ctx_tx.send(cc.egui_ctx.clone()).ok();
             ctx2_tx.send(cc.egui_ctx.clone()).ok();
-            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library")).with_sync_kick(ui_kick).with_writable(writable)))
+            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library")).with_sync_kick(ui_kick).with_writable(writable).with_client_id(&client_id)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;

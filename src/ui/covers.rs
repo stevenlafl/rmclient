@@ -68,6 +68,11 @@ impl Covers {
         }
     }
 
+    /// After a page edit the indexes of `id` name other pages: forget what was queued.
+    pub fn forget(&mut self, id: &str) {
+        self.queued.retain(|(d, _)| d != id);
+    }
+
     /// requestDeferredCompleted on close: the page's thumbnail is drawn again.
     pub fn refresh(&mut self, ctx: &egui::Context, id: &str, index: usize) {
         if let Some(dir) = self.dir.clone() {

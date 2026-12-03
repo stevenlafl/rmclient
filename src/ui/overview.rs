@@ -1,11 +1,12 @@
 //! The page overview, PageOverview.qml inside the DocumentView (docs/app/main.md 11): a grid of
 //! page cards with selection, keys, opening a page and exporting the selection or the whole
-//! document. Built: 11.1 open/openPage/keys/Escape/export/select all/zoom, 11.3 header and
-//! action bar, 11.4 context menu, 11.5 grid sizing and Ctrl+wheel, 11.6 cards. Not built: the
-//! page edits (add, duplicate, cut, copy, paste, delete, drag and drop), tags and the tag
-//! filter, and page conversion; their actions stay disabled (ISSUES.md, Page overview).
+//! document. Built: 11.1 open/openPage/keys/Escape/export/select all/zoom and the delete
+//! confirmation, 11.2's page edits (add, duplicate, cut, copy, paste, delete, drag and drop;
+//! the shell runs them through crate::pageedit), 11.3 header and action bar, 11.4 context
+//! menu, 11.5 grid sizing and Ctrl+wheel, 11.6 cards. Not built: tags and the tag filter, page
+//! conversion, the drag image and the auto-scroll strips (ISSUES.md, Page overview).
 
-use super::covers::{self, Covers};
+use super::covers::Covers;
 use super::{DARK, LIGHT};
 use crate::library::Entry;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
@@ -33,7 +34,63 @@ pub enum Out {
     Export(Vec<usize>),
     /// Ctrl+wheel steps for window.gridZoomFactor.
     Zoom(f32),
-    NotBuilt(&'static str),
+    /// createNewAction: addNoteAction.
+    Add,
+    /// duplicateAction, cutAction, copyAction, pasteAction.
+    Duplicate,
+    Cut,
+    Copy,
+    Paste,
+    /// The delete confirmation's accept: deletePages(selection).
+    Delete(Vec<usize>),
+    /// deleteAction while nothing is selected or the document exports.
+    DeleteAsked,
+    /// PageDragItem.droppedAt(index): movePageAction, then moveTo(index, false).
+    Drop(usize),
+}
+
+/// What the page edits may do now (PageOverview.handleAction's conditions, main.md 11.1).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Enabled {
+    /// pageActionsEnabled without the Screen Share part: no delete confirmation up.
+    pub on: bool,
+    pub add: bool,
+    /// Duplicate, Cut, Copy, Delete: canEditPageMap and a selection.
+    pub edit: bool,
+    pub paste: bool,
+    /// PageGridItemBase drag and drop: not an EPUB, editing allowed.
+    pub drag: bool,
+}
+
+/// movePageSelection's clipboard action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipAction {
+    Cut,
+    Copy,
+    Move,
+}
+
+/// movePageSelection: the page clipboard, kept across documents.
+#[derive(Debug, Clone)]
+pub struct Clip {
+    pub action: ClipAction,
+    pub doc: String,
+    pub pages: Vec<usize>,
+    /// movingPDFPages, with the app's `for ... in` bug: some page among the source document's
+    /// first n pages (n = the clipboard's count) is not a note page.
+    pub moving_pdf: bool,
+}
+
+/// PageActions.moveTo's new selection (main.md 11.2): same document and not a copy, the moved
+/// pages land at index minus the moved pages before it; otherwise index..index + count - 1.
+pub fn moved_selection(clip: &Clip, here: &str, index: usize) -> Vec<usize> {
+    let n = clip.pages.len();
+    let start = if clip.doc == here && clip.action != ClipAction::Copy {
+        index - clip.pages.iter().filter(|p| **p < index).count().min(index)
+    } else {
+        index
+    };
+    (start..start + n).collect()
 }
 
 pub struct PageOverview {
@@ -48,6 +105,10 @@ pub struct PageOverview {
     /// The grid width calculateGridItemSize got last frame, for the zoom limit.
     pub avail: f32,
     columns: usize,
+    /// The delete ConfirmDialog is up (pageActionsEnabled is false meanwhile).
+    pub confirm_delete: bool,
+    /// The drop marker while a page drag hovers a card: the index droppedAt would get.
+    drop_at: Option<usize>,
 }
 
 /// calculateColumnCount then calculateGridItemSize (LibraryHelpers.qml:81-100).
@@ -71,7 +132,14 @@ pub fn count_line(n: usize) -> String {
 impl PageOverview {
     /// open(document, page): currentPage, then scroll to it.
     pub fn open(page: usize) -> PageOverview {
-        PageOverview { current: page, selection: Vec::new(), first: None, scroll_to: Some(page), avail: 0.0, columns: 2 }
+        PageOverview { current: page, selection: Vec::new(), first: None, scroll_to: Some(page), avail: 0.0, columns: 2, confirm_delete: false, drop_at: None }
+    }
+
+    /// Select only these pages and scroll to the first (after an edit).
+    pub fn select(&mut self, pages: Vec<usize>) {
+        self.first = pages.first().copied();
+        self.scroll_to = self.first;
+        self.selection = pages;
     }
 
     /// selectAllAction: pageSelection.setPageNumbers(gridView.model).
@@ -146,12 +214,29 @@ impl PageOverview {
     /// The overview, filling `ui`. `entry` gives the thumbnails; None (not in the library
     /// yet) draws white cards.
     #[allow(clippy::too_many_arguments)]
-    pub fn ui(&mut self, ui: &mut egui::Ui, name: &str, count: usize, portrait: bool, entry: Option<&Entry>, covers: &mut Covers, zoom: f32, can_edit: bool) -> Vec<Out> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, name: &str, count: usize, portrait: bool, entry: Option<&Entry>, covers: &mut Covers, zoom: f32, can_edit: bool, en: Enabled, cut: &[usize]) -> Vec<Out> {
         let mut out = Vec::new();
         let rect = ui.max_rect();
+        if self.confirm_delete {
+            // ConfirmDialog (main.md 11.1): accept deletes, clears and hides.
+            let one = self.selection.len() == 1;
+            let title = if one { "Delete page permanently?" } else { "Delete pages permanently?" };
+            let line = if one {
+                "The page will be deleted permanently across all your synced devices."
+            } else {
+                "The pages will be deleted permanently across all your synced devices."
+            };
+            if let Some(yes) = super::sheets::confirm(ui, title, line, "Delete") {
+                self.confirm_delete = false;
+                if yes {
+                    out.push(Out::Delete(std::mem::take(&mut self.selection)));
+                }
+            }
+            return out;
+        }
         ui.painter().rect_filled(rect, 0.0, LIGHT);
         let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), BAR_H));
-        self.header(ui, bar, can_edit, &mut out);
+        self.header(ui, bar, can_edit, en, &mut out);
         let title = Rect::from_min_size(Pos2::new(rect.min.x, bar.max.y), Vec2::new(rect.width(), TITLE_H));
         let p = ui.painter();
         let name_g = p.layout_no_wrap(name.to_string(), FontId::proportional(20.0), DARK);
@@ -184,6 +269,11 @@ impl PageOverview {
         let scroll_to = self.scroll_to.take();
         let mut clicked: Option<(usize, Modifiers)> = None;
         let mut context: Option<usize> = None;
+        let mut drag_start: Option<usize> = None;
+        let mut dragging = false;
+        let mut released = false;
+        let mut drop_at = None;
+        let pointer = ui.input(|i| i.pointer.latest_pos());
         egui::ScrollArea::vertical().auto_shrink(false).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let left = ui.cursor().left();
@@ -199,10 +289,33 @@ impl PageOverview {
                 if !ui.is_rect_visible(cellr) {
                     continue;
                 }
-                let resp = ui.interact(cellr, ui.scope_id().with(("page", page)), Sense::click());
+                let sense = if en.drag { Sense::click_and_drag() } else { Sense::click() };
+                let resp = ui.interact(cellr, ui.scope_id().with(("page", page)), sense);
+                if resp.drag_started() {
+                    drag_start = Some(page);
+                }
+                dragging |= resp.dragged();
+                released |= resp.drag_stopped();
+                // The drop target: the left half marks a drop before the card; on the last
+                // page the right half marks one after it.
+                if let Some(pos) = pointer
+                    && cellr.contains(pos)
+                {
+                    drop_at = if pos.x < cellr.center().x { Some(page) } else if page + 1 == count { Some(count) } else { None };
+                }
                 let selected = self.selection.contains(&page);
                 let tex = entry.and_then(|e| covers.page(ui.ctx(), e, page));
-                card(ui, cellr, page, page == self.current, selected, portrait, tex.as_ref());
+                let faded = (self.drop_at.is_some() || dragging) && selected;
+                let covered = self.selection.is_empty() && cut.contains(&page);
+                card(ui, cellr, page, page == self.current, selected, portrait, tex.as_ref(), faded, covered);
+                let marker = match self.drop_at {
+                    Some(d) if d == page => Some(cellr.left()),
+                    Some(d) if d == count && page + 1 == count => Some(cellr.right() - 3.0),
+                    _ => None,
+                };
+                if let Some(x) = marker {
+                    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(x, cellr.top() + MARGIN), Vec2::new(3.0, cellr.height() - 2.0 * MARGIN)), 1.5, DARK);
+                }
                 if resp.double_clicked() {
                     out.push(Out::Open(page));
                 } else if resp.clicked() {
@@ -210,10 +323,27 @@ impl PageOverview {
                 } else if resp.secondary_clicked() {
                     context = Some(page);
                 }
-                resp.context_menu(|ui| menu(ui, &mut out, &self.selection));
+                resp.context_menu(|ui| menu(ui, &mut out, &self.selection, en));
             }
-            bg.context_menu(|ui| menu(ui, &mut out, &self.selection));
+            bg.context_menu(|ui| menu(ui, &mut out, &self.selection, en));
         });
+        // A drag starting on an unselected page selects it first.
+        if let Some(page) = drag_start {
+            if !self.selection.contains(&page) {
+                self.selection = vec![page];
+                self.first = Some(page);
+            }
+            self.drop_at = drop_at;
+        } else if dragging {
+            self.drop_at = drop_at;
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if released {
+            if let Some(i) = self.drop_at.take().or(drop_at) {
+                out.push(Out::Drop(i));
+            }
+            self.drop_at = None;
+        }
         if let Some((page, m)) = clicked {
             self.click(page, m);
         }
@@ -242,7 +372,7 @@ impl PageOverview {
 
     /// PageActionHeader (11.3): Back, Export (whole document), Add page; the ActionBar over it
     /// while pages are selected: Cancel and the buttons whose action is enabled.
-    fn header(&mut self, ui: &mut egui::Ui, r: Rect, can_edit: bool, out: &mut Vec<Out>) {
+    fn header(&mut self, ui: &mut egui::Ui, r: Rect, can_edit: bool, en: Enabled, out: &mut Vec<Out>) {
         let p = ui.painter().clone();
         p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, GRAY3));
         let button = |ui: &mut egui::Ui, b: Rect, id: &str, tip: &str, glyph: &str| {
@@ -264,11 +394,25 @@ impl PageOverview {
             if resp.clicked() {
                 self.selection.clear();
             }
-            // Tag, Convert, Add page, Duplicate and Delete show only while their actions are
-            // enabled, and those actions are not built.
-            let b = Rect::from_min_size(Pos2::new(r.max.x - 48.0, r.min.y + 4.0), Vec2::new(40.0, 40.0));
-            if button(ui, b, "sel-export", "Export", "\u{21e5}") {
+            // Buttons in their order, each only while its action is enabled: Tag and Convert
+            // are not built; Add page, Duplicate, Export, Delete.
+            let mut x = r.max.x - 8.0;
+            let mut slot = |ui: &mut egui::Ui, id: &str, tip: &str, glyph: &str| {
+                let b = Rect::from_min_size(Pos2::new(x - 40.0, r.min.y + 4.0), Vec2::new(40.0, 40.0));
+                x -= 44.0;
+                button(ui, b, id, tip, glyph)
+            };
+            if en.edit && slot(ui, "sel-delete", "Delete", "\u{1f5d1}") {
+                out.push(Out::DeleteAsked);
+            }
+            if slot(ui, "sel-export", "Export", "\u{21e5}") {
                 out.push(Out::Export(self.selection.clone()));
+            }
+            if en.edit && slot(ui, "sel-dup", "Duplicate", "\u{29c9}") {
+                out.push(Out::Duplicate);
+            }
+            if en.add && slot(ui, "sel-add", "Add page", "+") {
+                out.push(Out::Add);
             }
             return;
         }
@@ -280,7 +424,7 @@ impl PageOverview {
         let b = Rect::from_min_size(Pos2::new(x - 40.0, r.min.y + 4.0), Vec2::new(40.0, 40.0));
         if can_edit {
             if button(ui, b, "add", "Add page", "+") {
-                out.push(Out::NotBuilt("Add page"));
+                out.push(Out::Add);
             }
             x -= 44.0;
         }
@@ -296,25 +440,39 @@ fn range(a: usize, b: usize) -> Vec<usize> {
     (a.min(b)..=a.max(b)).collect()
 }
 
-/// PageContextMenu (11.4). Only Export is built; the edits stay disabled.
-fn menu(ui: &mut egui::Ui, out: &mut Vec<Out>, selection: &[usize]) {
+/// PageContextMenu (11.4). Tag is not built and stays disabled.
+fn menu(ui: &mut egui::Ui, out: &mut Vec<Out>, selection: &[usize], en: Enabled) {
     if ui.button("Export...").clicked() {
         out.push(Out::Export(selection.to_vec()));
         ui.close();
     }
     ui.separator();
-    for t in ["Copy", "Cut", "Paste"] {
-        ui.add_enabled(false, egui::Button::new(t));
+    for (t, on, o) in [("Copy", en.edit, Out::Copy), ("Cut", en.edit, Out::Cut), ("Paste", en.paste, Out::Paste)] {
+        if ui.add_enabled(on, egui::Button::new(t)).clicked() {
+            out.push(o);
+            ui.close();
+        }
     }
     ui.separator();
-    for t in ["Duplicate", "Tag", "Delete"] {
-        ui.add_enabled(false, egui::Button::new(t));
+    if ui.add_enabled(en.edit, egui::Button::new("Duplicate")).clicked() {
+        out.push(Out::Duplicate);
+        ui.close();
+    }
+    ui.add_enabled(false, egui::Button::new("Tag"));
+    if ui.add_enabled(en.edit, egui::Button::new("Delete")).clicked() {
+        out.push(Out::DeleteAsked);
+        ui.close();
     }
 }
 
 /// PageGridItem.qml visuals.
-fn card(ui: &egui::Ui, cell: Rect, page: usize, current: bool, selected: bool, portrait: bool, tex: Option<&egui::TextureHandle>) {
-    let p = ui.painter();
+#[allow(clippy::too_many_arguments)]
+fn card(ui: &egui::Ui, cell: Rect, page: usize, current: bool, selected: bool, portrait: bool, tex: Option<&egui::TextureHandle>, faded: bool, covered: bool) {
+    // While dragged and selected the card is at 30% opacity.
+    let mut p = ui.painter().clone();
+    if faded {
+        p.multiply_opacity(0.3);
+    }
     if selected {
         p.rect_filled(cell, 0.0, DARK);
     }
@@ -322,9 +480,16 @@ fn card(ui: &egui::Ui, cell: Rect, page: usize, current: bool, selected: bool, p
     let thumb = Rect::from_min_size(cell.min + Vec2::splat(MARGIN), Vec2::new(cell.width() - 2.0 * MARGIN, top_h - 2.0 * MARGIN));
     p.rect_filled(thumb, 0.0, Color32::WHITE);
     if let Some(t) = tex {
-        covers::paint(ui, thumb, t);
+        let [w, h] = t.resolution();
+        let k = (thumb.width() / w as f32).min(thumb.height() / h as f32);
+        let r = Rect::from_center_size(thumb.center(), Vec2::new(w as f32 * k, h as f32 * k));
+        p.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     }
     p.rect_stroke(thumb, 0.0, Stroke::new(1.0, GRAY3), egui::StrokeKind::Inside);
+    // A page in a Cut clipboard of this document, nothing selected: a light 50% cover.
+    if covered {
+        p.rect_filled(thumb, 0.0, LIGHT.gamma_multiply(0.5));
+    }
     if current && !selected {
         p.rect_filled(Rect::from_min_max(Pos2::new(thumb.min.x, thumb.max.y - 4.0), thumb.max), 0.0, DARK);
     }
@@ -381,5 +546,15 @@ mod tests {
         assert!(o.key(Key::Escape, false, 5).is_none());
         assert!(o.selection.is_empty());
         assert!(matches!(o.key(Key::Escape, false, 5), Some(Out::Close)));
+    }
+
+    #[test]
+    fn paste_selection_follows_move_to() {
+        let clip = |action, doc: &str, pages: Vec<usize>| Clip { action, doc: doc.into(), pages, moving_pdf: false };
+        // Pages 0 and 1 cut and pasted at 4 in the same document land at 2..3.
+        assert_eq!(moved_selection(&clip(ClipAction::Cut, "d", vec![0, 1]), "d", 4), [2, 3]);
+        // A copy, or another document, lands at the index itself.
+        assert_eq!(moved_selection(&clip(ClipAction::Copy, "d", vec![0, 1]), "d", 4), [4, 5]);
+        assert_eq!(moved_selection(&clip(ClipAction::Move, "e", vec![0]), "d", 1), [1]);
     }
 }
