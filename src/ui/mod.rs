@@ -77,6 +77,27 @@ struct PasswordDialog {
     fresh: bool,
 }
 
+/// ExportUtils.getPageSelectionString: "Page " and the 1-based pages, runs of consecutive pages
+/// as "a-b", joined by ", ".
+fn page_selection_string(pages: &[usize]) -> String {
+    let mut out = String::from("Page ");
+    let mut i = 0;
+    while i < pages.len() {
+        out += &(pages[i] + 1).to_string();
+        if i + 1 < pages.len() && pages[i + 1] == pages[i] + 1 {
+            while i + 1 < pages.len() && pages[i + 1] == pages[i] + 1 {
+                i += 1;
+            }
+            out += &format!("-{}", pages[i] + 1);
+        }
+        if i + 1 < pages.len() {
+            out += ", ";
+        }
+        i += 1;
+    }
+    out
+}
+
 pub type SyncKick = Arc<Mutex<Option<UnboundedSender<crate::sync::Request>>>>;
 
 pub struct App {
@@ -163,6 +184,8 @@ pub struct App {
     export_password: String,
     /// The export-layout PasswordDialogs still to answer, the one shown last first.
     export_pw: Vec<PasswordDialog>,
+    /// ExportDialog.pageSelection: page mode when not empty (one document only).
+    export_pages: Vec<usize>,
     export_folder: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// WinSparkle's updater (PlatformApp +0x1d8): its own window over everything.
     updater: update::Updater,
@@ -170,7 +193,7 @@ pub struct App {
     document: Option<document::DocumentView>,
     /// Dev hook RMCLIENT_OPEN_DOCUMENT=<id>: opens that document once it is in the library;
     /// `export:<id>` selects it and opens the Export dialog instead; `select:<id>` only selects
-    /// its tile.
+    /// its tile; `view-export:<id>` opens it and then Export (page mode).
     auto_open: Option<String>,
 }
 
@@ -257,6 +280,7 @@ impl App {
             export_dialog: (crate::export::Format::Pdf, true),
             export_password: String::new(),
             export_pw: Vec::new(),
+            export_pages: Vec::new(),
             export_folder: Arc::default(),
             updater: update::Updater::default(),
         }
@@ -285,6 +309,7 @@ impl App {
         let mut go = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let names: Vec<String> = self.export_ids.iter().filter_map(|id| self.entries.iter().find(|e| &e.id == id)).map(|e| e.name.clone()).collect();
         let one = names.len() == 1;
+        let pages = self.export_pages.clone();
         let locked = self.export_ids.iter().any(|id| self.entries.iter().any(|e| &e.id == id && e.locked_by_password));
         let card = egui::Rect::from_center_size(r.center(), Vec2::new(119.0 * 2.0 + 137.0 + 80.0 + 64.0, 300.0));
         ui.painter().rect_filled(card, 8.0, LIGHT);
@@ -304,8 +329,11 @@ impl App {
                 ui.vertical(|ui| {
                     ui.set_width(119.0);
                     ui.label(egui::RichText::new("Selected").strong().color(DARK));
+                    if !pages.is_empty() {
+                        ui.label(egui::RichText::new(page_selection_string(&pages)).color(DARK));
+                    }
                     // getDocumentTitles(ids, 5): long names cut to 6 + "..." + 6.
-                    for (i, n) in names.iter().enumerate() {
+                    for (i, n) in names.iter().enumerate().filter(|_| pages.is_empty()) {
                         if i == 5 {
                             ui.label(egui::RichText::new("...").color(DARK));
                             break;
@@ -387,6 +415,7 @@ impl App {
         self.export_password.clear();
         self.export_pw.clear();
         self.export_ids.clear();
+        self.export_pages.clear();
     }
 
     /// unlockWithPassword: the worker loads the PDF with it; result 2 is invalidPassword,
@@ -495,8 +524,9 @@ impl App {
             self.toast = Some((msg, 0.0));
             self.toast_pending = true;
         }
-        // performExport then root.close(): reset() empties the password.
+        // performExport then root.close(): reset() empties the password and the pages.
         self.export_password.clear();
+        self.export_pages.clear();
     }
 
     fn export_one(&self, dir: &std::path::Path, e: &crate::library::Entry, format: crate::export::Format, folder: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
@@ -511,7 +541,8 @@ impl App {
             }
             // keepPassword is set only for a locked document (exportFile).
             let keep = e.locked_by_password && self.export_dialog.1;
-            let bytes = crate::export::pdf_document(&doc, crate::export::is_landscape(dir, &e.id), None, keep)?;
+            let pages = (!self.export_pages.is_empty()).then_some(self.export_pages.as_slice());
+            let bytes = crate::export::pdf_document(&doc, crate::export::is_landscape(dir, &e.id), pages, keep)?;
             std::fs::write(&target, bytes).map_err(|err| anyhow::anyhow!("failed to open output file {} for writing: {err}", target.display()))?;
             return Ok(target);
         }
@@ -522,7 +553,8 @@ impl App {
             doc.password = Some(self.export_password.clone());
         }
         let landscape = crate::export::is_landscape(dir, &e.id);
-        let out = crate::export::export_pages(&doc, &e.name, landscape, format, None, &target, &mut |_| true)?;
+        let pages = (!self.export_pages.is_empty()).then_some(self.export_pages.as_slice());
+        let out = crate::export::export_pages(&doc, &e.name, landscape, format, pages, &target, &mut |_| true)?;
         anyhow::ensure!(!out.is_empty(), "no pages written");
         Ok(target)
     }
@@ -1041,8 +1073,14 @@ impl App {
             }
             A::CreateNew => self.dialog = Some(Dialog::Naming("New notebook")),
             A::Export => {
-                // open(documents): none selected warns and stays closed.
-                let docs: Vec<String> = self.library.selection.iter().filter(|id| self.entries.iter().any(|e| &e.id == *id && e.kind == crate::library::Kind::Document)).cloned().collect();
+                // While viewing, DocumentView's onExportFiles opens page mode on the current
+                // page (main.qml's handler is off then); else open(selection, []). None selected
+                // warns and stays closed.
+                let (docs, pages): (Vec<String>, Vec<usize>) = match &self.document {
+                    Some(d) => (vec![d.id.clone()], vec![d.current]),
+                    None => (self.library.selection.iter().filter(|id| self.entries.iter().any(|e| &e.id == *id && e.kind == crate::library::Kind::Document)).cloned().collect(), Vec::new()),
+                };
+                self.export_pages = pages;
                 if docs.is_empty() {
                     log::warn!("No document selected for export.");
                 } else {
@@ -1190,13 +1228,16 @@ impl App {
         let hook = self.auto_open.clone();
         if let Some(h) = hook {
             let (mode, id) = match h.split_once(':') {
-                Some((m @ ("export" | "select"), i)) => (m, i.to_owned()),
+                Some((m @ ("export" | "select" | "view-export"), i)) => (m, i.to_owned()),
                 _ => ("open", h.clone()),
             };
             if self.entries.iter().any(|e| e.id == id) {
                 self.auto_open = None;
                 if mode == "select" {
                     self.library.selection = vec![id];
+                } else if mode == "view-export" {
+                    self.open_document(&ctx, &id, None);
+                    self.run(&ctx, A::Export);
                 } else if mode == "export" {
                     self.library.selection = vec![id];
                     self.run(&ctx, A::Export);
@@ -2072,6 +2113,13 @@ mod tests {
         app.open_document(&ctx, id, None);
         assert!(app.password.is_some());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn page_selection_strings() {
+        assert_eq!(page_selection_string(&[0]), "Page 1");
+        assert_eq!(page_selection_string(&[0, 1, 2, 4, 6, 7]), "Page 1-3, 5, 7-8");
+        assert_eq!(page_selection_string(&[3, 2]), "Page 4, 3");
     }
 
     #[test]
