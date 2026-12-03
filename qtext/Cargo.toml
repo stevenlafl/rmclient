@@ -7,3 +7,5 @@ license = "LGPL-3.0-only"
 publish = false
 
 [dependencies]
+harfrust = "0.15"
+read-fonts = "0.46"

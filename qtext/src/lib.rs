@@ -4,8 +4,11 @@
 //! see LICENSES/.
 
 pub mod breaks;
+pub mod font;
 pub mod fixed;
 pub mod itemize;
 pub mod line;
+pub mod script_tags;
+pub mod shape;
 pub mod tailored;
 pub mod unicode;
