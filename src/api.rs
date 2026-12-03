@@ -28,18 +28,24 @@ pub enum Cloud {
 #[derive(Clone, Debug)]
 pub struct UserToken {
     pub raw: String,
-    pub exp: u64,
+    /// `exp` as QJsonValue::toInt reads it: a whole int32, else 0 (refresh at once).
+    pub exp: i64,
     pub tectonic: Option<String>,
 }
 
 impl UserToken {
-    /// Decode the JWT payload the way the app does: no signature check, integer exp.
+    /// Decode the JWT payload the way parseTimeinfo (FUN_140089bd0) does: no signature check.
+    /// It fails only when the token has fewer than three parts, the payload is not JSON
+    /// ("Could not parse UserToken as Json object"), or `iat` or `exp` is an explicit null. A
+    /// missing, string or fractional `exp` reads as 0 (toInt), which means refresh at once.
     pub fn parse(raw: &str) -> Result<Self> {
         let raw = raw.trim().to_owned();
         let parts: Vec<&str> = raw.split('.').collect();
         ensure!(parts.len() >= 3, "user token is not a JWT");
         let claims: Value = serde_json::from_slice(&B64.decode(parts[1].trim_end_matches('='))?)?;
-        let exp = claims["exp"].as_u64().context("user token has no integer exp")?;
+        ensure!(!claims["iat"].is_null() || claims.get("iat").is_none(), "user token iat is null");
+        ensure!(!claims["exp"].is_null() || claims.get("exp").is_none(), "user token exp is null");
+        let exp = crate::content::json_int(&claims["exp"]);
         let tectonic = [TECTONIC_CLAIM, "tectonic"]
             .iter()
             .find_map(|k| claims[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned));
@@ -54,6 +60,14 @@ impl UserToken {
         let p = &v["auth0-profile"];
         let get = |k: &str| p[k].as_str().unwrap_or_default().to_owned();
         (get("Name"), get("Email"))
+    }
+
+    /// FeatureToggles.clientEdit (FUN_14036f0f0): the `scopes` claim, split on spaces with
+    /// empty parts skipped, holds `docedit` (case-sensitive). It gates the editing UI.
+    pub fn client_edit(&self) -> bool {
+        let claims = self.raw.split('.').nth(1).and_then(|p| B64.decode(p.trim_end_matches('=')).ok());
+        let v: Value = claims.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        v["scopes"].as_str().unwrap_or_default().split(' ').any(|s| s == "docedit")
     }
 
     /// auth0-profile.UserID: the user id the sync tree is keyed by.
@@ -529,8 +543,18 @@ mod tests {
         assert_eq!((t.exp, t.tectonic.as_deref()), (100, Some("eu")));
         let t = UserToken::parse(&jwt(json!({"exp": 100, "tectonic": "us"}))).unwrap();
         assert_eq!(t.tectonic.as_deref(), Some("us"));
-        assert!(UserToken::parse(&jwt(json!({"exp": "100"}))).is_err());
+        // toInt: a string, a fraction or no exp at all reads as 0; only null fails.
+        assert_eq!(UserToken::parse(&jwt(json!({"exp": "100"}))).unwrap().exp, 0);
+        assert_eq!(UserToken::parse(&jwt(json!({"exp": 1.5}))).unwrap().exp, 0);
+        assert_eq!(UserToken::parse(&jwt(json!({}))).unwrap().exp, 0);
+        assert!(UserToken::parse(&jwt(json!({"exp": null}))).is_err());
+        assert!(UserToken::parse(&jwt(json!({"exp": 100, "iat": null}))).is_err());
         assert!(UserToken::parse("opaque").is_err());
+        assert!(UserToken::parse("a.!!notbase64json.c").is_err());
+        let edit = |scopes: &str| UserToken::parse(&jwt(json!({"exp": 1, "scopes": scopes}))).unwrap().client_edit();
+        assert!(edit("sync:fox docedit  hws"));
+        assert!(!edit("DocEdit sync:fox"));
+        assert!(!UserToken::parse(&jwt(json!({"exp": 1}))).unwrap().client_edit());
     }
 
     #[test]

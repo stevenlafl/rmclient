@@ -192,8 +192,16 @@ impl Auth {
             let token = match UserToken::parse(&body) {
                 Ok(t) => t,
                 Err(e) => {
-                    log::warn!("User token error: {status}, {e:#}");
-                    return self.try_retry();
+                    // Authentication stores the new string (FUN_14007c630), then setUserToken
+                    // (FUN_140089710) does nothing when parseTimeinfo fails: no token switch, no
+                    // timer, no retry.
+                    log::warn!("Could not parse UserToken: {e:#}");
+                    self.profile.user_token = Some(body.trim().to_owned());
+                    if let Err(e) = store::save(&self.cloud, &self.profile) {
+                        log::error!("cannot store the user token: {e:#}");
+                    }
+                    self.refreshing = false;
+                    return;
                 }
             };
             log::info!("got new usertoken: {}...", body.chars().take(8).collect::<String>());
@@ -227,8 +235,8 @@ impl Auth {
 
     /// UserToken's timer: refresh 5 minutes before expiry, or at once when closer than that.
     fn schedule_refresh(&mut self, t: &UserToken) {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let left = Duration::from_secs(t.exp.saturating_sub(now));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let left = Duration::from_secs(t.exp.saturating_sub(now).max(0) as u64);
         self.next_fetch = Some(Instant::now() + left.saturating_sub(REFRESH_AHEAD));
     }
 

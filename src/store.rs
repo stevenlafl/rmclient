@@ -81,6 +81,21 @@ pub struct Settings {
     /// "GridViewZoomFactor" (getter FUN_14038b270, setter FUN_14038b2f0), default 1.
     #[serde(rename = "GridViewZoomFactor", default = "one")]
     pub grid_zoom: f32,
+    /// Settings.paperSize, key "PaperSize" (getter FUN_14038bce0, setter FUN_14038be20). Read it
+    /// with `paper_size()`, which applies the getter's rule.
+    #[serde(rename = "PaperSize", default, skip_serializing_if = "Option::is_none")]
+    pub paper_size: Option<(u32, u32)>,
+}
+
+/// The sizes the paperSize getter accepts, in its order (table 0x14102b900): reMarkable 1 and
+/// 2, Paper Pro, Paper Pro Move.
+pub const PAPER_SIZES: [(u32, u32); 3] = [(1404, 1872), (1620, 2160), (954, 1696)];
+
+impl Settings {
+    /// A stored size that is not one of PAPER_SIZES, or none, reads as 1404 x 1872.
+    pub fn paper_size(&self) -> (u32, u32) {
+        self.paper_size.filter(|p| PAPER_SIZES.contains(p)).unwrap_or(PAPER_SIZES[0])
+    }
 }
 
 fn one() -> f32 {
@@ -89,7 +104,7 @@ fn one() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { home_sort_order: 0, grid_zoom: 1.0 }
+        Settings { home_sort_order: 0, grid_zoom: 1.0, paper_size: None }
     }
 }
 

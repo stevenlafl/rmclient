@@ -164,8 +164,7 @@ impl App {
             email: String::new(),
             name: String::new(),
             client_edit: false,
-            // Settings.paperSize default: not traced; the Paper Pro Move's size for now.
-            paper: (954, 1696),
+            paper: crate::store::load_settings().paper_size(),
             hwc_language: "en_US".into(),
             clip: None,
             sync_kick: None,
@@ -299,6 +298,8 @@ impl App {
             AuthEvent::UserToken(raw) => {
                 if let Ok(t) = crate::api::UserToken::parse(&raw) {
                     (self.name, self.email) = t.profile();
+                    // parseScopes on every new user token (featuretoggles.cpp).
+                    self.client_edit = t.client_edit();
                 }
             }
             AuthEvent::LoggedOut => {
@@ -306,6 +307,8 @@ impl App {
                 self.device_missing = false;
                 self.email.clear();
                 self.name.clear();
+                // Clearing the user token empties the scopes, so clientEdit goes false.
+                self.client_edit = false;
                 self.wizard.signed_out();
                 self.settings.hide();
                 self.library = library::Library::with_settings();
@@ -724,6 +727,7 @@ impl App {
             paper: self.paper,
         };
         let mut settings_out = Vec::new();
+        let paper_before = self.paper;
         let (settings, paper, hwc) = (&mut self.settings, &mut self.paper, &mut self.hwc_language);
         let open = settings.open();
         // RecoveryPopup ignores Escape (line 14); the page under it must not see it either.
@@ -740,6 +744,14 @@ impl App {
         let mut grid = c.clone();
         grid.active &= self.dialog.is_none();
         let outs = self.library.ui(ui, &grid, &self.entries, if open { Some(&mut draw) } else { None });
+        if self.paper != paper_before {
+            // The paperSize setter writes "PaperSize" when the value changes.
+            let mut st = crate::store::load_settings();
+            st.paper_size = Some(self.paper);
+            if let Err(e) = crate::store::save_settings(&st) {
+                log::warn!("saving settings: {e:#}");
+            }
+        }
         for o in outs {
             match o {
                 library::Out::Action(a) => self.run(&ctx, a),

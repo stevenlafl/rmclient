@@ -1766,7 +1766,7 @@ mod tests {
         });
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let mut api = Api::new(Cloud::Bench(base), "dev".into(), None).unwrap();
-        api.user = Some(crate::api::UserToken { raw: "t".into(), exp: u64::MAX / 2, tectonic: None });
+        api.user = Some(crate::api::UserToken { raw: "t".into(), exp: i64::MAX / 2, tectonic: None });
         let dir = std::env::temp_dir();
         let mut d = Syncer { t: Transport::new(api).unwrap(), library: dir.clone(), tree_file: dir.join("unused.json") };
         rt.block_on(async {
