@@ -579,10 +579,15 @@ pub struct Line {
     pub thickness_scale: Option<f64>,
     pub starting_length: Option<f32>,
     pub points: Option<Sub<Points>>,
-    pub field6: Option<Id>,
+    /// Field 6 (+0xa0): the ID of the last change. 0:1 on a new line (FUN_1405b59d0), set by
+    /// the line setter FUN_1405b67f0; line equality ignores it. rmscene calls it timestamp.
+    pub last_change_id: Option<Id>,
+    /// Field 7 (+0x20): the item's old ID when it is reinserted (FUN_1408cbd60).
     pub move_id: Option<Id>,
     pub argb: Option<u32>,
-    pub field9: Option<Id>,
+    /// Field 9 (+0xa8): the line this one came from: the eraser gives every piece of a split
+    /// ShadingMarker stroke the original's sourceId, or its item ID (FUN_140993ba0).
+    pub source_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -701,9 +706,12 @@ pub struct Glyph {
     pub color: Option<u32>,
     pub text: Option<Sub<Str>>,
     pub rects: Option<Sub<Rects>>,
-    pub field7: Option<Id>,
-    pub field8: Option<Id>,
-    pub field9: Option<u8>,
+    /// Fields 7 to 9 anchor the range in the root text (FUN_140a1d180): the ID of the
+    /// character at `start`; the ID of the character at start + length, or of the last
+    /// character when the range runs to the end of the text; and whether it is that last one.
+    pub start_anchor: Option<Id>,
+    pub end_anchor: Option<Id>,
+    pub end_inclusive: Option<u8>,
     pub argb: Option<u32>,
 }
 
@@ -983,9 +991,9 @@ fn read_item_value(s: &mut Rd, v1: bool) -> Result<ItemValue> {
             color: Field::read(s, 4)?,
             text: Field::read(s, 5)?,
             rects: Field::read(s, 6)?,
-            field7: Field::read(s, 7)?,
-            field8: Field::read(s, 8)?,
-            field9: Field::read(s, 9)?,
+            start_anchor: Field::read(s, 7)?,
+            end_anchor: Field::read(s, 8)?,
+            end_inclusive: Field::read(s, 9)?,
             argb: Field::read(s, 10)?,
         }),
         2 => ItemValue::Group(Group {
@@ -1009,10 +1017,10 @@ fn read_item_value(s: &mut Rd, v1: bool) -> Result<ItemValue> {
                 thickness_scale,
                 starting_length,
                 points,
-                field6: Field::read(s, 6)?,
+                last_change_id: Field::read(s, 6)?,
                 move_id: Field::read(s, 7)?,
                 argb: Field::read(s, 8)?,
-                field9: Field::read(s, 9)?,
+                source_id: Field::read(s, 9)?,
             })
         }
         _ => ItemValue::Raw {
@@ -1031,9 +1039,9 @@ fn write_item_value(v: &ItemValue, w: &mut Wr) {
             wr_opt(w, 4, &g.color);
             wr_opt(w, 5, &g.text);
             wr_opt(w, 6, &g.rects);
-            wr_opt(w, 7, &g.field7);
-            wr_opt(w, 8, &g.field8);
-            wr_opt(w, 9, &g.field9);
+            wr_opt(w, 7, &g.start_anchor);
+            wr_opt(w, 8, &g.end_anchor);
+            wr_opt(w, 9, &g.end_inclusive);
             wr_opt(w, 10, &g.argb);
         }
         ItemValue::Group(g) => {
@@ -1052,10 +1060,10 @@ fn write_item_value(v: &ItemValue, w: &mut Wr) {
                     w.bytes(&p.extra);
                 });
             }
-            wr_opt(w, 6, &l.field6);
+            wr_opt(w, 6, &l.last_change_id);
             wr_opt(w, 7, &l.move_id);
             wr_opt(w, 8, &l.argb);
-            wr_opt(w, 9, &l.field9);
+            wr_opt(w, 9, &l.source_id);
         }
         ItemValue::Raw { kind, bytes } => {
             w.u8(*kind);

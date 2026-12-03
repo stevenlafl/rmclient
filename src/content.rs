@@ -46,7 +46,7 @@ pub fn resolve(ours: &[u8], theirs: &[u8], folder: &Path, preset: Preset) -> Res
     }
     // FUN_140100cf0: both sides read the local .pagedata (their `.content.remote` loses 15
     // characters, our `.content` 8, then `.pagedata` is appended), at most 10 MiB
-    // (FUN_1403c2af0's limit; reading a larger file as none is inferred).
+    // (FUN_1403c2af0: a larger file reads as empty, logging "file '{}' is too large").
     if vo != 2 || vt != 2 {
         let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let pagedata = folder.with_file_name(format!("{name}.pagedata"));
@@ -197,7 +197,7 @@ fn convert(c: &mut Map<String, Value>, templates: &[String]) {
 }
 
 /// QJsonValue::toInt(0): a number that is a whole value in int range, else 0.
-fn json_int(v: &Value) -> i64 {
+pub(crate) fn json_int(v: &Value) -> i64 {
     let n = as_int(v);
     if i32::try_from(n).is_ok() && v.as_f64().is_some_and(|f| f == n as f64) { n } else { 0 }
 }
@@ -470,14 +470,26 @@ impl PageMap {
             }
         }
         let remap = self.authors.merge(&table);
-        let reg = |v: &Value| -> Option<(Id, Value)> {
-            let o = v.as_object()?;
-            let mut ts = Id::parse(o.get("timestamp").and_then(Value::as_str).unwrap_or(""));
+        // Every register reader (FUN_140866350, FUN_140865f90, FUN_140866710, FUN_140866ad0,
+        // FUN_140866e90) takes the value with toObject, so a register that is not an object reads
+        // as {}; the timestamp is `timestamp`, else `1`, read with toString (FUN_140864c30); the
+        // value is `value`, else `2`. With neither value key ("Missing tag value") the register
+        // keeps its start value, still with the timestamp read, and the merge compare runs.
+        let reg = |v: &Value| -> Option<(Id, Option<Value>)> {
+            let empty = Map::new();
+            let o = v.as_object().unwrap_or(&empty);
+            let mut ts = Id::parse(o.get("timestamp").or_else(|| o.get("1")).and_then(Value::as_str).unwrap_or(""));
             ts.author = remap.get(&ts.author).copied().unwrap_or(0);
-            Some((ts, o.get("value").cloned().unwrap_or(Value::Null)))
+            let value = o.get("value").or_else(|| o.get("2")).cloned();
+            if value.is_none() {
+                log::warn!("Missing tag value");
+            }
+            Some((ts, value))
         };
-        let string = |v: &Value| reg(v).map(|(ts, v)| Reg { ts, value: v.as_str().unwrap_or("").to_string() });
-        let int = |v: &Value| reg(v).map(|(ts, v)| Reg { ts, value: as_int(&v) });
+        // toString: non-strings give "".
+        let string = |v: &Value| reg(v).map(|(ts, v)| Reg { ts, value: v.as_ref().and_then(Value::as_str).unwrap_or("").to_string() });
+        // toInt(0) (FUN_140865cb0): a whole number in int32 range, else 0.
+        let int = |v: &Value, start: i64| reg(v).map(|(ts, v)| Reg { ts, value: v.as_ref().map_or(start, json_int) });
         for (k, v) in c {
             match k.as_str() {
                 "uuids" => {}
@@ -500,13 +512,14 @@ impl PageMap {
                                     self.set(&mut page.idx, r);
                                 }
                                 "deleted" => {
-                                    let r = reg(pv).map(|(ts, v)| Reg { ts, value: v.as_bool().unwrap_or_else(|| as_int(&v) != 0) });
+                                    // FUN_140867bc0: toInt(0) != 0, so JSON `true` reads as not deleted.
+                                    let r = reg(pv).map(|(ts, v)| Reg { ts, value: v.as_ref().is_some_and(|v| json_int(v) != 0) });
                                     self.set(&mut page.deleted, r);
                                 }
-                                "redir" => self.set(&mut page.redir, int(pv)),
+                                "redir" => self.set(&mut page.redir, int(pv, 0)),
                                 "template" => self.set(&mut page.template, string(pv)),
                                 "verticalScroll" => {
-                                    let r = reg(pv).map(|(ts, v)| Reg { ts, value: v.as_f64().unwrap_or(0.0) });
+                                    let r = reg(pv).map(|(ts, v)| Reg { ts, value: v.as_ref().and_then(Value::as_f64).unwrap_or(0.0) });
                                     self.set(&mut page.vscroll, r);
                                 }
                                 "scrollTime" => self.set(&mut page.scroll_time, string(pv)),
@@ -524,7 +537,7 @@ impl PageMap {
                     }
                 }
                 "original" => {
-                    let r = int(v);
+                    let r = int(v, -1);
                     let mut o = std::mem::take(&mut self.original);
                     self.set(&mut o, r);
                     self.original = o;

@@ -125,10 +125,8 @@ pub fn page_ids(c: &Value) -> Vec<String> {
     if let Some(a) = c["cPages"]["pages"].as_array() {
         let mut v: Vec<(String, String)> = a
             .iter()
-            .filter(|p| {
-                let d = &p["deleted"]["value"];
-                !(d.as_bool() == Some(true) || d.as_i64().is_some_and(|n| n != 0))
-            })
+            // `deleted` reads as toInt(0) != 0 (FUN_140867bc0): JSON `true` is not deleted.
+            .filter(|p| crate::content::json_int(&p["deleted"]["value"]) == 0)
             .filter_map(|p| Some((p["idx"]["value"].as_str().unwrap_or_default().to_owned(), p["id"].as_str()?.to_owned())))
             .collect();
         v.sort();

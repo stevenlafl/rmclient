@@ -155,9 +155,33 @@ fn pages_are_written_in_idx_order_with_deleted_pages_last_by_id() {
     );
     let m = merge(&c, &c);
     let ids: Vec<&str> = m["cPages"]["pages"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    // `deleted` reads as toInt(0) != 0 (FUN_140867bc0), so w's JSON `true` leaves it live,
+    // ordered by its idx; only y is deleted.
     assert_eq!(ids, ["v", "x", "z", "w", "y"]);
     // deleted is written as an int (QJsonValue(int), FUN_14086aa50).
-    assert_eq!(m["cPages"]["pages"][3]["deleted"]["value"], json!(1));
+    assert_eq!(m["cPages"]["pages"][3]["deleted"]["value"], json!(0));
+    assert_eq!(m["cPages"]["pages"][4]["deleted"]["value"], json!(1));
+}
+
+/// The register readers' fallbacks (FUN_140864c30 and the value readers): keys `1` and `2`
+/// stand in for `timestamp` and `value`, toInt takes only whole int32 numbers, and a register
+/// that is not an object reads as `{}`.
+#[test]
+fn registers_read_like_the_apps_json_readers() {
+    let c = content(
+        &[(U1, 1)],
+        vec![
+            json!({"id": "a", "idx": {"1": "1:1", "2": "ba"}, "deleted": {"1": "1:2", "2": 1}}),
+            json!({"id": "b", "idx": reg("1:3", json!("bb")), "deleted": reg("1:4", json!(0.5))}),
+            json!({"id": "c", "idx": reg("1:5", json!("bc")), "deleted": reg("1:6", json!(2147483648_i64))}),
+            json!({"id": "d", "idx": reg("1:7", json!("bd")), "deleted": "yes", "redir": reg("1:8", json!(2.0))}),
+        ],
+    );
+    let m = merge(&c, &c);
+    let pages = m["cPages"]["pages"].as_array().unwrap();
+    let ids: Vec<&str> = pages.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["b", "c", "d", "a"], "only a, through key 2, is deleted");
+    assert_eq!(pages[2]["redir"]["value"], json!(2), "2.0 is a whole int32");
 }
 
 #[test]
