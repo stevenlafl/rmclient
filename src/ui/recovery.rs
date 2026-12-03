@@ -83,8 +83,9 @@ impl Recovery {
     }
 
     fn start(&mut self, ctx: &egui::Context, discover: bool, keep: bool) {
-        // Not traced: what the app's process runner does when started while running. A
-        // second click on "Start recovery" during discovery is ignored here.
+        // The app's process runner, started while running, finishes at once with "Executable {}
+        // already running" (docs/traces/recovery-usb.md row 7); rmclient ignores the second
+        // click. Which to keep waits on Steven (ISSUES.md, rm_recover).
         if self.running.is_some() {
             return;
         }
