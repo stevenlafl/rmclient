@@ -1288,6 +1288,62 @@ impl Text {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The header the sync conflict check reads.
+
+/// rmfile.cpp parseVersion (FUN_14084f4d0): 43 bytes, the 32-byte prefix, then atoi of the
+/// 11-character field, which must be at least 1. Any failure is None.
+pub fn header_version(b: &[u8]) -> Option<i32> {
+    if b.len() < 43 || &b[..32] != MAGIC {
+        return None;
+    }
+    let f = &b[32..43];
+    let s = f.iter().position(|c| !matches!(c, b' ' | b'\t'..=b'\r')).unwrap_or(f.len());
+    let neg = f.get(s) == Some(&b'-');
+    let digits = f[s + usize::from(neg || f.get(s) == Some(&b'+'))..].iter().take_while(|c| c.is_ascii_digit());
+    let v = digits.fold(0i64, |v, d| (v * 10 + i64::from(d - b'0')).min(i64::from(i32::MAX) + 1));
+    let v = if neg { -v } else { v };
+    let v = i32::try_from(v).unwrap_or(i32::MAX);
+    (v >= 1).then_some(v)
+}
+
+/// The two blocks parseMandatoryHeader (FUN_140a02290) reads after the 43-byte header.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MandatoryHeader {
+    /// The Uuid2Index table, or None when the first block is not one ("File missing uuidmap":
+    /// the app then uses its twenty built-in authors and reads that first block as Conversion).
+    pub authors: Option<Authors>,
+    pub conversion: Conversion,
+}
+
+/// parseMandatoryHeader: None where the app's read fails ("Unable to read mandatory header",
+/// a Uuid2Index whose version and minVersion are both 2 or more, "Unable to read uuidmap", the
+/// next block not Conversion, "Unable to read conversion payload").
+pub fn mandatory_header(b: &[u8]) -> Option<MandatoryHeader> {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let block = |p: usize| -> Option<(u8, u8, u8, usize, usize)> {
+        let h = b.get(p..p + 8)?;
+        let len = u32::from_le_bytes(h[..4].try_into().ok()?) as usize;
+        let start = p + 8 + h[4] as usize;
+        let end = start.checked_add(len)?;
+        (end <= b.len()).then_some((h[7], h[6], h[5], start, end))
+    };
+    let (mut tag, version, min, mut start, mut end) = block(43)?;
+    let mut authors = None;
+    if tag == tag::UUID2INDEX {
+        if version >= 2 && min >= 2 {
+            return None;
+        }
+        authors = Some(Authors::read(&mut Rd::new(b, start, end, log.clone())).ok()?);
+        (tag, _, _, start, end) = block(end)?;
+    }
+    if tag != tag::CONVERSION {
+        return None;
+    }
+    let conversion = Conversion::read(&mut Rd::new(b, start, end, log)).ok()?;
+    Some(MandatoryHeader { authors, conversion })
+}
+
+// ---------------------------------------------------------------------------------------------
 // The file.
 
 #[derive(Debug, Clone, PartialEq)]

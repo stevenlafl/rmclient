@@ -369,17 +369,33 @@ async fn local_edits_upload() {
     assert!(!lib.join(format!("{doc}/p2.rm")).exists());
     let tablet_name = meta("Tablet name 2", "DocumentType", "");
 
-    // A page both sides added with different content (no previous record) stays a conflict:
-    // pages are CRDT-merged in the app, not built here.
-    std::fs::write(lib.join(format!("{doc}/p3.rm")), b"desktop p3").unwrap();
-    docs.get_mut(doc).unwrap().push((format!("{doc}/p3.rm"), b"tablet p3".to_vec()));
+    // A page both sides added with different content (no previous record): the app compares
+    // the pages' migration IDs (src/pageconflict.rs). Both at 1:1, as pages usually are, gives
+    // no resolution, so it stays a conflict with ours kept.
+    let fixture = |name: &str| std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data/rm").join(name)).unwrap();
+    let (desktop_p3, tablet_p3) = (fixture("Lines_v2.rm"), fixture("Lines_v2_updated.rm"));
+    std::fs::write(lib.join(format!("{doc}/p3.rm")), &desktop_p3).unwrap();
+    docs.get_mut(doc).unwrap().push((format!("{doc}/p3.rm"), tablet_p3.clone()));
     w.publish(&docs).await;
     for _ in 0..2 {
         let o = a.run(&user).await.unwrap();
         assert_eq!((o.conflicts.clone(), o.files_uploaded), (vec![format!("{doc}/p3.rm")], 0), "{o:?}");
-        assert_eq!(read(&lib, &format!("{doc}/p3.rm")), b"desktop p3");
+        assert_eq!(read(&lib, &format!("{doc}/p3.rm")), desktop_p3);
     }
-    std::fs::write(lib.join(format!("{doc}/p3.rm")), b"tablet p3").unwrap();
+    // The tablet's copy with a newer migration ID wins: it replaces ours, nothing goes up, and
+    // the next run is clean.
+    let mut newer = rmclient::lines::File::read(&tablet_p3).unwrap();
+    for b in &mut newer.blocks {
+        if let rmclient::lines::BlockBody::Conversion(c) = &mut b.body {
+            c.id = Some(rmclient::lines::Id { author: 1, counter: 2 });
+        }
+    }
+    let newer = newer.write();
+    docs.get_mut(doc).unwrap().last_mut().unwrap().1 = newer.clone();
+    w.publish(&docs).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.conflicts.clone(), o.files_uploaded), (vec![format!("{doc}/p3.rm")], 0), "{o:?}");
+    assert_eq!(read(&lib, &format!("{doc}/p3.rm")), newer);
     assert!(a.run(&user).await.unwrap().conflicts.is_empty());
 
     // A .content changed on both sides is merged as the app merges it (content.rs): the tablet

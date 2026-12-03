@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::content;
+use crate::pageconflict;
 
 use crate::api::{Api, Cloud};
 
@@ -647,8 +648,9 @@ pub struct Outcome {
     pub hash_mismatches: Vec<String>,
 }
 
-/// Files whose conflicts the app merges (resolvers registered in XoApp for file types 2, .rm,
-/// and 3, .content; FUN_140132750 gives the type). Every other type takes the server's copy.
+/// Files whose conflicts have a resolver that can do other than take the server's copy (XoApp
+/// registers types 2, .rm, and 3, .content; FUN_140132750 gives the type). The .metadata
+/// resolver (type 4) only acts on a preset of Ours, which sync never sets.
 fn crdt_merged(name: &str) -> bool {
     name.ends_with(".rm") || name.ends_with(".content")
 }
@@ -1051,17 +1053,18 @@ impl Syncer {
                         log::warn!(" - resolve: conflict in file: {n}");
                         out.conflicts.push(n.clone());
                         let f = sf.cloned().unwrap();
-                        let resolution = if n.ends_with(".content") {
-                            // The app downloads their copy and runs resolveContent with choice
-                            // 2 preset (docs/app/content-merge.md).
-                            let theirs = self.blob(&Child { hash: f.hash.clone(), hints: f.hints, name: f.name.clone(), subfiles: 0, size: f.size }).await?;
-                            out.files_fetched += 1;
-                            let ours = std::fs::read(self.library.join(n))?;
-                            let r = content::resolve(&ours, &theirs, &self.library.join(id), content::Preset::Theirs);
-                            Some((r, theirs))
+                        // The app downloads their copy and runs the type's resolver with choice
+                        // 2 preset: resolveContent for .content, the migration ID check for .rm
+                        // (docs/app/content-merge.md).
+                        let theirs = self.blob(&Child { hash: f.hash.clone(), hints: f.hints, name: f.name.clone(), subfiles: 0, size: f.size }).await?;
+                        out.files_fetched += 1;
+                        let ours = std::fs::read(self.library.join(n))?;
+                        let r = if n.ends_with(".content") {
+                            content::resolve(&ours, &theirs, &self.library.join(id), content::Preset::Theirs)
                         } else {
-                            None
+                            pageconflict::resolve(&ours, &theirs, content::Preset::Theirs)
                         };
+                        let resolution = Some((r, theirs));
                         match resolution {
                             Some((content::Resolution::Theirs, theirs)) => {
                                 log::info!("Resolved choice=2 for {n}");
@@ -1087,12 +1090,12 @@ impl Syncer {
                                 *server_slot = Some(f);
                             }
                             other => {
-                                // .rm (FUN_1400ff950, not built), and .content left unresolved
-                                // or needing the v1 to v2 conversion (not built). We leave the
-                                // local file alone, upload nothing for it and keep the previous
-                                // hash, so the conflict shows again next run.
+                                // Choice 0, "Got a resolved conflict without a resolution":
+                                // usual for .rm, whose migration IDs are mostly both 1:1. We
+                                // leave the local file alone, upload nothing for it and keep
+                                // the previous hash, so the conflict shows again next run.
                                 if let Some((r, _)) = other {
-                                    log::warn!(" - {n} not merged: {r:?}");
+                                    log::warn!(" - {n} not resolved: {r:?}");
                                 }
                                 conflict = true;
                                 unmerged.push(n.clone());

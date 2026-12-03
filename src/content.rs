@@ -268,7 +268,7 @@ struct Reg<T> {
 const ZERO: [u8; 16] = [0; 16];
 
 /// The twenty authors the app assumes for a file with no `uuids` (FUN_140a96db0), indexes 1-20.
-const DEFAULT_AUTHORS: [&str; 20] = [
+pub(crate) const DEFAULT_AUTHORS: [&str; 20] = [
     "03d838ed-7925-4b6a-bf45-6ba222c966bd",
     "0b5566fc-d546-4486-ab8f-305380c6e362",
     "237c507b-4dda-4ed1-9b3d-8a67edff7017",
@@ -292,7 +292,7 @@ const DEFAULT_AUTHORS: [&str; 20] = [
 ];
 
 /// The 16 bytes in string order (sscanf "%02x" x16, FUN_140a96a20).
-fn parse_uuid(s: &str) -> Option<[u8; 16]> {
+pub(crate) fn parse_uuid(s: &str) -> Option<[u8; 16]> {
     let h: String = s.chars().filter(|c| *c != '-').collect();
     if h.len() != 32 || s.len() != 36 {
         return None;

@@ -4,6 +4,7 @@ pub mod engine;
 pub mod library;
 pub mod content;
 pub mod lines;
+pub mod pageconflict;
 pub mod recovery;
 pub mod rfb;
 pub mod store;
