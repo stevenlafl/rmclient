@@ -58,6 +58,11 @@ pub struct Entry {
     pub pinned: bool,
     /// `.content` tags: name and timestamp (ms), as Tag's fromJson (FUN_14087b800) reads them.
     pub tags: Vec<(String, i64)>,
+    /// `.content` pageTags: page id, name and timestamp (FUN_140880c10 writes
+    /// `{"name", "timestamp", "pageId"}`).
+    pub page_tags: Vec<(String, String, i64)>,
+    /// The visible pages' ids in order (see `page_ids`).
+    pub page_ids: Vec<String>,
 }
 
 /// QString::toLongLong of the value's string form: anything else is 0.
@@ -82,6 +87,8 @@ pub fn parse_metadata(id: &str, text: &[u8]) -> Option<Entry> {
         size_bytes: 0,
         pinned: v["pinned"].as_bool().unwrap_or(false),
         tags: Vec::new(),
+        page_tags: Vec::new(),
+        page_ids: Vec::new(),
     })
 }
 
@@ -96,6 +103,99 @@ pub fn content_tags(c: &Value) -> Vec<(String, i64)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The `pageTags` array of a `.content`.
+pub fn content_page_tags(c: &Value) -> Vec<(String, String, i64)> {
+    c["pageTags"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| {
+                    Some((t["pageId"].as_str()?.to_owned(), t["name"].as_str()?.to_owned(), t["timestamp"].as_f64().unwrap_or(0.0) as i64))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The visible pages in order: `cPages.pages` without deleted ones, by `idx` (format 2), else
+/// the `pages` strings (format 1). Inferred from the page map's CRDT layout (content.rs).
+pub fn page_ids(c: &Value) -> Vec<String> {
+    if let Some(a) = c["cPages"]["pages"].as_array() {
+        let mut v: Vec<(String, String)> = a
+            .iter()
+            .filter(|p| {
+                let d = &p["deleted"]["value"];
+                !(d.as_bool() == Some(true) || d.as_i64().is_some_and(|n| n != 0))
+            })
+            .filter_map(|p| Some((p["idx"]["value"].as_str().unwrap_or_default().to_owned(), p["id"].as_str()?.to_owned())))
+            .collect();
+        v.sort();
+        return v.into_iter().map(|(_, id)| id).collect();
+    }
+    c["pages"].as_array().map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+}
+
+/// One tagged page, as Library.taggedPages() lists them for the tags view (not traced; the
+/// fields are those TagsView reads: documentId, page, tags, timestamp, isPage).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaggedPage {
+    pub doc: String,
+    /// 0-based page index.
+    pub page: usize,
+    pub tags: Vec<String>,
+    /// The page's newest tag timestamp (inferred).
+    pub timestamp: i64,
+}
+
+/// Library.taggedPages(): the tagged pages of documents outside the trash (inferred), a page
+/// whose id is not among the visible pages left out.
+pub fn tagged_pages(all: &[Entry]) -> Vec<TaggedPage> {
+    let mut out = Vec::new();
+    for e in all.iter().filter(|e| e.kind == Kind::Document && e.parent != TRASH_ID) {
+        let mut by_page: Vec<TaggedPage> = Vec::new();
+        for (pid, name, ts) in &e.page_tags {
+            let Some(page) = e.page_ids.iter().position(|p| p == pid) else { continue };
+            match by_page.iter_mut().find(|t| t.page == page) {
+                Some(t) => {
+                    if !t.tags.contains(name) {
+                        t.tags.push(name.clone());
+                    }
+                    t.timestamp = t.timestamp.max(*ts);
+                }
+                None => by_page.push(TaggedPage { doc: e.id.clone(), page, tags: vec![name.clone()], timestamp: *ts }),
+            }
+        }
+        out.extend(by_page);
+    }
+    out
+}
+
+/// Library.tagLabels(true): entry and page tag names once, newest first (inferred, as
+/// `tag_labels`).
+pub fn tag_labels_with_pages(all: &[Entry]) -> Vec<String> {
+    let mut t: Vec<(&String, i64)> = all.iter().filter(|e| e.parent != TRASH_ID).flat_map(|e| e.tags.iter().map(|(n, ts)| (n, *ts))).collect();
+    t.extend(all.iter().filter(|e| e.parent != TRASH_ID).flat_map(|e| e.page_tags.iter().map(|(_, n, ts)| (n, *ts))));
+    t.sort_by_key(|t| std::cmp::Reverse(t.1));
+    let mut out: Vec<String> = Vec::new();
+    for (n, _) in t {
+        if !out.contains(n) {
+            out.push(n.clone());
+        }
+    }
+    out
+}
+
+/// A LibraryNavigator with the Tags bit, ignoreParent from the root and filterTags (library.md
+/// 2.8): entries passing `f` that carry every tag in `tags`, newest lastModified first (the
+/// timestamp TagsView sorts by; entryIdsWithExtraInfo FUN_140bbc670 reports lastModified).
+pub fn tagged<'a>(all: &'a [Entry], f: u32, tags: &[String]) -> Vec<&'a Entry> {
+    let mut v = Vec::new();
+    descendants(all, "", &mut v);
+    v.retain(|e| admits(e, f) && tags.iter().all(|t| e.tags.iter().any(|(n, _)| n == t)));
+    v.sort_by_key(|e| std::cmp::Reverse(e.last_modified));
+    v
 }
 
 /// Library.tagLabels(): every entry tag name once. Not traced (a virtual call behind
@@ -180,6 +280,8 @@ pub fn load(dir: &Path) -> Vec<Entry> {
                 e.page_count = page_count(&c);
                 e.size_bytes = ms(&c["sizeInBytes"]);
                 e.tags = content_tags(&c);
+                e.page_tags = content_page_tags(&c);
+                e.page_ids = page_ids(&c);
                 out.push(e)
             }
             None => log::warn!("cannot read {name}"),
@@ -817,7 +919,34 @@ mod tests {
     use super::*;
 
     fn ent(id: &str, name: &str, kind: Kind, ft: FileType, parent: &str, lm: i64, pinned: bool) -> Entry {
-        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new() }
+        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new() }
+    }
+
+    #[test]
+    fn tags_view_models() {
+        let c: Value = serde_json::from_str(
+            r#"{"cPages":{"pages":[
+                {"id":"p2","idx":{"timestamp":"1:2","value":"bb"}},
+                {"id":"gone","idx":{"timestamp":"1:2","value":"ab"},"deleted":{"timestamp":"1:3","value":1}},
+                {"id":"p1","idx":{"timestamp":"1:2","value":"ba"}}]},
+              "pageTags":[{"name":"Work","pageId":"p2","timestamp":5},{"name":"Todo","pageId":"p2","timestamp":9},
+                          {"name":"Work","pageId":"gone","timestamp":7}]}"#,
+        )
+        .unwrap();
+        assert_eq!(page_ids(&c), ["p1", "p2"], "by idx, deleted left out");
+        let mut d = ent("d", "Doc", Kind::Document, FileType::Notebook, "", 3, false);
+        d.page_tags = content_page_tags(&c);
+        d.page_ids = page_ids(&c);
+        d.tags = vec![("Work".into(), 1)];
+        let mut f = ent("f", "Folder", Kind::Collection, FileType::Undefined, "", 0, false);
+        f.tags = vec![("Old".into(), 0)];
+        let all = vec![d, f];
+        assert_eq!(tagged_pages(&all), [TaggedPage { doc: "d".into(), page: 1, tags: vec!["Work".into(), "Todo".into()], timestamp: 9 }]);
+        assert_eq!(tag_labels_with_pages(&all), ["Todo", "Work", "Old"]);
+        let ids = |v: Vec<&Entry>| v.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(tagged(&all, filter::TAGS | filter::DOCUMENTS, &[])), ["d"]);
+        assert_eq!(ids(tagged(&all, filter::TAGS | filter::DOCUMENTS, &["Work".into(), "Todo".into()])), Vec::<String>::new(), "AND: the document lacks Todo");
+        assert_eq!(ids(tagged(&all, filter::TAGS | filter::COLLECTIONS, &[])), ["f"]);
     }
 
     #[test]

@@ -50,6 +50,11 @@ pub struct Library {
     /// Scroll the focused tile into view next frame.
     scroll_focus: bool,
     pub search_visible: bool,
+    /// TagsView: the tab (0 All, 1 Pages, 2 Documents), TagFilter's selected tags and whether
+    /// it shows every tag.
+    tags_tab: usize,
+    tags_selected: Vec<String>,
+    tags_expanded: bool,
     /// ContentSearch's field (displayText) and whether it takes focus next frame.
     search_text: String,
     search_focus: bool,
@@ -81,6 +86,9 @@ impl Default for Library {
             drag_hover: None,
             scroll_focus: false,
             search_visible: false,
+            tags_tab: 0,
+            tags_selected: Vec::new(),
+            tags_expanded: false,
             search_text: String::new(),
             search_focus: false,
             grid_zoom: 1.0,
@@ -287,6 +295,12 @@ impl Library {
         self.filter = filter;
         self.dir = dir.into();
         self.path.clear();
+        if filter == Filter::Tags {
+            // TagsView.onVisibleChanged: tab All; TagFilter.onVisibleChanged: reset().
+            self.tags_tab = 0;
+            self.tags_selected.clear();
+            self.tags_expanded = false;
+        }
     }
 
     /// Values.getLocationName: crumb 0's text.
@@ -544,6 +558,10 @@ impl Library {
             });
             }
             ui.add_space(10.0);
+            if self.filter == Filter::Tags {
+                self.tags_view(ui, entries, &mut out);
+                return;
+            }
             // ContentEntriesHeader: breadcrumbs (the sort button hides while the view is empty).
             let empty = {
                 let (f, d) = self.view(entries);
@@ -832,6 +850,156 @@ impl Library {
             painter.text(at.center(), egui::Align2::CENTER_CENTER, ids.len().to_string(), egui::FontId::proportional(14.0), LIGHT);
         }
         ui.ctx().request_repaint();
+    }
+
+    /// TagsView.qml (main.md 9.10): tabs, the TagFilter pills, then tagged folders (All tab
+    /// only) over documents and pages, newest first. Page tiles are drawn as blank pages with
+    /// "Page %1 of %2" and the document name until the page renderer exists, and take no
+    /// clicks (PageGridItem is `enabled: false`); TagsViewSelectionBehavior is not built:
+    /// documents select on click and open on double click.
+    fn tags_view(&mut self, ui: &mut egui::Ui, all: &[Entry], out: &mut Vec<Out>) {
+        let folders = lib::tagged(all, fb::TAGS | fb::COLLECTIONS, &self.tags_selected);
+        let docs = lib::tagged(all, fb::TAGS | fb::DOCUMENTS, &self.tags_selected);
+        let mut pages: Vec<lib::TaggedPage> = lib::tagged_pages(all)
+            .into_iter()
+            .filter(|p| self.tags_selected.iter().all(|t| p.tags.contains(t)))
+            .collect();
+        pages.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
+        ui.add_space(20.0);
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            let titles = ["All".to_string(), format!("Pages ({})", pages.len()), format!("Documents ({})", docs.len())];
+            for (i, t) in titles.iter().enumerate() {
+                if ui.selectable_label(self.tags_tab == i, RichText::new(t).size(16.0).color(DARK)).clicked() && self.tags_tab != i {
+                    self.tags_tab = i;
+                    self.selection.clear();
+                }
+            }
+        });
+        ui.add_space(20.0);
+        // TagFilter: up to 50 pills unless expanded; "View all" / "View less".
+        let labels = lib::tag_labels_with_pages(all);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(24.0);
+            ui.spacing_mut().item_spacing.x = 20.0;
+            let shown = if self.tags_expanded { labels.len() } else { labels.len().min(50) };
+            for t in &labels[..shown] {
+                let on = self.tags_selected.contains(t);
+                if ui.selectable_label(on, RichText::new(t).size(14.0)).clicked() {
+                    if on {
+                        self.tags_selected.retain(|x| x != t);
+                    } else {
+                        self.tags_selected.push(t.clone());
+                    }
+                }
+            }
+            if labels.len() > 50 || self.tags_expanded {
+                let text = if self.tags_expanded { "View less" } else { "View all" };
+                if ui.button(text).clicked() {
+                    self.tags_expanded = !self.tags_expanded;
+                }
+            }
+        });
+        ui.add_space(20.0);
+        // The tab's model; folders head the All tab only.
+        enum Item<'a> {
+            Doc(&'a Entry),
+            Page(lib::TaggedPage),
+        }
+        let mut items: Vec<(i64, Item)> = Vec::new();
+        if self.tags_tab != 1 {
+            items.extend(docs.iter().map(|d| (d.last_modified, Item::Doc(d))));
+        }
+        if self.tags_tab != 2 {
+            items.extend(pages.into_iter().map(|p| (p.timestamp, Item::Page(p))));
+        }
+        items.sort_by_key(|i| std::cmp::Reverse(i.0));
+        let folders: Vec<&Entry> = if self.tags_tab == 0 { folders } else { Vec::new() };
+        if items.is_empty() && folders.is_empty() {
+            if !self.tags_selected.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(80.0);
+                    ui.label(
+                        RichText::new("You can sort your pages after combination of tags. \nSelect one that matches what you're looking for.")
+                            .size(16.0)
+                            .color(GRAY1),
+                    );
+                });
+            }
+            return;
+        }
+        let margin = 21.0;
+        let avail = ui.available_width() - 2.0 * margin - 1.0;
+        // No clamp on the zoom here (TagsView's WheelHandler), but the column count is.
+        let columns = ((avail / GRID_ITEM).round() - self.grid_zoom).clamp(2.0, 16.0);
+        let tile_w = (avail / columns).floor();
+        let tile_h = (tile_w * 1872.0 / 1404.0 + BOTTOM).round();
+        let fcols = ((ui.available_width() - 32.0) / FOLDER_W).floor().max(1.0);
+        let fw = (avail / fcols).floor();
+        let selection = self.selection.clone();
+        let mut clicked: Option<String> = None;
+        let mut open: Option<Entry> = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let left = ui.cursor().left() + margin;
+            for chunk in folders.chunks(fcols as usize) {
+                let top = ui.cursor().top();
+                for (i, e) in chunk.iter().enumerate() {
+                    let rect = egui::Rect::from_min_size(egui::pos2(left + i as f32 * fw, top), Vec2::new(fw, FOLDER_H));
+                    let resp = ui.interact(rect, ui.scope_id().with(&e.id), Sense::click());
+                    folder_tile(ui, rect.shrink(8.0), e, selection.contains(&e.id), resp.hovered(), all, false);
+                    if resp.double_clicked() {
+                        open = Some((*e).clone());
+                    } else if resp.clicked() {
+                        clicked = Some(e.id.clone());
+                    }
+                }
+                ui.allocate_space(Vec2::new(ui.available_width(), FOLDER_H));
+            }
+            if !folders.is_empty() {
+                ui.add_space(8.0);
+            }
+            for chunk in items.chunks(columns as usize) {
+                let top = ui.cursor().top();
+                for (i, (_, it)) in chunk.iter().enumerate() {
+                    let rect = egui::Rect::from_min_size(egui::pos2(left + i as f32 * tile_w, top), Vec2::new(tile_w, tile_h));
+                    let r = rect.shrink(8.0);
+                    match it {
+                        Item::Doc(e) => {
+                            let resp = ui.interact(rect, ui.scope_id().with(&e.id), Sense::click());
+                            document_tile(ui, r, e, selection.contains(&e.id), resp.hovered(), all, false);
+                            if resp.double_clicked() {
+                                open = Some((*e).clone());
+                            } else if resp.clicked() {
+                                clicked = Some(e.id.clone());
+                            }
+                        }
+                        Item::Page(p) => {
+                            let p_ = ui.painter();
+                            let cover = egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.bottom() - BOTTOM));
+                            p_.rect_filled(cover, 2.0, Color32::WHITE);
+                            p_.rect_stroke(cover, 2.0, egui::Stroke::new(1.0, GRAY3), egui::StrokeKind::Inside);
+                            let doc = all.iter().find(|e| e.id == p.doc);
+                            let total = doc.map_or(0, |d| d.page_ids.len());
+                            let name = doc.map_or("", |d| d.name.as_str());
+                            p_.text(egui::pos2(r.left(), cover.bottom() + 6.0), egui::Align2::LEFT_TOP, format!("Page {} of {}", p.page + 1, total), egui::FontId::proportional(14.0), DARK);
+                            p_.text(egui::pos2(r.left(), cover.bottom() + 24.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(12.0), GRAY1);
+                        }
+                    }
+                }
+                ui.allocate_space(Vec2::new(ui.available_width(), tile_h));
+            }
+        });
+        if let Some(e) = open {
+            if e.kind == lib::Kind::Collection {
+                self.navigate_to(&e.id);
+            } else {
+                self.selection = vec![e.id.clone()];
+                out.push(Out::Open);
+            }
+        } else if let Some(id) = clicked {
+            self.click(id, ui.input(|i| i.modifiers.command));
+        }
     }
 
     /// ContentSearch.show(): clear the field, show it, focus it.
@@ -1186,7 +1354,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let e = |id: &str, name: &str, kind, parent: &str| Entry {
             id: id.into(), name: name.into(), kind, file_type: FileType::Notebook, parent: parent.into(), pinned: false,
-            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(),
+            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(),
         };
         let all = vec![
             e("d", "Drafts", Kind::Collection, ""),
@@ -1300,7 +1468,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let e = |id: &str, kind, ft, parent: &str, pinned| Entry {
             id: id.into(), name: id.into(), kind, file_type: ft, parent: parent.into(), pinned,
-            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(),
+            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(),
         };
         let all = vec![
             e("dir", Kind::Collection, FileType::Undefined, "", true),
@@ -1331,7 +1499,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let dir = |id: &str, parent: &str, pinned| Entry {
             id: id.into(), name: id.to_uppercase(), kind: Kind::Collection, file_type: FileType::Undefined,
-            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(),
+            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(),
         };
         let mut all = vec![dir("a", "", false), dir("b", "a", true), dir("t", TRASH_ID, false)];
         let mut l = Library::default();
