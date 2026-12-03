@@ -121,6 +121,25 @@ fn matches_filesystem(c: &Map<String, Value>, folder: &Path) -> bool {
 
 /// FUN_1406cefc0(c, 1): 1 when the key is missing, and anything below 1 counts as 1.
 /// QJsonValue::toInt gives 0 for a non-integer.
+/// A document's pages in display order, as the viewer opens them: the page id and its `redir`
+/// register when set (the source PDF or EPUB page; -1 for an inserted page). Format 1 content
+/// goes through the in-memory conversion first, with `pagedata` as the template lines.
+pub fn pages(content: &[u8], pagedata: &str) -> Vec<(String, Option<i64>)> {
+    let mut c = object(content).unwrap_or_default();
+    if format_version(&c) < 2 {
+        convert(&mut c, &templates(pagedata));
+    }
+    let mut pm = PageMap::new();
+    pm.load(c.get("cPages"));
+    pm.live()
+        .into_iter()
+        .map(|id| {
+            let r = &pm.pages[id].redir;
+            (id.to_string(), (r.ts != Id::default()).then_some(r.value))
+        })
+        .collect()
+}
+
 fn format_version(c: &Map<String, Value>) -> i64 {
     c.get("formatVersion").map_or(1, |v| json_int(v).max(1))
 }

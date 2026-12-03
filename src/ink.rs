@@ -1,0 +1,729 @@
+//! Ink rasteriser: the app's stroke renderer as traced in docs/traces/ink-rendering.md
+//! (sections 2 to 5; section numbers below refer to that file). One `Canvas` is one RGB32 tile
+//! in the app; strokes are drawn into it with the scene-to-pixel transform `Xform`.
+//!
+//! Exact where the trace is: palette, which tool takes which pipeline, widths, joins and caps,
+//! the coverage ramps, the noise textures and the blends. Looks-only approximations are marked
+//! APPROX with what the app does instead; docs/app/document.md lists them as open.
+
+use crate::lines::{Line, Point};
+
+/// Pixels as QImage RGB32 / ARGB32 hold them: 0xAARRGGBB.
+#[derive(Clone)]
+pub struct Canvas {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u32>,
+}
+
+impl Canvas {
+    pub fn new(w: usize, h: usize, fill: u32) -> Canvas {
+        Canvas { w, h, px: vec![fill; w * h] }
+    }
+
+    /// Bytes in R, G, B, A order (for PNG and egui).
+    pub fn rgba(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(self.px.len() * 4);
+        for &p in &self.px {
+            v.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xff]);
+        }
+        v
+    }
+}
+
+/// Scene to pixel: x' = m11 x + dx, y' = m22 y + dy. The app's view transform has no rotation
+/// or shear (docs/traces/document-open.md section 1 reads only m11, m22, dx, dy).
+#[derive(Clone, Copy, Debug)]
+pub struct Xform {
+    pub m11: f64,
+    pub m22: f64,
+    pub dx: f64,
+    pub dy: f64,
+}
+
+impl Xform {
+    pub fn map(&self, x: f64, y: f64) -> (f64, f64) {
+        (self.m11 * x + self.dx, self.m22 * y + self.dy)
+    }
+    /// S = sqrt(|det|) (StrokeRenderer +0xa0, FUN_140b0cb00).
+    pub fn s(&self) -> f64 {
+        (self.m11 * self.m22).abs().sqrt()
+    }
+}
+
+/// The desktop palette, table 0x140c87410 (section 5).
+pub const PALETTE: [u32; 17] = [
+    0xff000000, 0xff909090, 0xffffffff, 0xffffed75, 0xffacff85, 0xfff29eff, 0xff304ae0, 0xffc23132,
+    0x40000000, 0xff000000, 0xff91da71, 0xff74d2e8, 0xffc07fd2, 0xfffae719, 0xffbeeafe, 0xffffc38c,
+    0xffc7c7c6,
+];
+
+/// The line's colour (FUN_140a1d3e0 / FUN_1409d24f0), not yet premultiplied.
+pub fn line_color(tool: u32, color: u32, argb: u32) -> u32 {
+    if (tool == 5 || tool == 18) && color == 0 {
+        PALETTE[3]
+    } else if color > 16 {
+        0xff000000
+    } else if color == 9 {
+        argb
+    } else {
+        PALETTE[color as usize]
+    }
+}
+
+/// FUN_1409d63b0: premultiply when alpha < 0xff.
+fn premul(c: u32) -> u32 {
+    let a = c >> 24;
+    if a == 0xff {
+        return c;
+    }
+    let m = |ch: u32| ch * a / 255;
+    (a << 24) | (m((c >> 16) & 0xff) << 16) | (m((c >> 8) & 0xff) << 8) | m(c & 0xff)
+}
+
+fn div255(x: u32) -> u32 {
+    (((x + 0x101) >> 8) + x) >> 8
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    (3.0 - 2.0 * t) * t * t
+}
+
+/// The permutation at 0x140e8e1d0 (section 9; the exe stores it twice).
+const PERM: [u8; 256] = [
+    23, 125, 161, 52, 103, 117, 70, 37, 247, 101, 203, 169, 124, 126, 44, 123, 152, 238, 145, 45, 171, 114, 253, 10,
+    192, 136, 4, 157, 249, 30, 35, 72, 175, 63, 77, 90, 181, 16, 96, 111, 133, 104, 75, 162, 93, 56, 66, 240, 8, 50,
+    84, 229, 49, 210, 173, 239, 141, 1, 87, 18, 2, 198, 143, 57, 225, 160, 58, 217, 168, 206, 245, 204, 199, 6, 73,
+    60, 20, 230, 211, 233, 94, 200, 88, 9, 74, 155, 33, 15, 219, 130, 226, 202, 83, 236, 42, 172, 165, 218, 55, 222,
+    46, 107, 98, 154, 109, 67, 196, 178, 127, 158, 13, 243, 65, 79, 166, 248, 25, 224, 115, 80, 68, 51, 184, 128,
+    232, 208, 151, 122, 26, 212, 105, 43, 179, 213, 235, 148, 146, 89, 14, 195, 28, 78, 112, 76, 250, 47, 24, 251,
+    140, 108, 186, 190, 228, 170, 183, 139, 39, 188, 244, 246, 132, 48, 119, 144, 180, 138, 134, 193, 82, 182, 120,
+    121, 86, 220, 209, 3, 91, 241, 149, 85, 205, 150, 113, 216, 31, 100, 41, 164, 177, 214, 153, 231, 38, 71, 185,
+    174, 97, 201, 29, 95, 7, 92, 54, 254, 191, 118, 34, 221, 131, 11, 163, 99, 234, 81, 227, 147, 156, 176, 17, 142,
+    69, 12, 110, 62, 27, 255, 0, 194, 59, 116, 242, 252, 19, 21, 187, 53, 207, 129, 64, 135, 61, 40, 167, 237, 102,
+    223, 106, 159, 197, 189, 215, 137, 36, 32, 22, 5,
+];
+
+fn perm(i: i64) -> u32 {
+    PERM[(i & 255) as usize] as u32
+}
+
+/// Bilinear value noise (section 4.3), the `>> 16` value, 0..254.
+fn noise(x: f32, y: f32) -> u32 {
+    let ix = x.floor();
+    let iy = y.floor();
+    let fx = ((x - ix) * 255.0) as u32;
+    let fy = ((y - iy) * 255.0) as u32;
+    let (ix, iy) = (ix as i64, iy as i64);
+    let row0 = perm(iy) as i64;
+    let row1 = perm(iy + 1) as i64;
+    let n00 = perm(row0 + ix);
+    let n10 = perm(row0 + ix + 1);
+    let n01 = perm(row1 + ix);
+    let n11 = perm(row1 + ix + 1);
+    ((n00 * (255 - fx) + n10 * fx) * (255 - fy) + (n01 * (255 - fx) + n11 * fx) * fy) >> 16
+}
+
+/// Edge coverage of the antialiased fills: d = |v1|, r = half width in pixels.
+fn edge_t(d: f32, r: f32) -> f32 {
+    if d < r - 0.75 {
+        0.0
+    } else if d > r {
+        1.0
+    } else {
+        (d - (r - 0.75)) / 0.75
+    }
+}
+
+/// How a tool's line is drawn on desktop (section 2, antialiased 32-bit branch).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pipe {
+    SolidAa,
+    /// Highlighter (5, square cap) and Highlighterv2 (18, butt cap).
+    Highlighter { square: bool },
+    Ballpoint,
+    Pencil,
+    Shader,
+    MaskedEraser,
+    Markerv2,
+    Paintbrushv2,
+    Eraser,
+    /// Paintbrush (0) with a color other than 1: QPainter segments (FUN_140b2cdf0).
+    PaintbrushQt,
+    /// Legacy painters for Pencil (1), Ballpoint (2, 24), Marker (3) and SharpPencil (7), not
+    /// traced. APPROX: drawn as SolidAa.
+    LegacyUntraced,
+    /// AntsPipeline (8, 10, 11): FillAnts not traced. APPROX: not drawn.
+    Ants,
+    /// ClearPage (9) and 25 and above: "unhandled tool".
+    None,
+}
+
+pub fn pipe(tool: u32, color: u32) -> Pipe {
+    match tool {
+        0 if color == 1 => Pipe::SolidAa,
+        0 => Pipe::PaintbrushQt,
+        4 | 17 | 19 | 20 | 21 => Pipe::SolidAa,
+        5 => Pipe::Highlighter { square: true },
+        18 => Pipe::Highlighter { square: false },
+        6 => Pipe::Eraser,
+        8 | 10 | 11 => Pipe::Ants,
+        12 => Pipe::Paintbrushv2,
+        13 | 14 => Pipe::Pencil,
+        15 => Pipe::Ballpoint,
+        16 => Pipe::Markerv2,
+        22 => Pipe::MaskedEraser,
+        23 => Pipe::Shader,
+        1 | 2 | 3 | 7 | 24 => Pipe::LegacyUntraced,
+        _ => Pipe::None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Join {
+    Bevel,
+    Round,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cap {
+    Butt,
+    Square,
+    Round,
+}
+
+/// A tessellated vertex: pixel position, the four varyings (section 3, "Varyings") and the
+/// half width r (FillBallpointAA keeps r_aa per point, rasteriser +0x704).
+#[derive(Clone, Copy, Debug)]
+struct V {
+    x: f32,
+    y: f32,
+    v: [f32; 5],
+}
+
+/// One fed point: pixel position, pixel width and the per-point values the fill reads.
+#[derive(Clone, Copy)]
+struct P {
+    x: f32,
+    y: f32,
+    w: f32,
+    /// Pencil: threshold. Ballpoint: lo, hi. Shader: m. Legacy: T.
+    a: [f32; 2],
+}
+
+/// How the varyings are generated from (arc length, half width, side, point values).
+#[derive(Clone, Copy, PartialEq)]
+enum Vary {
+    /// VaryingGenerator_AA: (r, r side).
+    Aa,
+    /// VaryingGenerator_WidthLength (0.01 / S, 1): (len 0.01 / S, r side), plus lo, hi.
+    WidthLength,
+    /// VaryingGenerator_ThresholdAndWidth (0.02, 1.5): (len 0.02, 1.5 r side, threshold, 1.5 r).
+    ThresholdAndWidth,
+    /// Legacy tessellator: (len 0.02 / S, 1.5 / S r side, T, 1.5 / S r).
+    Legacy,
+}
+
+struct Tess {
+    vary: Vary,
+    join: Join,
+    cap: Cap,
+    s: f32,
+    out: Vec<[V; 3]>,
+}
+
+impl Tess {
+    fn vert(&self, x: f32, y: f32, len: f32, r: f32, side: f32, a: [f32; 2]) -> V {
+        let s = self.s;
+        let v = match self.vary {
+            Vary::Aa => [r, r * side, a[0], a[1], r],
+            Vary::WidthLength => [len * 0.01 / s, r * side, a[0], a[1], r],
+            Vary::ThresholdAndWidth => [len * 0.02, 1.5 * r * side, a[0], 1.5 * r, r],
+            Vary::Legacy => [len * 0.02 / s, 1.5 / s * r * side, a[0], 1.5 / s * r, r],
+        };
+        V { x, y, v }
+    }
+
+    /// Triangles for a polyline (section 3). `len0` is S x starting length.
+    fn run(&mut self, pts: &[P], len0: f32) {
+        let mut p: Vec<P> = Vec::with_capacity(pts.len());
+        for q in pts {
+            if p.last().is_some_and(|l: &P| l.x == q.x && l.y == q.y) {
+                continue;
+            }
+            p.push(*q);
+        }
+        if p.len() < 2 {
+            return;
+        }
+        let closed = p.len() > 2 && p[0].x == p[p.len() - 1].x && p[0].y == p[p.len() - 1].y;
+        let mut len = len0;
+        let mut lens = vec![len0];
+        for i in 1..p.len() {
+            len += ((p[i].x - p[i - 1].x).hypot(p[i].y - p[i - 1].y)).max(0.0);
+            lens.push(len);
+        }
+        for i in 1..p.len() {
+            let (a, b) = (p[i - 1], p[i]);
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let l = dx.hypot(dy);
+            let (ux, uy) = (-dy / l, dx / l);
+            let (ra, rb) = (a.w / 2.0, b.w / 2.0);
+            // A segment carries its end point's values (FillBallpointAA is set before the add).
+            let am = self.vert(a.x - ra * ux, a.y - ra * uy, lens[i - 1], ra, -1.0, b.a);
+            let ap = self.vert(a.x + ra * ux, a.y + ra * uy, lens[i - 1], ra, 1.0, b.a);
+            let bm = self.vert(b.x - rb * ux, b.y - rb * uy, lens[i], rb, -1.0, b.a);
+            let bp = self.vert(b.x + rb * ux, b.y + rb * uy, lens[i], rb, 1.0, b.a);
+            self.out.push([am, bm, ap]);
+            self.out.push([ap, bm, bp]);
+            if i + 1 < p.len() {
+                self.join(a, b, p[i + 1], lens[i]);
+            }
+        }
+        if closed {
+            self.join(p[p.len() - 2], p[0], p[1], lens[0]);
+        } else if p[0].w > 0.0 {
+            self.cap(p[1], p[0], lens[0], true);
+            self.cap(p[p.len() - 2], p[p.len() - 1], lens[p.len() - 1], false);
+        }
+    }
+
+    /// Join at b between segments a->b and b->c.
+    fn join(&mut self, a: P, b: P, c: P, len: f32) {
+        let r = b.w / 2.0;
+        let n1 = (-(b.y - a.y), b.x - a.x);
+        let n2 = (-(c.y - b.y), c.x - b.x);
+        let a1 = n1.1.atan2(n1.0);
+        let a2 = n2.1.atan2(n2.0);
+        let mut turn = a2 - a1;
+        while turn > std::f32::consts::PI {
+            turn -= 2.0 * std::f32::consts::PI;
+        }
+        while turn < -std::f32::consts::PI {
+            turn += 2.0 * std::f32::consts::PI;
+        }
+        let centre = self.vert(b.x, b.y, len, r, 0.0, b.a);
+        // The outer side of the turn is the one the edges open on.
+        let side = if turn > 0.0 { -1.0 } else { 1.0 };
+        let base = if side > 0.0 { a1 } else { a1 + std::f32::consts::PI };
+        let rim = |t: &Tess, ang: f32| t.vert(b.x + r * ang.cos(), b.y + r * ang.sin(), len, r, 1.0, b.a);
+        let fan = self.join == Join::Round && turn.abs() >= 0.1 * std::f32::consts::PI;
+        let n = if fan { ((r * turn.abs() / std::f32::consts::PI).ceil() as i32).clamp(1, 30) } else { 1 };
+        let _ = side;
+        for k in 0..n {
+            let t0 = base + turn * k as f32 / n as f32;
+            let t1 = base + turn * (k + 1) as f32 / n as f32;
+            let tri = [centre, rim(self, t0), rim(self, t1)];
+            self.out.push(tri);
+        }
+    }
+
+    /// Cap at `end`, the segment coming from `from`.
+    fn cap(&mut self, from: P, end: P, len: f32, start: bool) {
+        let r = end.w / 2.0;
+        if r <= 0.0 || self.cap == Cap::Butt {
+            return;
+        }
+        let (dx, dy) = (end.x - from.x, end.y - from.y);
+        let l = dx.hypot(dy);
+        let (tx, ty) = (dx / l, dy / l);
+        let (ux, uy) = (-ty, tx);
+        let _ = start;
+        match self.cap {
+            Cap::Square => {
+                let m = self.vert(end.x - r * ux, end.y - r * uy, len, r, -1.0, end.a);
+                let p = self.vert(end.x + r * ux, end.y + r * uy, len, r, 1.0, end.a);
+                let m2 = self.vert(end.x - r * ux + r * tx, end.y - r * uy + r * ty, len, r, -1.0, end.a);
+                let p2 = self.vert(end.x + r * ux + r * tx, end.y + r * uy + r * ty, len, r, 1.0, end.a);
+                self.out.push([m, m2, p]);
+                self.out.push([p, m2, p2]);
+            }
+            Cap::Round => {
+                let n = ((r.ceil() as i32).min(30) / 2).max(1) * 2;
+                let centre = self.vert(end.x, end.y, len, r, 0.0, end.a);
+                let a0 = uy.atan2(ux);
+                for k in 0..n {
+                    // Half disc from +u through +t to -u.
+                    let t0 = a0 - std::f32::consts::PI * k as f32 / n as f32;
+                    let t1 = a0 - std::f32::consts::PI * (k + 1) as f32 / n as f32;
+                    let rim = |t: f32| self.vert(end.x + r * t.cos(), end.y + r * t.sin(), len, r, 1.0, end.a);
+                    let tri = [centre, rim(t0), rim(t1)];
+                    self.out.push(tri);
+                }
+            }
+            Cap::Butt => {}
+        }
+    }
+}
+
+/// Scan-converts a triangle (FUN_140b1c520): rows at pixel centres, columns
+/// (int)(xl + 0.5) to (int)(xr - 0.5), varyings interpolated linearly. Calls `f(x, y, v)`.
+fn raster(t: &[V; 3], w: usize, h: usize, mut f: impl FnMut(usize, usize, [f32; 5])) {
+    let det = (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y);
+    if det == 0.0 || !det.is_finite() {
+        return;
+    }
+    let ymin = t.iter().map(|v| v.y).fold(f32::INFINITY, f32::min);
+    let ymax = t.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
+    let mut yc = ymin.floor() + if ymin - ymin.floor() >= 0.5 { 1.5 } else { 0.5 };
+    while yc <= ymax {
+        if yc >= 0.0 && (yc as usize) < h {
+            // Span of the triangle on this row.
+            let mut xl = f32::INFINITY;
+            let mut xr = f32::NEG_INFINITY;
+            for i in 0..3 {
+                let (a, b) = (t[i], t[(i + 1) % 3]);
+                if (a.y <= yc && b.y >= yc) || (b.y <= yc && a.y >= yc) {
+                    if a.y == b.y {
+                        xl = xl.min(a.x.min(b.x));
+                        xr = xr.max(a.x.max(b.x));
+                    } else {
+                        let x = a.x + (yc - a.y) / (b.y - a.y) * (b.x - a.x);
+                        xl = xl.min(x);
+                        xr = xr.max(x);
+                    }
+                }
+            }
+            if xl <= xr {
+                let x0 = ((xl + 0.5) as i64).max(0);
+                let x1 = ((xr - 0.5) as i64).min(w as i64 - 1);
+                for x in x0..=x1 {
+                    let xc = x as f32 + 0.5;
+                    let l1 = ((xc - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (yc - t[0].y)) / det;
+                    let l2 = ((t[1].x - t[0].x) * (yc - t[0].y) - (xc - t[0].x) * (t[1].y - t[0].y)) / det;
+                    let l0 = 1.0 - l1 - l2;
+                    let mut v = [0.0; 5];
+                    for k in 0..5 {
+                        v[k] = l0 * t[0].v[k] + l1 * t[1].v[k] + l2 * t[2].v[k];
+                    }
+                    f(x as usize, yc as usize, v);
+                }
+            }
+        }
+        yc += 1.0;
+    }
+}
+
+/// srcover with coverage c (section 4.1).
+fn srcover(dst: &mut u32, col: u32, c: u32) {
+    if c == 0 {
+        return;
+    }
+    if col >> 24 == 0xff && c == 255 {
+        *dst = col;
+        return;
+    }
+    let a = (col >> 24) * c / 255;
+    let d = *dst;
+    let ch = |sh: u32| div255(((d >> sh) & 0xff) * (255 - a)) + ((col >> sh) & 0xff) * c / 255;
+    let da = a + div255((d >> 24) * (255 - a));
+    *dst = (da.min(255) << 24) | (ch(16).min(255) << 16) | (ch(8).min(255) << 8) | ch(0).min(255);
+}
+
+/// One batch of lines drawn together (consecutive lines sharing a non-zero field 9 ID share the
+/// first line's pipeline, section 6), plus the per-batch highlighter coverage.
+pub struct Renderer<'a> {
+    pub canvas: &'a mut Canvas,
+    pub xf: Xform,
+    /// The pixels before the current group was drawn, for Eraser (6) (section 4.7).
+    pub snapshot: Option<Vec<u32>>,
+    /// Highlighter coverage (StrokeRenderer +0x138) and the original pixels, per batch.
+    cov: std::collections::HashMap<usize, (u8, u32)>,
+}
+
+impl<'a> Renderer<'a> {
+    pub fn new(canvas: &'a mut Canvas, xf: Xform) -> Renderer<'a> {
+        Renderer { canvas, xf, snapshot: None, cov: Default::default() }
+    }
+
+    /// The batch flush (FUN_140b2bad0) clears the highlighter coverage.
+    pub fn flush(&mut self) {
+        self.cov.clear();
+    }
+
+    /// A glyph range (PDF text highlight) item, FUN_140a1dc00: CompositionMode_Darken (0x10),
+    /// no pen, a brush of the highlighter colour (color 0 reads as 3, then the Highlighterv2
+    /// lookup, disassembly 0x140a1dcb8-0x140a1dcf8; not premultiplied by the app, Qt does it),
+    /// each scene rect drawn with drawRects. The grey-to-black/white pass under each rect runs
+    /// only with render context +0xe0, RenderConfig +0x58, which the constructor zeroes
+    /// (FUN_1403f7390) and no desktop writer was found for. APPROX: pixels whose centre lies
+    /// in the rect, no edge antialiasing (the tile painter's hints were not read).
+    pub fn glyph(&mut self, rects: &[[f64; 4]], color: u32, argb: u32) {
+        self.flush();
+        let col = premul(line_color(18, if color == 0 { 3 } else { color }, argb));
+        for &[x, y, w, h] in rects {
+            let (x0, y0) = self.xf.map(x, y);
+            let (x1, y1) = self.xf.map(x + w, y + h);
+            let (x0, x1) = (x0.min(x1), x0.max(x1));
+            let (y0, y1) = (y0.min(y1), y0.max(y1));
+            let cx0 = (x0 - 0.5).ceil().max(0.0) as usize;
+            let cy0 = (y0 - 0.5).ceil().max(0.0) as usize;
+            let cx1 = ((x1 - 0.5).ceil().max(0.0) as usize).min(self.canvas.w);
+            let cy1 = ((y1 - 0.5).ceil().max(0.0) as usize).min(self.canvas.h);
+            for py in cy0..cy1 {
+                for px in cx0..cx1 {
+                    let i = py * self.canvas.w + px;
+                    self.canvas.px[i] = highlight(self.canvas.px[i], col, 255, false);
+                }
+            }
+        }
+    }
+
+    /// Draws one line with the given tool and colour (the batch's first line's).
+    pub fn line(&mut self, line: &Line, tool: u32, color: u32) {
+        let Some(points) = line.points.as_ref().map(|p| p.v.v2()) else { return };
+        if points.is_empty() {
+            return;
+        }
+        let pipe = pipe(tool, color);
+        if matches!(pipe, Pipe::None | Pipe::Ants) {
+            return;
+        }
+        let col = premul(line_color(tool, color, line.argb.unwrap_or(0xff000000)));
+        let s = self.xf.s() as f32;
+        let legacy = matches!(pipe, Pipe::Markerv2 | Pipe::Paintbrushv2 | Pipe::Eraser | Pipe::PaintbrushQt);
+        let pts: Vec<P> = points.iter().map(|q| self.feed(q, pipe, s, legacy)).collect();
+        let (vary, join, cap) = match pipe {
+            Pipe::Highlighter { square: true } => (Vary::Aa, Join::Bevel, Cap::Square),
+            Pipe::Highlighter { square: false } => (Vary::Aa, Join::Bevel, Cap::Butt),
+            Pipe::Ballpoint => (Vary::WidthLength, Join::Round, Cap::Round),
+            Pipe::Pencil => (Vary::ThresholdAndWidth, Join::Round, Cap::Round),
+            Pipe::Markerv2 | Pipe::Paintbrushv2 => (Vary::Legacy, Join::Round, Cap::Round),
+            _ => (Vary::Aa, Join::Round, Cap::Round),
+        };
+        let mut t = Tess { vary, join, cap, s, out: Vec::new() };
+        t.run(&pts, s * line.starting_length.unwrap_or(0.0));
+        let (w, h) = (self.canvas.w, self.canvas.h);
+        let origin = self.xf.map(0.0, 0.0);
+        match pipe {
+            Pipe::Shader => {
+                // Accumulate the per-pixel max, composite at the stroke's end (section 4.5).
+                let mut acc: std::collections::HashMap<usize, u8> = Default::default();
+                for tri in &t.out {
+                    raster(tri, w, h, |x, y, v| {
+                        let m = (v[2].min(1.0) * 255.0) as i32 as u8;
+                        let e = acc.entry(y * w + x).or_insert(0);
+                        *e = (*e).max(m);
+                    });
+                }
+                let normal = std::env::var_os("SHADING_NORMAL_BLEND").is_some_and(|v| !v.is_empty());
+                for (i, m) in acc {
+                    let dst = &mut self.canvas.px[i];
+                    let d = *dst;
+                    let da = d >> 24;
+                    let mut m = m as u32;
+                    if !normal && da != 0 {
+                        let (r, g, b) = ((d >> 16) & 0xff, (d >> 8) & 0xff, d & 0xff);
+                        let l = (150 * g + 29 * b + 76 * r) / da;
+                        m = div255(l * m);
+                    }
+                    if m == 0 || col >> 24 == 0 {
+                        continue;
+                    }
+                    let sa = (col >> 24) * m / 255;
+                    let ch = |sh: u32| {
+                        let dc = (d >> sh) & 0xff;
+                        let sc = ((col >> sh) & 0xff) * m / 255;
+                        div255(dc * (255 - sa) + sc * (255 - da + dc)).min(255)
+                    };
+                    let oa = (sa + da - div255(sa * da)).min(255);
+                    *dst = (oa << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+                }
+            }
+            _ => {
+                let px = &mut self.canvas.px;
+                let snapshot = self.snapshot.as_deref();
+                let cov = &mut self.cov;
+                for tri in &t.out {
+                    raster(tri, w, h, |x, y, v| {
+                        let i = y * w + x;
+                        match pipe {
+                            Pipe::SolidAa | Pipe::LegacyUntraced | Pipe::PaintbrushQt => {
+                                let c = ((1.0 - edge_t(v[1].abs(), v[0])) * 255.0) as i32 as u32;
+                                srcover(&mut px[i], col, c);
+                            }
+                            Pipe::Highlighter { .. } => {
+                                let c = ((1.0 - edge_t(v[1].abs(), v[0])) * 255.0) as i32 as u32;
+                                let m = (c * (col >> 24) / 255) as u8;
+                                let e = cov.entry(i).or_insert((0, px[i]));
+                                if m <= e.0 {
+                                    return;
+                                }
+                                e.0 = m;
+                                let orig = e.1;
+                                px[i] = highlight(orig, col, c, color == 8);
+                            }
+                            Pipe::Ballpoint => {
+                                let n = noise(v[0], v[1] / s) as f32 / 255.0;
+                                let (lo, hi) = (v[2], v[3]);
+                                let t1 = if n < lo { 0.0 } else if n > hi { 1.0 } else { (n - lo) / (hi - lo) };
+                                let t2 = edge_t(v[1].abs(), v[4]);
+                                let c = ((1.0 - t2) * (1.0 - t1) * 255.0) as i32 as u32;
+                                srcover(&mut px[i], col, c);
+                            }
+                            Pipe::Pencil => {
+                                let xp = x as f32 - origin.0 as f32;
+                                let yp = y as f32 - origin.1 as f32;
+                                let a = noise(xp, yp);
+                                let b = noise(xp * 7.0, yp * 7.0);
+                                let c = noise(xp * 3.0, yp * 3.0);
+                                let d = noise(v[0], v[1]);
+                                let n = (d >> 3) + (((b / 6) + (3 * c / 6) + (2 * a / 6)) * 7 >> 3);
+                                let mut th = v[2];
+                                if v[3] > 2.0 {
+                                    let q = v[1].abs() / v[3];
+                                    th *= if q < 0.5 { 1.0 } else if q > 1.0 { 0.0 } else { 1.0 - smoothstep((q - 0.5) * 2.0) };
+                                }
+                                if n as f32 <= th {
+                                    px[i] = col;
+                                }
+                            }
+                            Pipe::Markerv2 | Pipe::Paintbrushv2 => {
+                                let d = noise(v[0], v[1]);
+                                let n = (perm(perm(y as i64) as i64 + x as i64) + 3 * d) >> 2;
+                                let q = v[1].abs() / v[3];
+                                let e = if q < 0.5 { 0.0 } else if q > 1.0 { 1.0 } else { smoothstep((q - 0.5) * 2.0) };
+                                if n as f32 <= (1.0 - e) * v[2] {
+                                    px[i] = col | 0xff000000;
+                                }
+                            }
+                            Pipe::MaskedEraser => {
+                                if (x + y) % 2 == 0 {
+                                    px[i] = 0xffffffff;
+                                }
+                            }
+                            Pipe::Eraser => {
+                                px[i] = snapshot.map(|s| s[i]).unwrap_or(0xffffffff);
+                            }
+                            Pipe::Shader | Pipe::Ants | Pipe::None => {}
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// The per-point feed (section 2.1 and 4.7).
+    fn feed(&self, q: &Point, pipe: Pipe, s: f32, legacy: bool) -> P {
+        let (x, y) = self.xf.map(q.x as f64, q.y as f64);
+        let mut w = q.width as f32 * 0.25 * s + if legacy { 0.0 } else { 0.75 };
+        let p = q.pressure as f32 / 255.0;
+        let sp = q.speed as f32 * 0.25;
+        let a = match pipe {
+            Pipe::Pencil => [35.0 + 165.0 * q.pressure as f32 / 255.0, 0.0],
+            Pipe::Ballpoint => {
+                let a = if p <= 0.7 { smoothstep(p / 0.7) } else { 1.0 };
+                let b = if sp < 5.0 { 0.0 } else if sp <= 30.0 { smoothstep((sp - 5.0) / 25.0) } else { 1.0 };
+                let v = ((255.0 - 50.0 * b) * (0.5 * a + 0.5)) as u32;
+                let f = v as f32 / 255.0;
+                [f - 0.1, f + 0.1]
+            }
+            Pipe::Shader => {
+                let g = if sp < 2.0 { 0.0 } else if sp <= 10.0 { smoothstep((sp - 2.0) * 0.125) } else { 1.0 };
+                let base = (1.0 - g) * 0.2 + 0.8;
+                [0.0, p * 0.3 + base]
+            }
+            Pipe::Markerv2 => {
+                let g = if sp < 3.0 { 0.0 } else if sp <= 100.0 { smoothstep((sp - 3.0) / 97.0) } else { 1.0 };
+                [(1.0 - 0.4 * g) * 255.0, 0.0]
+            }
+            Pipe::Paintbrushv2 => {
+                let g1 = if sp < 5.0 { 0.0 } else if sp <= 50.0 { smoothstep((sp - 5.0) / 45.0) } else { 1.0 };
+                w *= 1.0 - 0.3 * g1;
+                let a = smoothstep((p / 0.7).min(1.0));
+                let g2 = if sp < 5.0 { 0.0 } else if sp <= 30.0 { smoothstep((sp - 5.0) / 25.0) } else { 1.0 };
+                [(255.0 - 135.0 * g2) * a, 0.0]
+            }
+            _ => [0.0, 0.0],
+        };
+        // The shader's value rides in varying 2 (Vary::Aa puts a[0], a[1] in v2, v3).
+        let a = if pipe == Pipe::Shader { [a[1], 0.0] } else { a };
+        P { x: x as f32, y: y as f32, w, a }
+    }
+}
+
+/// Composed highlighter blend from the original pixel (section 4.2).
+fn highlight(dst: u32, col: u32, c: u32, srcover_mode: bool) -> u32 {
+    let s = |sh: u32| ((col >> sh) & 0xff) * c / 255;
+    let sa = s(24);
+    let da = dst >> 24;
+    if srcover_mode {
+        let mut d = dst;
+        srcover(&mut d, col, c);
+        return d;
+    }
+    let ch = |sh: u32| {
+        let sc = s(sh);
+        let dc = (dst >> sh) & 0xff;
+        div255((sc * da).min(dc * sa) + sc * (255 - da) + dc * (255 - sa)).min(255)
+    };
+    let oa = (sa + da - div255(sa * da)).min(255);
+    (oa << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lines::{Points, Sub};
+
+    fn line(tool: u32, color: u32, pts: &[(f32, f32)]) -> Line {
+        Line {
+            tool: Some(tool),
+            color: Some(color),
+            thickness_scale: Some(2.0),
+            starting_length: Some(0.0),
+            points: Some(Sub {
+                v: Points::V2(
+                    pts.iter()
+                        .map(|&(x, y)| Point { x, y, speed: 40, width: 16, direction: 0, pressure: 200 })
+                        .collect(),
+                ),
+                extra: vec![],
+            }),
+            last_change_id: None,
+            move_id: None,
+            argb: None,
+            source_id: None,
+        }
+    }
+
+    #[test]
+    fn palette_lookup_follows_the_app() {
+        assert_eq!(line_color(5, 0, 0), 0xffffed75);
+        assert_eq!(line_color(18, 0, 0), 0xffffed75);
+        assert_eq!(line_color(17, 0, 0), 0xff000000);
+        assert_eq!(line_color(17, 6, 0), 0xff304ae0);
+        assert_eq!(line_color(17, 9, 0xff123456), 0xff123456);
+        assert_eq!(line_color(17, 17, 0x12345678), 0xff000000);
+        assert_eq!(premul(0x40ffffff), 0x40404040);
+    }
+
+    #[test]
+    fn a_fineliner_stroke_is_black_in_the_middle_and_white_outside() {
+        let mut c = Canvas::new(100, 100, 0xffffffff);
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        let mut r = Renderer::new(&mut c, xf);
+        // width 16 -> 16 * 0.25 + 0.75 = 4.75 px wide.
+        r.line(&line(17, 0, &[(10.0, 50.0), (90.0, 50.0)]), 17, 0);
+        assert_eq!(c.px[50 * 100 + 50], 0xff000000);
+        assert_eq!(c.px[40 * 100 + 50], 0xffffffff);
+        // A single point draws nothing.
+        let mut c2 = Canvas::new(20, 20, 0xffffffff);
+        Renderer::new(&mut c2, xf).line(&line(17, 0, &[(10.0, 10.0)]), 17, 0);
+        assert!(c2.px.iter().all(|&p| p == 0xffffffff));
+    }
+
+    #[test]
+    fn highlighter_passes_in_one_batch_do_not_stack() {
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        let mut c = Canvas::new(100, 100, 0xffffffff);
+        let mut r = Renderer::new(&mut c, xf);
+        let l = line(18, 3, &[(10.0, 50.0), (90.0, 50.0)]);
+        r.line(&l, 18, 3);
+        let once = r.canvas.px[50 * 100 + 50];
+        r.line(&l, 18, 3);
+        assert_eq!(r.canvas.px[50 * 100 + 50], once);
+        assert_eq!(once & 0xffffff, 0xffed75);
+    }
+}

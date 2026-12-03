@@ -1,0 +1,169 @@
+//! A page's scene from its .rm file, and how a tile of it is drawn: docs/traces/ink-rendering.md
+//! section 6 (draw order) and docs/traces/document-open.md sections 1 to 3 (page geometry, the
+//! PDF layer). The child order inside a group is crate::crdt's (docs/traces/crdt-sequence.md).
+
+use crate::ink::{Canvas, Renderer, Xform};
+use crate::lines::{BlockBody, File, Id, Item, ItemValue, Line};
+use std::collections::HashMap;
+
+/// The root group's node ID.
+pub const ROOT: Id = Id { author: 0, counter: 1 };
+
+/// The default paper (defaultPortraitBounds, QRectF(-702, 0, 1404, 1872)).
+pub const DEFAULT_PAPER: (f64, f64) = (1404.0, 1872.0);
+
+pub struct Scene {
+    /// Group node ID to its visible flag (TreeNode field 3, last writer wins; true when absent).
+    visible: HashMap<Id, bool>,
+    /// Parent node ID to its sequence items, in resolved order, tombstones included.
+    children: HashMap<Id, Vec<Item>>,
+    /// SceneInfo backgroundVisible (scene +0x110): template and PDF layer.
+    pub background_visible: bool,
+    /// SceneInfo paper size, when the page has one (the scene's explicitPaperSize).
+    pub paper_size: Option<(f64, f64)>,
+}
+
+impl Scene {
+    pub fn from_file(f: &File) -> Scene {
+        let mut visible = HashMap::new();
+        let mut background_visible = true;
+        let mut paper_size = None;
+        let mut by_parent: HashMap<Id, Vec<Item>> = HashMap::new();
+        for b in &f.blocks {
+            match &b.body {
+                BlockBody::TreeNode(n) => {
+                    if let Some(id) = n.id {
+                        let v = n.visible.as_ref().and_then(|l| l.value).map(|v| v != 0).unwrap_or(true);
+                        visible.insert(id, v);
+                    }
+                }
+                BlockBody::SceneInfo(s) => {
+                    if let Some(v) = s.background_visible.as_ref().and_then(|l| l.value) {
+                        background_visible = v != 0;
+                    }
+                    if let Some(p) = &s.paper_size {
+                        paper_size = Some((p.v[0] as f64, p.v[1] as f64));
+                    }
+                }
+                BlockBody::Item(i) => {
+                    if let Some(p) = i.parent {
+                        by_parent.entry(p).or_default().push(i.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let children = by_parent.into_iter().map(|(p, items)| (p, crate::crdt::order(items))).collect();
+        Scene { visible, children, background_visible, paper_size }
+    }
+
+    /// The note page's paper rect in scene units: QRectF(-pw/2, 0, pw, ph).
+    pub fn paper(&self) -> (f64, f64) {
+        self.paper_size.unwrap_or(DEFAULT_PAPER)
+    }
+
+    /// Draws the layer tree (the "tree" phase of FUN_1408a98a0) onto `tile`.
+    pub fn draw_tree(&self, tile: &mut Canvas, xf: Xform) {
+        let mut r = Renderer::new(tile, xf);
+        self.draw_group(&mut r, ROOT);
+        r.flush();
+    }
+
+    /// FUN_1408ccfe0 for one group.
+    fn draw_group(&self, r: &mut Renderer, node: Id) {
+        if !self.visible.get(&node).copied().unwrap_or(true) {
+            return;
+        }
+        let Some(items) = self.children.get(&node) else { return };
+        let live: Vec<&Item> = items.iter().filter(|i| i.deleted_length.unwrap_or(0) == 0).collect();
+        if live.is_empty() {
+            return;
+        }
+        // Pre-pass: snapshot the target for erasers (inferred: the child's virtual +0x20 is
+        // "has an eraser"; section 4.7).
+        let saved = r.snapshot.take();
+        if live.iter().any(|i| matches!(value(i), Some(ItemValue::Line(l)) if l.tool == Some(6))) {
+            r.snapshot = Some(r.canvas.px.clone());
+        }
+        // The open batch: (field 9 ID, tool, colour) of its first line.
+        let mut batch: Option<(Id, u32, u32)> = None;
+        for it in live {
+            match value(it) {
+                Some(ItemValue::Group(g)) => {
+                    r.flush();
+                    batch = None;
+                    if let Some(n) = g.node_id {
+                        // APPROX: anchored groups are offset by (+0x1f0, +0x1f8), which was not
+                        // traced; drawn unshifted.
+                        self.draw_group(r, n);
+                    }
+                }
+                Some(ItemValue::Line(l)) => {
+                    let src = l.source_id.filter(|s| *s != Id::default());
+                    let (tool, color) = match (src, batch) {
+                        (Some(s), Some((b, t, c))) if s == b => (t, c),
+                        _ => {
+                            r.flush();
+                            let tc = (l.tool.unwrap_or(0), l.color.unwrap_or(0));
+                            batch = src.map(|s| (s, tc.0, tc.1));
+                            tc
+                        }
+                    };
+                    draw_line(r, l, tool, color);
+                }
+                Some(ItemValue::Glyph(g)) => {
+                    batch = None;
+                    let rects = g.rects.as_ref().map(|r| r.v.0.clone()).unwrap_or_default();
+                    r.glyph(&rects, g.color.unwrap_or(0), g.argb.unwrap_or(0xff000000));
+                }
+                // Images (kind 7) and anything else: not drawn yet (ISSUES).
+                _ => {
+                    r.flush();
+                    batch = None;
+                }
+            }
+        }
+        r.snapshot = saved;
+    }
+}
+
+fn value(i: &Item) -> Option<&ItemValue> {
+    i.value.as_ref().map(|s| &s.v)
+}
+
+fn draw_line(r: &mut Renderer, l: &Line, tool: u32, color: u32) {
+    r.line(l, tool, color);
+}
+
+/// A page ready to draw: its scene and, on PDF pages, the source page.
+pub struct Page {
+    pub scene: Option<Scene>,
+    pub pdf: Option<crate::pdf::OpenPage>,
+}
+
+impl Page {
+    /// primaryContentRect: the PDF page's rect, else the note rect QRectF(-pw/2, 0, pw, ph).
+    /// (The landscape note rect FUN_1408a8df0 gives applies to the scene bounds, main.md 10.2.)
+    pub fn rect(&self) -> (f64, f64, f64, f64) {
+        if let Some(p) = &self.pdf {
+            let (w, h) = p.scene_size();
+            return (-w / 2.0, 0.0, w, h);
+        }
+        let (pw, ph) = self.scene.as_ref().map(|s| s.paper()).unwrap_or(DEFAULT_PAPER);
+        (-pw / 2.0, 0.0, pw, ph)
+    }
+
+    /// One tile, in the order of FUN_1408a98a0: the paper (white, or the PDF raster with white
+    /// around it), the template (not drawn yet), root text (not drawn yet), then the tree.
+    pub fn draw(&self, tile: &mut Canvas, xf: Xform) -> anyhow::Result<()> {
+        tile.px.fill(0xffffffff);
+        let bg = self.scene.as_ref().is_none_or(|s| s.background_visible);
+        if bg && let Some(p) = &self.pdf {
+            p.render_tile(tile, xf)?;
+        }
+        if let Some(s) = &self.scene {
+            s.draw_tree(tile, xf);
+        }
+        Ok(())
+    }
+}

@@ -20,6 +20,13 @@ pub enum Filter {
     Tags,
 }
 
+/// The open document as handleAction reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DocCtx {
+    pub scale_factor: f64,
+    pub note_page: bool,
+}
+
 /// What the action conditions read. Field names follow ActionManager.qml.
 #[derive(Debug, Clone, Default)]
 pub struct Ctx {
@@ -40,6 +47,9 @@ pub struct Ctx {
     pub at_root: bool,
     pub entry_count: usize,
     pub grid_zoom: f32,
+    /// The open document, when the DocumentView is visible: its handleAction overrides the
+    /// zoom and fit actions (DocumentViewport.qml:461-675, main.md 10.2).
+    pub doc: Option<DocCtx>,
     pub main_fullscreen: bool,
     pub sel: Sel,
     /// movePageSelection.isMoving
@@ -278,6 +288,11 @@ fn props_default(a: A, c: &Ctx) -> Props {
         Bold => p("Bold", false, true),
         Italic => p("Italic", false, true),
         FullScreen => p(if c.main_fullscreen { "Show normal" } else { "Show fullscreen" }, true, true),
+        ZoomIn if c.doc.is_some() => p("Zoom in", true, c.doc.unwrap().scale_factor < 6.0),
+        ZoomOut if c.doc.is_some() => p("Zoom out", true, c.doc.unwrap().scale_factor > 0.5),
+        ZoomReset if c.doc.is_some() => p("Reset zoom", true, c.doc.unwrap().scale_factor != 1.0),
+        FitToWidth if c.doc.is_some() => p("Fit to width", true, true),
+        FitToHeight if c.doc.is_some() => p("Fit to height", true, !c.doc.unwrap().note_page),
         ZoomIn => p("Zoom in", true, c.active),
         ZoomOut => p("Zoom out", true, c.active),
         ZoomReset => p("Reset zoom", true, c.active && c.grid_zoom != 1.0),

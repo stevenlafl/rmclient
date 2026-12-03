@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Screenshot of the document view: desk B uploads a notebook (one page from the rmscene
+# fixtures) and a PDF (a generated page with ink over it) to a bench; desk A downloads them,
+# opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
+#   (cd client && cargo build --release) && (cd ../cloud/bench && cargo build --release)
+#   client/scripts/fetch-pdfium.sh
+#   client/scripts/document-shot.sh notebook|pdf [out.png]
+set -euo pipefail
+C=$(cd "$(dirname "$0")/.." && pwd)
+WHICH=${1:-notebook}
+OUT=$(realpath -m "${2:-document-$WHICH.png}")
+W=$(mktemp -d)
+RM=$C/target/release/rmclient
+BENCH=$C/../../cloud/bench/target/release/rmbench
+# Release builds load pdfium only from beside the executable (src/pdf.rs).
+cp -u "$C/vendor/pdfium/linux-x64/lib/libpdfium.so" "$C/target/release/"
+# A free port (fixed ones collide with whatever else runs on this machine).
+PORT=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+URL=http://127.0.0.1:$PORT
+"$BENCH" 127.0.0.1:$PORT >"$W/bench.log" 2>&1 &
+BP=$!
+trap 'kill $BP 2>/dev/null; rm -rf "${W:?}"' EXIT
+for i in $(seq 50); do curl -sf -o /dev/null -X POST "$URL/bench/v1/otc" && break; sleep 0.1; done
+
+prof() { # name, then args
+  local n=$1; shift
+  RMCLIENT_CONFIG_HOME=$W/$n/config RMCLIENT_DATA_HOME=$W/$n/data "$RM" --bench "$URL" "$@"
+}
+otc() { curl -sf -X POST "$URL/bench/v1/otc" | python3 -c 'import sys,json; d=sys.stdin.read(); print(json.loads(d)["code"] if d.startswith("{") else d.strip())'; }
+
+prof b pair "$(otc)"
+prof a pair "$(otc)"
+LIB=$W/b/data/rmclient/bench-127.0.0.1-$PORT/library
+prof b sync >/dev/null
+NB=11111111-1111-4111-8111-111111111111
+PDF=22222222-2222-4222-8222-222222222222
+U=03d838ed-7925-4b6a-bf45-6ba222c966bd
+content() { # fileType, page ids...
+  local t=$1; shift
+  python3 -I -c 'import json,sys
+t,ids,u=sys.argv[1],sys.argv[3:],sys.argv[2]
+idx=["ba","bb","bc","bd"]
+pages=[{"id":p,"idx":{"timestamp":"1:2","value":idx[i]}} for i,p in enumerate(ids)]
+if t=="pdf":
+    for i,p in enumerate(pages): p["redir"]={"timestamp":"1:2","value":i}
+print(json.dumps({"fileType":t,"formatVersion":2,"pageCount":len(ids),
+  "cPages":{"pages":pages,"uuids":[{"first":u,"second":1}]}}))' "$t" "$U" "$@"
+}
+meta() { printf '{"visibleName":"%s","type":"DocumentType","parent":"","lastModified":"1700000000000","lastOpenedPage":0}' "$1"; }
+meta "Colours and tools" >"$LIB/$NB.metadata"
+content notebook p1 p2 >"$LIB/$NB.content"
+mkdir -p "$LIB/$NB"
+cp "$C/tests/data/rm/More_color_highlight_shader_v3.15.4.2.rm" "$LIB/$NB/p1.rm"
+cp "$C/tests/data/rm/Color_and_tool_v3.14.4.rm" "$LIB/$NB/p2.rm"
+meta "A PDF" >"$LIB/$PDF.metadata"
+content pdf q1 >"$LIB/$PDF.content"
+mkdir -p "$LIB/$PDF"
+cp "$C/tests/data/rm/Lines_v2.rm" "$LIB/$PDF/q1.rm"
+# A4 page: a grey band, a heading and a box, in standard fonts (no embedding needed).
+python3 -I - "$LIB/$PDF.pdf" <<'PY'
+import sys
+s=b"0.85 g 40 700 515 60 re f 0 g BT /F1 28 Tf 60 720 Td (A test page) Tj ET 2 w 60 200 475 400 re S"
+objs=[b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+      b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+      b"<</Length %d>>stream\n" % len(s) + s + b"\nendstream",
+      b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+out=b"%PDF-1.4\n"; offs=[]
+for i,o in enumerate(objs):
+    offs.append(len(out)); out+=b"%d 0 obj" % (i+1) + o + b"endobj\n"
+x=len(out)
+out+=b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs)+1) + b"".join(b"%010d 00000 n \n" % o for o in offs)
+out+=b"trailer<</Root 1 0 R/Size %d>>\nstartxref\n%d\n%%%%EOF\n" % (len(objs)+1, x)
+open(sys.argv[1],"wb").write(out)
+PY
+prof b sync >/dev/null
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF
+kwin_wayland --virtual --socket wayland-rmdoc --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
+KP=$!
+trap 'kill $BP $KP 2>/dev/null; sleep 0.5; rm -rf "${W:?}"' EXIT
+for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/wayland-rmdoc" ] && break; sleep 0.1; done
+WAYLAND_DISPLAY=wayland-rmdoc RMCLIENT_OPEN_DOCUMENT=$ID RMCLIENT_SCREENSHOT=$OUT RMCLIENT_SCREENSHOT_AFTER=6 \
+  timeout 60 bash -c "$(declare -f prof); W=$W RM=$RM URL=$URL prof a" 2>&1 | tail -5
+echo "saved $OUT"

@@ -1,0 +1,417 @@
+//! The document view: DocumentView.qml and DocumentViewport.qml (docs/app/main.md 10.1, 10.2),
+//! drawing pages with crate::scene. This slice shows pages and moves between them; text mode,
+//! the selection tool, layers, search, conversion, the page overview and ChildWindows are not
+//! built (ISSUES.md, Document view).
+
+use crate::ink::{Canvas, Xform};
+use crate::scene;
+use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const TOP_PADDING: f32 = 10.0;
+const BOTTOM_PADDING: f32 = 100.0;
+const MIN_SCALE: f64 = 0.5;
+const MAX_SCALE: f64 = 6.0;
+const PAGE_LABEL_MS: f64 = 3.0;
+const HEADER_H: f32 = 48.0;
+const GRAY3: Color32 = Color32::from_rgb(0xd9, 0xd9, 0xd9);
+
+/// What the shell must do after a frame.
+#[derive(Debug, PartialEq)]
+pub enum Out {
+    /// hide(): the sheet closes; the shell runs close() (setLastOpenedPage).
+    Close,
+    /// A header button whose feature is not built.
+    NotBuilt(&'static str),
+}
+
+pub struct DocumentView {
+    pub id: String,
+    pub name: String,
+    dir: PathBuf,
+    /// Page id and redir register, in display order (content::pages).
+    pages: Vec<(String, Option<i64>)>,
+    pub current: usize,
+    /// lastOpenedPage when the document was opened, to tell whether close changes it.
+    pub opened_page: usize,
+    is_pdf: bool,
+    pdf: Option<Arc<Vec<u8>>>,
+    /// scaleFactor (setZoom), 1 on open.
+    pub scale_factor: f64,
+    /// The scene point at the viewport's centre.
+    center: (f64, f64),
+    centred: bool,
+    loaded: Option<(usize, scene::Page)>,
+    load_error: Option<String>,
+    tex: Option<(TextureHandle, (usize, u64, [i64; 4]))>,
+    label_until: f64,
+    viewport: Rect,
+}
+
+impl DocumentView {
+    /// open(document) (DocumentView.qml:83-91, DocumentViewport open): goToPage(lastOpenedPage),
+    /// scaleFactor 1, centre the focal point.
+    pub fn open(dir: &Path, id: &str, name: &str, last_opened_page: i64, now: f64) -> DocumentView {
+        let content = std::fs::read(dir.join(format!("{id}.content"))).unwrap_or_default();
+        let pagedata = std::fs::read_to_string(dir.join(format!("{id}.pagedata"))).unwrap_or_default();
+        let pages = crate::content::pages(&content, &pagedata);
+        let read_type = serde_json::from_slice::<serde_json::Value>(&content)
+            .ok()
+            .and_then(|v| v["fileType"].as_str().map(String::from))
+            .unwrap_or_default();
+        let is_pdf = crate::library::file_type(dir, id, &read_type) == crate::library::FileType::Pdf;
+        let pdf = if is_pdf { std::fs::read(dir.join(format!("{id}.pdf"))).ok().map(Arc::new) } else { None };
+        let mut v = DocumentView {
+            id: id.into(),
+            name: name.into(),
+            dir: dir.into(),
+            pages,
+            current: 0,
+            opened_page: 0,
+            is_pdf,
+            pdf,
+            scale_factor: 1.0,
+            center: (0.0, 0.0),
+            centred: false,
+            loaded: None,
+            load_error: None,
+            tex: None,
+            label_until: now + PAGE_LABEL_MS,
+            viewport: Rect::NOTHING,
+        };
+        // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
+        // then not a page and setLastOpenedPage clamps on close.
+        let n = last_opened_page.max(0) as usize;
+        v.current = n.min(v.pages.len().saturating_sub(1));
+        v.opened_page = n;
+        v
+    }
+
+    /// isNotepage: no source page behind the current page.
+    pub fn note_page(&self) -> bool {
+        self.source_index(self.current).is_none()
+    }
+
+    fn source_index(&self, i: usize) -> Option<usize> {
+        if !self.is_pdf {
+            return None;
+        }
+        // An unset redir on a PDF page is read as its own index (inferred; ISSUES).
+        match self.pages.get(i)?.1 {
+            Some(r) if r >= 0 => Some(r as usize),
+            Some(_) => None,
+            None => Some(i),
+        }
+    }
+
+    pub fn go_to_page(&mut self, n: usize, now: f64) {
+        if n >= self.pages.len() || n == self.current {
+            return;
+        }
+        // goToPageId builds a fresh scene view; the scale factor and centre stay.
+        self.current = n;
+        self.label_until = now + PAGE_LABEL_MS;
+        self.centred = false;
+    }
+
+    fn page(&mut self) -> Option<&scene::Page> {
+        if self.loaded.as_ref().is_none_or(|(i, _)| *i != self.current) {
+            self.load_error = None;
+            let pid = self.pages.get(self.current).map(|p| p.0.clone());
+            let scene = pid.and_then(|pid| {
+                let path = self.dir.join(&self.id).join(format!("{pid}.rm"));
+                // A page with no .rm yet is an empty page.
+                let bytes = std::fs::read(&path).ok()?;
+                match crate::lines::File::read(&bytes) {
+                    Ok(f) => Some(scene::Scene::from_file(&f)),
+                    Err(e) => {
+                        // Page::StatusCode LoadError with the reader's text (document-open.md 5).
+                        self.load_error = Some(format!("{e:#}"));
+                        None
+                    }
+                }
+            });
+            let pdf = match (self.source_index(self.current), &self.pdf) {
+                (Some(i), Some(b)) => match crate::pdf::OpenPage::open(b.clone(), i, None) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        self.load_error = Some(format!("{e:#}"));
+                        None
+                    }
+                },
+                _ => None,
+            };
+            self.loaded = Some((self.current, scene::Page { scene, pdf }));
+            self.tex = None;
+        }
+        self.loaded.as_ref().map(|(_, p)| p)
+    }
+
+    /// viewportScale (DocumentView.qml:318-319): note pages max(min(w, h - bottomPadding) /
+    /// 1872, 0.4); otherwise min(w, h - bottomPadding) / max(paper height, content height).
+    fn viewport_scale(&mut self, size: Vec2) -> f64 {
+        let m = (size.x as f64).min(size.y as f64 - BOTTOM_PADDING as f64);
+        if self.note_page() {
+            (m / scene::DEFAULT_PAPER.1).max(0.4)
+        } else {
+            let h = self.page().map(|p| p.rect().3).unwrap_or(scene::DEFAULT_PAPER.1);
+            m / h
+        }
+    }
+
+    /// setZoom(s): sets scaleFactor and recentres.
+    pub fn set_zoom(&mut self, s: f64) {
+        self.scale_factor = s.clamp(MIN_SCALE, MAX_SCALE);
+    }
+
+    pub fn zoom_in(&mut self) {
+        self.set_zoom((self.scale_factor * 1.2).min(MAX_SCALE));
+    }
+    pub fn zoom_out(&mut self) {
+        self.set_zoom((self.scale_factor * 0.8).max(MIN_SCALE));
+    }
+
+    /// fitToWidthAction / fitToHeightAction: container size / (scene size x viewportScale).
+    pub fn fit(&mut self, width: bool) {
+        let size = self.viewport.size();
+        if size.x <= 0.0 {
+            return;
+        }
+        let vs = self.viewport_scale(size);
+        let r = self.page().map(|p| p.rect()).unwrap_or((0.0, 0.0, scene::DEFAULT_PAPER.0, scene::DEFAULT_PAPER.1));
+        let s = if width { size.x as f64 / (r.2 * vs) } else { size.y as f64 / (r.3 * vs) };
+        self.set_zoom(s);
+    }
+
+    /// Draws the sheet over `rect`.
+    pub fn ui(&mut self, ui: &mut egui::Ui, now: f64, can_edit: bool) -> Vec<Out> {
+        let mut out = Vec::new();
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+        let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEADER_H));
+        self.header(ui, header, can_edit, &mut out);
+        let view = Rect::from_min_max(Pos2::new(rect.min.x, header.max.y), rect.max);
+        self.viewport = view;
+        let resp = ui.interact(view, ui.scope_id().with("doc-viewport"), Sense::click_and_drag());
+        let vs = self.viewport_scale(view.size());
+        let scale = vs * self.scale_factor;
+        let r = self.page().map(|p| p.rect()).unwrap_or((-702.0, 0.0, 1404.0, 1872.0));
+        if !self.centred {
+            self.center = (r.0 + r.2 / 2.0, (view.height() as f64 / 2.0 - TOP_PADDING as f64) / scale);
+            self.centred = true;
+        }
+        self.input(ui, &resp, view, scale, now, &mut out);
+        let scale = vs * self.scale_factor;
+        self.clamp(view, scale, r);
+        self.paint(ui, view, scale);
+        if let Some(e) = &self.load_error {
+            ui.painter().text(view.center(), Align2::CENTER_CENTER, e, FontId::proportional(14.0), Color32::DARK_RED);
+        }
+        self.page_label(ui, view, now);
+        out
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, r: Rect, can_edit: bool, out: &mut Vec<Out>) {
+        let p = ui.painter();
+        p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, GRAY3));
+        let font = FontId::proportional(15.0);
+        let back = Rect::from_min_size(r.min + Vec2::new(8.0, 4.0), Vec2::new(40.0, 40.0));
+        let resp = ui.interact(back, ui.scope_id().with("doc-back"), Sense::click()).on_hover_text("Back");
+        if resp.hovered() {
+            p.rect_filled(back, 4.0, GRAY3);
+        }
+        p.text(back.center(), Align2::CENTER_CENTER, "\u{2039}", FontId::proportional(28.0), Color32::BLACK);
+        if resp.clicked() {
+            out.push(Out::Close);
+        }
+        p.text(back.right_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, &self.name, font, Color32::BLACK);
+        // Right side, right to left (main.md 10.1 header table, search bar hidden).
+        let note = self.note_page();
+        let buttons: [(&'static str, &'static str, bool); 7] = [
+            ("Search", "\u{2315}", true),
+            ("Add page", "+", can_edit),
+            ("Page overview", "\u{25a6}", true),
+            ("Layers and templates", "\u{2261}", can_edit),
+            ("Convert to text", "A", can_edit && note),
+            ("Selection tool", "\u{2b1a}", can_edit),
+            ("Text", "T", can_edit && note),
+        ];
+        let mut x = r.max.x - 8.0;
+        for (tip, glyph, visible) in buttons {
+            if !visible {
+                continue;
+            }
+            let b = Rect::from_min_size(Pos2::new(x - 40.0, r.min.y + 4.0), Vec2::new(40.0, 40.0));
+            x -= 44.0;
+            let resp = ui.interact(b, ui.scope_id().with(("doc-btn", tip)), Sense::click()).on_hover_text(tip);
+            if resp.hovered() {
+                ui.painter().rect_filled(b, 4.0, GRAY3);
+            }
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), Color32::BLACK);
+            if resp.clicked() {
+                out.push(Out::NotBuilt(tip));
+            }
+        }
+    }
+
+    fn input(&mut self, ui: &mut egui::Ui, resp: &egui::Response, view: Rect, scale: f64, now: f64, out: &mut Vec<Out>) {
+        let (wheel, ctrl, keys) = ui.input(|i| {
+            let k = |key| i.key_pressed(key);
+            // Wheel in Windows angle units, 120 per notch (super::angle_delta_y); scroll()
+            // receives +angleDelta.
+            let mut w = Vec2::ZERO;
+            for e in &i.raw.events {
+                if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                    w.x += super::angle_delta_y(*unit, Vec2::new(0.0, delta.x));
+                    w.y += super::angle_delta_y(*unit, *delta);
+                }
+            }
+            (
+                w,
+                i.modifiers.command,
+                [k(Key::PageUp), k(Key::PageDown), k(Key::ArrowUp), k(Key::ArrowDown), k(Key::ArrowLeft), k(Key::ArrowRight)],
+            )
+        });
+        if resp.hovered() && wheel != Vec2::ZERO {
+            if ctrl {
+                // Ctrl+wheel: x1.2 up, x0.9 down, clamped, about the cursor.
+                let f = if wheel.y > 0.0 { 1.2 } else { 0.9 };
+                let before = self.scale_factor;
+                self.set_zoom(before * f);
+                if let Some(m) = resp.hover_pos() {
+                    let k = self.scale_factor / before;
+                    let (mx, my) = self.to_scene(view, scale, m);
+                    self.center.0 = mx + (self.center.0 - mx) / k;
+                    self.center.1 = my + (self.center.1 - my) / k;
+                }
+            } else {
+                // Pan, locked to the dominant axis (PanLockHandler).
+                if wheel.y.abs() >= wheel.x.abs() {
+                    self.center.1 -= wheel.y as f64 / scale;
+                } else {
+                    self.center.0 -= wheel.x as f64 / scale;
+                }
+            }
+        }
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            self.center.0 -= d.x as f64 / scale;
+            self.center.1 -= d.y as f64 / scale;
+        }
+        if !ui.memory(|m| m.focused().is_none()) {
+            return;
+        }
+        let h = view.height() as f64 / scale;
+        let [pgup, pgdn, up, down, left, right] = keys;
+        if pgup {
+            self.center.1 -= h;
+        }
+        if pgdn {
+            self.center.1 += h;
+        }
+        // Up/Down scroll 25 px (50 x scale).
+        if up {
+            self.center.1 -= 25.0 / scale;
+        }
+        if down {
+            self.center.1 += 25.0 / scale;
+        }
+        if left && self.current > 0 {
+            self.go_to_page(self.current - 1, now);
+        }
+        if right {
+            self.go_to_page(self.current + 1, now);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            out.push(Out::Close);
+        }
+    }
+
+    fn to_scene(&self, view: Rect, scale: f64, p: Pos2) -> (f64, f64) {
+        let c = view.center();
+        (self.center.0 + (p.x - c.x) as f64 / scale, self.center.1 + (p.y - c.y) as f64 / scale)
+    }
+
+    /// limitScrollingToPaper: keep the view centre on the page.
+    fn clamp(&mut self, view: Rect, scale: f64, r: (f64, f64, f64, f64)) {
+        let half_h = view.height() as f64 / 2.0 / scale;
+        let top = r.1 + half_h - TOP_PADDING as f64 / scale;
+        let bottom = (r.1 + r.3 - half_h + BOTTOM_PADDING as f64 / scale).max(top);
+        self.center.1 = self.center.1.clamp(top, bottom);
+        self.center.0 = self.center.0.clamp(r.0, r.0 + r.2);
+    }
+
+    fn paint(&mut self, ui: &mut egui::Ui, view: Rect, scale: f64) {
+        let ppp = ui.ctx().pixels_per_point() as f64;
+        let (w, h) = ((view.width() as f64 * ppp).round() as usize, (view.height() as f64 * ppp).round() as usize);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let xf = Xform {
+            m11: scale * ppp,
+            m22: scale * ppp,
+            dx: (view.width() as f64 / 2.0 - self.center.0 * scale) * ppp,
+            dy: (view.height() as f64 / 2.0 - self.center.1 * scale) * ppp,
+        };
+        let key = (self.current, (scale * 1e6) as u64, [xf.dx.round() as i64, xf.dy.round() as i64, w as i64, h as i64]);
+        if self.tex.as_ref().is_none_or(|(_, k)| *k != key) {
+            let page_rect = self.page().map(|p| p.rect());
+            let mut c = Canvas::new(w, h, 0xffffffff);
+            if let Some((_, p)) = &self.loaded {
+                if let Err(e) = p.draw(&mut c, xf) {
+                    self.load_error = Some(format!("{e:#}"));
+                }
+            }
+            // Outside the page the sheet's own colour shows (Colors.light).
+            if let Some((x, y, pw, ph)) = page_rect {
+                let (x0, y0) = xf.map(x, y);
+                let (x1, y1) = xf.map(x + pw, y + ph);
+                for py in 0..h {
+                    for px in 0..w {
+                        let (fx, fy) = (px as f64 + 0.5, py as f64 + 0.5);
+                        if fx < x0 || fx > x1 || fy < y0 || fy > y1 {
+                            c.px[py * w + px] = 0xfff5f5f5;
+                        }
+                    }
+                }
+            }
+            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &c.rgba());
+            let tex = ui.ctx().load_texture("document-page", img, egui::TextureOptions::NEAREST);
+            self.tex = Some((tex, key));
+        }
+        if let Some((t, _)) = &self.tex {
+            ui.painter().image(t.id(), view, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+    }
+
+    /// The page label (bottom left, 24 px margin, 44 tall): previous and next buttons, widened
+    /// to `Page %1 of %2` for 3000 ms after open and every page change.
+    fn page_label(&mut self, ui: &mut egui::Ui, view: Rect, now: f64) {
+        let wide = now < self.label_until;
+        let text = format!("Page {} of {}", self.current + 1, self.pages.len());
+        let tw = if wide { 110.0 } else { 0.0 };
+        let r = Rect::from_min_size(Pos2::new(view.min.x + 24.0, view.max.y - 24.0 - 44.0), Vec2::new(84.0 + tw, 44.0));
+        let p = ui.painter();
+        p.rect(r, 4.0, Color32::from_rgb(0xf5, 0xf5, 0xf5), Stroke::new(1.0, GRAY3), egui::StrokeKind::Inside);
+        let prev = Rect::from_min_size(r.min + Vec2::new(2.0, 2.0), Vec2::new(40.0, 40.0));
+        let next = Rect::from_min_size(Pos2::new(r.max.x - 42.0, r.min.y + 2.0), Vec2::new(40.0, 40.0));
+        if wide {
+            p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), Color32::BLACK);
+        }
+        for (b, glyph, enabled, step) in [(prev, "\u{2039}", self.current > 0, -1i64), (next, "\u{203a}", self.current + 1 < self.pages.len(), 1)] {
+            let resp = ui.interact(b, ui.scope_id().with(("doc-page", step)), Sense::click());
+            if enabled && resp.hovered() {
+                ui.painter().rect_filled(b, 4.0, GRAY3);
+            }
+            let col = if enabled { Color32::BLACK } else { Color32::GRAY };
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(24.0), col);
+            if enabled && resp.clicked() {
+                self.go_to_page((self.current as i64 + step) as usize, now);
+            }
+        }
+        if wide {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((self.label_until - now).max(0.0)));
+        }
+    }
+}

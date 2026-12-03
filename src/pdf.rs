@@ -67,14 +67,115 @@ pub fn page_sizes(bytes: &[u8]) -> Result<Vec<(f32, f32)>> {
     Ok(doc.pages().iter().map(|p| (p.width().value, p.height().value)).collect())
 }
 
-/// Draws page `index` at `width` pixels wide, keeping its aspect ratio. Form fields and
-/// annotations are drawn, as the app's pages show them.
+/// Draws page `index` at `width` pixels wide, keeping its aspect ratio, through the app's tile
+/// path (OpenPage::render_tile).
 pub fn render_page(bytes: &[u8], index: usize, width: u32) -> Result<Raster> {
-    let doc = pdfium()?.load_pdf_from_byte_slice(bytes, None).context("open pdf")?;
-    let page = doc.pages().get(i32::try_from(index)?).with_context(|| format!("page {index}"))?;
-    let cfg = PdfRenderConfig::new().set_target_width(width as Pixels).render_form_data(true).render_annotations(true);
-    let bmp = page.render_with_config(&cfg).context("render page")?;
-    Ok(Raster { width: bmp.width() as u32, height: bmp.height() as u32, rgba: bmp.as_rgba_bytes() })
+    let page = OpenPage::open(std::sync::Arc::new(bytes.to_vec()), index, None)?;
+    let (w, h) = page.scene_size();
+    let s = width as f64 / w;
+    let height = (h * s).round() as u32;
+    let mut tile = crate::ink::Canvas::new(width as usize, height as usize, 0xffffffff);
+    page.render_tile(&mut tile, crate::ink::Xform { m11: s, m22: s, dx: w / 2.0 * s, dy: 0.0 })?;
+    Ok(Raster { width, height, rgba: tile.rgba() })
+}
+
+/// The app's PDF scale: scene units per PDF point (0x140d28e98, docs/traces/document-open.md
+/// section 2). Not the community's 226.
+pub const SCENE_PER_POINT: f64 = 227.0 / 72.0;
+
+/// A page held open for tile renders. The app keeps one document and one page cached
+/// (cacheDocument_locked, cachePage_locked); this holds one of each.
+pub struct OpenPage {
+    doc: pdfium_render::prelude::FPDF_DOCUMENT,
+    page: pdfium_render::prelude::FPDF_PAGE,
+    _bytes: std::sync::Arc<Vec<u8>>,
+    /// FPDF_GetPageWidth / Height, in points.
+    pub width_pt: f64,
+    pub height_pt: f64,
+}
+
+// The handles are used from one thread at a time (the viewer's render calls).
+unsafe impl Send for OpenPage {}
+
+impl OpenPage {
+    pub fn open(bytes: std::sync::Arc<Vec<u8>>, index: usize, password: Option<&str>) -> Result<OpenPage> {
+        let b = pdfium()?.bindings();
+        // SAFETY: the bytes outlive the document (held in `_bytes`); handles are closed in Drop.
+        unsafe {
+            let doc = b.FPDF_LoadMemDocument(&bytes, password);
+            if doc.is_null() {
+                // FPDF_ERR_PASSWORD (4) gives the app's result 2, anything else 3.
+                return Err(match b.FPDF_GetLastError() {
+                    4 => anyhow!("incorrect password"),
+                    e => anyhow!("unknown error {e}"),
+                });
+            }
+            let page = b.FPDF_LoadPage(doc, i32::try_from(index)?);
+            if page.is_null() {
+                b.FPDF_CloseDocument(doc);
+                return Err(anyhow!("page {index} failed to load"));
+            }
+            #[allow(deprecated)]
+            let (width_pt, height_pt) = (b.FPDF_GetPageWidth(page), b.FPDF_GetPageHeight(page));
+            Ok(OpenPage { doc, page, _bytes: bytes, width_pt, height_pt })
+        }
+    }
+
+    /// The page's scene size: points x 227/72 (FUN_14071f740). It sits at QRectF(-W/2, 0, W, H).
+    pub fn scene_size(&self) -> (f64, f64) {
+        (self.width_pt * SCENE_PER_POINT, self.height_pt * SCENE_PER_POINT)
+    }
+
+    /// Draws the page into an RGB32 tile the way FUN_140720840 does: the tile is filled white,
+    /// pdfium draws straight into its memory as BGRx with FPDF_RenderPageBitmap, rotate 0,
+    /// flags FPDF_ANNOT | FPDF_NO_NATIVETEXT, at the page's top-left mapped through `xf`. No
+    /// form-fill environment, so form fields show only their appearance streams.
+    pub fn render_tile(&self, tile: &mut crate::ink::Canvas, xf: crate::ink::Xform) -> Result<()> {
+        let (w, h) = self.scene_size();
+        let (pw, ph) = (self.width_pt, self.height_pt);
+        // T, O as the tile job builds them (FUN_140569ad0), then the sub-rectangle mapping.
+        let (tw, th) = (w * xf.m11, h * xf.m22);
+        let (ox, oy) = (w / 2.0 * xf.m11 - xf.dx, -xf.dy);
+        let k = if tw / th <= pw / ph { tw / pw } else { th / ph };
+        let round = |v: f64| v.round() as i32; // half away from zero, as the app's round()
+        let (sx, sy) = (round(-ox), round(-oy));
+        let (zx, zy) = (round(pw * k - ox) - sx, round(ph * k - oy) - sy);
+        tile.px.fill(0xffffffff);
+        let b = pdfium()?.bindings();
+        // SAFETY: the bitmap wraps tile.px, which lives through the call; stride is w * 4.
+        unsafe {
+            let bmp = b.FPDFBitmap_CreateEx(
+                tile.w as i32,
+                tile.h as i32,
+                3, // FPDFBitmap_BGRx
+                tile.px.as_mut_ptr() as *mut std::ffi::c_void,
+                (tile.w * 4) as i32,
+            );
+            if bmp.is_null() {
+                return Err(anyhow!("FPDFBitmap_CreateEx failed"));
+            }
+            b.FPDF_RenderPageBitmap(bmp, self.page, sx, sy, zx, zy, 0, 0x01 | 0x04);
+            b.FPDFBitmap_Destroy(bmp);
+        }
+        // RGB32 ignores the x byte; keep it opaque for our blends.
+        for p in &mut tile.px {
+            *p |= 0xff000000;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OpenPage {
+    fn drop(&mut self) {
+        if let Ok(p) = pdfium() {
+            let b = p.bindings();
+            // SAFETY: both handles came from this pdfium and are closed once.
+            unsafe {
+                b.FPDF_ClosePage(self.page);
+                b.FPDF_CloseDocument(self.doc);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

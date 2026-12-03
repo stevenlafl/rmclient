@@ -7,6 +7,7 @@
 //! Share's viewer is a window of its own.
 
 pub mod actions;
+mod document;
 mod library;
 mod login;
 mod menu;
@@ -133,6 +134,10 @@ pub struct App {
     export_folder: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// WinSparkle's updater (PlatformApp +0x1d8): its own window over everything.
     updater: update::Updater,
+    /// The DocumentView sheet over the library, while a document is open (main.md 10.1).
+    document: Option<document::DocumentView>,
+    /// Dev hook RMCLIENT_OPEN_DOCUMENT=<id>: opens that document once it is in the library.
+    auto_open: Option<String>,
 }
 
 /// Windows wheel units (docs/traces/qt-runtime.md 4, 7): pixelDelta is always 0 and angleDelta
@@ -204,6 +209,8 @@ impl App {
             naming_text: String::new(),
             naming_fresh: false,
             tag_popup: sheets::TagPopup::default(),
+            document: None,
+            auto_open: std::env::var("RMCLIENT_OPEN_DOCUMENT").ok(),
             picked: Arc::default(),
             export_ids: Vec::new(),
             export_folder: Arc::default(),
@@ -432,10 +439,12 @@ impl App {
         );
         Ctx {
             active: !blocking && !wizard_visible && !self.settings.open() && !screen_share_on && !self.recovery.visible,
-            viewing: false,
+            // The document view is the only viewer in this build.
+            viewing: self.document.is_some(),
             screen_share_on,
             search_view_visible: self.library.search_visible,
-            document_visible: false,
+            document_visible: self.document.is_some(),
+            doc: self.document.as_ref().map(|d| actions::DocCtx { scale_factor: d.scale_factor, note_page: d.note_page() }),
             logged_in: self.logged_in,
             can_edit_documents: self.client_edit,
             filter: Some(self.library.filter),
@@ -472,6 +481,11 @@ impl App {
         }
         match a {
             A::FullScreen => self.toggle_active_fullscreen(ctx),
+            A::ZoomIn if self.document.is_some() => self.document.as_mut().unwrap().zoom_in(),
+            A::ZoomOut if self.document.is_some() => self.document.as_mut().unwrap().zoom_out(),
+            A::ZoomReset if self.document.is_some() => self.document.as_mut().unwrap().set_zoom(1.0),
+            A::FitToWidth if self.document.is_some() => self.document.as_mut().unwrap().fit(true),
+            A::FitToHeight if self.document.is_some() => self.document.as_mut().unwrap().fit(false),
             A::ZoomIn => {
                 self.library.set_zoom(self.library.grid_zoom + 1.0);
             }
@@ -737,6 +751,12 @@ impl App {
 
     fn main_window(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if let Some(id) = self.auto_open.clone()
+            && self.entries.iter().any(|e| e.id == id)
+        {
+            self.auto_open = None;
+            self.open_document(&ctx, &id, None);
+        }
         let c = self.ctx();
         let info = menu::Info {
             has_user: !self.email.is_empty(),
@@ -774,6 +794,8 @@ impl App {
                 }
             } else if self.dialog.is_some() {
                 self.dialogs(ui);
+            } else if self.document.is_some() {
+                self.document_screen(ui);
             } else {
                 self.library_screen(ui, &c);
                 // RecoveryPopup's parent is window.contentItem: over the whole app area.
@@ -788,6 +810,53 @@ impl App {
             self.updater.draw(ui);
             self.paint_toast(ui);
         });
+    }
+
+    /// open(document): updateLastOpened and markOpened, then the sheet on lastOpenedPage. A
+    /// tagged page double-clicked first sets lastOpenedPage (ui/library.rs OpenPage).
+    fn open_document(&mut self, ctx: &egui::Context, id: &str, page: Option<usize>) {
+        let Some(e) = self.entries.iter().find(|e| e.id == id && e.kind != crate::library::Kind::Collection).cloned() else {
+            return;
+        };
+        let Some(dir) = self.library_dir.clone() else { return };
+        let mut last = e.last_opened_page;
+        if let Some(p) = page {
+            self.quiet_edit("setLastOpenedPage", |d| crate::library::edit::set_last_opened_page(d, id, p));
+            last = p as i64;
+        }
+        self.quiet_edit("updateLastOpened", |d| crate::library::edit::document_opened(d, id));
+        let now = ctx.input(|i| i.time);
+        self.document = Some(document::DocumentView::open(&dir, id, &e.name, last, now));
+    }
+
+    /// The document's own writes (open, close). With cloud writes off they are skipped
+    /// silently: unlike a library edit nothing was asked for, so no toast.
+    fn quiet_edit(&mut self, what: &str, f: impl FnOnce(&std::path::Path) -> anyhow::Result<()>) {
+        if !self.writable {
+            log::info!("{what}: skipped, cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            return;
+        }
+        self.edit(what, |d, _| f(d));
+    }
+
+    fn document_screen(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|i| i.time);
+        let can_edit = self.client_edit;
+        let Some(doc) = self.document.as_mut() else { return };
+        for o in doc.ui(ui, now, can_edit) {
+            match o {
+                document::Out::Close => {
+                    // onDeactivated: viewport.close(), LibraryController.setLastOpenedPage(id,
+                    // currentPage); onClosed clears the library selection.
+                    let (id, page) = (doc.id.clone(), doc.current);
+                    self.document = None;
+                    self.quiet_edit("setLastOpenedPage", |d| crate::library::edit::set_last_opened_page(d, &id, page));
+                    self.library.selection.clear();
+                    return;
+                }
+                document::Out::NotBuilt(what) => log::info!("document view: {what} is not built yet"),
+            }
+        }
     }
 
     fn library_screen(&mut self, ui: &mut egui::Ui, c: &Ctx) {
@@ -832,11 +901,13 @@ impl App {
                 library::Out::Action(a) => self.run(&ctx, a),
                 library::Out::OpenSettings => self.settings.show(),
                 library::Out::TopLevel => self.settings.hide(),
-                library::Out::Open => log::info!("open document: the viewer is not built yet"),
-                library::Out::OpenPage(doc, page) => {
-                    self.edit("setLastOpenedPage", |d, _| crate::library::edit::set_last_opened_page(d, &doc, page));
-                    log::info!("open document: the viewer is not built yet");
+                library::Out::Open => {
+                    if let [one] = self.library.selection.as_slice() {
+                        let id = one.clone();
+                        self.open_document(&ctx, &id, None);
+                    }
                 }
+                library::Out::OpenPage(doc, page) => self.open_document(&ctx, &doc, Some(page)),
                 library::Out::Move(ids, target) => {
                     if target == crate::library::TRASH_ID {
                         self.edit("moveEntriesToTrash", |d, _| crate::library::edit::trash(d, &ids));
