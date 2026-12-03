@@ -146,7 +146,8 @@ and every table's frameBoundingRect, which catch cell and table positions. css.h
 fixture aimed at the parser, CSS and importer, lists.html the one for lists, blocks.html the one
 for pre and hr, images.html and floats.html the ones for images, and the four table files the
 ones for tables (table-edges.html reaches the paths the other three miss: a table or its header
-dropped to the next page, right alignment, a collapsed header, vertical alignment). Last run of
+dropped to the next page, right alignment, a collapsed header, vertical alignment), and
+hyphens.html the one for soft hyphens (101 of its 210 line breaks fall on one). Last run of
 both (2026-12-03), 0 differences in the model and in the layout:
 
     File            Mode   Blocks   Lines   Pages   Differ
@@ -172,3 +173,5 @@ both (2026-12-03), 0 differences in the model and in the layout:
     table-pages.html B        191     560      14        0
     table-edges.html A        348    1213      28        0
     table-edges.html B        348    1213      28        0
+    hyphens.html    A          31     240       7        0
+    hyphens.html    B          31     241       7        0
