@@ -464,6 +464,74 @@ pub mod edit {
         Ok(id)
     }
 
+    /// BundleExporter::beginExport (bundleexporter.cpp FUN_14057c1f0): a zip of the document.
+    /// `<id>.metadata` and `<id>.content` are required ("No .metadata file present during
+    /// bundle export", "No .content ..."), `<id>.pagedata` is added when not empty (addData,
+    /// mode 0644, named `{id}{suffix}`); then `<id>.pdf`, `<id>.epub`, `<id>.epubindex`; then
+    /// the files directly in `<id>`, `<id>.textconversion` and `<id>.highlights` (not
+    /// `<id>.thumbnails`), each page's `<page>/` images alongside its `.rm`. The app writes the
+    /// first three from its Document; here their files are used as they are.
+    pub fn export_rmdoc(dir: &Path, id: &str, out: &Path) -> Result<()> {
+        use std::io::Write;
+        let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o644);
+        let tmp = out.with_extension("rmdoc.part");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&tmp)?);
+        let res = (|| {
+            for (suffix, required) in [(".metadata", true), (".content", true), (".pagedata", false)] {
+                let data = std::fs::read(dir.join(format!("{id}{suffix}"))).unwrap_or_default();
+                if data.is_empty() {
+                    ensure!(!required, "No {suffix} file present during bundle export");
+                    continue;
+                }
+                log::debug!(" - adding {id}{suffix} with size: {}", data.len());
+                z.start_file(format!("{id}{suffix}"), opts)?;
+                z.write_all(&data)?;
+            }
+            let mut add = |rel: String| -> Result<()> {
+                let p = dir.join(&rel);
+                if p.is_file() {
+                    z.start_file(rel.replace('\\', "/"), opts)?;
+                    z.write_all(&std::fs::read(p)?)?;
+                }
+                Ok(())
+            };
+            for suffix in [".pdf", ".epub", ".epubindex"] {
+                add(format!("{id}{suffix}"))?;
+            }
+            const IMAGES: [&str; 4] = ["jpeg", "jpg", "png", "bmp"];
+            for suffix in ["", ".textconversion", ".highlights"] {
+                let d = format!("{id}{suffix}");
+                let Ok(rd) = std::fs::read_dir(dir.join(&d)) else { continue };
+                let mut names: Vec<String> = rd.flatten().filter(|f| f.path().is_file()).map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+                names.sort();
+                for n in names {
+                    add(format!("{d}/{n}"))?;
+                    if let Some(page) = n.strip_suffix(".rm") {
+                        let Ok(rd) = std::fs::read_dir(dir.join(&d).join(page)) else { continue };
+                        let mut imgs: Vec<String> = rd
+                            .flatten()
+                            .map(|f| f.file_name().to_string_lossy().into_owned())
+                            .filter(|n| n.rsplit_once('.').is_some_and(|(_, e)| IMAGES.contains(&e.to_lowercase().as_str())))
+                            .collect();
+                        imgs.sort();
+                        for i in imgs {
+                            add(format!("{d}/{page}/{i}"))?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let res = res.and_then(|()| z.finish().map(|_| ()).map_err(Into::into));
+        match res {
+            Ok(()) => std::fs::rename(&tmp, out).map_err(Into::into),
+            Err(e) => {
+                std::fs::remove_file(&tmp).ok();
+                Err(e)
+            }
+        }
+    }
+
     /// isSupportedFormat (FUN_1404a11c0): the file name's suffix, lower-cased, is pdf, epub or
     /// rmdoc.
     pub fn is_supported_format(p: &Path) -> bool {
@@ -818,6 +886,21 @@ mod tests {
         assert!(!dir.with_file_name("evil").exists());
         assert!(std::fs::read_dir(dir.parent().unwrap()).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().starts_with("imports-")));
         std::fs::remove_file(&bundle).unwrap();
+
+        // Export as an .rmdoc and back: the same files, no thumbnails.
+        std::fs::create_dir_all(dir.join(format!("{im}.thumbnails"))).unwrap();
+        std::fs::write(dir.join(format!("{im}.thumbnails/p.png")), b"t").unwrap();
+        let out = dir.with_file_name("out.rmdoc");
+        edit::export_rmdoc(&dir, &im, &out).unwrap();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let mut names: Vec<String> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().to_owned()).collect();
+        names.sort();
+        assert_eq!(names, [format!("{im}.content"), format!("{im}.metadata"), format!("{im}/p.rm")]);
+        let back = edit::import_rmdoc(&dir, &out, "").unwrap();
+        assert_eq!(std::fs::read(dir.join(format!("{back}/p.rm"))).unwrap(), b"rm");
+        std::fs::remove_file(&out).unwrap();
+        assert!(edit::export_rmdoc(&dir, &odd, &out).is_err(), "a folder has no .content");
+        assert!(!out.exists() && !out.with_extension("rmdoc.part").exists());
 
         // Tags: added with a timestamp, kept by keepTags, dropped otherwise.
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();

@@ -122,6 +122,9 @@ pub struct App {
     tag_popup: sheets::TagPopup,
     /// Files picked in FileImportDialog, delivered from its thread.
     picked: Arc<Mutex<Option<Vec<std::path::PathBuf>>>>,
+    /// exportAsRmBundle: the ids, and the folder its dialog returns.
+    export_ids: Vec<String>,
+    export_folder: Arc<Mutex<Option<std::path::PathBuf>>>,
 }
 
 impl App {
@@ -169,12 +172,29 @@ impl App {
             naming_fresh: false,
             tag_popup: sheets::TagPopup::default(),
             picked: Arc::default(),
+            export_ids: Vec::new(),
+            export_folder: Arc::default(),
         }
     }
 
     pub fn with_sync_kick(mut self, k: SyncKick) -> Self {
         self.sync_kick = Some(k);
         self
+    }
+
+    /// One `<name>.rmdoc` per selected document in `folder` (the name, cut to 250 characters as
+    /// saveAs does; the file name itself is inferred, the worker's naming was not traced).
+    fn export_bundles(&mut self, folder: &std::path::Path) {
+        let Some(dir) = self.library_dir.clone() else { return };
+        for id in std::mem::take(&mut self.export_ids) {
+            let Some(e) = self.entries.iter().find(|e| e.id == id) else { continue };
+            let name: String = e.name.chars().take(250).collect::<String>().replace(['/', '\\'], "_");
+            if let Err(err) = crate::library::edit::export_rmdoc(&dir, &id, &folder.join(format!("{name}.rmdoc"))) {
+                log::warn!("Unable to export {} as Bundle: {err:#}", e.name);
+                self.toast = Some((format!("Unable to export {} as Bundle", e.name), 0.0));
+                self.toast_pending = true;
+            }
+        }
     }
 
     fn import(&mut self, files: Vec<std::path::PathBuf>) {
@@ -378,6 +398,19 @@ impl App {
                     }
                 });
             }
+            // exportAsRmBundle(selection.ids): only the folder dialog ("Choose a folder", accept
+            // label "Place folder here"), then one .rmdoc per document.
+            A::ExportRmBundle => {
+                self.export_ids = self.library.selection.clone();
+                let (slot, ctx) = (self.export_folder.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                    if let Some(f) = rt.block_on(rfd::AsyncFileDialog::new().set_title("Choose a folder").pick_folder()) {
+                        *slot.lock().unwrap() = Some(f.path().to_owned());
+                        ctx.request_repaint();
+                    }
+                });
+            }
             A::Tag => {
                 let per_entry: Vec<Vec<String>> = self
                     .library
@@ -454,7 +487,7 @@ impl App {
                 self.clip = Some(Clip { cut: false, ..clip });
             }
             A::CreateNew => self.dialog = Some(Dialog::Naming("New notebook")),
-            A::Export | A::ExportRmBundle => self.dialog = Some(Dialog::Export),
+            A::Export => self.dialog = Some(Dialog::Export),
             // closeAction in the main window: hide an open document; nothing else on Windows.
             A::Close => {}
             // Formatting actions have no trigger in the library; Numbered list does nothing.
@@ -910,6 +943,10 @@ impl eframe::App for App {
     /// Runs before every pass and also while the main window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut any = false;
+        let folder = self.export_folder.lock().unwrap().take();
+        if let Some(folder) = folder {
+            self.export_bundles(&folder);
+        }
         let picked = self.picked.lock().unwrap().take();
         if let Some(files) = picked {
             self.import(files);
@@ -1190,6 +1227,12 @@ mod tests {
         assert_eq!(e.parent, f);
         assert_eq!(app.entries.len(), 2, "the .txt and the PDF add nothing");
         assert!(app.toast.as_ref().unwrap().0.contains("not built"));
+        // Export as rM file into a folder: one <name>.rmdoc.
+        let id = app.entries.iter().find(|e| e.name == "From bundle").unwrap().id.clone();
+        std::fs::write(dir.join(format!("{id}.content")), b"{}").unwrap();
+        app.export_ids = vec![id];
+        app.export_bundles(&base);
+        assert!(base.join("From bundle.rmdoc").is_file());
         std::fs::remove_dir_all(&base).ok();
     }
 
