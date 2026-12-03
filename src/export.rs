@@ -576,7 +576,9 @@ impl PdfXf {
 /// APPROX: the PDF-based target drops every page and re-imports the kept ones in order where
 /// the app deletes only unwanted pages and re-imports out-of-order ones (same pages, same
 /// Info dictionary; the page objects are copies).
-pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_password: bool) -> Result<Vec<u8>> {
+/// `progress` gets exportProgress(i / n) before each page and returns false once the export is
+/// cancelled ("export was interrupted").
+pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_password: bool, progress: &mut dyn FnMut(f64) -> bool) -> Result<Vec<u8>> {
     let list = page_list(doc, pages);
     anyhow::ensure!(!list.is_empty(), "no pages specified..");
     let b = crate::pdf::pdfium()?.bindings();
@@ -609,6 +611,7 @@ pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_pa
         let mut fonts = std::collections::HashMap::new();
         let res = (|| -> Result<()> {
             for (k, &i) in list.iter().enumerate() {
+                anyhow::ensure!(progress(k as f64 / list.len() as f64), "export was interrupted");
                 anyhow::ensure!(i < doc.pages.len(), "invalid page while exporting.. {i}/{}", doc.pages.len());
                 let (page, err) = doc.page(i);
                 if let Some(e) = err {
@@ -944,7 +947,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(pd)).unwrap();
         std::fs::write(dir.join(format!("{nb}.content")), r#"{"fileType":"notebook","formatVersion":1,"pages":["a","b"]}"#).unwrap();
         std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Normal_A_stroke_2_layers_v3.3.2.rm"), dir.join(nb).join("a.rm")).unwrap();
-        let out = pdf_document(&Doc::open(&dir, nb), false, None, false).unwrap();
+        let out = pdf_document(&Doc::open(&dir, nb), false, None, false, &mut |_| true).unwrap();
         let pages = inspect(&out);
         // A default portrait page: 1404 x 1872 scene units = 445.32 x 593.76 pt (section 6).
         assert_eq!(pages.len(), 2);
@@ -955,7 +958,7 @@ mod tests {
         // resources).
         if crate::text::resources_dir().is_some_and(|d| d.join("templates").is_dir()) {
             std::fs::write(dir.join(format!("{nb}.pagedata")), "Blank\nP Week US\n").unwrap();
-            let out = pdf_document(&Doc::open(&dir, nb), false, None, false).unwrap();
+            let out = pdf_document(&Doc::open(&dir, nb), false, None, false, &mut |_| true).unwrap();
             std::fs::write(std::env::temp_dir().join(format!("rmclient-template-{}.pdf", std::process::id())), &out).ok();
             let pages = inspect(&out);
             assert!(pages[1].2 > 0, "the planner's lines and labels: {pages:?}");
@@ -966,13 +969,13 @@ mod tests {
         std::fs::write(dir.join(format!("{pd}.pdf")), crate::pdf::tests::square_pdf()).unwrap();
         std::fs::write(dir.join(format!("{pd}.content")), r#"{"fileType":"pdf","formatVersion":2,"cPages":{"pages":[{"id":"q","idx":{"timestamp":"1:2","value":"ba"},"redir":{"timestamp":"1:2","value":0}},{"id":"n","idx":{"timestamp":"1:2","value":"bb"},"redir":{"timestamp":"1:2","value":-1}}]}}"#).unwrap();
         std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Lines_v2.rm"), dir.join(pd).join("q.rm")).unwrap();
-        let out = pdf_document(&Doc::open(&dir, pd), false, None, false).unwrap();
+        let out = pdf_document(&Doc::open(&dir, pd), false, None, false, &mut |_| true).unwrap();
         let pages = inspect(&out);
         assert_eq!(pages.len(), 2, "{pages:?}");
         assert!(pages[0].2 > 1, "the square plus ink: {pages:?}");
         assert!((pages[1].0 - 445.32).abs() < 0.01, "{pages:?}");
         // A selection keeps only the chosen pages.
-        let out = pdf_document(&Doc::open(&dir, pd), false, Some(&[1]), false).unwrap();
+        let out = pdf_document(&Doc::open(&dir, pd), false, Some(&[1]), false, &mut |_| true).unwrap();
         assert_eq!(inspect(&out).len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -101,6 +101,101 @@ fn page_selection_string(pages: &[usize]) -> String {
 
 pub type SyncKick = Arc<Mutex<Option<UnboundedSender<crate::sync::Request>>>>;
 
+/// What one document's export needs, gathered when the dialog is accepted (ExportTask's
+/// settings block, export.md 0).
+struct ExportReq {
+    dir: std::path::PathBuf,
+    id: String,
+    name: String,
+    format: crate::export::Format,
+    /// The picked file or folder, then (after prepare) the PDF file or the new folder.
+    target: std::path::PathBuf,
+    password: Option<String>,
+    keep: bool,
+    /// Zero-based; empty for every page.
+    pages: Vec<usize>,
+}
+
+impl ExportReq {
+    /// The output, made on the UI thread so that two exports never pick the same name. A
+    /// single PDF goes to the file the save dialog returned, several into the folder as
+    /// validUniqueFilePath(folder, name, "pdf"); the file is opened for writing (truncated)
+    /// now, as beginExport does, so a cancelled export leaves it empty.
+    fn prepare(mut self) -> anyhow::Result<ExportReq> {
+        if self.format == crate::export::Format::Pdf {
+            let t = if self.target.is_dir() { crate::library::edit::unique_file_path(&self.target, &self.name, "pdf") } else { self.target.clone() };
+            std::fs::File::create(&t).map_err(|err| anyhow::anyhow!("failed to open output file {} for writing: {err}", t.display()))?;
+            self.target = t;
+        } else {
+            let t = crate::library::edit::unique_file_path(&self.target, &self.name, "");
+            std::fs::create_dir_all(&t).map_err(|_| anyhow::anyhow!("Unable to create '{}'", t.display()))?;
+            self.target = t;
+        }
+        Ok(self)
+    }
+
+    /// doExportDocument: the pages into the prepared target. `progress` gets i / n before each
+    /// page and returns false once cancelled.
+    fn run(&self, progress: &mut dyn FnMut(f64) -> bool) -> anyhow::Result<std::path::PathBuf> {
+        let mut doc = crate::scene::Doc::open(&self.dir, &self.id);
+        doc.password = self.password.clone();
+        let landscape = crate::export::is_landscape(&self.dir, &self.id);
+        let pages = (!self.pages.is_empty()).then_some(self.pages.as_slice());
+        if self.format == crate::export::Format::Pdf {
+            let bytes = crate::export::pdf_document(&doc, landscape, pages, self.keep, progress)?;
+            std::fs::write(&self.target, bytes).map_err(|err| anyhow::anyhow!("failed to write {}: {err}", self.target.display()))?;
+        } else {
+            let out = crate::export::export_pages(&doc, &self.name, landscape, self.format, pages, &self.target, progress)?;
+            anyhow::ensure!(!out.is_empty(), "no pages written");
+        }
+        Ok(self.target.clone())
+    }
+}
+
+/// A document's export running on its worker thread.
+struct ExportJob {
+    id: String,
+    name: String,
+    format: crate::export::Format,
+    /// exportProgress, an f64's bits.
+    progress: Arc<std::sync::atomic::AtomicU64>,
+    /// The worker's cancel token (worker +0x6d8).
+    cancel: Arc<AtomicBool>,
+    /// abortExport was called: no longer isExporting, and no checkmark at the end.
+    aborted: bool,
+    done: Receiver<anyhow::Result<std::path::PathBuf>>,
+}
+
+impl ExportJob {
+    fn start(req: ExportReq) -> ExportJob {
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0f64.to_bits()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, done) = std::sync::mpsc::channel();
+        let (p, c) = (progress.clone(), cancel.clone());
+        let job = ExportJob { id: req.id.clone(), name: req.name.clone(), format: req.format, progress, cancel, aborted: false, done };
+        std::thread::spawn(move || {
+            let res = req.run(&mut |v| {
+                p.store(v.to_bits(), Ordering::SeqCst);
+                !c.load(Ordering::SeqCst)
+            });
+            tx.send(res).ok();
+        });
+        job
+    }
+
+    fn progress(&self) -> f64 {
+        f64::from_bits(self.progress.load(Ordering::SeqCst))
+    }
+
+    fn try_result(&self) -> Option<anyhow::Result<std::path::PathBuf>> {
+        match self.done.try_recv() {
+            Ok(r) => Some(r),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("export worker ended"))),
+        }
+    }
+}
+
 pub struct App {
     cmds: UnboundedSender<Cmd>,
     events: Receiver<Event>,
@@ -187,6 +282,8 @@ pub struct App {
     export_pw: Vec<PasswordDialog>,
     /// ExportDialog.pageSelection: page mode when not empty (one document only).
     export_pages: Vec<usize>,
+    /// Exports running on worker threads.
+    exports: Vec<ExportJob>,
     export_folder: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// WinSparkle's updater (PlatformApp +0x1d8): its own window over everything.
     updater: update::Updater,
@@ -283,6 +380,7 @@ impl App {
             export_password: String::new(),
             export_pw: Vec::new(),
             export_pages: Vec::new(),
+            exports: Vec::new(),
             export_folder: Arc::default(),
             updater: update::Updater::default(),
         }
@@ -509,56 +607,83 @@ impl App {
         false
     }
 
-    /// ExportTask for PNG and SVG (docs/traces/library.md 12, export.md): a new folder named by
-    /// validUniqueFilePath(folder, visibleName, ""), one file per page in it, then
-    /// "Finished exporting '%1' to '%2'" or "Unable to export %1 as PNG|SVG|PDF".
+    /// ExportTask for each document (docs/traces/library.md 12, export.md): the target made
+    /// here (a PDF file opened for writing, as beginExport does, or for PNG and SVG a new folder
+    /// named by validUniqueFilePath(folder, visibleName, "")), then the pages on a worker
+    /// thread, as the DocumentWorker runs them. poll_exports shows the result.
     fn export_documents(&mut self, format: crate::export::Format, folder: &std::path::Path) {
         let Some(dir) = self.library_dir.clone() else { return };
         for id in std::mem::take(&mut self.export_ids) {
             let Some(e) = self.entries.iter().find(|e| e.id == id).cloned() else { continue };
-            let msg = match self.export_one(&dir, &e, format, folder) {
-                Ok(target) => format!("Finished exporting '{}' to '{}'", e.name, target.display()),
+            let req = ExportReq {
+                dir: dir.clone(),
+                id: e.id.clone(),
+                name: e.name.clone(),
+                format,
+                target: folder.to_owned(),
+                // performExport: the password goes only with a locked document, and
+                // keepPassword is set only for one (exportFile).
+                password: e.locked_by_password.then(|| self.export_password.clone()),
+                keep: e.locked_by_password && self.export_dialog.1,
+                pages: self.export_pages.clone(),
+            };
+            match req.prepare() {
+                Ok(req) => self.exports.push(ExportJob::start(req)),
                 Err(err) => {
                     log::warn!("export of {}: {err:#}", e.name);
-                    format!("Unable to export {} as {}", e.name, format.label())
+                    self.toast = Some((format!("Unable to export {} as {}", e.name, format.label()), 0.0));
+                    self.toast_pending = true;
                 }
-            };
-            self.toast = Some((msg, 0.0));
-            self.toast_pending = true;
+            }
         }
         // performExport then root.close(): reset() empties the password and the pages.
         self.export_password.clear();
         self.export_pages.clear();
     }
 
-    fn export_one(&self, dir: &std::path::Path, e: &crate::library::Entry, format: crate::export::Format, folder: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
-        if format == crate::export::Format::Pdf {
-            // A single PDF goes to the file the save dialog returned; several into the folder
-            // as validUniqueFilePath(folder, name, "pdf").
-            let target = if folder.is_dir() { crate::library::edit::unique_file_path(folder, &e.name, "pdf") } else { folder.to_owned() };
-            let mut doc = crate::scene::Doc::open(dir, &e.id);
-            // performExport: the password goes only with a locked document.
-            if e.locked_by_password {
-                doc.password = Some(self.export_password.clone());
-            }
-            // keepPassword is set only for a locked document (exportFile).
-            let keep = e.locked_by_password && self.export_dialog.1;
-            let pages = (!self.export_pages.is_empty()).then_some(self.export_pages.as_slice());
-            let bytes = crate::export::pdf_document(&doc, crate::export::is_landscape(dir, &e.id), pages, keep)?;
-            std::fs::write(&target, bytes).map_err(|err| anyhow::anyhow!("failed to open output file {} for writing: {err}", target.display()))?;
-            return Ok(target);
+    /// exportFinished from each worker: "Finished exporting '%1' to '%2'" or "Unable to export
+    /// %1 as PNG|SVG|PDF" (ExportTask::onExportCompleted), and the checkmark for 1 s unless the
+    /// export was cancelled. Also publishes exportProgress to the tiles.
+    fn poll_exports(&mut self, now: f64) {
+        let mut i = 0;
+        while i < self.exports.len() {
+            let Some(res) = self.exports[i].try_result() else {
+                i += 1;
+                continue;
+            };
+            let job = self.exports.remove(i);
+            let msg = match res {
+                Ok(target) => {
+                    if !job.aborted {
+                        self.library.export_checks.insert(job.id.clone(), now + 1.0);
+                    }
+                    format!("Finished exporting '{}' to '{}'", job.name, target.display())
+                }
+                Err(err) => {
+                    log::warn!("export of {}: {err:#}", job.name);
+                    format!("Unable to export {} as {}", job.name, job.format.label())
+                }
+            };
+            self.toast = Some((msg, 0.0));
+            self.toast_pending = true;
         }
-        let target = crate::library::edit::unique_file_path(folder, &e.name, "");
-        std::fs::create_dir_all(&target).map_err(|_| anyhow::anyhow!("Unable to create '{}'", target.display()))?;
-        let mut doc = crate::scene::Doc::open(dir, &e.id);
-        if e.locked_by_password {
-            doc.password = Some(self.export_password.clone());
+        self.library.export_checks.retain(|_, until| *until > now);
+        self.library.exports = self.exports.iter().filter(|j| !j.aborted).map(|j| (j.id.clone(), j.progress())).collect();
+    }
+
+    /// Entry.abortExport (FUN_140684030): isExporting and the progress clear at once, and the
+    /// worker's cancel token stops it before its next page.
+    fn abort_export(&mut self, id: &str) {
+        for j in self.exports.iter_mut().filter(|j| j.id == id) {
+            j.aborted = true;
+            j.cancel.store(true, Ordering::SeqCst);
         }
-        let landscape = crate::export::is_landscape(dir, &e.id);
-        let pages = (!self.export_pages.is_empty()).then_some(self.export_pages.as_slice());
-        let out = crate::export::export_pages(&doc, &e.name, landscape, format, pages, &target, &mut |_| true)?;
-        anyhow::ensure!(!out.is_empty(), "no pages written");
-        Ok(target)
+        self.library.exports.remove(id);
+    }
+
+    /// Entry.isExporting.
+    fn is_exporting(&self, id: &str) -> bool {
+        self.exports.iter().any(|j| j.id == id && !j.aborted)
     }
 
     /// One `<name>.rmdoc` per selected document in `folder`, named by validUniqueFilePath
@@ -911,6 +1036,7 @@ impl App {
                     .selection
                     .iter()
                     .any(|id| self.entries.iter().any(|e| &e.id == id && e.kind == crate::library::Kind::Collection)),
+                includes_exporting: self.library.selection.iter().any(|id| self.is_exporting(id)),
                 copy_count: self.clip.as_ref().map_or(0, |c| c.ids.len()),
                 moving_into_own_folder: self.clip.as_ref().is_some_and(|c| c.cut && c.parent == self.library.dir),
                 ..Default::default()
@@ -1320,6 +1446,12 @@ impl App {
         let Some(e) = self.entries.iter().find(|e| e.id == id && e.kind != crate::library::Kind::Collection).cloned() else {
             return;
         };
+        // Navigator onOpenEntry (main.qml:363-364).
+        if self.is_exporting(id) {
+            self.toast = Some(("Unable to open document while it is being exported".into(), 0.0));
+            self.toast_pending = true;
+            return;
+        }
         // requestOpenDocument: a locked document shows the password dialog first, on every
         // open (the flag is never cleared, pdf-password.md 3).
         if e.locked_by_password {
@@ -1573,6 +1705,7 @@ impl App {
                     }
                 }
                 library::Out::OpenPage(doc, page) => self.open_document(&ctx, &doc, Some(page)),
+                library::Out::AbortExport(id) => self.abort_export(&id),
                 library::Out::Move(ids, target) => {
                     if target == crate::library::TRASH_ID {
                         self.edit("moveEntriesToTrash", |d, _| crate::library::edit::trash(d, &ids));
@@ -1894,6 +2027,10 @@ impl eframe::App for App {
                 None => self.export_bundles(&folder),
             }
         }
+        self.poll_exports(now);
+        if !self.exports.is_empty() || !self.library.export_checks.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         let picked = self.picked.lock().unwrap().take();
         if let Some(files) = picked {
             self.import(files);
@@ -1945,6 +2082,17 @@ impl eframe::App for App {
         }
         self.main_window(ui);
         self.viewer_window(&ctx);
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// Waits for every running export and handles its result.
+    fn finish_exports(&mut self) {
+        while !self.exports.is_empty() {
+            self.poll_exports(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
 
@@ -2232,7 +2380,8 @@ mod tests {
             a.export_password = "secret".into();
             a.export_dialog.1 = keep;
             let f = dir.join(format!("out-{keep}.pdf"));
-            a.export_one(&lib, &e, crate::export::Format::Pdf, &f).unwrap();
+            let req = ExportReq { dir: lib.clone(), id: e.id.clone(), name: e.name.clone(), format: crate::export::Format::Pdf, target: f.clone(), password: Some(a.export_password.clone()), keep: a.export_dialog.1, pages: Vec::new() };
+            req.prepare().unwrap().run(&mut |_| true).unwrap();
             crate::pdf::import_info(&std::fs::read(&f).unwrap(), None).is_err()
         };
         assert!(locked_out(true), "kept");
@@ -2355,6 +2504,7 @@ mod tests {
         for (f, ext) in [(crate::export::Format::Png, "png"), (crate::export::Format::Svg, "svg")] {
             app.export_ids = vec![id.into()];
             app.export_documents(f, &out);
+            app.finish_exports();
             assert!(app.toast.as_ref().unwrap().0.starts_with("Finished exporting 'Notes v1.2' to '"), "{:?}", app.toast);
             // The folder is validUniqueFilePath(folder, name, ""): the second gets " (1)".
             let folder = if ext == "png" { out.join("Notes v1_2") } else { out.join("Notes v1_2 (1)") };
@@ -2365,13 +2515,47 @@ mod tests {
         // PDF into a folder: <name>.pdf there.
         app.export_ids = vec![id.into()];
         app.export_documents(crate::export::Format::Pdf, &out);
+        app.finish_exports();
         assert!(app.toast.as_ref().unwrap().0.starts_with("Finished exporting"), "{:?}", app.toast);
         assert!(std::fs::read(out.join("Notes v1_2.pdf")).unwrap().starts_with(b"%PDF"));
         // A document that cannot load reports the app's failure text.
         std::fs::write(dir.join(format!("{id}.content")), r#"{"fileType":"pdf","formatVersion":1,"pages":["p1"]}"#).unwrap();
         app.export_ids = vec![id.into()];
         app.export_documents(crate::export::Format::Pdf, &out);
+        app.finish_exports();
         assert_eq!(app.toast.as_ref().unwrap().0, "Unable to export Notes v1.2 as PDF");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// abortExport: the tile stops showing the export at once, the worker stops before its next
+    /// page, the result is "Unable to export", and opening is refused while it runs.
+    #[test]
+    fn an_export_runs_on_a_worker_and_can_be_aborted() {
+        let base = std::env::temp_dir().join(format!("rmclient-export-abort-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("library");
+        let id = "11111111-1111-4111-8111-111111111111";
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{id}.metadata")), r#"{"visibleName":"Big","type":"DocumentType","parent":"","lastModified":"1"}"#).unwrap();
+        let pages: Vec<String> = (0..40).map(|i| format!("\"p{i}\"")).collect();
+        std::fs::write(dir.join(format!("{id}.content")), format!(r#"{{"fileType":"notebook","formatVersion":1,"pages":[{}]}}"#, pages.join(","))).unwrap();
+        let mut app = App::new(tokio::sync::mpsc::unbounded_channel().0, std::sync::mpsc::channel().1, SharedFb::default(), true).with_library(dir.clone());
+        let out = base.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        // Nothing polls the job here, so it counts as exporting until finish_exports.
+        app.export_ids = vec![id.into()];
+        app.export_documents(crate::export::Format::Png, &out);
+        assert_eq!(app.exports.len(), 1);
+        assert!(app.is_exporting(id));
+        let ctx = egui::Context::default();
+        app.open_document(&ctx, id, None);
+        assert!(app.document.is_none());
+        assert_eq!(app.toast.as_ref().unwrap().0, "Unable to open document while it is being exported");
+        app.abort_export(id);
+        assert!(!app.is_exporting(id) && !app.library.exports.contains_key(id));
+        app.finish_exports();
+        // Pages may finish before the token is seen; either way no checkmark.
+        assert!(app.library.export_checks.is_empty(), "a cancelled export shows no checkmark");
         std::fs::remove_dir_all(&base).ok();
     }
 

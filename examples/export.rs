@@ -17,7 +17,7 @@ fn main() -> anyhow::Result<()> {
     let landscape = rmclient::export::is_landscape(dir, &a[2]);
     if format == rmclient::export::Format::Pdf {
         let out = std::path::Path::new(&a[4]).join(format!("{}.pdf", e.name));
-        std::fs::write(&out, rmclient::export::pdf_document(&doc, landscape, (!pages.is_empty()).then_some(&pages[..]), false)?)?;
+        std::fs::write(&out, rmclient::export::pdf_document(&doc, landscape, (!pages.is_empty()).then_some(&pages[..]), false, &mut |_| true)?)?;
         println!("{}", out.display());
         return Ok(());
     }

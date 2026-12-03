@@ -88,6 +88,10 @@ pub struct Library {
     /// Tile thumbnails (PageThumbnail); a RefCell so the tile loops, which borrow the rest of
     /// the navigator, can load and queue them.
     pub covers: std::cell::RefCell<super::covers::Covers>,
+    /// exportProgress of each exporting document, set by the shell every frame.
+    pub exports: std::collections::HashMap<String, f64>,
+    /// Documents whose export finished, with the time their checkmark goes.
+    pub export_checks: std::collections::HashMap<String, f64>,
 }
 
 impl Default for Library {
@@ -127,6 +131,8 @@ impl Default for Library {
             rename_text: String::new(),
             rename_focus: false,
             covers: Default::default(),
+            exports: Default::default(),
+            export_checks: Default::default(),
         }
     }
 }
@@ -188,6 +194,18 @@ pub enum Out {
     Move(Vec<String>, String),
     /// A tagged page double-clicked: setLastOpenedPage(doc, page), then open the document.
     OpenPage(String, usize),
+    /// The status icon of an exporting tile clicked: entry.abortExport().
+    AbortExport(String),
+}
+
+/// EntryStatusItem's export states on a document tile (EntryStatusIcon.qml, export.md 5).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TileStatus {
+    None,
+    /// Entry.Exporting: x_small (click aborts) and the progress bar at exportProgress.
+    Exporting(f64),
+    /// statusTimeout running after an export that was not cancelled: the checkmark for 1 s.
+    Done,
 }
 
 /// The zoom rule of library.md 3.2: no change once the columns sit at 2 (zooming in) or 16
@@ -756,10 +774,12 @@ impl Library {
         let mut enter: Option<Entry> = None;
         let selection = self.selection.clone();
         let renaming = self.rename_id.clone();
+        let statuses: std::collections::HashMap<String, TileStatus> = files.iter().map(|e| (e.id.clone(), self.tile_status(&e.id))).collect();
         let (rename_text, rename_focus) = (&mut self.rename_text, &mut self.rename_focus);
         let mut rename_done: Option<(String, String)> = None;
         let mut folder_rects: Vec<(String, egui::Rect)> = Vec::new();
         let mut drag_start: Option<String> = None;
+        let mut abort: Option<String> = None;
         let mut area = egui::ScrollArea::vertical().auto_shrink(false);
         if std::mem::take(&mut self.scroll_top) {
             area = area.vertical_scroll_offset(0.0);
@@ -787,7 +807,11 @@ impl Library {
                             egui::Rect::from_min_size(egui::pos2(r.left() + 35.0, r.center().y - 12.0), Vec2::new(r.width() - 46.0, 24.0))
                         } else {
                             let cover = self.covers.borrow_mut().page(ui.ctx(), e, super::covers::Covers::cover_page(e));
-                            document_tile(ui, r, e, selected, resp.hovered(), all, editing, cover.as_ref(), self.excluded.contains(&e.id));
+                            let status = statuses.get(&e.id).copied().unwrap_or(TileStatus::None);
+                            document_tile(ui, r, e, selected, resp.hovered(), all, editing, cover.as_ref(), self.excluded.contains(&e.id), status);
+                            if status_clicked(ui, r, e, status) {
+                                abort = Some(e.id.clone());
+                            }
                             egui::Rect::from_min_size(egui::pos2(r.left(), r.bottom() - BOTTOM + 4.0), Vec2::new(r.width(), 24.0))
                         };
                         if editing {
@@ -842,6 +866,9 @@ impl Library {
             let r = r.intersect(clip);
             r.is_positive().then_some((id, r))
         }));
+        if let Some(id) = abort {
+            out.push(Out::AbortExport(id));
+        }
         if let Some(id) = drag_start {
             self.start_drag(id);
         }
@@ -1053,7 +1080,11 @@ impl Library {
                         Item::Doc(e) => {
                             let resp = ui.interact(rect, ui.scope_id().with(&e.id), Sense::click());
                             let cover = self.covers.borrow_mut().page(ui.ctx(), e, super::covers::Covers::cover_page(e));
-                            document_tile(ui, r, e, selection.contains(&e.id), resp.hovered(), all, false, cover.as_ref(), self.excluded.contains(&e.id));
+                            let status = self.tile_status(&e.id);
+                            document_tile(ui, r, e, selection.contains(&e.id), resp.hovered(), all, false, cover.as_ref(), self.excluded.contains(&e.id), status);
+                            if status_clicked(ui, r, e, status) {
+                                out.push(Out::AbortExport(e.id.clone()));
+                            }
                             // TagsViewSelectionBehavior: a click toggles, a double click opens.
                             if resp.double_clicked() {
                                 open = Some((*e).clone());
@@ -1527,7 +1558,37 @@ fn thumbnail_tags(ui: &egui::Ui, cover: egui::Rect, tags: &[(String, i64)]) {
 
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
-fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool, cover_tex: Option<&egui::TextureHandle>, inactive: bool) {
+/// The status icon's rect on a document tile: iconSizeSmall (16), right-aligned on the name
+/// line, raised 4 (ContentEntriesGridItem.qml:478-487).
+fn status_rect(r: egui::Rect) -> egui::Rect {
+    let cover_bottom = r.bottom() - BOTTOM;
+    egui::Rect::from_center_size(egui::pos2(r.right() - 8.0, cover_bottom + 6.0 + 10.0 - 4.0), Vec2::splat(16.0))
+}
+
+/// EntryStatusIcon's MouseArea, enabled while exporting and clickMargin (its width) bigger on
+/// every side: a click aborts. The tooltip says "Export is being canceled" (the app's text).
+fn status_clicked(ui: &egui::Ui, r: egui::Rect, e: &Entry, status: TileStatus) -> bool {
+    if !matches!(status, TileStatus::Exporting(_)) {
+        return false;
+    }
+    let area = status_rect(r).expand(16.0);
+    ui.interact(area, ui.scope_id().with(("abort-export", &e.id)), Sense::click()).on_hover_text("Export is being canceled").clicked()
+}
+
+impl Library {
+    fn tile_status(&self, id: &str) -> TileStatus {
+        if let Some(&p) = self.exports.get(id) {
+            TileStatus::Exporting(p)
+        } else if self.export_checks.contains_key(id) {
+            TileStatus::Done
+        } else {
+            TileStatus::None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool, cover_tex: Option<&egui::TextureHandle>, inactive: bool, status: TileStatus) {
     let p = ui.painter();
     let cover = egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.bottom() - BOTTOM));
     if hovered {
@@ -1550,11 +1611,35 @@ fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovere
         let name = elide(ui, &e.name, FontId::proportional(16.0), r.width() - if e.pinned { 20.0 } else { 0.0 });
         p.text(egui::pos2(r.left(), cover.bottom() + 6.0), egui::Align2::LEFT_TOP, name, FontId::proportional(16.0), DARK);
     }
-    if e.pinned {
-        p.text(egui::pos2(r.right(), cover.bottom() + 6.0), egui::Align2::RIGHT_TOP, "\u{2605}", FontId::proportional(16.0), DARK);
+    // The status item hides the pin and the sublabel while active.
+    match status {
+        TileStatus::None => {
+            if e.pinned {
+                p.text(egui::pos2(r.right(), cover.bottom() + 6.0), egui::Align2::RIGHT_TOP, "\u{2605}", FontId::proportional(16.0), DARK);
+            }
+            let sub = elide(ui, &lib::subtext(all, e), FontId::proportional(14.0), r.width());
+            p.text(egui::pos2(r.left(), cover.bottom() + 28.0), egui::Align2::LEFT_TOP, sub, FontId::proportional(14.0), GRAY1);
+        }
+        TileStatus::Exporting(v) => {
+            // x_small, then RMProgressBar under the label (baseMargin / 2 below it), outlineSize
+            // * 3 high, as wide as the label row times the progress.
+            let ic = status_rect(r);
+            let st = egui::Stroke::new(1.5, DARK);
+            let d = 4.0;
+            p.line_segment([ic.center() - Vec2::splat(d), ic.center() + Vec2::splat(d)], st);
+            p.line_segment([ic.center() + Vec2::new(-d, d), ic.center() + Vec2::new(d, -d)], st);
+            let top = cover.bottom() + 6.0 + 20.0 + 4.0;
+            let w = (r.width() - 11.0) * v.clamp(0.0, 1.0) as f32;
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(r.left(), top), Vec2::new(w, 3.0)), 0.0, DARK);
+        }
+        TileStatus::Done => {
+            let ic = status_rect(r);
+            let st = egui::Stroke::new(1.5, DARK);
+            let c = ic.center();
+            p.line_segment([c + Vec2::new(-5.0, 0.0), c + Vec2::new(-1.5, 3.5)], st);
+            p.line_segment([c + Vec2::new(-1.5, 3.5), c + Vec2::new(5.0, -4.0)], st);
+        }
     }
-    let sub = elide(ui, &lib::subtext(all, e), FontId::proportional(14.0), r.width());
-    p.text(egui::pos2(r.left(), cover.bottom() + 28.0), egui::Align2::LEFT_TOP, sub, FontId::proportional(14.0), GRAY1);
 }
 
 /// The centred padlock on a locked document's tile (ContentEntriesGridItem.qml, iconSizeMedium,
