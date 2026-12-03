@@ -1,6 +1,7 @@
 //! rmclient: the reMarkable desktop app's Screen Share, on Linux.
 //!
 //!   rmclient [--bench URL] pair <one-time code>   pair this computer with the account
+//!   rmclient [--bench URL] sync                   one download-only sync of the library
 //!   rmclient [--bench URL]                        run the app; unpaired, it shows the login
 //!
 //! Without --bench it talks to the real reMarkable cloud. Pairing adds a "desktop-windows"
@@ -16,7 +17,7 @@ use rmclient::{auth, store, ui};
 use tokio::sync::mpsc;
 
 fn usage() -> ! {
-    eprintln!("usage: rmclient [--bench URL] [pair <code>]");
+    eprintln!("usage: rmclient [--bench URL] [pair <code> | sync]");
     std::process::exit(2);
 }
 
@@ -37,6 +38,7 @@ fn main() -> Result<()> {
             let code = args.get(1).unwrap_or_else(|| usage()).clone();
             rt.block_on(pair(cloud, &code))
         }
+        Some("sync") => rt.block_on(sync_once(cloud)),
         None => run_app(rt, cloud),
         _ => usage(),
     }
@@ -52,6 +54,34 @@ async fn pair(cloud: Cloud, code: &str) -> Result<()> {
     store::save(&cloud, &p)?;
     api.refresh_user_token().await?;
     println!("paired as {} ({})", p.device_id, store::profile_name(&cloud));
+    Ok(())
+}
+
+/// One download-only sync into store::data_dir (library/ and tree.json).
+async fn sync_once(cloud: Cloud) -> Result<()> {
+    let p = store::load(&cloud)?;
+    if p.device_token.is_none() {
+        bail!("not paired; run pair first");
+    }
+    let mut api = Api::new(cloud.clone(), p.device_id.clone(), p.device_token.clone())?;
+    let user = api.refresh_user_token().await?.user_id();
+    let dir = store::data_dir(&cloud)?;
+    let mut d = rmclient::sync::Downloader {
+        t: rmclient::sync::Transport::new(api)?,
+        library: dir.join("library"),
+        tree_file: dir.join("tree.json"),
+    };
+    let o = d.run(&user).await?;
+    println!(
+        "generation {} root {} entries fetched {} files fetched {} removed {} schema hash mismatches {:?}",
+        o.generation,
+        o.root.as_deref().unwrap_or("-"),
+        o.entries_fetched,
+        o.files_fetched,
+        o.entries_removed,
+        o.hash_mismatches
+    );
+    println!("library: {}", d.library.display());
     Ok(())
 }
 
