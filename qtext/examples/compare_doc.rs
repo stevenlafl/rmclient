@@ -13,10 +13,6 @@ fn main() {
     let j: J = serde_json::from_str(&std::fs::read_to_string(&a[1]).unwrap()).unwrap();
     let mode = if a[3] == "A" { Mode::A } else { Mode::B };
     let mut db = FontDb::app_fonts(std::path::Path::new(&a[2]), mode, Platform::Wine).unwrap();
-    if !j["rootFrame"]["children"].as_array().unwrap().is_empty() {
-        println!("the root frame has child frames; not supported yet");
-        std::process::exit(2);
-    }
     let doc = oracle::load_doc(&j);
     let l = match qtext::layout::layout(&doc, &mut db) {
         Ok(l) => l,

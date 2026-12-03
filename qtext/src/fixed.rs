@@ -43,6 +43,10 @@ impl Fixed {
     pub fn div_int(self, d: i32) -> Fixed {
         Fixed(self.0 / d)
     }
+    /// QFixed * int (and int * QFixed): the raw value times i.
+    pub fn mul_int(self, i: i32) -> Fixed {
+        Fixed(self.0.wrapping_mul(i))
+    }
     /// qAddOverflow: None on overflow.
     pub fn checked_add(self, o: Fixed) -> Option<Fixed> {
         self.0.checked_add(o.0).map(Fixed)

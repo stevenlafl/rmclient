@@ -1,18 +1,22 @@
-// Port of Qt 6.10.3 qtbase/src/gui/text/qtextdocumentlayout.cpp for a document whose root frame
-// holds only blocks: QTextDocumentLayoutPrivate::layoutFrame (:2899-3063), layoutFlow
-// (:3064-3394), getLineHeightParams (:3395) and layoutBlock (:3417-3600), QTextLayoutStruct
-// (:85-123), and dynamicPageCount (:3962). SPDX-License-Identifier: LGPL-3.0-only
+// Port of Qt 6.10.3 qtbase/src/gui/text/qtextdocumentlayout.cpp: QTextDocumentLayoutPrivate::
+// layoutFrame (:2899-3063), layoutFlow (:3064-3394), getLineHeightParams (:3395) and layoutBlock
+// (:3417-3600), QTextLayoutStruct (:85-123), dynamicPageCount (:3962), and for tables
+// QTextTableData (:168-312), the cell edge helpers (:1235-1420), layoutCell (:2262-2350) and
+// layoutTable (:2365-2836), with frameBoundingRect and blockBoundingRect (:4092-4139).
+// SPDX-License-Identifier: LGPL-3.0-only
 //
 // The document has no paint device (docs/epub-port.md section 1.1), so every paintDevice()
 // branch is dead and scaling is 1. Layout runs in one pass: Qt's lazy layout resumes from
 // checkpoints with the same state, so the result is the same (section 1.2, inferred; the oracle
 // comparisons check it).
 //
-// Refused rather than approximated: child frames (tables, floats), lists, tabs, inline objects,
-// right-to-left blocks.
+// The document is a flat list of blocks (document.rs); frame_tree rebuilds the frame tree Qt's
+// iterators walk from the separators that start each block. Refused rather than approximated:
+// tabs, inline objects other than sized images, floats in a table, floating tables, right-to-left
+// blocks.
 
 use crate::breaks::{init_char_attributes, opt};
-use crate::document::{Block, Document};
+use crate::document::{Block, Document, BEGIN_FRAME, END_FRAME};
 use crate::fixed::{Fixed, FIXED_MAX};
 use crate::fontdb::{self, resolve_font, FontDb};
 use crate::format::{page_break, prop, Format};
@@ -52,11 +56,15 @@ pub struct BlockLayout {
     /// QTextLayout::minimumWidth and maximumWidth after the last layout of the block.
     pub min_width: f64,
     pub max_width: f64,
+    /// blockBoundingRect's top left: the position plus every enclosing cell's position.
+    pub rect: (f64, f64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocumentLayout {
     pub blocks: Vec<BlockLayout>,
+    /// Each table's frameBoundingRect, in document order.
+    pub frames: Vec<FrameRect>,
     /// The root frame's height.
     pub height: f64,
     pub page_count: i32,
@@ -73,6 +81,10 @@ struct LayoutStruct {
     page_bottom: Fixed,
     page_top_margin: Fixed,
     page_bottom_margin: Fixed,
+    minimum_width: Fixed,
+    maximum_width: Fixed,
+    /// Laying out a table cell (layoutStruct->frame is a table).
+    in_cell: bool,
     /// The root frame's QTextFrameData::floats, in the order positionFloat added them.
     floats: Vec<FloatFrame>,
     /// QTextLayoutStruct::pendingFloats: indexes into floats.
@@ -175,6 +187,28 @@ impl LayoutStruct {
 }
 
 impl LayoutStruct {
+    /// QTextLayoutStruct's constructor (maximumWidth QFIXED_MAX), with x_left and x_right.
+    fn new(x_left: Fixed, x_right: Fixed) -> LayoutStruct {
+        LayoutStruct {
+            x_left,
+            x_right,
+            frame_y: Fixed::ZERO,
+            y: Fixed::ZERO,
+            contents_width: Fixed::ZERO,
+            page_height: Fixed::ZERO,
+            page_bottom: Fixed::ZERO,
+            page_top_margin: Fixed::ZERO,
+            page_bottom_margin: Fixed::ZERO,
+            minimum_width: Fixed::ZERO,
+            maximum_width: FIXED_MAX,
+            in_cell: false,
+            floats: vec![],
+            pending_floats: vec![],
+        }
+    }
+    fn current_page(&self) -> i32 {
+        if self.page_height == Fixed::ZERO { 0 } else { (self.absolute_y() / self.page_height).truncate() }
+    }
     fn absolute_y(&self) -> Fixed {
         self.frame_y + self.y
     }
@@ -336,13 +370,947 @@ fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_c
     Ok((item, float))
 }
 
+/// One child of a frame in document order, as QTextFrame::iterator yields them.
+#[derive(Clone, Copy, Debug)]
+enum Child {
+    Block(usize),
+    /// A table, by index into the layouter's tables.
+    Table(usize),
+}
+
+/// A table cell: its place in the grid, its format (the char format of the QTextBeginningOfFrame
+/// that starts it, which is also its first block's char format) and its contents.
+struct Cell {
+    row: i32,
+    col: i32,
+    row_span: i32,
+    col_span: i32,
+    format: Format,
+    items: Vec<Child>,
+}
+
+/// A QTextTable: its format, the (table, cell) holding it if it is nested, and its grid as
+/// QTextTablePrivate::update builds it (cells placed in document order at the next free slot).
+struct Table {
+    object: i32,
+    format: Format,
+    parent: Option<(usize, usize)>,
+    cells: Vec<Cell>,
+    rows: i32,
+    cols: i32,
+    grid: Vec<usize>,
+}
+
+/// The frame tree from the flat block list: a block that starts with QTextBeginningOfFrame opens
+/// a cell (and its table, when the table is not the innermost one open), and a block that starts
+/// with QTextEndOfFrame closes the table and is the next block of the flow around it.
+/// Returns the root frame's children, the tables, and each block's (table, cell).
+#[allow(clippy::type_complexity)]
+fn frame_tree(doc: &Document) -> Result<(Vec<Child>, Vec<Table>, Vec<Option<(usize, usize)>>), Unsupported> {
+    let mut root = vec![];
+    let mut tables: Vec<Table> = vec![];
+    let mut stack: Vec<usize> = vec![];
+    let mut owners = Vec::with_capacity(doc.blocks.len());
+    fn push(root: &mut Vec<Child>, tables: &mut [Table], owner: Option<(usize, usize)>, item: Child) {
+        match owner {
+            None => root.push(item),
+            Some((t, c)) => tables[t].cells[c].items.push(item),
+        }
+    }
+    for (i, b) in doc.blocks.iter().enumerate() {
+        let object = b.char_format.int(prop::OBJECT_INDEX);
+        match b.sep {
+            BEGIN_FRAME => {
+                if stack.last().is_none_or(|&t| tables[t].object != object) {
+                    let format = doc.object_for_format(&b.char_format).cloned().ok_or(Unsupported::Feature(i, "cell of an unknown table"))?;
+                    if format.int(prop::CSS_FLOAT) != 0 {
+                        return Err(Unsupported::Feature(i, "floating table"));
+                    }
+                    let parent = stack.last().map(|&t| (t, tables[t].cells.len() - 1));
+                    let t = tables.len();
+                    tables.push(Table { object, format, parent, cells: vec![], rows: 0, cols: 0, grid: vec![] });
+                    push(&mut root, &mut tables, parent, Child::Table(t));
+                    stack.push(t);
+                }
+                let t = *stack.last().unwrap();
+                tables[t].cells.push(Cell { row: 0, col: 0, row_span: 1, col_span: 1, format: b.char_format.clone(), items: vec![] });
+            }
+            END_FRAME => {
+                if stack.pop().is_none_or(|t| tables[t].object != object) {
+                    return Err(Unsupported::Feature(i, "end of a table that is not open"));
+                }
+            }
+            _ => {}
+        }
+        let owner = stack.last().map(|&t| (t, tables[t].cells.len() - 1));
+        push(&mut root, &mut tables, owner, Child::Block(i));
+        owners.push(owner);
+    }
+    if !stack.is_empty() {
+        return Err(Unsupported::Feature(doc.blocks.len() - 1, "table without an end"));
+    }
+    for t in &mut tables {
+        // QTextTablePrivate::update.
+        // QTextTableFormat::columns: 0 (as scanTable stores one column) reads as 1.
+        let n_cols = t.format.int(prop::TABLE_COLUMNS).max(1);
+        let mut n_rows = (t.cells.len() as i32 + n_cols - 1) / n_cols;
+        let mut grid = vec![usize::MAX; (n_rows * n_cols) as usize];
+        let mut cell = 0usize;
+        for (k, c) in t.cells.iter_mut().enumerate() {
+            let span = |id| match c.format.int(id) {
+                0 => 1,
+                s => s,
+            };
+            c.row_span = span(prop::TABLE_CELL_ROW_SPAN);
+            c.col_span = span(prop::TABLE_CELL_COLUMN_SPAN);
+            while cell < grid.len() && grid[cell] != usize::MAX {
+                cell += 1;
+            }
+            c.row = cell as i32 / n_cols;
+            c.col = cell as i32 % n_cols;
+            if c.row + c.row_span > n_rows {
+                n_rows = c.row + c.row_span;
+                grid.resize((n_rows * n_cols) as usize, usize::MAX);
+            }
+            for ii in 0..c.row_span {
+                for jj in 0..c.col_span {
+                    grid[((c.row + ii) * n_cols + c.col + jj) as usize] = k;
+                }
+            }
+        }
+        if grid.contains(&usize::MAX) {
+            return Err(Unsupported::Feature(0, "table grid with an empty slot"));
+        }
+        (t.rows, t.cols, t.grid) = (n_rows, n_cols, grid);
+    }
+    Ok((root, tables, owners))
+}
+
+/// QTextFrameData.
+#[derive(Clone, Debug, Default)]
+struct FrameData {
+    position: (Fixed, Fixed),
+    size: (Fixed, Fixed),
+    top_margin: Fixed,
+    bottom_margin: Fixed,
+    left_margin: Fixed,
+    right_margin: Fixed,
+    border: Fixed,
+    padding: Fixed,
+    effective_top_margin: Fixed,
+    effective_bottom_margin: Fixed,
+    contents_width: Fixed,
+    contents_height: Fixed,
+    minimum_width: Fixed,
+    maximum_width: Fixed,
+}
+
+/// QTextTableData.
+#[derive(Clone, Debug, Default)]
+struct TableData {
+    fd: FrameData,
+    cell_spacing: Fixed,
+    cell_padding: Fixed,
+    widths: Vec<Fixed>,
+    heights: Vec<Fixed>,
+    column_positions: Vec<Fixed>,
+    row_positions: Vec<Fixed>,
+    cell_vertical_offsets: Vec<Fixed>,
+    effective_left_border: Fixed,
+    effective_top_border: Fixed,
+    effective_right_border: Fixed,
+    effective_bottom_border: Fixed,
+    border_cell: Fixed,
+    border_collapse: bool,
+    draw_grid: bool,
+}
+
+// QCss::Edge, and where each edge's property sits in format.rs's top, bottom, left, right arrays.
+const TOP: usize = 0;
+const RIGHT: usize = 1;
+const BOTTOM: usize = 2;
+const LEFT: usize = 3;
+const TBLR: [usize; 4] = [0, 3, 1, 2];
+
+fn adjacent_edge(e: usize) -> usize {
+    (e + 2) % 4
+}
+
+struct Layouter<'a> {
+    doc: &'a Document,
+    db: &'a mut FontDb,
+    tables: Vec<Table>,
+    td: Vec<TableData>,
+    root: FrameData,
+    /// Each block's layout from the last time it was laid out (cells are laid out several times).
+    out: Vec<Option<BlockLayout>>,
+    /// The document's default text option's wrap mode, which layoutTable switches to WrapAnywhere
+    /// while it redoes a table that overflows.
+    wrap: WrapMode,
+}
+
+impl Layouter<'_> {
+    fn cell_at(&self, t: usize, row: i32, col: i32) -> usize {
+        let tb = &self.tables[t];
+        tb.grid[(row * tb.cols + col) as usize]
+    }
+
+    /// adjacentCell.
+    fn adjacent_cell(&self, t: usize, cell: usize, edge: usize) -> Option<usize> {
+        let c = &self.tables[t].cells[cell];
+        let (dr, dc) = match edge {
+            LEFT => (0, -1),
+            RIGHT => (0, c.col_span),
+            TOP => (-1, 0),
+            _ => (c.row_span, 0),
+        };
+        let (row, col) = (c.row + dr, c.col + dc);
+        let tb = &self.tables[t];
+        if col < 0 || row < 0 || col >= tb.cols || row >= tb.rows {
+            None
+        } else {
+            Some(self.cell_at(t, row, col))
+        }
+    }
+
+    /// sharesAxis.
+    fn shares_axis(&self, t: usize, cell: usize, edge: usize, other: usize, other_edge: usize) -> bool {
+        let (c, o) = (&self.tables[t].cells[cell], &self.tables[t].cells[other]);
+        match edge {
+            TOP => c.row == o.row + if other_edge == BOTTOM { o.row_span } else { 0 },
+            BOTTOM => c.row + c.row_span == o.row + if other_edge == TOP { 0 } else { o.row_span },
+            LEFT => c.col == o.col + if other_edge == RIGHT { o.col_span } else { 0 },
+            _ => c.col + c.col_span == o.col + if other_edge == LEFT { 0 } else { o.col_span },
+        }
+    }
+
+    /// cellEdgeData's width (layout reads only the width).
+    fn cell_edge_width(&self, t: usize, cell: Option<usize>, edge: usize) -> f64 {
+        let Some(cell) = cell else { return 0.0 };
+        let tb = &self.tables[t];
+        let c = &tb.cells[cell];
+        let i = TBLR[edge];
+        if c.format.has(prop::TABLE_CELL_BORDER_STYLE_TBLR[i]) {
+            match c.format.get(prop::TABLE_CELL_BORDER_TBLR[i]) {
+                Some(v) => v.to_real(),
+                None => 3.0,
+            }
+        } else if self.td[t].draw_grid {
+            let outermost = (edge == LEFT && c.col == 0)
+                || (edge == TOP && c.row == 0)
+                || (edge == RIGHT && c.col + c.col_span >= tb.cols)
+                || (edge == BOTTOM && c.row + c.row_span >= tb.rows);
+            let border = tb.format.double(prop::FRAME_BORDER);
+            if outermost && border > 1.0 { border } else { 1.0 }
+        } else {
+            0.0
+        }
+    }
+
+    /// axisEdgeData's width: the widest of the cell's edge and the edges it meets.
+    fn axis_edge_width(&self, t: usize, cell: usize, edge: usize) -> f64 {
+        let mut w = self.cell_edge_width(t, Some(cell), edge);
+        if !self.td[t].border_collapse {
+            return w;
+        }
+        let ac = self.adjacent_cell(t, cell, edge);
+        w = w.max(self.cell_edge_width(t, ac, adjacent_edge(edge)));
+        if let Some(ac) = ac {
+            let third = match edge {
+                TOP | BOTTOM => !self.shares_axis(t, cell, LEFT, ac, LEFT),
+                _ => !self.shares_axis(t, cell, TOP, ac, TOP),
+            };
+            if third {
+                let c3 = self.adjacent_cell(t, ac, adjacent_edge(edge));
+                w = w.max(self.cell_edge_width(t, c3, edge));
+            }
+        }
+        w
+    }
+
+    /// paddingProperty.
+    fn padding_property(&self, t: usize, cell: usize, edge: usize) -> Fixed {
+        match self.tables[t].cells[cell].format.get(prop::TABLE_CELL_PADDING_TBLR[TBLR[edge]]) {
+            None => self.td[t].cell_padding,
+            Some(v) => Fixed::from_real(v.to_real()),
+        }
+    }
+
+    /// topPadding, bottomPadding, leftPadding, rightPadding: the padding plus cellBorderWidth.
+    fn padding(&self, t: usize, cell: usize, edge: usize) -> Fixed {
+        let mut w = self.axis_edge_width(t, cell, edge);
+        if self.td[t].border_collapse {
+            w /= 2.0;
+        }
+        self.padding_property(t, cell, edge) + Fixed::from_real(w)
+    }
+
+    /// QTextTableData::cellPosition(table, cell).
+    fn cell_position(&self, t: usize, cell: usize) -> (Fixed, Fixed) {
+        let c = &self.tables[t].cells[cell];
+        let td = &self.td[t];
+        let offset = td.cell_vertical_offsets[(c.col + c.row * td.widths.len() as i32) as usize];
+        (td.column_positions[c.col as usize] + self.padding(t, cell, LEFT), td.row_positions[c.row as usize] + offset + self.padding(t, cell, TOP))
+    }
+
+    /// The sum frameBoundingRect and blockBoundingRect make: each enclosing table's position plus
+    /// the position of the cell the position is in.
+    fn offset(&self, mut owner: Option<(usize, usize)>) -> (f64, f64) {
+        let (mut x, mut y) = (0.0, 0.0);
+        while let Some((t, c)) = owner {
+            let (cx, cy) = self.cell_position(t, c);
+            let p = self.td[t].fd.position;
+            x += p.0.to_real() + cx.to_real();
+            y += p.1.to_real() + cy.to_real();
+            owner = self.tables[t].parent;
+        }
+        (x, y)
+    }
+
+    /// flowPosition.
+    fn flow_position(&self, item: Option<&Child>) -> Fixed {
+        match item {
+            None => Fixed::ZERO,
+            Some(Child::Table(t)) => self.td[*t].fd.position.1,
+            Some(Child::Block(b)) => {
+                let l = self.out[*b].as_ref().expect("laid out");
+                Fixed::from_real(l.lines.first().map_or(l.y, |line| line.y))
+            }
+        }
+    }
+
+    /// layoutFlow. `width` is 0 for the root frame and the cell's width in a cell.
+    fn layout_flow(&mut self, items: &[Child], ls: &mut LayoutStruct, width: Fixed) -> Result<(), Unsupported> {
+        let doc = self.doc;
+        let mut previous: Option<Child> = None;
+        let mut maximum_block_width = Fixed::ZERO;
+        for (k, &item) in items.iter().enumerate() {
+            if ls.absolute_y() >= FIXED_MAX {
+                break;
+            }
+            match item {
+                Child::Table(t) => {
+                    let fformat = self.tables[t].format.clone();
+                    if fformat.page_break_policy() & page_break::ALWAYS_BEFORE != 0 {
+                        ls.new_page();
+                    }
+                    let (mut left, mut right) = ls.float_margins(ls.y);
+                    left = left.max(ls.x_left);
+                    right = right.min(ls.x_right);
+                    if right - left < self.td[t].fd.size.0 {
+                        ls.y = ls.find_y(ls.y, self.td[t].fd.size.0);
+                        (left, right) = ls.float_margins(ls.y);
+                    }
+                    let mut pos = (left, ls.y);
+                    let align = fformat.int(prop::BLOCK_ALIGNMENT) & 0x1f;
+                    self.td[t].fd.position = pos;
+                    self.layout_child_table(t, width, ls.frame_y)?;
+                    let absolute_child_pos = pos.1 + self.td[t].row_positions[0] + ls.frame_y;
+                    // Drop the whole table to the next page if its first row is on the next page.
+                    if absolute_child_pos > ls.page_bottom {
+                        ls.new_page();
+                        pos.1 = ls.y;
+                        self.td[t].fd.position = pos;
+                        self.layout_child_table(t, width, ls.frame_y)?;
+                    }
+                    let size = self.td[t].fd.size;
+                    if right - left > size.0 {
+                        if align & 0x2 != 0 {
+                            pos.0 += ls.x_right - size.0;
+                        } else if align & 0x4 != 0 {
+                            pos.0 += (ls.x_right - size.0).div_int(2);
+                        }
+                    }
+                    self.td[t].fd.position = pos;
+                    ls.y += size.1;
+                    let page = ls.current_page();
+                    ls.page_bottom = ls.page_height.mul_int(page + 1) - ls.page_bottom_margin;
+                    if fformat.page_break_policy() & page_break::ALWAYS_AFTER != 0 {
+                        ls.new_page();
+                    }
+                    ls.minimum_width = ls.minimum_width.max(self.td[t].fd.minimum_width);
+                    ls.maximum_width = ls.maximum_width.min(self.td[t].fd.maximum_width);
+                }
+                Child::Block(i) => {
+                    let last = previous.filter(|_| k > 0);
+                    let b = &doc.blocks[i];
+                    let bf = &b.format;
+                    if bf.page_break_policy() & page_break::ALWAYS_BEFORE != 0 {
+                        ls.new_page();
+                    }
+                    let (orig_y, orig_page_bottom, orig_maximum_width) = (ls.y, ls.page_bottom, ls.maximum_width);
+                    ls.maximum_width = Fixed::ZERO;
+                    // Only a block counts as the previous block: after a table there is none.
+                    let previous_format = match last {
+                        Some(Child::Block(j)) => Some(&doc.blocks[j].format),
+                        _ => None,
+                    };
+                    let mut l = layout_block(doc, i, b, previous_format, ls, self.db, self.wrap)?;
+                    let next_is_table = matches!(items.get(k + 1), Some(Child::Table(_)));
+                    if next_is_table && b.text.is_empty() && !bf.has(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH) && !bf.has(prop::BACKGROUND_BRUSH) {
+                        // isEmptyBlockBeforeTable: hide it in the table's border.
+                        let last_bottom = match last {
+                            Some(Child::Block(j)) => doc.blocks[j].format.double(prop::BLOCK_BOTTOM_MARGIN),
+                            _ => 0.0,
+                        };
+                        ls.y = orig_y + Fixed::from_real(last_bottom.max(bf.double(prop::BLOCK_TOP_MARGIN)));
+                        ls.page_bottom = orig_page_bottom;
+                    } else {
+                        if let Some(Child::Table(t)) = last {
+                            if b.text.is_empty() {
+                                // isEmptyBlockAfterTable: hide it at the table's bottom right.
+                                let fd = &self.td[t].fd;
+                                let (_, rect_height) = bounding_rect_y(&l);
+                                let new_y = (fd.position.1 + fd.size.1).to_real() - rect_height;
+                                for line in &mut l.lines {
+                                    line.y += new_y - l.y;
+                                }
+                                l.x = (fd.position.0 + fd.size.0).to_real();
+                                l.y = new_y;
+                                ls.y = orig_y;
+                                ls.page_bottom = orig_page_bottom;
+                            } else if b.text[0] == 0x2028 {
+                                return Err(Unsupported::Feature(i, "line separator after a table"));
+                            }
+                        }
+                        if bf.page_break_policy() & page_break::ALWAYS_AFTER != 0 {
+                            ls.new_page();
+                        }
+                    }
+                    self.out[i] = Some(l);
+                    maximum_block_width = maximum_block_width.max(ls.maximum_width);
+                    ls.maximum_width = orig_maximum_width;
+                }
+            }
+            previous = Some(item);
+        }
+        if ls.maximum_width == FIXED_MAX && maximum_block_width > Fixed::ZERO {
+            ls.maximum_width = maximum_block_width;
+        } else {
+            ls.maximum_width = ls.maximum_width.max(maximum_block_width);
+        }
+        if !ls.in_cell {
+            // A float at the bottom of the frame may make it taller.
+            for f in &ls.floats {
+                if !f.layout_dirty {
+                    ls.y = ls.y.max(f.y + f.info.height);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// layoutFlow's call of layoutFrame for a child table: in a cell (width != 0) the cell's width,
+    /// otherwise the width and height the table's format gives against its parent.
+    fn layout_child_table(&mut self, t: usize, width: Fixed, parent_y: Fixed) -> Result<(), Unsupported> {
+        if width != Fixed::ZERO {
+            return self.layout_table_frame(t, width, Fixed::from_int(-1), parent_y);
+        }
+        let pd = match self.tables[t].parent {
+            None => &self.root,
+            Some((p, _)) => &self.td[p].fd,
+        };
+        let f = &self.tables[t].format;
+        let value = |(ty, v): (i32, f64), max: f64| match ty {
+            1 => v,
+            2 => v * max / 100.0,
+            _ => max,
+        };
+        let maximum_width = pd.contents_width.to_real().max(0.0);
+        let frame_width = Fixed::from_real(value(f.length(prop::FRAME_WIDTH), maximum_width));
+        let maximum_height = pd.contents_height;
+        let h = f.length(prop::FRAME_HEIGHT);
+        let frame_height = if maximum_height != Fixed::from_int(-1) || h.0 != 2 {
+            Fixed::from_real(value(h, maximum_height.to_real()))
+        } else {
+            Fixed::from_int(-1)
+        };
+        self.layout_table_frame(t, frame_width, frame_height, parent_y)
+    }
+
+    /// layoutFrame(f, from, to, frameWidth, frameHeight, parentY) for a table.
+    fn layout_table_frame(&mut self, t: usize, frame_width: Fixed, frame_height: Fixed, parent_y: Fixed) -> Result<(), Unsupported> {
+        let f = &self.tables[t].format;
+        let (tm, bm) = (round_real(f.frame_top_margin()), round_real(f.frame_bottom_margin()));
+        let (lm, rm) = (round_real(f.frame_left_margin()), round_real(f.frame_right_margin()));
+        let border = round_real(f.double(prop::FRAME_BORDER));
+        let padding = round_real(f.double(prop::FRAME_PADDING));
+        let (mut eff_top, mut eff_bottom) = match self.tables[t].parent {
+            None => (self.root.effective_top_margin, self.root.effective_bottom_margin),
+            Some((p, _)) => {
+                let pd = &self.td[p];
+                let extra = pd.cell_spacing + pd.fd.border + pd.cell_padding;
+                (pd.fd.effective_top_margin + extra, pd.fd.effective_bottom_margin + extra)
+            }
+        };
+        // Qt adds the top margin to both.
+        eff_top += tm + border + padding;
+        eff_bottom += tm + border + padding;
+        let fd = &mut self.td[t].fd;
+        (fd.top_margin, fd.bottom_margin, fd.left_margin, fd.right_margin) = (tm, bm, lm, rm);
+        (fd.border, fd.padding) = (border, padding);
+        (fd.effective_top_margin, fd.effective_bottom_margin) = (eff_top, eff_bottom);
+        fd.contents_width = frame_width - (border + padding).mul_int(2) - lm - rm;
+        fd.contents_height = if frame_height != Fixed::from_int(-1) {
+            frame_height - (border + padding).mul_int(2) - tm - bm
+        } else {
+            frame_height
+        };
+        self.layout_table(t, parent_y)
+    }
+
+    /// layoutCell: lays out the cell's flow at `width` and returns the layout struct.
+    fn layout_cell(&mut self, t: usize, cell: usize, width: Fixed, absolute_table_y: Fixed, with_page_breaks: bool) -> Result<LayoutStruct, Unsupported> {
+        let top_padding = self.padding(t, cell, TOP);
+        let (row, col) = (self.tables[t].cells[cell].row, self.tables[t].cells[cell].col);
+        let mut ls = LayoutStruct::new(Fixed::ZERO, width);
+        ls.in_cell = true;
+        if with_page_breaks {
+            ls.frame_y = absolute_table_y + self.td[t].row_positions[row as usize] + top_padding;
+        }
+        ls.page_height = Fixed::from_real(self.doc.page_height);
+        if ls.page_height < Fixed::ZERO || !with_page_breaks {
+            ls.page_height = FIXED_MAX;
+        }
+        let current_page = ls.current_page();
+        let td = &self.td[t];
+        ls.page_top_margin = td.fd.effective_top_margin + td.cell_spacing + td.fd.border + self.padding_property(t, cell, TOP);
+        let header_row_count = self.tables[t].format.int(prop::TABLE_HEADER_ROW_COUNT);
+        if td.border_collapse && header_row_count > 0 {
+            let h = self.cell_at(t, header_row_count - 1, col);
+            ls.page_top_margin += Fixed::from_real(self.axis_edge_width(t, h, BOTTOM) / 2.0);
+        }
+        ls.page_bottom_margin = td.fd.effective_bottom_margin + td.cell_spacing + td.effective_bottom_border + self.padding(t, cell, BOTTOM);
+        ls.page_bottom = ls.page_height.mul_int(current_page + 1) - ls.page_bottom_margin;
+        let page_top = ls.page_height.mul_int(current_page) + ls.page_top_margin - ls.frame_y;
+        ls.y = ls.y.max(page_top);
+        let items = std::mem::take(&mut self.tables[t].cells[cell].items);
+        let r = self.layout_flow(&items, &mut ls, width);
+        self.tables[t].cells[cell].items = items;
+        r?;
+        Ok(ls)
+    }
+
+    /// layoutTable (qtextdocumentlayout.cpp:2365-2836).
+    fn layout_table(&mut self, t: usize, parent_y: Fixed) -> Result<(), Unsupported> {
+        let (rows, columns) = (self.tables[t].rows, self.tables[t].cols);
+        let fmt = self.tables[t].format.clone();
+        let mut constraints = match fmt.get(prop::TABLE_COLUMN_WIDTH_CONSTRAINTS) {
+            Some(crate::format::Value::Lengths(v)) => v.clone(),
+            _ => vec![],
+        };
+        constraints.resize(columns as usize, (0, 0.0));
+
+        let collapse = fmt.bool(prop::TABLE_BORDER_COLLAPSE);
+        {
+            let td = &mut self.td[t];
+            td.border_collapse = collapse;
+            td.border_cell = if collapse { Fixed::ZERO } else { td.fd.border };
+            td.cell_spacing = round_real(if collapse { 0.0 } else { fmt.double(prop::TABLE_CELL_SPACING) });
+            td.draw_grid = collapse && fmt.double(prop::FRAME_BORDER) >= 1.0;
+            let b = td.fd.border;
+            (td.effective_top_border, td.effective_bottom_border, td.effective_left_border, td.effective_right_border) = (b, b, b, b);
+        }
+        if collapse {
+            // The widest borders of the outermost cells.
+            let mut outer = [0.0f64; 4];
+            let widest = |cell: usize, edge: usize, outer: &mut [f64; 4]| {
+                let w = self.cell_edge_width(t, Some(cell), edge);
+                if w > outer[edge] {
+                    outer[edge] = w;
+                }
+            };
+            for r in 0..rows {
+                if r == 0 {
+                    for c in 0..columns {
+                        widest(self.cell_at(t, r, c), TOP, &mut outer);
+                    }
+                }
+                if r == rows - 1 {
+                    for c in 0..columns {
+                        widest(self.cell_at(t, r, c), BOTTOM, &mut outer);
+                    }
+                }
+                widest(self.cell_at(t, r, 0), LEFT, &mut outer);
+                widest(self.cell_at(t, r, columns - 1), RIGHT, &mut outer);
+            }
+            let td = &mut self.td[t];
+            td.effective_top_border = round_real(outer[TOP] / 2.0);
+            td.effective_bottom_border = round_real(outer[BOTTOM] / 2.0);
+            td.effective_left_border = round_real(outer[LEFT] / 2.0);
+            td.effective_right_border = round_real(outer[RIGHT] / 2.0);
+        }
+        self.td[t].cell_padding = Fixed::from_real(fmt.double(prop::TABLE_CELL_PADDING));
+        let (left_margin, right_margin, top_margin) = {
+            let td = &self.td[t];
+            (
+                td.fd.left_margin + td.fd.padding + td.effective_left_border,
+                td.fd.right_margin + td.fd.padding + td.effective_right_border,
+                td.fd.top_margin + td.fd.padding + td.effective_top_border,
+            )
+        };
+        let absolute_table_y = parent_y + self.td[t].fd.position.1;
+        let old_wrap = self.wrap;
+        let cell_spacing = self.td[t].cell_spacing;
+        let n = columns as usize;
+        let (mut min_widths, mut max_widths);
+        loop {
+            // recalc_minmax_widths:
+            let (border_cell, border) = (self.td[t].border_cell, self.td[t].fd.border);
+            let mut remaining = self.td[t].fd.contents_width;
+            remaining -= border_cell.mul_int(columns * 2);
+            remaining -= cell_spacing.mul_int(columns - 1);
+            remaining -= cell_spacing.mul_int(2);
+            if collapse {
+                remaining -= self.td[t].effective_left_border;
+                remaining -= self.td[t].effective_right_border;
+            }
+            let initial_total_width = remaining;
+            let mut widths = vec![Fixed::ZERO; n];
+            min_widths = vec![Fixed::from_int(1); n];
+            max_widths = vec![FIXED_MAX; n];
+            for i in 0..columns {
+                for row in 0..rows {
+                    let cell = self.cell_at(t, row, i);
+                    let (ccol, cspan) = (self.tables[t].cells[cell].col, self.tables[t].cells[cell].col_span);
+                    if cspan > 1 && i != ccol {
+                        continue;
+                    }
+                    let width_padding = self.padding(t, cell, LEFT) + self.padding(t, cell, RIGHT);
+                    let ls = self.layout_cell(t, cell, FIXED_MAX, absolute_table_y, false)?;
+                    let mut to_distribute = ls.minimum_width + width_padding;
+                    for k in 0..cspan {
+                        let col = (i + k) as usize;
+                        let w = to_distribute.div_int(cspan - k);
+                        min_widths[col] = min_widths[col].max(w).ceil();
+                        to_distribute -= min_widths[col];
+                        if to_distribute <= Fixed::ZERO {
+                            break;
+                        }
+                    }
+                    let mut max_w = max_widths[i as usize];
+                    if ls.maximum_width != FIXED_MAX {
+                        max_w = if max_w == FIXED_MAX { ls.maximum_width + width_padding } else { max_w.max(ls.maximum_width + width_padding) };
+                    }
+                    if max_w == FIXED_MAX {
+                        continue;
+                    }
+                    max_w = max_w.ceil();
+                    to_distribute = max_w;
+                    for k in 0..cspan {
+                        let col = (i + k) as usize;
+                        let mut w = to_distribute.div_int(cspan - k);
+                        if max_widths[col] != FIXED_MAX {
+                            w = max_widths[col].max(w);
+                        }
+                        max_widths[col] = min_widths[col].max(w);
+                        to_distribute -= max_widths[col];
+                        if to_distribute <= Fixed::ZERO {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Fixed widths, total percentage and variable columns.
+            let mut total_percentage = Fixed::ZERO;
+            let mut variable_cols = 0;
+            let mut total_min_width = Fixed::ZERO;
+            for i in 0..n {
+                match constraints[i].0 {
+                    1 => {
+                        widths[i] = Fixed::from_real(constraints[i].1).max(min_widths[i]);
+                        min_widths[i] = widths[i];
+                        remaining -= widths[i];
+                    }
+                    2 => total_percentage += Fixed::from_real(constraints[i].1),
+                    _ => {
+                        variable_cols += 1;
+                        widths[i] = min_widths[i];
+                        remaining -= min_widths[i];
+                    }
+                }
+                total_min_width += min_widths[i];
+            }
+            {
+                let total_percentaged_width = (initial_total_width * total_percentage).div_int(100);
+                let mut remaining_min_widths = total_min_width;
+                for i in 0..n {
+                    remaining_min_widths -= min_widths[i];
+                    if constraints[i].0 == 2 {
+                        let allotted = Fixed::from_real(constraints[i].1);
+                        let percent_width = total_percentaged_width * allotted / total_percentage;
+                        let max_width = remaining - remaining_min_widths;
+                        widths[i] = if percent_width >= min_widths[i] && max_width > min_widths[i] {
+                            min_widths[i].max(max_width.min(percent_width))
+                        } else {
+                            min_widths[i]
+                        };
+                        remaining -= widths[i];
+                    }
+                }
+            }
+            if variable_cols > 0 && remaining > Fixed::ZERO {
+                let proper: Vec<usize> = (0..n).filter(|&i| constraints[i].0 == 0 && max_widths[i] != FIXED_MAX).collect();
+                let mut last_remaining = remaining;
+                while remaining > Fixed::ZERO {
+                    for (k, &col) in proper.iter().enumerate() {
+                        let cols_left = (proper.len() - k) as i32;
+                        let w = (max_widths[col] - widths[col]).min(remaining.div_int(cols_left));
+                        widths[col] += w;
+                        remaining -= w;
+                    }
+                    if remaining == last_remaining {
+                        break;
+                    }
+                    last_remaining = remaining;
+                }
+                if remaining > Fixed::ZERO && fmt.length(prop::FRAME_WIDTH).0 != 0 {
+                    let per = remaining.div_int(variable_cols);
+                    for col in 0..n {
+                        if constraints[col].0 == 0 {
+                            widths[col] += per;
+                        }
+                    }
+                }
+            }
+            // Round the widths, carrying each rounding error to the next column.
+            let mut error = Fixed::ZERO;
+            for w in widths.iter_mut() {
+                let orig = *w;
+                *w = (*w - error).round();
+                error = *w - orig;
+            }
+            let mut column_positions = vec![Fixed::ZERO; n];
+            column_positions[0] = left_margin + cell_spacing + border;
+            for i in 1..n {
+                column_positions[i] = column_positions[i - 1] + widths[i - 1] + border_cell.mul_int(2) + cell_spacing;
+            }
+            let padding = self.td[t].fd.padding;
+            let contents_width = column_positions[n - 1] + widths[n - 1] + padding + border + cell_spacing - left_margin;
+            self.td[t].widths = widths;
+            self.td[t].column_positions = column_positions;
+            if self.wrap == WrapMode::WrapAtWordBoundaryOrAnywhere && contents_width > self.td[t].fd.contents_width {
+                // The table overflows: redo it with WrapAnywhere.
+                self.wrap = WrapMode::WrapAnywhere;
+                continue;
+            }
+            self.td[t].fd.contents_width = contents_width;
+            break;
+        }
+        self.wrap = old_wrap;
+
+        let rows_u = rows as usize;
+        {
+            let td = &mut self.td[t];
+            td.heights = vec![Fixed::ZERO; rows_u];
+            td.row_positions = vec![Fixed::ZERO; rows_u];
+            td.row_positions[0] = top_margin + cell_spacing + td.fd.border;
+        }
+        let mut have_row_spanned_cells = false;
+        let mut cell_heights: Vec<Fixed> = vec![];
+        let mut page_height = Fixed::from_real(self.doc.page_height);
+        if page_height <= Fixed::ZERO {
+            page_height = FIXED_MAX;
+        }
+        let mut height_to_distribute = vec![Fixed::ZERO; n];
+        let header_row_count = fmt.int(prop::TABLE_HEADER_ROW_COUNT).min(rows - 1);
+        let original_top_margin = self.td[t].fd.effective_top_margin;
+        let mut has_dropped_table = false;
+        let mut r = 0;
+        'rows: while r < rows {
+            let ru = r as usize;
+            {
+                let td = &mut self.td[t];
+                if r > 0 {
+                    td.row_positions[ru] = td.row_positions[ru - 1] + td.heights[ru - 1] + td.border_cell + cell_spacing + td.border_cell;
+                }
+            }
+            let (eff_top, eff_bottom, border) = (self.td[t].fd.effective_top_margin, self.td[t].fd.effective_bottom_margin, self.td[t].fd.border);
+            let table_start_page = (absolute_table_y / page_height).truncate();
+            let current_page = ((self.td[t].row_positions[ru] + absolute_table_y) / page_height).truncate();
+            let page_bottom = page_height.mul_int(current_page + 1) - eff_bottom - absolute_table_y - cell_spacing - border;
+            let page_top = page_height.mul_int(current_page) + eff_top - absolute_table_y + cell_spacing + border;
+            let next_page_top = page_top + page_height;
+            {
+                let rp = &mut self.td[t].row_positions;
+                if rp[ru] > page_bottom {
+                    rp[ru] = next_page_top;
+                } else if rp[ru] < page_top {
+                    rp[ru] = page_top;
+                }
+            }
+            let mut drop_row_to_next_page = true;
+            let cell_count_before_row = cell_heights.len();
+            let mut drop_distance = Fixed::ZERO;
+            loop {
+                // relayout:
+                let row_start_page = ((self.td[t].row_positions[ru] + absolute_table_y) / page_height).truncate();
+                if r <= header_row_count && row_start_page > table_start_page && !has_dropped_table {
+                    // A header row or the first row starts on the next page: drop the whole header.
+                    self.td[t].row_positions[0] = next_page_top;
+                    cell_heights.clear();
+                    self.td[t].fd.effective_top_margin = original_top_margin;
+                    has_dropped_table = true;
+                    r = 0;
+                    continue 'rows;
+                }
+                let mut row_cell_count = 0;
+                for c in 0..columns {
+                    let cell = self.cell_at(t, r, c);
+                    let cl = &self.tables[t].cells[cell];
+                    let (crow, ccol, rspan, cspan) = (cl.row, cl.col, cl.row_span, cl.col_span);
+                    if cspan > 1 && ccol != c {
+                        continue;
+                    }
+                    if rspan > 1 {
+                        have_row_spanned_cells = true;
+                        if crow != r {
+                            // The last row gets all the remaining space.
+                            if crow + rspan - 1 == r {
+                                let h = &mut self.td[t].heights[ru];
+                                *h = (*h).max(height_to_distribute[c as usize] - drop_distance).round();
+                            }
+                            continue;
+                        }
+                    }
+                    let top_padding = self.padding(t, cell, TOP);
+                    let bottom_padding = self.padding(t, cell, BOTTOM);
+                    let width_padding = self.padding(t, cell, LEFT) + self.padding(t, cell, RIGHT);
+                    row_cell_count += 1;
+                    let td = &self.td[t];
+                    let last = (c + cspan - 1) as usize;
+                    let cell_width = td.column_positions[last] + td.widths[last] - td.column_positions[c as usize];
+                    let ls = self.layout_cell(t, cell, cell_width - width_padding, absolute_table_y, true)?;
+                    let height = (ls.y + bottom_padding + top_padding).round();
+                    if rspan > 1 {
+                        height_to_distribute[c as usize] = height + drop_distance;
+                    } else {
+                        let h = &mut self.td[t].heights[ru];
+                        *h = (*h).max(height);
+                    }
+                    cell_heights.push(ls.y);
+                    let first = self.tables[t].cells[cell].items.first().copied();
+                    let child_pos = self.td[t].row_positions[ru] + top_padding + self.flow_position(first.as_ref());
+                    if child_pos < page_bottom {
+                        drop_row_to_next_page = false;
+                    }
+                }
+                if row_cell_count > 0 && drop_row_to_next_page {
+                    let td = &mut self.td[t];
+                    drop_distance = next_page_top - td.row_positions[ru];
+                    td.row_positions[ru] = next_page_top;
+                    td.heights[ru] = Fixed::ZERO;
+                    drop_row_to_next_page = false;
+                    cell_heights.truncate(cell_count_before_row);
+                    if r > header_row_count {
+                        td.heights[ru - 1] = page_bottom - td.row_positions[ru - 1];
+                    }
+                    continue;
+                }
+                break;
+            }
+            let td = &mut self.td[t];
+            if have_row_spanned_cells {
+                let effective_height = td.heights[ru] + td.border_cell + cell_spacing + td.border_cell;
+                for h in height_to_distribute.iter_mut() {
+                    *h = (*h - effective_height - drop_distance).max(Fixed::ZERO);
+                }
+            }
+            if r == header_row_count - 1 {
+                let mut header_height = td.row_positions[ru] + td.heights[ru] - td.row_positions[0] + td.cell_spacing + td.border_cell.mul_int(2);
+                header_height -= header_height.mul_int((header_height / page_height).truncate());
+                td.fd.effective_top_margin += header_height;
+            }
+            r += 1;
+        }
+        self.td[t].fd.effective_top_margin = original_top_margin;
+
+        // Vertical offsets for vertical alignment.
+        let mut offsets = vec![Fixed::ZERO; rows_u * n];
+        let mut cell_index = 0;
+        for r in 0..rows {
+            for c in 0..columns {
+                let cell = self.cell_at(t, r, c);
+                let cl = &self.tables[t].cells[cell];
+                if cl.row != r || cl.col != c {
+                    continue;
+                }
+                let td = &self.td[t];
+                let last = (r + cl.row_span - 1) as usize;
+                let available = td.row_positions[last] + td.heights[last] - td.row_positions[r as usize];
+                let cell_height = cell_heights[cell_index] + self.padding(t, cell, TOP) + self.padding(t, cell, BOTTOM);
+                cell_index += 1;
+                let offset = match cl.format.int(prop::TEXT_VERTICAL_ALIGNMENT) {
+                    3 => (available - cell_height).div_int(2),
+                    5 => available - cell_height,
+                    _ => Fixed::ZERO,
+                };
+                for rd in 0..cl.row_span {
+                    for cd in 0..cl.col_span {
+                        offsets[((c + cd) + (r + rd) * columns) as usize] = offset;
+                    }
+                }
+            }
+        }
+        let td = &mut self.td[t];
+        td.cell_vertical_offsets = offsets;
+        let (bc2, border) = (td.border_cell.mul_int(2), td.fd.border);
+        let mut minimum_width = td.column_positions[0];
+        for w in &min_widths {
+            minimum_width += *w + bc2 + cell_spacing;
+        }
+        minimum_width += right_margin - border;
+        let mut maximum_width = td.column_positions[0];
+        for w in &max_widths {
+            if *w != FIXED_MAX {
+                maximum_width += *w + bc2 + cell_spacing;
+            }
+        }
+        maximum_width += right_margin - border;
+        (td.fd.minimum_width, td.fd.maximum_width) = (minimum_width, maximum_width);
+        // updateTableSize.
+        let fd = &td.fd;
+        let effective_top_margin = fd.top_margin + td.effective_top_border + fd.padding;
+        let effective_bottom_margin = fd.bottom_margin + td.effective_bottom_border + fd.padding;
+        let effective_left_margin = fd.left_margin + td.effective_left_border + fd.padding;
+        let effective_right_margin = fd.right_margin + td.effective_right_border + fd.padding;
+        let height = if fd.contents_height == Fixed::from_int(-1) {
+            td.row_positions[rows_u - 1] + td.heights[rows_u - 1] + fd.padding + fd.border + cell_spacing + effective_bottom_margin
+        } else {
+            effective_top_margin + fd.contents_height + effective_bottom_margin
+        };
+        let width = effective_left_margin + fd.contents_width + effective_right_margin;
+        td.fd.size = (width, height);
+        Ok(())
+    }
+}
+
+/// QTextLayout::boundingRect's y and height for a block's lines.
+/// Line y is relative to the layout here; the maximum starts at 0, as Qt's QFixed does.
+fn bounding_rect_y(l: &BlockLayout) -> (f64, f64) {
+    let Some(first) = l.lines.first() else { return (0.0, 0.0) };
+    let ymin = l.lines.iter().map(|x| x.y - l.y).fold(first.y - l.y, f64::min);
+    let ymax = l.lines.iter().map(|x| x.y - l.y + x.height).fold(0.0, f64::max);
+    (ymin, ymax - ymin)
+}
+
+/// A table's frameBoundingRect.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameRect {
+    pub object: i32,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 /// QTextDocumentLayout::pageCount after the app's setup: the whole document laid out.
 pub fn layout(doc: &Document, db: &mut FontDb) -> Result<DocumentLayout, Unsupported> {
-    // Tables import (their cells are blocks that start with a frame separator) but are not laid
-    // out yet (docs/epub-port.md phase 4).
-    if let Some(i) = doc.blocks.iter().position(|b| b.sep != crate::document::PARAGRAPH) {
-        return Err(Unsupported::Feature(i, "table"));
-    }
+    let (root_items, tables, owners) = frame_tree(doc)?;
+    let n = tables.len();
+    let mut lo = Layouter { doc, db, tables, td: vec![TableData::default(); n], root: FrameData::default(), out: vec![None; doc.blocks.len()], wrap: WrapMode::WrapAtWordBoundaryOrAnywhere };
+
     let ff = &doc.root_frame;
     // layoutFrame(root): width is the page width (QTextLength variable), height -1.
     let width = Fixed::from_real(doc.page_width.max(0.0));
@@ -352,53 +1320,40 @@ pub fn layout(doc: &Document, db: &mut FontDb) -> Result<DocumentLayout, Unsuppo
     let rm = round_real(ff.frame_right_margin());
     let border = round_real(ff.double(prop::FRAME_BORDER));
     let padding = round_real(ff.double(prop::FRAME_PADDING));
-    let eff_top = tm + border + padding;
-    let eff_bottom = bm + border + padding;
     let new_contents_width = width - (border + padding) - (border + padding) - lm - rm;
+    lo.root.effective_top_margin = tm + border + padding;
+    lo.root.effective_bottom_margin = bm + border + padding;
+    lo.root.contents_width = new_contents_width;
+    lo.root.contents_height = Fixed::from_int(-1);
     let x_left = lm + border + padding;
-    let mut ls = LayoutStruct {
-        x_left,
-        x_right: x_left + new_contents_width,
-        frame_y: Fixed::ZERO,
-        y: tm + border + padding,
-        contents_width: Fixed::ZERO,
-        page_height: Fixed::from_real(doc.page_height),
-        page_bottom: Fixed::ZERO,
-        page_top_margin: eff_top,
-        page_bottom_margin: eff_bottom,
-        floats: vec![],
-        pending_floats: vec![],
-    };
+    let mut ls = LayoutStruct::new(x_left, x_left + new_contents_width);
+    ls.y = tm + border + padding;
+    ls.page_height = Fixed::from_real(doc.page_height);
+    ls.page_top_margin = lo.root.effective_top_margin;
+    ls.page_bottom_margin = lo.root.effective_bottom_margin;
     if ls.page_height < Fixed::ZERO {
         ls.page_height = FIXED_MAX;
     }
     let current_page = if ls.page_height == Fixed::ZERO { 0 } else { (ls.frame_y / ls.page_height).truncate() };
     ls.page_bottom = ls.page_height * Fixed::from_int(current_page + 1) - ls.page_bottom_margin;
 
-    // layoutFlow over the blocks.
-    let mut out = Vec::with_capacity(doc.blocks.len());
-    let mut previous: Option<&Format> = None;
-    for (i, b) in doc.blocks.iter().enumerate() {
-        let bf = &b.format;
-        if bf.page_break_policy() & page_break::ALWAYS_BEFORE != 0 {
-            ls.new_page();
-        }
-        out.push(layout_block(doc, i, b, previous, &mut ls, db)?);
-        if bf.page_break_policy() & page_break::ALWAYS_AFTER != 0 {
-            ls.new_page();
-        }
-        previous = Some(bf);
-    }
+    lo.layout_flow(&root_items, &mut ls, Fixed::ZERO)?;
 
-    // A float at the bottom of the frame may make it taller.
-    for f in &ls.floats {
-        if !f.layout_dirty {
-            ls.y = ls.y.max(f.y + f.info.height);
-        }
-    }
     let height = ls.y + border + padding + bm;
     let page_count = if doc.page_height < 0.0 { 1 } else { (height.to_real() / doc.page_height).ceil() as i32 };
-    Ok(DocumentLayout { blocks: out, height: height.to_real(), page_count })
+    let mut blocks: Vec<BlockLayout> = std::mem::take(&mut lo.out).into_iter().map(|b| b.expect("every block laid out")).collect();
+    for (b, owner) in blocks.iter_mut().zip(&owners) {
+        let (x, y) = lo.offset(*owner);
+        b.rect = (b.x + x, b.y + y);
+    }
+    let frames = (0..n)
+        .map(|t| {
+            let (x, y) = lo.offset(Some((t, 0)));
+            let size = lo.td[t].fd.size;
+            FrameRect { object: lo.tables[t].object, x, y, width: size.0.to_real(), height: size.1.to_real() }
+        })
+        .collect();
+    Ok(DocumentLayout { blocks, frames, height: height.to_real(), page_count })
 }
 
 /// getLineHeightParams: (lineAdjustment, lineBreakHeight, lineHeight, lineBottom).
@@ -425,6 +1380,7 @@ fn layout_block(
     previous: Option<&Format>,
     ls: &mut LayoutStruct,
     db: &mut FontDb,
+    wrap: WrapMode,
 ) -> Result<BlockLayout, Unsupported> {
     let bf = &b.format;
     if bf.int(prop::LAYOUT_DIRECTION) == 1 {
@@ -445,10 +1401,13 @@ fn layout_block(
     let pos = (ls.x_left.to_real(), ls.y.to_real());
 
     let (mut items, script_runs, floats) = shape_block(doc, b, db, index)?;
+    if ls.in_cell && floats.iter().any(Option::is_some) {
+        return Err(Unsupported::Feature(index, "float in a table"));
+    }
     let block_engine = db.block_font(doc, &b.char_format).map_err(Unsupported::Font)?;
     let fonts = BlockFonts { db, block_engine, floats, float_requests: Default::default() };
     let attrs = init_char_attributes(&b.text, &script_runs, opt::TEXT_ENGINE);
-    let mut option = TextOption::default();
+    let mut option = TextOption { wrap, ..TextOption::default() };
     if bf.bool(prop::BLOCK_NON_BREAKABLE_LINES) || doc.page_width < 0.0 {
         option.wrap = WrapMode::ManualWrap;
     }
@@ -541,5 +1500,12 @@ fn layout_block(
         }
     }
     ls.y = ls.y.max(bottom);
-    Ok(BlockLayout { x: pos.0, y: pos.1, lines, min_width: e.min_width.to_real(), max_width: e.max_width.to_real() })
+    // The widths of the frame's content, which size table columns.
+    let margins = total_left + total_right;
+    ls.minimum_width = ls.minimum_width.max(Fixed::from_real(e.min_width.to_real()) + margins);
+    let max_w = Fixed::from_real(e.max_width.to_real()) + margins;
+    if max_w > Fixed::ZERO {
+        ls.maximum_width = if ls.maximum_width == FIXED_MAX { max_w } else { ls.maximum_width.max(max_w) };
+    }
+    Ok(BlockLayout { x: pos.0, y: pos.1, lines, min_width: e.min_width.to_real(), max_width: e.max_width.to_real(), rect: (0.0, 0.0) })
 }
