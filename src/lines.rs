@@ -1546,3 +1546,98 @@ impl File {
 
 #[cfg(test)]
 mod tests;
+
+/// An image item's value (kind 7, reader FUN_1409a1b20, docs/traces/images.md 1.2), read from
+/// the bytes ItemValue::Raw keeps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageValue {
+    /// Field 1, the LWW UUID: the SceneImagesTable key, its 16 bytes as stored.
+    pub key: [u8; 16],
+    /// Field 3: vertices of x, y (scene units), u, v.
+    pub verts: Vec<[f32; 4]>,
+    /// Field 4: triangle indices.
+    pub indices: Vec<u32>,
+}
+
+impl ImageValue {
+    pub fn read(bytes: &[u8]) -> Result<ImageValue> {
+        let mut r = Rd::new(bytes, 0, bytes.len(), Default::default());
+        let mut lww = r.sub(1)?.context("image value has no key")?;
+        Id::read(&mut lww, 1)?;
+        let mut k = lww.sub(2)?.context("image key has no value")?;
+        let key: [u8; 16] = k.take(16)?.try_into()?;
+        Id::read(&mut r, 2)?;
+        let mut v = r.sub(3)?.context("image value has no vertices")?;
+        let n = v.varint()? as usize;
+        // FUN_1409a94b0: whole 16-byte vertices only.
+        ensure!(n % 4 == 0, "Parsing verticies failed");
+        let mut verts = Vec::with_capacity(n / 4);
+        for _ in 0..n / 4 {
+            verts.push([v.f32()?, v.f32()?, v.f32()?, v.f32()?]);
+        }
+        let mut ix = r.sub(4)?.context("image value has no indices")?;
+        let n = ix.varint()? as usize;
+        let indices = (0..n).map(|_| ix.u32()).collect::<Result<_>>()?;
+        Ok(ImageValue { key, verts, indices })
+    }
+
+    /// The writer's form (FUN_1409a9720): field 1 at `ts`, field 2 `change`, the vertices and
+    /// the fixed index list. For tests and for placing images.
+    pub fn write(&self, ts: Id, change: Id) -> Vec<u8> {
+        let mut w = Wr::default();
+        w.sub(1, |w| {
+            ts.write(w, 1);
+            w.sub(2, |w| w.bytes(&self.key));
+        });
+        change.write(&mut w, 2);
+        w.sub(3, |w| {
+            w.varint(self.verts.len() as u64 * 4);
+            for v in &self.verts {
+                v.iter().for_each(|x| w.f32(*x));
+            }
+        });
+        w.sub(4, |w| {
+            w.varint(self.indices.len() as u64);
+            self.indices.iter().for_each(|x| w.u32(*x));
+        });
+        w.v
+    }
+}
+
+/// SceneImagesTable (tag 0x0e, FUN_1409f03e0) from a block body kept raw: each key and its
+/// resource file name (field 1 of the entry, an LWW string).
+pub fn images_table(body: &[u8]) -> Result<Vec<([u8; 16], String)>> {
+    let mut r = Rd::new(body, 0, body.len(), Default::default());
+    let Some(mut t) = r.sub(1)? else { return Ok(Vec::new()) };
+    let n = t.varint()?;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let mut e = t.sub(0)?.context("image table entry")?;
+        let key: [u8; 16] = e.take(16)?.try_into()?;
+        let mut l = e.sub(1)?.context("image table entry has no name")?;
+        Id::read(&mut l, 1)?;
+        let mut s = l.sub(2)?.context("image name has no value")?;
+        let name = Str::read_body(&mut s)?.text();
+        out.push((key, name));
+    }
+    Ok(out)
+}
+
+/// The table's block body (version 3) for the given entries, with no rect (the app writes it
+/// absent, images.md "Corrections").
+pub fn write_images_table(entries: &[([u8; 16], String)], ts: Id) -> Vec<u8> {
+    let mut w = Wr::default();
+    w.sub(1, |w| {
+        w.varint(entries.len() as u64);
+        for (k, name) in entries {
+            w.sub(0, |w| {
+                w.bytes(k);
+                w.sub(1, |w| {
+                    ts.write(w, 1);
+                    w.sub(2, |w| Str { encoding: 1, bytes: name.as_bytes().to_vec() }.write_body(w));
+                });
+            });
+        }
+    });
+    w.v
+}

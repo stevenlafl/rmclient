@@ -71,6 +71,13 @@ pub fn content_bounds(scene: &Scene) -> Option<(f64, f64, f64, f64)> {
                 add(x + ox, y + oy, x + ox + w, y + oy + h);
             }
         }
+        // SceneImageItem slot +0x18: the item transform's mapRect of its rect.
+        ItemValue::Raw { kind: 7, bytes } => {
+            if let Some((_, g)) = crate::scene::image(bytes) {
+                let (l, t, r, bt) = crate::images::bounds(&g);
+                add(l + ox, t + oy, r + ox, bt + oy);
+            }
+        }
         _ => {}
     });
     if let Some((l, t, r, bt)) = scene.text.as_ref().and_then(|t| t.bounds) {
@@ -198,6 +205,10 @@ pub struct VPath {
 pub enum Style {
     /// width in scene units, cap (0 flat, 1 square, 2 round), join (0 bevel, 1 miter, 2 round)
     Stroke { width: f64, cap: u8, join: u8 },
+    /// An image item through the painter's addImage (4.1): the decoded picture over the unit
+    /// rect (-0.5, -0.5, 1, 1) under `m`, the item transform then the anchor offset (Qt's
+    /// m11, m12, m21, m22, dx, dy). No runs; colour and darken unused.
+    Image { pic: std::sync::Arc<tiny_skia::Pixmap>, m: crate::images::Geometry },
     Fill { even_odd: bool },
 }
 
@@ -261,6 +272,16 @@ pub fn vectorize(scene: &Scene) -> Vec<VPath> {
             let blend = matches!(tool, 5 | 18 | 23);
             let e = raster_tools.entry(color).or_insert(blend);
             *e &= blend;
+        }
+        // Images join the output list in sequence order; one with no picture is left out
+        // (images.md 3: no placeholder in PDF or SVG).
+        ItemValue::Raw { kind: 7, bytes } => {
+            if let Some((v, g)) = crate::scene::image(bytes)
+                && let Some(pic) = scene.images.get(&v.key)
+            {
+                let m = [g[0], g[1], g[2], g[3], g[4] + off.0, g[5] + off.1];
+                out.push(VPath { color: 0, darken: false, kind: Style::Image { pic, m }, runs: Vec::new() });
+            }
         }
         ItemValue::Glyph(g) => {
             let c = g.color.unwrap_or(0);
@@ -453,6 +474,19 @@ fn hex(c: u32) -> String {
 
 /// The SVG painter (vtable 0x140ffe2e0) for one path.
 pub fn svg_path(p: &VPath) -> String {
+    if let Style::Image { pic, m } = &p.kind {
+        // addImage FUN_140595570; a picture that will not encode is left out.
+        let Ok(png) = pic.encode_png() else {
+            log::warn!("Failed to write image for SVG export:");
+            return String::new();
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+        let n: Vec<String> = m.iter().map(|x| g6(*x)).collect();
+        return format!(
+            "<image width=\"1\" height=\"1\" x=\"-0.5\" y=\"-0.5\" preserveAspectRatio=\"none\" transform=\"matrix({})\" xlink:href=\"data:image/png;base64,{b64}\"/>\n",
+            n.join(",")
+        );
+    }
     let mut s = String::from("<g><path");
     if p.darken {
         s += " style=\"mix-blend-mode: darken\"";
@@ -466,6 +500,7 @@ pub fn svg_path(p: &VPath) -> String {
                 s += " fill-rule=\"evenodd\"";
             }
         }
+        Style::Image { .. } => unreachable!(),
         Style::Stroke { width, cap, join } => {
             let cap = ["butt", "square", "round"][*cap as usize];
             let join = ["bevel", "miter", "round"][*join as usize];
@@ -706,7 +741,10 @@ pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_pa
                         }
                     }
                     for vp in vectorize(sc) {
-                        add_path(b, pg, &vp, &xf);
+                        match &vp.kind {
+                            Style::Image { pic, m } => add_image(b, target, pg, pic, m, &xf),
+                            _ => add_path(b, pg, &vp, &xf),
+                        }
                     }
                 }
                 b.FPDFPage_GenerateContent(pg);
@@ -854,6 +892,7 @@ unsafe fn add_path(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, pg: pd
                 b.FPDFPageObj_SetFillColor(obj, r, g, bl, a);
                 b.FPDFPath_SetDrawMode(obj, if *even_odd { 1 } else { 2 }, 0);
             }
+            Style::Image { .. } => {}
         }
         for run in &p.runs {
             for (i, &(x, y)) in run.iter().enumerate() {
@@ -865,6 +904,63 @@ unsafe fn add_path(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, pg: pd
                 }
             }
         }
+        b.FPDFPage_InsertObject(pg, obj);
+    }
+}
+
+/// addImage FUN_14059c390: the picture as a BGRA bitmap (the app's non-RGB32 branch; an
+/// opaque JPEG would be BGRx there, the same pixels) in an image object whose matrix maps the
+/// unit square onto the item's rect through the page transform.
+unsafe fn add_image(
+    b: &dyn pdfium_render::prelude::PdfiumLibraryBindings,
+    doc: pdfium_render::prelude::FPDF_DOCUMENT,
+    pg: pdfium_render::prelude::FPDF_PAGE,
+    pic: &tiny_skia::Pixmap,
+    m: &crate::images::Geometry,
+    xf: &PdfXf,
+) {
+    // Straight (not premultiplied) BGRA, as QImage Format_ARGB32 lays it out.
+    let mut buf: Vec<u8> = pic
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.blue(), c.green(), c.red(), c.alpha()]
+        })
+        .collect();
+    let (w, h) = (pic.width() as i32, pic.height() as i32);
+    // Item point for image space (s, t), t = 1 at the picture's top row, then scene, then page.
+    let at = |s: f64, t: f64| {
+        let (x, y) = (-0.5 + s, -0.5 + (1.0 - t));
+        xf.map(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+    };
+    let (o, sx, ty) = (at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0));
+    let mat = pdfium_render::prelude::FS_MATRIX {
+        a: (sx.0 - o.0) as f32,
+        b: (sx.1 - o.1) as f32,
+        c: (ty.0 - o.0) as f32,
+        d: (ty.1 - o.1) as f32,
+        e: o.0 as f32,
+        f: o.1 as f32,
+    };
+    // SAFETY: buf outlives the bitmap, which SetBitmap copies before it is destroyed; the
+    // object is handed to the page by InsertObject or destroyed.
+    unsafe {
+        let obj = b.FPDFPageObj_NewImageObj(doc);
+        if obj.is_null() {
+            log::warn!("Failed to create PDF image object");
+            return;
+        }
+        let bm = b.FPDFBitmap_CreateEx(w, h, 4, buf.as_mut_ptr() as *mut std::ffi::c_void, w * 4);
+        if bm.is_null() {
+            log::warn!("Failed to create PDF bitmap");
+            b.FPDFPageObj_Destroy(obj);
+            return;
+        }
+        let mut pages = [pg];
+        b.FPDFImageObj_SetBitmap(pages.as_mut_ptr(), 1, obj, bm);
+        b.FPDFBitmap_Destroy(bm);
+        b.FPDFPageObj_SetMatrix(obj, &mat);
         b.FPDFPage_InsertObject(pg, obj);
     }
 }
@@ -948,6 +1044,60 @@ mod tests {
             b.FPDF_CloseDocument(d);
             v
         }
+    }
+
+    /// A notebook whose one page has a 4 x 2 picture placed at (100, 200), 300 x 150, and an
+    /// item whose picture is missing.
+    fn image_doc(tag: &str) -> (PathBuf, &'static str) {
+        let dir = std::env::temp_dir().join(format!("rmclient-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let nb = "11111111-1111-4111-8111-111111111111";
+        std::fs::create_dir_all(dir.join(nb).join("a")).unwrap();
+        std::fs::write(dir.join(format!("{nb}.content")), r#"{"fileType":"notebook","formatVersion":1,"pages":["a"]}"#).unwrap();
+        let mut pic = tiny_skia::Pixmap::new(4, 2).unwrap();
+        pic.fill(tiny_skia::Color::from_rgba8(200, 30, 30, 255));
+        std::fs::write(crate::images::resource_dir(&dir, nb, "a").join("p.png"), pic.encode_png().unwrap()).unwrap();
+        let table = [([1u8; 16], "p.png".to_string()), ([2u8; 16], "gone.png".to_string())];
+        let items = [crate::images::placed([1; 16], (100.0, 200.0), 300.0, 150.0, 0.0), crate::images::placed([2; 16], (0.0, 900.0), 100.0, 100.0, 0.0)];
+        std::fs::write(dir.join(nb).join("a.rm"), crate::images::page_with(&table, &items)).unwrap();
+        (dir, nb)
+    }
+
+    #[test]
+    fn images_in_svg_and_pdf_exports() {
+        let (dir, nb) = image_doc("imgexport");
+        let doc = Doc::open(&dir, nb);
+        let (page, err) = doc.page(0);
+        assert!(err.is_none());
+        // SVG: one <image> with the item transform as its matrix; the missing one left out.
+        let s = svg_page(&page, false, "x").unwrap();
+        assert_eq!(s.matches("<image width=").count(), 1, "{s}");
+        assert!(s.contains("<image width=\"1\" height=\"1\" x=\"-0.5\" y=\"-0.5\" preserveAspectRatio=\"none\" transform=\"matrix(300,0,0,150,100,200)\" xlink:href=\"data:image/png;base64,"));
+        // PNG: drawn at the item, the placeholder outline where the picture is missing.
+        let mut c = Canvas::new(1404, 1872, 0xffffffff);
+        page.scene.as_ref().unwrap().draw_tree(&mut c, Xform { m11: 1.0, m22: 1.0, dx: 702.0, dy: 0.0 });
+        assert_eq!(c.px[200 * 1404 + 802] & 0xffffff, 0xc81e1e);
+        assert_ne!(c.px[900 * 1404 + 652] & 0xffffff, 0xffffff, "placeholder outline at x = -50");
+        // PDF: one image object, nothing for the missing picture.
+        crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        let out = pdf_document(&doc, false, None, false, &mut |_| true).unwrap();
+        assert_eq!(inspect(&out)[0].2, 1);
+        let b = crate::pdf::pdfium().unwrap().bindings();
+        unsafe {
+            let d = b.FPDF_LoadMemDocument(&out, None);
+            let p = b.FPDF_LoadPage(d, 0);
+            let o = b.FPDFPage_GetObject(p, 0);
+            assert_eq!(b.FPDFPageObj_GetType(o), 3, "image object");
+            let (mut l, mut bt, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
+            b.FPDFPageObj_GetBounds(o, &mut l, &mut bt, &mut r, &mut t);
+            // x from -50 to 250 scene units, page left at -702: 652..952 x 72/227 pt.
+            let k = 72.0 / 227.0;
+            assert!((l - 652.0 * k).abs() < 0.05 && (r - 952.0 * k).abs() < 0.05, "{l} {r}");
+            assert!((t - (1872.0 - 125.0) * k).abs() < 0.05 && (bt - (1872.0 - 275.0) * k).abs() < 0.05, "{bt} {t}");
+            b.FPDF_ClosePage(p);
+            b.FPDF_CloseDocument(d);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

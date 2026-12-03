@@ -26,6 +26,8 @@ pub struct Scene {
     /// The root text as drawn (root-text.md), when the page has text and the app's fonts are
     /// here.
     pub text: Option<RootText>,
+    /// The SceneImagesTable and where its pictures are read from (images.md 2).
+    pub images: crate::images::Store,
 }
 
 /// A page's typed text, laid out: what to draw and its box (the root text bounds).
@@ -49,8 +51,13 @@ impl Scene {
         let mut by_parent: HashMap<Id, Vec<Item>> = HashMap::new();
         let mut anchors: HashMap<Id, Anchor> = HashMap::new();
         let mut root_text = None;
+        let mut images = HashMap::new();
         for b in &f.blocks {
             match &b.body {
+                BlockBody::Raw(body) if b.tag == crate::lines::tag::SCENE_IMAGES_TABLE => match crate::lines::images_table(body) {
+                    Ok(t) => images.extend(t),
+                    Err(e) => log::warn!("image table: {e:#}"),
+                },
                 BlockBody::TreeNode(n) => {
                     if let Some(id) = n.id {
                         let v = n.visible.as_ref().and_then(|l| l.value).map(|v| v != 0).unwrap_or(true);
@@ -119,7 +126,7 @@ impl Scene {
                 offsets.insert(node, (x, py));
             }
         }
-        Scene { visible, children, background_visible, paper_size, offsets, text }
+        Scene { visible, children, background_visible, paper_size, offsets, text, images: crate::images::Store::new(images) }
     }
 
     /// The note page's paper rect in scene units: QRectF(-pw/2, 0, pw, ph).
@@ -220,7 +227,16 @@ impl Scene {
                     let rects = g.rects.as_ref().map(|r| r.v.0.clone()).unwrap_or_default();
                     r.glyph(&rects, g.color.unwrap_or(0), g.argb.unwrap_or(0xff000000));
                 }
-                // Images (kind 7) and anything else: not drawn yet (ISSUES).
+                // SceneImageItem: the batch is flushed, then the item paints itself
+                // (images.md 1.4).
+                Some(ItemValue::Raw { kind: 7, bytes }) => {
+                    r.flush();
+                    batch = None;
+                    if let Some((v, g)) = image(bytes) {
+                        let pic = self.images.get(&v.key);
+                        crate::images::draw(r.canvas, r.xf, &g, pic.as_deref());
+                    }
+                }
                 _ => {
                     r.flush();
                     batch = None;
@@ -229,6 +245,14 @@ impl Scene {
         }
         r.snapshot = saved;
     }
+}
+
+/// An image item's value and placement; one the reader refuses is logged and not drawn
+/// ("Failed to get image geometry with the error message:"; what the app then draws is open).
+pub fn image(bytes: &[u8]) -> Option<(crate::lines::ImageValue, crate::images::Geometry)> {
+    let v = crate::lines::ImageValue::read(bytes).map_err(|e| log::warn!("image item: {e:#}")).ok()?;
+    let g = crate::images::geometry(&v).map_err(|e| log::warn!("Failed to get image geometry with the error message: {e}")).ok()?;
+    Some((v, g))
 }
 
 fn value(i: &Item) -> Option<&ItemValue> {
@@ -295,7 +319,11 @@ impl Doc {
         let scene = self.pages.get(i).and_then(|(pid, _)| {
             let bytes = std::fs::read(self.dir.join(&self.id).join(format!("{pid}.rm"))).ok()?;
             match crate::lines::File::read(&bytes) {
-                Ok(f) => Some(Scene::from_file(&f)),
+                Ok(f) => {
+                    let mut s = Scene::from_file(&f);
+                    s.images.dir = Some(crate::images::resource_dir(&self.dir, &self.id, pid));
+                    Some(s)
+                }
                 Err(e) => {
                     err = Some(format!("{e:#}"));
                     None

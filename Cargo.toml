@@ -37,6 +37,8 @@ size = "=0.5.0"
 harfrust = "0.15"
 # Already in the tree through eframe: path filling and stroking, and glyph outlines.
 tiny-skia = "0.11"
+# Already in the tree through eframe; jpeg for pictures on pages (docs/traces/images.md 2).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ab_glyph = "0.2"
 # Already in the tree: statvfs for the page edits' free-space checks, SHA-1 for the
 # library authorId (QUuid::createUuidV5).

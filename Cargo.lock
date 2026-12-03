@@ -2239,6 +2239,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3797,6 +3799,7 @@ dependencies = [
  "futures-util",
  "harfrust",
  "hex",
+ "image",
  "libc",
  "log",
  "md-5",

@@ -2,9 +2,9 @@
 # Screenshot of the document view: desk B uploads a notebook (one page from the rmscene
 # fixtures) and a PDF (a generated page with ink over it) to a bench; desk A downloads them,
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
-#   (cd client && cargo build --release --bin rmclient --example import) && (cd ../cloud/bench && cargo build --release)
+#   (cd client && cargo build --release --bin rmclient --example import --example image_page) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
 # whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
@@ -19,7 +19,9 @@
 # the Export dialog on the locked PDF, which asks for its password first; export-page opens the
 # notebook and then Export, which is page mode on the current page; overview opens the
 # templates notebook's page overview with page 2 selected; overview-dup then duplicates it
-# (the copy lands as page 3, selected) and overview-delete asks to delete it.
+# (the copy lands as page 3, selected) and overview-delete asks to delete it; images opens a
+# page with a picture placed twice (once rotated) and an item whose picture file is missing
+# (examples/image_page.rs; the placeholder's icon needs the app's resources).
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -112,12 +114,33 @@ if [ "$WHICH" = templates ] || [ "${WHICH%%-*}" = overview ]; then
   meta "Templates" "${PAGE:-0}" >"$LIB/$TPL.metadata"
   TEMPLATES="P Lines small,P Grid medium,P Hexagon small,P Calligraphy large,P Week US,Isometric" content notebook t1 t2 t3 t4 t5 t6 >"$LIB/$TPL.content"
 fi
+IMG=77777777-7777-4777-8777-777777777777
+if [ "$WHICH" = images ]; then
+  meta "Images" >"$LIB/$IMG.metadata"
+  content notebook i1 >"$LIB/$IMG.content"
+  mkdir -p "$LIB/$IMG/i1"
+  # 240 x 160 RGBA: a colour gradient with a fading top-right corner and a dark frame.
+  python3 -I - "$LIB/$IMG/i1/pic.png" <<'PY'
+import sys,zlib,struct
+w,h=240,160; rows=b""
+for y in range(h):
+    r=b"\0"
+    for x in range(w):
+        edge=x<6 or y<6 or x>=w-6 or y>=h-6
+        a=255 if x<w-60 or y>=50 else int(255*(1-(x-(w-60))/60))
+        r+=bytes((30,30,30,255)) if edge else bytes((x*255//w,y*255//h,180,a))
+    rows+=r
+ck=lambda t,d: struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d))
+open(sys.argv[1],"wb").write(b"\x89PNG\r\n\x1a\n"+ck(b"IHDR",struct.pack(">IIBBBBB",w,h,8,6,0,0,0))+ck(b"IDAT",zlib.compress(rows))+ck(b"IEND",b""))
+PY
+  "$C/target/release/examples/image_page" "$LIB/$IMG/i1.rm" pic.png gone.png
+fi
 if [ "$WHICH" = imported ]; then
   cp "$LIB/$PDF.pdf" "$W/Report.pdf"
   "$C/target/release/examples/import" "$LIB" "$W/Report.pdf" >/dev/null
 fi
 prof b sync >/dev/null
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL; [ "$WHICH" = images ] && ID=$IMG
 kwin_wayland --virtual --socket wayland-rmdoc --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
 KP=$!
 trap 'kill $BP $KP 2>/dev/null; sleep 0.5; rm -rf "${W:?}"' EXIT
