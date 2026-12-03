@@ -61,15 +61,12 @@ pub fn from_local_8bit(b: &[u8]) -> String {
 fn rewrite_each(s: &mut String, re: &Regex, mut edit: impl FnMut(&regex::Captures) -> Option<Vec<(usize, usize, String)>>) -> i32 {
     let mut count = 0;
     let mut from = 0;
-    loop {
-        let Some(c) = re.captures_at(s, from) else { break };
+    while let Some(c) = re.captures_at(s, from) {
         let whole_end = c.get(0).unwrap().end();
         match edit(&c) {
             None => from = whole_end,
             Some(edits) => {
                 // Each edit is given in the string as it is after the edits before it.
-                let edits: Vec<_> = edits;
-                drop(c);
                 let mut next = 0;
                 for (start, end, text) in edits {
                     s.replace_range(start..end, &text);
