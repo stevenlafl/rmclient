@@ -776,9 +776,8 @@ pub mod edit {
     }
 
     /// importFromUrls (FUN_1404a0b30): each unsupported file logs "unsupported file type: {}"
-    /// and is skipped; each supported one is imported into `parent`. PDF and EPUB import (a
-    /// new Document with generated cPages, the page count and title from the renderer) is not
-    /// built. Returns one result per supported file.
+    /// and is skipped; each supported one is imported into `parent`. EPUB import is not built
+    /// (it needs the app's pagination). Returns one result per supported file.
     pub fn import_files(dir: &Path, files: &[std::path::PathBuf], parent: &str) -> Vec<Result<String>> {
         let mut out = Vec::new();
         for f in files {
@@ -787,10 +786,13 @@ pub mod edit {
                 continue;
             }
             let rmdoc = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmdoc"));
+            let pdf = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
             out.push(if rmdoc {
                 import_rmdoc(dir, f, parent).inspect_err(|e| log::warn!("Something went wrong when importing {}: {e:#}", f.display()))
+            } else if pdf {
+                import_pdf(dir, f, parent, "").inspect_err(|e| log::warn!("Something went wrong when importing {}: {e:#}", f.display()))
             } else {
-                Err(anyhow::anyhow!("PDF and EPUB import are not built yet: {}", f.display()))
+                Err(anyhow::anyhow!("EPUB import is not built yet: {}", f.display()))
             });
         }
         out
@@ -845,6 +847,134 @@ pub mod edit {
         let Value::Object(m) = m else { unreachable!() };
         write_json(&to.join(format!("{new}.metadata")), &m)?;
         Ok(new)
+    }
+
+    /// The import job for a PDF (FUN_14049dd90 -> FUN_14049e600, docs/traces/import.md 7): a
+    /// new id, the file copied byte for byte to `<id>.pdf`, then pdfium with no password. A
+    /// wrong-password PDF is kept, locked, with no pages and no thumbnail until it is unlocked
+    /// (`set_pdf_pages`); any other failure removes the copy ("Failed to read imported
+    /// document"). `source` stays "" (the file dialog and drops pass no options). Not done:
+    /// the free-space check (FUN_14049f9f0's threshold was not read). documentMetadata is
+    /// written as `{}` when the PDF has neither title nor author (inferred).
+    pub fn import_pdf(dir: &Path, file: &Path, parent: &str, visual_name: &str) -> Result<String> {
+        ensure!(file.exists(), "Dropped non-existent file");
+        let id = uuid::Uuid::new_v4().to_string();
+        let dst = dir.join(format!("{id}.pdf"));
+        std::fs::copy(file, &dst).context("Unable to copy in new file")?;
+        log::info!("copy '{}' -> '{}'", file.display(), dst.display());
+        let bytes = std::fs::read(&dst)?;
+        let (info, locked) = match crate::pdf::import_info(&bytes, None) {
+            Ok(i) => (i, false),
+            Err(e) if e.to_string() == "incorrect password" => (crate::pdf::ImportInfo { pages: 0, title: String::new(), author: String::new(), landscape: false }, true),
+            Err(e) => {
+                std::fs::remove_file(&dst).ok();
+                return Err(e.context(format!("Failed to read imported document {}", dst.display())));
+            }
+        };
+        // visualName, else completeBaseName (a.b.pdf gives a.b); a PDF keeps it over its title.
+        let name = if visual_name.is_empty() {
+            let n = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            n.rsplit_once('.').map_or(n.clone(), |(b, _)| b.to_owned())
+        } else {
+            visual_name.to_owned()
+        };
+        let orientation = if info.landscape { "landscape" } else { "portrait" };
+        let mut dm = Map::new();
+        if !info.title.is_empty() {
+            dm.insert("title".into(), json!(info.title));
+        }
+        if !info.author.is_empty() {
+            dm.insert("authors".into(), json!([info.author]));
+        }
+        let c = json!({
+            "coverPageNumber": 0,
+            "customZoomCenterX": 0,
+            "customZoomCenterY": 936,
+            "customZoomOrientation": orientation,
+            "customZoomPageHeight": 1872,
+            "customZoomPageWidth": 1404,
+            "customZoomScale": 1,
+            "documentMetadata": dm,
+            "extraMetadata": {},
+            "fileType": "pdf",
+            "fontName": "",
+            "formatVersion": 1,
+            "lineHeight": 100,
+            "orientation": orientation,
+            "originalPageCount": 0,
+            "pageCount": 0,
+            "pageTags": [],
+            "redirectionPageMap": [],
+            "sizeInBytes": "0",
+            "tags": [],
+            "textAlignment": "justify",
+            "textScale": 1,
+            "zoomMode": "bestFit",
+        });
+        let Value::Object(mut c) = c else { unreachable!() };
+        if locked {
+            c.insert("lockedByPassword".into(), Value::Bool(true));
+        }
+        write_json(&dir.join(format!("{id}.content")), &c)?;
+        // onImported: the job's collection, or root when the id is not a collection.
+        let is_collection = read_meta(dir, parent).is_ok_and(|m| m.get("type").and_then(Value::as_str) == Some("CollectionType"));
+        let parent = if parent == TRASH_ID || is_collection { parent } else { "" };
+        let now = now_ms();
+        let m = json!({
+            "createdTime": now,
+            "lastModified": now,
+            "lastOpened": "0",
+            "lastOpenedPage": 0,
+            "new": false,
+            "parent": parent,
+            "pinned": false,
+            "source": "",
+            "type": "DocumentType",
+            "visibleName": name,
+        });
+        let Value::Object(m) = m else { unreachable!() };
+        write_json(&dir.join(format!("{id}.metadata")), &m)?;
+        if !locked {
+            set_pdf_pages(dir, &id, info.pages)?;
+            // The page 0 StoreThumbnail request (skipped for a locked PDF).
+            if let Err(e) = crate::thumbs::generate(&crate::scene::Doc::open(dir, &id), 0) {
+                log::warn!("import thumbnail for {id}: {e:#}");
+            }
+        }
+        store_size(dir, &id)?;
+        log::info!("returning document");
+        Ok(id)
+    }
+
+    /// doSetPageCount(max(n, 1)) from the worker's first load, stored by "Initial load
+    /// triggered page changes" (import.md 4): n new page ids with template "" and redirection
+    /// i, originalPageCount n, and a .pagedata of n empty lines. A no-op when the document
+    /// already has pages.
+    pub fn set_pdf_pages(dir: &Path, id: &str, n: usize) -> Result<()> {
+        let p = dir.join(format!("{id}.content"));
+        let mut c: Map<String, Value> = match std::fs::read(&p).ok().map(|b| serde_json::from_slice::<Value>(&b)) {
+            Some(Ok(Value::Object(m))) => m,
+            _ => bail!("Invalid content for {id}"),
+        };
+        if c.get("pages").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+            return Ok(());
+        }
+        let n = n.max(1);
+        let pages: Vec<Value> = (0..n).map(|_| Value::String(uuid::Uuid::new_v4().to_string())).collect();
+        c.insert("pages".into(), Value::Array(pages));
+        c.insert("redirectionPageMap".into(), Value::Array((0..n).map(|i| json!(i)).collect()));
+        c.insert("originalPageCount".into(), json!(n));
+        c.insert("pageCount".into(), json!(n));
+        write_json(&p, &c)?;
+        crate::sync::write_atomic(&dir.join(format!("{id}.pagedata")), "\n".repeat(n).as_bytes())
+    }
+
+    /// storeAuxiliaryData's sizeInBytes: what is on disk now (FUN_14083df70).
+    fn store_size(dir: &Path, id: &str) -> Result<()> {
+        let p = dir.join(format!("{id}.content"));
+        let Value::Object(mut c) = serde_json::from_slice::<Value>(&std::fs::read(&p)?)? else { bail!("Invalid content for {id}") };
+        c.insert("sizeInBytes".into(), Value::String(super::disk_size(dir, id).to_string()));
+        write_json(&p, &c)
     }
 
     /// importBundle (documentimporter.cpp FUN_14049fbf0) for an `.rmdoc`: a zip whose first
@@ -1076,6 +1206,53 @@ mod tests {
 
     fn ent(id: &str, name: &str, kind: Kind, ft: FileType, parent: &str, lm: i64, pinned: bool) -> Entry {
         Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1, locked_by_password: false }
+    }
+
+    #[test]
+    fn a_pdf_import_writes_what_the_app_writes() {
+        crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        let dir = std::env::temp_dir().join(format!("rmclient-pdfimport-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        let src = dir.join("in/My notes.v2.pdf");
+        std::fs::write(&src, crate::pdf::tests::square_pdf()).unwrap();
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let id = edit::import_pdf(&lib, &src, "", "").unwrap();
+        let read = |x: &str| serde_json::from_slice::<Value>(&std::fs::read(lib.join(format!("{id}{x}"))).unwrap()).unwrap();
+        assert_eq!(std::fs::read(lib.join(format!("{id}.pdf"))).unwrap(), std::fs::read(&src).unwrap(), "copied byte for byte");
+        let m = read(".metadata");
+        assert_eq!(m["visibleName"], "My notes.v2");
+        assert_eq!((m["source"].as_str(), m["new"].as_bool(), m["lastOpened"].as_str()), (Some(""), Some(false), Some("0")));
+        let c = read(".content");
+        assert_eq!(c["formatVersion"], 1);
+        assert_eq!((c["pageCount"].as_i64(), c["originalPageCount"].as_i64()), (Some(1), Some(1)));
+        assert_eq!(c["redirectionPageMap"], serde_json::json!([0]));
+        assert_eq!(c["orientation"], "portrait");
+        assert_eq!((c["textAlignment"].as_str(), c["zoomMode"].as_str(), c["customZoomCenterY"].as_i64()), (Some("justify"), Some("bestFit"), Some(936)));
+        assert!(c.get("cPages").is_none() && c.get("lockedByPassword").is_none());
+        assert!(c["sizeInBytes"].as_str().unwrap().parse::<i64>().unwrap() > 0);
+        let pid = c["pages"][0].as_str().unwrap();
+        assert_eq!(std::fs::read(lib.join(format!("{id}.pagedata"))).unwrap(), b"\n");
+        assert!(lib.join(format!("{id}.thumbnails/{pid}.png")).exists());
+        assert!(!lib.join(&id).exists(), "no page folder");
+        // A wrong-password PDF is kept, locked, with no pages or thumbnail until unlocked.
+        let locked = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pdf/locked-secret.pdf");
+        let lid = edit::import_pdf(&lib, Path::new(locked), "", "").unwrap();
+        let c = serde_json::from_slice::<Value>(&std::fs::read(lib.join(format!("{lid}.content"))).unwrap()).unwrap();
+        assert_eq!(c["lockedByPassword"], true);
+        assert!(c.get("pages").is_none());
+        assert!(!lib.join(format!("{lid}.thumbnails")).exists());
+        edit::set_pdf_pages(&lib, &lid, 1).unwrap();
+        let e = load(&lib).into_iter().find(|e| e.id == lid).unwrap();
+        assert!(e.locked_by_password && e.page_ids.len() == 1);
+        // Anything else that pdfium cannot read leaves nothing behind.
+        let bad = dir.join("in/bad.pdf");
+        std::fs::write(&bad, b"not a pdf").unwrap();
+        let before = std::fs::read_dir(&lib).unwrap().count();
+        assert!(edit::import_pdf(&lib, &bad, "", "").is_err());
+        assert_eq!(std::fs::read_dir(&lib).unwrap().count(), before);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

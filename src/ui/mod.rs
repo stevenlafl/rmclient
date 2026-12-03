@@ -1050,11 +1050,17 @@ impl App {
                 // unlockWithPassword: the worker loads the PDF with it; result 2 is
                 // invalidPassword, anything else counts as loaded (a real load error then shows
                 // in the view).
-                let ok = match bytes.map(|b| crate::pdf::OpenPage::open(std::sync::Arc::new(b), 0, Some(&pw))) {
-                    Some(Err(e)) => e.to_string() != "incorrect password",
-                    _ => true,
-                };
+                let res = bytes.map(|b| crate::pdf::import_info(&b, Some(&pw)));
+                let ok = !matches!(&res, Some(Err(e)) if e.to_string() == "incorrect password");
                 if ok {
+                    // A PDF imported locked gets its pages from this first load (doSetPageCount,
+                    // stored by the initial-load handler; import.md 4).
+                    if let Some(Ok(info)) = &res
+                        && self.entries.iter().any(|e| e.id == id && e.page_ids.is_empty())
+                    {
+                        let n = info.pages;
+                        self.quiet_edit("doSetPageCount", |d| crate::library::edit::set_pdf_pages(d, &id, n));
+                    }
                     self.password = None;
                     self.open_unlocked(&ctx, &id, page, Some(pw));
                 } else if let Some(d) = self.password.as_mut() {
@@ -1833,7 +1839,7 @@ mod tests {
         app.import(vec![bundle, base.join("a.txt"), base.join("a.pdf")]);
         let e = app.entries.iter().find(|e| e.name == "From bundle").expect("imported");
         assert_eq!(e.parent, f);
-        assert_eq!(app.entries.len(), 2, "the .txt and the PDF add nothing");
+        assert_eq!(app.entries.len(), 2, "the .txt and the unreadable PDF add nothing");
         assert!(app.toast.is_none(), "a failed import shows nothing, as in the app");
         // Export as rM file into a folder: one <name>.rmdoc, never over an existing file.
         let id = app.entries.iter().find(|e| e.name == "From bundle").unwrap().id.clone();

@@ -54,6 +54,61 @@ pub fn pdfium() -> Result<&'static Pdfium> {
         .map_err(|e| anyhow!("{e}"))
 }
 
+/// What PdfRenderer::initialize learns at import (docs/traces/import.md section 5).
+#[derive(Debug, PartialEq)]
+pub struct ImportInfo {
+    pub pages: usize,
+    /// FPDF_GetMetaText("Title") / ("Author"), empty when absent.
+    pub title: String,
+    pub author: String,
+    /// FUN_14071ece0 over the first 256 pages: true only when every one has h <= w.
+    pub landscape: bool,
+}
+
+/// Opens `bytes` (no password at import). Err("incorrect password") is the app's result 2 (the
+/// import keeps the document, locked); any other error is result 3.
+pub fn import_info(bytes: &[u8], password: Option<&str>) -> Result<ImportInfo> {
+    let b = pdfium()?.bindings();
+    // SAFETY: the document is closed before returning; pages are closed after each read.
+    unsafe {
+        let doc = b.FPDF_LoadMemDocument(bytes, password);
+        if doc.is_null() {
+            return Err(match b.FPDF_GetLastError() {
+                4 => anyhow!("incorrect password"),
+                e => anyhow!("unknown error {e}"),
+            });
+        }
+        let pages = b.FPDF_GetPageCount(doc).max(0) as usize;
+        let meta = |tag: &str| {
+            let n = b.FPDF_GetMetaText(doc, tag, std::ptr::null_mut(), 0) as usize;
+            if n <= 2 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; n / 2];
+            b.FPDF_GetMetaText(doc, tag, buf.as_mut_ptr() as *mut std::ffi::c_void, n as _);
+            // UTF-16LE with a trailing NUL, which is dropped.
+            while buf.last() == Some(&0) {
+                buf.pop();
+            }
+            String::from_utf16_lossy(&buf)
+        };
+        let (title, author) = (meta("Title"), meta("Author"));
+        let (mut portrait, mut landscape) = (0, 0);
+        for i in 0..pages.min(256) {
+            let page = b.FPDF_LoadPage(doc, i as i32);
+            if page.is_null() {
+                continue;
+            }
+            #[allow(deprecated)]
+            let (w, h) = (b.FPDF_GetPageWidth(page), b.FPDF_GetPageHeight(page));
+            b.FPDF_ClosePage(page);
+            if h > w { portrait += 1 } else { landscape += 1 }
+        }
+        b.FPDF_CloseDocument(doc);
+        Ok(ImportInfo { pages, title, author, landscape: landscape > 0 && portrait == 0 })
+    }
+}
+
 /// A rendered page: RGBA8, row-major, `width * height * 4` bytes.
 pub struct Raster {
     pub width: u32,
@@ -179,12 +234,12 @@ impl Drop for OpenPage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// One 100 x 200 pt page with a black 50 x 50 square at the bottom left. The xref
     /// offsets are not exact; pdfium rebuilds them, as it does for any damaged file.
-    fn square_pdf() -> Vec<u8> {
+    pub(crate) fn square_pdf() -> Vec<u8> {
         let content = "0 0 0 rg 0 0 50 50 re f";
         format!(
             "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\

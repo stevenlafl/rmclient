@@ -2,15 +2,16 @@
 # Screenshot of the document view: desk B uploads a notebook (one page from the rmscene
 # fixtures) and a PDF (a generated page with ink over it) to a bench; desk A downloads them,
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
-#   (cd client && cargo build --release) && (cd ../cloud/bench && cargo build --release)
+#   (cd client && cargo build --release --bin rmclient --example import) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
 # whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
 # the library under a `sync:fox` token, where documents untouched for 50 days show "Not syncing";
 # locked shows the library with a password-protected PDF (password "secret", made with mutool)
-# and password opens it, which shows the password dialog.
+# and password opens it, which shows the password dialog; imported runs the library's PDF
+# import (examples/import.rs) on the generated page, as "Report.pdf", before desk B syncs.
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -20,6 +21,7 @@ RM=$C/target/release/rmclient
 BENCH=$C/../../cloud/bench/target/release/rmbench
 # Release builds load pdfium only from beside the executable (src/pdf.rs).
 cp -u "$C/vendor/pdfium/linux-x64/lib/libpdfium.so" "$C/target/release/"
+[ -d "$C/target/release/examples" ] && cp -u "$C/vendor/pdfium/linux-x64/lib/libpdfium.so" "$C/target/release/examples/"
 # A free port (fixed ones collide with whatever else runs on this machine).
 PORT=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 URL=http://127.0.0.1:$PORT
@@ -95,8 +97,12 @@ if [ "$WHICH" = locked ] || [ "$WHICH" = password ]; then
   printf '{"fileType":"pdf","formatVersion":1,"lockedByPassword":true,"pageCount":1,"pages":["l1"]}' >"$LIB/$LOCK.content"
   mutool clean -E aes-128 -U secret -O owner "$LIB/$PDF.pdf" "$LIB/$LOCK.pdf"
 fi
+if [ "$WHICH" = imported ]; then
+  cp "$LIB/$PDF.pdf" "$W/Report.pdf"
+  "$C/target/release/examples/import" "$LIB" "$W/Report.pdf" >/dev/null
+fi
 prof b sync >/dev/null
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=
 kwin_wayland --virtual --socket wayland-rmdoc --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
 KP=$!
 trap 'kill $BP $KP 2>/dev/null; sleep 0.5; rm -rf "${W:?}"' EXIT
