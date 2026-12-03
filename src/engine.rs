@@ -511,10 +511,11 @@ impl Engine {
     }
 }
 
-/// The notifications socket: reconnects with backoff (500 ms growing by 1.5 plus jitter, up to
-/// 30 s), pings every 45 s and reopens if no pong within 10 s, refreshes the token on auth
-/// errors. Interval values are the tablet's (same Notifications class; the desktop's config was
-/// not traced). Forwards the two Screenshare events, as the app's roomNotification does, and
+/// The notifications socket: reconnects with backoff (growing by 1.5 plus jitter, up to 30 s,
+/// as onNotificationSocketError FUN_1402e9970 does), pings and reopens if no pong comes, and
+/// asks auth for a new token on auth errors. The starting interval, the jitter bound and the
+/// ping and pong times come from a config struct whose values were not traced: 500 ms, 500 ms,
+/// 45 s and 10 s are the tablet's. Forwards the two Screenshare events, as the app's roomNotification does, and
 /// SyncComplete, which onNotificationReceived (FUN_1402e9270) turns into a sync.
 async fn notifications(mut api: Api, tx: UnboundedSender<Notification>) {
     let mut delay = Duration::from_millis(500);
@@ -574,11 +575,15 @@ async fn notifications(mut api: Api, tx: UnboundedSender<Notification>) {
     }
 }
 
+/// onNotificationSocketError (FUN_1402e9970): an error text holding any of these asks for a
+/// new user token through AuthProvider (vtable +0x68 of the object at +200).
 async fn auth_refresh(api: &mut Api, err: &str) {
-    let e = err.to_lowercase();
-    if ["401", "403", "unauthorized", "invalid token", "blocklisted"].iter().any(|k| e.contains(k)) {
-        log::info!("Fetching new user token");
-        if let Err(err) = api.refresh_user_token().await {
+    const AUTH_ERRORS: [&str; 6] = ["401", "403", "Unauthorized", "invalid token", "user or device is blocklisted", "Unsupported WWW-Authenticate"];
+    if AUTH_ERRORS.iter().any(|k| err.contains(k)) {
+        log::info!("Fetching new user token: {err}");
+        if !api.request_refresh()
+            && let Err(err) = api.refresh_user_token().await
+        {
             log::warn!("token refresh failed: {err:#}");
         }
     }

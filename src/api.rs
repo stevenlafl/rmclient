@@ -87,6 +87,8 @@ pub struct Api {
     /// The one user token auth.rs keeps fresh (the app's shared UserToken). When set,
     /// user_token() reads it instead of fetching its own.
     shared: Option<tokio::sync::watch::Receiver<Option<UserToken>>>,
+    /// Asks auth.rs for a new user token (AuthProvider::refreshAuthToken, FUN_140073ea0).
+    refresh: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 /// The Windows app's User-Agent, byte for byte (docs/screenshare-ui.md section 10). Steven's
@@ -100,7 +102,7 @@ pub fn user_agent() -> String {
 impl Api {
     pub fn new(cloud: Cloud, device_id: String, device_token: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder().user_agent(user_agent()).build()?;
-        Ok(Self { http, cloud, device_id, device_token, user: None, webapp: None, shared: None })
+        Ok(Self { http, cloud, device_id, device_token, user: None, webapp: None, shared: None, refresh: None })
     }
 
     /// In bench mode, refuse anything but the bench's own host and port.
@@ -280,10 +282,17 @@ impl Api {
         Ok(self.user.as_ref().unwrap())
     }
 
-    /// Read the user token from auth's channel from now on.
-    pub fn with_shared_token(mut self, rx: tokio::sync::watch::Receiver<Option<UserToken>>) -> Self {
+    /// Read the user token from auth's channel from now on, and ask auth for a new one.
+    pub fn with_shared_token(mut self, rx: tokio::sync::watch::Receiver<Option<UserToken>>, refresh: tokio::sync::mpsc::UnboundedSender<()>) -> Self {
         self.shared = Some(rx);
+        self.refresh = Some(refresh);
         self
+    }
+
+    /// AuthProvider::refreshAuthToken: queue Authentication::refreshAuthToken on auth's task.
+    /// False when this Api has no auth task behind it (the command line).
+    pub fn request_refresh(&self) -> bool {
+        self.refresh.as_ref().is_some_and(|r| r.send(()).is_ok())
     }
 
     pub async fn user_token(&mut self) -> Result<String> {

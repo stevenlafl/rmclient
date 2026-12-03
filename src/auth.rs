@@ -59,6 +59,8 @@ struct Auth {
     next_fetch: Option<Instant>,
     /// The shared user token (the app's one UserToken): the engine and sync read it.
     tokens: tokio::sync::watch::Sender<Option<UserToken>>,
+    /// Refresh requests from the engine (AuthProvider::refreshAuthToken).
+    refresh_tx: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
 pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver<Request>, events: UnboundedSender<Event>, engine: EngineSwitch) {
@@ -69,7 +71,8 @@ pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver
             return;
         }
     };
-    let mut a = Auth { cloud, profile, api, events, engine, engine_running: false, refreshing: false, retry_count: 0, next_fetch: None, tokens: tokio::sync::watch::channel(None).0 };
+    let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut a = Auth { cloud, profile, api, events, engine, engine_running: false, refreshing: false, retry_count: 0, next_fetch: None, tokens: tokio::sync::watch::channel(None).0, refresh_tx };
     // The constructor reads QSettings `UserToken` and sets it (FUN_14007c630, setUserToken
     // FUN_140089710); setDeviceId (FUN_14007c0c0) then fetches one only when none was stored.
     // A stored token that is close to expiry is refreshed at once by its timer.
@@ -88,6 +91,11 @@ pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver
                 Some(Request::Logout) => a.logout().await,
                 None => break,
             },
+            // AuthProvider invokes refreshAuthToken queued on Authentication (FUN_140073ea0,
+            // the thunk at 0x140077968 jumps to vtable +0x70).
+            Some(()) = refresh_rx.recv() => {
+                a.refresh_auth_token().await;
+            }
             _ = async { sleep_until(wake.unwrap()).await }, if wake.is_some() => {
                 a.next_fetch = None;
                 a.fetch_user_token().await;
@@ -150,7 +158,7 @@ impl Auth {
         self.tokens.send_replace(Some(token.clone()));
         self.emit(Event::UserToken(token.raw.clone()));
         if !self.engine_running {
-            let mut api = self.api.clone().with_shared_token(self.tokens.subscribe());
+            let mut api = self.api.clone().with_shared_token(self.tokens.subscribe(), self.refresh_tx.clone());
             api.set_user_token(Some(token));
             (self.engine)(Some(api));
             self.engine_running = true;

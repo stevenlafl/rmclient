@@ -35,6 +35,8 @@ struct Session {
     events: UnboundedReceiver<Event>,
     /// Every engine switch: true for a start, false for a stop.
     switches: Arc<Mutex<Vec<bool>>>,
+    /// The Api the engine was last started with.
+    engine_api: Arc<Mutex<Option<Api>>>,
 }
 
 fn start(base: &Url, profile: Profile) -> Session {
@@ -42,9 +44,19 @@ fn start(base: &Url, profile: Profile) -> Session {
     let (req, rrx) = unbounded_channel();
     let (etx, events) = unbounded_channel();
     let switches: Arc<Mutex<Vec<bool>>> = Arc::default();
-    let sw = switches.clone();
-    tokio::spawn(auth::run(Cloud::Bench(base.clone()), profile, rrx, etx, Box::new(move |api| sw.lock().unwrap().push(api.is_some()))));
-    Session { req, events, switches }
+    let engine_api: Arc<Mutex<Option<Api>>> = Arc::default();
+    let (sw, ea) = (switches.clone(), engine_api.clone());
+    tokio::spawn(auth::run(
+        Cloud::Bench(base.clone()),
+        profile,
+        rrx,
+        etx,
+        Box::new(move |api: Option<Api>| {
+            sw.lock().unwrap().push(api.is_some());
+            *ea.lock().unwrap() = api;
+        }),
+    ));
+    Session { req, events, switches, engine_api }
 }
 
 impl Session {
@@ -86,6 +98,13 @@ async fn a_stored_user_token_is_used_at_start_without_user_new() {
     assert_eq!(s.next().await, Event::UserToken(raw));
     assert_eq!(*s.switches.lock().unwrap(), vec![true]);
     assert!(tokio::time::timeout(Duration::from_millis(300), s.events.recv()).await.is_err(), "nothing else at start");
+
+    // The engine's notifications socket asks auth for a new token on an auth error
+    // (AuthProvider::refreshAuthToken): auth runs refreshAuthToken, which fetches one.
+    assert!(s.engine_api.lock().unwrap().as_ref().unwrap().request_refresh());
+    assert_eq!(s.next().await, Event::DeviceMissing(false));
+    assert!(matches!(s.next().await, Event::UserToken(_)));
+    assert_eq!(*s.switches.lock().unwrap(), vec![true], "the engine keeps running");
 }
 
 #[tokio::test]
