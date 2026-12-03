@@ -3,7 +3,7 @@
 // LicenseRef-Qt-Commercial OR GPL-3.0-only; LICENSES/GPL-3.0-only.txt). The scanner data in
 // tests/data/css_scanner is copied from the same test's testdata/scanner.
 //
-// Left out: animation, gradient, extractBorderImage(Cuts) (not ported). QDomDocument is replaced
+// Left out: gradient, extractBorderImage(Cuts) (not ported). QDomDocument is replaced
 // by a small element tree, QFontMetrics by a fixed fake, and qApp->palette() by an explicit
 // Palette. extractFontFamily checks QFont::families instead of QFontInfo (no font database here).
 
@@ -338,6 +338,45 @@ fn media() {
 fn media_query_fails_parse() {
     let (ok, _) = parse_sheet("@media screen and (min-width: 10px) { p { color: red } } h1 { color: blue }");
     assert!(!ok);
+}
+
+#[test]
+fn animation() {
+    let mut p = Parser::new(
+        concat!(
+            "@keyframes emptyAnimation{} ",
+            "@keyframes motion{from {x : 10;} to {x : 50;}} ",
+            "@keyframes color{0% {fill : blue;} 25% {fill : yellow;} 100% {fill : red;}}"
+        ),
+        false,
+    );
+    let mut rule = AnimationRule::default();
+    assert!(p.test_animation());
+    assert!(p.parse_animation(&mut rule));
+    assert_eq!(rule.anim_name, "emptyAnimation");
+    assert!(rule.rule_sets.is_empty());
+
+    let mut rule = AnimationRule::default();
+    assert!(p.test_animation());
+    assert!(p.parse_animation(&mut rule));
+    assert_eq!(rule.anim_name, "motion");
+    assert_eq!(rule.rule_sets.len(), 2);
+    assert_eq!(rule.rule_sets[0].key_frame, 0.0);
+    assert_eq!(rule.rule_sets[1].key_frame, 1.0);
+    assert_eq!(rule.rule_sets[0].declarations[0].property, "x");
+    assert_eq!(rule.rule_sets[0].declarations[0].values[0].to_string(), "10");
+    assert_eq!(rule.rule_sets[1].declarations[0].property, "x");
+    assert_eq!(rule.rule_sets[1].declarations[0].values[0].to_string(), "50");
+
+    let mut rule = AnimationRule::default();
+    assert!(p.test_animation());
+    assert!(p.parse_animation(&mut rule));
+    assert_eq!(rule.anim_name, "color");
+    assert_eq!(rule.rule_sets.len(), 3);
+    assert_eq!(rule.rule_sets.iter().map(|r| r.key_frame).collect::<Vec<_>>(), vec![0.0, 0.25, 1.0]);
+    let fills: Vec<String> = rule.rule_sets.iter().map(|r| r.declarations[0].values[0].to_string()).collect();
+    assert_eq!(fills, vec!["blue", "yellow", "red"]);
+    assert!(rule.rule_sets.iter().all(|r| r.declarations[0].property == "fill"));
 }
 
 #[test]
@@ -998,20 +1037,22 @@ fn shorthand_background_property() {
 #[test]
 fn extract_font_family() {
     // Qt checks QFontInfo(font).family() == "Times New Roman", which needs the font installed;
-    // here the requested families must contain it.
-    let rows = [
-        "font-family: 'Times New Roman'",
-        "font-family: Times New Roman",
-        "font-family: Times        New     Roman",
-        "font-family: Times New Roman  , foobar, 'baz'",
-        "font-family: invalid,  Times New   Roman ",
-        "font: 12pt Times New Roman",
-        "font: 12pt invalid, \"Times New Roman\" ",
-        "font: 12pt invalid, Times New Roman ",
-        "font-family: invalid spaces, Times New Roman ",
-        "font-family: 'invalid spaces', 'Times New Roman' ",
+    // here the requested families are checked exactly (setFontFamilyFromValues,
+    // qcssparser.cpp:1252-1279).
+    let tnr = "Times New Roman";
+    let rows: Vec<(&str, Vec<&str>)> = vec![
+        ("font-family: 'Times New Roman'", vec![tnr]),
+        ("font-family: Times New Roman", vec![tnr]),
+        ("font-family: Times        New     Roman", vec![tnr]),
+        ("font-family: Times New Roman  , foobar, 'baz'", vec![tnr, "foobar", "baz"]),
+        ("font-family: invalid,  Times New   Roman ", vec!["invalid", tnr]),
+        ("font: 12pt Times New Roman", vec![tnr]),
+        ("font: 12pt invalid, \"Times New Roman\" ", vec!["invalid", tnr]),
+        ("font: 12pt invalid, Times New Roman ", vec!["invalid", tnr]),
+        ("font-family: invalid spaces, Times New Roman ", vec!["invalid spaces", tnr]),
+        ("font-family: 'invalid spaces', 'Times New Roman' ", vec!["invalid spaces", tnr]),
     ];
-    for css in rows {
+    for (css, expected) in rows {
         let (ok, sheet) = parse_sheet(&format!("dummy {{{css}}}"));
         assert!(ok, "{css}");
         assert_eq!(sheet.style_rules.len() + index_len(&sheet.name_index), 1);
@@ -1020,8 +1061,21 @@ fn extract_font_family() {
         let mut ex = ValueExtractor::new(&decls, &FakeMetrics);
         let (mut adjustment, mut fnt) = (0, Font::default());
         ex.extract_font(&mut fnt, &mut adjustment);
-        assert!(fnt.families.iter().any(|f| f == "Times New Roman"), "{css}: {:?}", fnt.families);
+        assert_eq!(fnt.families, expected, "{css}");
     }
+}
+
+/// Not in tst_qcssparser: setFontFamilyFromValues reads v.variant.toString(), so a family word
+/// that is a known value becomes the enum number.
+#[test]
+fn font_family_known_value_is_enum_number() {
+    let (ok, sheet) = parse_sheet("dummy { font-family: normal, Arial }");
+    assert!(ok);
+    let decls = only_rule(&sheet).declarations;
+    let mut ex = ValueExtractor::new(&decls, &FakeMetrics);
+    let (mut adjustment, mut fnt) = (0, Font::default());
+    ex.extract_font(&mut fnt, &mut adjustment);
+    assert_eq!(fnt.families, vec![(KnownValue::Value_Normal as i32).to_string(), "Arial".to_string()]);
 }
 
 #[test]
@@ -1168,4 +1222,111 @@ fn stroke_line_cap_and_join_values() {
         assert_eq!(rule.declarations[0].values[0].type_, ValueType::KnownIdentifier);
         assert_eq!(rule.declarations[0].values[0].to_string(), value);
     }
+}
+
+// ---------------------------------------------------------------- the caller's configuration
+//
+// Not in tst_qcssparser, which always parses and matches case-sensitively with one sheet, no
+// medium and no extra pseudo. QTextHtmlStyleSelector uses the opposite of each; expectations
+// follow buildIndexes and styleRulesForNode/declarationsForNode (qcssparser.cpp:2010-2058,
+// :2228-2304).
+
+fn decl_values(decls: &[Declaration]) -> Vec<String> {
+    decls.iter().map(|d| d.values[0].variant.to_string()).collect()
+}
+
+#[test]
+fn case_insensitive_names() {
+    let dom = Dom::parse("<!DOCTYPE test><test><p/></test>");
+    let e = dom.first_child_element(dom.document_element());
+    for (cs, expected) in [(CaseSensitivity::CaseInsensitive, 1), (CaseSensitivity::CaseSensitive, 0)] {
+        let mut p = Parser::new("P { color: red }", false);
+        let mut sheet = StyleSheet::default();
+        assert!(p.parse(&mut sheet, cs));
+        // The index key is lowercased only when case-insensitive.
+        let key = if cs == CaseSensitivity::CaseInsensitive { "p" } else { "P" };
+        assert!(sheet.name_index.contains_key(key));
+        let st = StyleSelectorState { style_sheets: vec![sheet], medium: String::new(), name_case_sensitivity: cs };
+        assert_eq!(st.declarations_for_node(&dom, e, None).len(), expected, "{cs:?}");
+    }
+}
+
+#[test]
+fn medium_filtering() {
+    let dom = Dom::parse("<!DOCTYPE test><test><p/></test>");
+    let e = dom.first_child_element(dom.document_element());
+    let css = "p { color: green } @media print, tv { p { color: red } }";
+    for (medium, expected) in [("", vec!["green"]), ("screen", vec!["green"]), ("PRINT", vec!["green", "red"])] {
+        let (ok, sheet) = parse_sheet(css);
+        assert!(ok);
+        let st = StyleSelectorState { style_sheets: vec![sheet], medium: medium.into(), ..StyleSelectorState::default() };
+        // Media rules are not indexed; their order is the index inside the media rule, so the
+        // media rule's p (order 0) ties with the sheet's p (order 0) and comes after it.
+        assert_eq!(decl_values(&st.declarations_for_node(&dom, e, None)), expected, "{medium}");
+    }
+}
+
+#[test]
+fn extra_pseudo() {
+    let dom = Dom::parse("<!DOCTYPE test><test><a/></test>");
+    let e = dom.first_child_element(dom.document_element());
+    let css = "a { color: green } a:hover { color: red } a::link { color: blue } a::other { color: gray }";
+    let (ok, sheet) = parse_sheet(css);
+    assert!(ok);
+    let st = selector_state(sheet);
+    assert_eq!(decl_values(&st.declarations_for_node(&dom, e, None)), vec!["green"]);
+    // The extra pseudo-element is matched case-sensitively, and wins over the pseudo-class
+    // filter. Both rules have specificity 1 (pseudo-elements do not count), so source order holds.
+    assert_eq!(decl_values(&st.declarations_for_node(&dom, e, Some("link"))), vec!["green", "blue"]);
+    assert_eq!(decl_values(&st.declarations_for_node(&dom, e, Some("LINK"))), vec!["green"]);
+}
+
+#[test]
+fn cascade_origin_and_depth() {
+    let dom = Dom::parse("<!DOCTYPE test><test><p id=\"x\"/></test>");
+    let e = dom.first_child_element(dom.document_element());
+    let sheet = |css: &str, origin: StyleSheetOrigin, depth: i32| {
+        let (ok, mut s) = parse_sheet(css);
+        assert!(ok);
+        s.origin = origin;
+        s.depth = depth;
+        s
+    };
+    use StyleSheetOrigin::*;
+    // Origin outweighs specificity: the user-agent #x rule sorts before the author p rule.
+    let st = StyleSelectorState {
+        style_sheets: vec![
+            sheet("p { color: green }", StyleSheetOrigin_Author, 0),
+            sheet("#x { color: red }", StyleSheetOrigin_UserAgent, 0),
+        ],
+        ..StyleSelectorState::default()
+    };
+    assert_eq!(decl_values(&st.declarations_for_node(&dom, e, None)), vec!["red", "green"]);
+    // Depth adds to the origin: UserAgent (1) at depth 3 outweighs Author (3) at depth 0.
+    let st = StyleSelectorState {
+        style_sheets: vec![
+            sheet("p { color: green }", StyleSheetOrigin_UserAgent, 3),
+            sheet("#x { color: red }", StyleSheetOrigin_Author, 0),
+        ],
+        ..StyleSelectorState::default()
+    };
+    assert_eq!(decl_values(&st.declarations_for_node(&dom, e, None)), vec!["red", "green"]);
+}
+
+/// matchRule appends the matched selector to a multi-selector rule, but declarationsForNode
+/// checks selectors[0]. Only unindexed (universal) rules keep several selectors, so `.a, .b::pe`
+/// matched through `.b::pe` is filtered by `.a`, which has no pseudo-element: the declarations
+/// are kept even though the selector that matched names a pseudo-element.
+#[test]
+fn first_selector_decides_pseudo_element() {
+    let dom = Dom::parse("<!DOCTYPE test><test><p class=\"b\"/></test>");
+    let e = dom.first_child_element(dom.document_element());
+    let (ok, sheet) = parse_sheet(".a, .b::pe { color: red }");
+    assert!(ok);
+    let st = selector_state(sheet);
+    let rules = st.style_rules_for_node(&dom, e);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].selectors.len(), 3);
+    assert_eq!(rules[0].selectors[2].pseudo_element(), "pe");
+    assert_eq!(decl_values(&st.declarations_for_node(&dom, e, None)), vec!["red"]);
 }

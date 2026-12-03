@@ -67,9 +67,10 @@ data/, src/script_tags.rs and src/css/generated.rs come from Qt's sources:
 `cargo test` runs the unit tests plus Unicode 17's LineBreakTest.txt and GraphemeBreakTest.txt,
 the same files and options Qt's tst_qtextboundaryfinder uses (default algorithm only, so
 breaks::default_char_attributes, without the Tailored pass). Qt passes every case; so does this.
-tests/css.rs is tst_qcssparser's cases for what src/css ports (all but animation, gradient and
+tests/css.rs is tst_qcssparser's cases for what src/css ports (all but gradient and
 border-image), with a small element tree in place of QDomDocument and fixed font metrics in
-place of QFontMetrics.
+place of QFontMetrics, plus cases for the configuration qtexthtmlparser uses (case-insensitive
+names, a medium, an extra pseudo-element, several sheets) that Qt's test does not cover.
 
 scripts/compare-breaks.sh checks against the app itself: it runs the same strings (every case of
 both files plus prose, some of it in each tailored script) through the Wine oracle, the app's own
