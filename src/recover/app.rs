@@ -73,7 +73,28 @@ fn detect(t: &Tracer, cli: &Cli, command: &str) -> Result<Option<usb::Device>> {
         t.event(Level::Info, RECOVERY, msg, &[("command", json!(command)), ("status", json!("FAIL"))]);
         Ok(None)
     };
-    let one = match usb::detect(usb::devices(), cli.usbpath.as_deref()) {
+    let found = usb::detect(usb::devices(), cli.usbpath.as_deref());
+    // With --usbpath the exe looks up that one path (FUN_140166c10) and reports it as found or
+    // UNKNOWN / FAIL (recovery.rs:359), never as "no devices".
+    let found = match (found, cli.usbpath.is_some()) {
+        (Detection::NoDevice, true) => {
+            t.event(
+                Level::Info,
+                RECOVERY,
+                command,
+                &[
+                    ("command", json!(command)),
+                    ("usb_id", json!("UNKNOWN")),
+                    ("boot_mode", json!("UNKNOWN")),
+                    ("status", json!("FAIL")),
+                ],
+            );
+            trace::print("\nNo device in recovery mode detected, status: FAIL\n");
+            return Ok(None);
+        }
+        (f, _) => f,
+    };
+    let one = match found {
         Detection::NoDevice => {
             fail(&format!("{command}: no devices detected, connect and enter recovery mode"))?;
             trace::print("\nNo device detected, connect with usb-cable and push power button to enter recovery mode, status: FAIL\n");

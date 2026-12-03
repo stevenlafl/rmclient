@@ -133,13 +133,13 @@ fn restore_runs_the_tatsu_family_sequence_and_waits_for_restart() {
     assert_eq!(
         r.calls(),
         [
-            format!("-m 3:1.4 SDPS: boot -scanterm -f {imx} -scanlimited 0x800000"),
-            format!("-m 3:1.4 -b {s}/flash-imxbootx-fb.uuu {imx} bootloader"),
-            format!("-m 3:1.4 -b {s}/flash-imxbootx-fb.uuu {imx} bootloader_b"),
-            format!("-m 3:1.4 -dm -b {s}/flash-rootfs.uuu root_a {img}/* -raw2sparse"),
-            format!("-m 3:1.4 -dm -b {s}/flash-rootfs.uuu root_b {img}/* -raw2sparse"),
-            "-m 3:1.4 FB: oem lock-reset".to_string(),
-            "-m 3:1.4 FB: acmd reset".to_string(),
+            format!("-m 3:14 SDPS: boot -scanterm -f {imx} -scanlimited 0x800000"),
+            format!("-m 3:14 -b {s}/flash-imxbootx-fb.uuu {imx} bootloader"),
+            format!("-m 3:14 -b {s}/flash-imxbootx-fb.uuu {imx} bootloader_b"),
+            format!("-m 3:14 -dm -b {s}/flash-rootfs.uuu root_a {img}/* -raw2sparse"),
+            format!("-m 3:14 -dm -b {s}/flash-rootfs.uuu root_b {img}/* -raw2sparse"),
+            "-m 3:14 FB: oem lock-reset".to_string(),
+            "-m 3:14 FB: acmd reset".to_string(),
         ]
     );
     assert_eq!(std::fs::read(data.join(format!("{n}.ext4.verity.gz"))).unwrap(), b"rootfs");
@@ -195,6 +195,8 @@ fn discovery_refuses_what_is_not_one_device_in_boot_rom_mode() {
     assert!(out.contains("Multiple devices detected"));
     let (_, out) = r.run(&["--usbpath", "3:2", "discover-device"], "");
     assert!(out.contains("Detected a device in recovery mode, status: OK"), "{out}");
+    let (_, out) = r.run(&["--trace-json", "--usbpath", "9:9", "discover-device"], "");
+    assert!(out.contains("No device in recovery mode detected, status: FAIL") && out.contains(r#""usb_id":"UNKNOWN""#), "{out}");
     let (_, out) = r.run(&["artifacts"], "");
     assert!(out.contains("Artifacts dir: ") && out.contains("uuu-scripts") && out.contains("SUM: "), "{out}");
     let (_, out) = r.run(&["artifacts", "--clear"], "");

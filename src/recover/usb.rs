@@ -85,7 +85,9 @@ pub struct Device {
     pub pid: u16,
     pub mode: Mode,
     pub family: Option<u8>,
-    /// `bus:port_chain` as --usbpath takes it, e.g. `1:2.3` (sysfs `1-2.3`).
+    /// The path rm_recover passes to `uuu -m` and --usbpath takes: the bus, `:`, then each port
+    /// number in decimal with no separator (FUN_140164f70 and its fold FUN_14015f840), which is
+    /// uuu's own get_device_path (libuuu/usbhotplug.cpp). Sysfs `3-1.4` is `3:14`.
     pub usbpath: String,
 }
 
@@ -113,7 +115,7 @@ pub fn devices() -> Vec<Device> {
             let (vid, pid) = (hex_attr(&dir, "idVendor")?, hex_attr(&dir, "idProduct")?);
             let mode = mode_of(vid, pid)?;
             let (bus, chain) = name.split_once('-')?;
-            Some(Device { vid, pid, mode, family: family_of(vid, pid), usbpath: format!("{bus}:{chain}") })
+            Some(Device { vid, pid, mode, family: family_of(vid, pid), usbpath: format!("{bus}:{}", chain.replace('.', "")) })
         })
         .collect();
     v.sort_by(|a, b| a.usbpath.cmp(&b.usbpath));
@@ -178,9 +180,9 @@ mod tests {
         let d = devices();
         unsafe { std::env::remove_var("RM_RECOVER_SYSFS") };
         std::fs::remove_dir_all(&root).ok();
-        assert_eq!(d.iter().map(|d| (d.usbpath.as_str(), d.mode)).collect::<Vec<_>>(), [("1:2", Mode::Linux), ("3:1.4", Mode::ImxSdp)]);
+        assert_eq!(d.iter().map(|d| (d.usbpath.as_str(), d.mode)).collect::<Vec<_>>(), [("1:2", Mode::Linux), ("3:14", Mode::ImxSdp)]);
         assert_eq!(detect(d.clone(), None), Detection::Multiple(d.clone()));
-        assert_eq!(detect(d.clone(), Some("3:1.4")), Detection::One(d[1].clone()));
+        assert_eq!(detect(d.clone(), Some("3:14")), Detection::One(d[1].clone()));
         assert_eq!(detect(d.clone(), Some("9:9")), Detection::NoDevice);
         assert_eq!(recovery_target(&d[1]), Some(("imx93", "IPL")));
         assert_eq!(recovery_target(&d[0]), None);
