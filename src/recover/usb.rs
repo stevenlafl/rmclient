@@ -30,6 +30,36 @@ impl Mode {
     pub fn in_recovery(self) -> bool {
         self != Mode::Linux
     }
+
+    /// The enum's Debug names (rm_recover's "Mode: ..." listing, string run at 0x1406b71a0).
+    pub fn debug_name(self) -> &'static str {
+        match self {
+            Mode::Linux => "Linux",
+            Mode::UBootFb => "UBootFB",
+            Mode::UBootSpl => "SplSdp",
+            Mode::ImxSdp => "ImxSdp",
+        }
+    }
+}
+
+/// The processor family byte (table 0x140622f70, docs/app/recovery-flash.md section 2); None is
+/// family 6, an id of ours with no family (a running tablet, or NXP's SPL and fastboot ids).
+pub fn family_of(vid: u16, pid: u16) -> Option<u8> {
+    match (vid, pid) {
+        (0x0525, 0xa4a5) => Some(0),
+        (0x1fc9, 0x0134) => Some(1),
+        (0x1fc9, 0x014e) => Some(2),
+        (0x2edd, 0x0131 | 0x0132 | 0x1030..=0x1032) => Some(3),
+        (0x2edd, 0x0140..=0x0142 | 0x1040..=0x1042) => Some(4),
+        (0x2edd, 0x0150..=0x0152 | 0x1050..=0x1052) => Some(5),
+        _ => None,
+    }
+}
+
+/// The image product for a family (byte list 0x30201030100 at 0x1402f5a87, names from
+/// FUN_140161170).
+pub fn product(family: u8) -> Option<&'static str> {
+    ["rm2", "ferrari", "tatsu", "ferrari", "chiappa", "tatsu"].get(family as usize).copied()
 }
 
 /// FUN_14016aee0 and the kind-to-mode bytes at 0x140622f88 (recovery.md, USB IDs).
@@ -54,6 +84,7 @@ pub struct Device {
     pub vid: u16,
     pub pid: u16,
     pub mode: Mode,
+    pub family: Option<u8>,
     /// `bus:port_chain` as --usbpath takes it, e.g. `1:2.3` (sysfs `1-2.3`).
     pub usbpath: String,
 }
@@ -82,7 +113,7 @@ pub fn devices() -> Vec<Device> {
             let (vid, pid) = (hex_attr(&dir, "idVendor")?, hex_attr(&dir, "idProduct")?);
             let mode = mode_of(vid, pid)?;
             let (bus, chain) = name.split_once('-')?;
-            Some(Device { vid, pid, mode, usbpath: format!("{bus}:{chain}") })
+            Some(Device { vid, pid, mode, family: family_of(vid, pid), usbpath: format!("{bus}:{chain}") })
         })
         .collect();
     v.sort_by(|a, b| a.usbpath.cmp(&b.usbpath));
@@ -90,25 +121,31 @@ pub fn devices() -> Vec<Device> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Discovery {
-    /// Exactly one device in a recovery mode (after the --usbpath filter).
-    Found(Device),
-    /// None of ours at all.
+pub enum Detection {
     NoDevice,
-    /// Ours, but all running normally.
-    NotInRecovery,
-    Multiple,
+    /// More than one device of ours, in any mode (FUN_140166710 lists them all).
+    Multiple(Vec<Device>),
+    One(Device),
 }
 
-/// discover-device's decision over `devices`, keeping only `usbpath` when given.
-pub fn discover(devices: &[Device], usbpath: Option<&str>) -> Discovery {
-    let ours: Vec<&Device> = devices.iter().filter(|d| usbpath.is_none_or(|p| d.usbpath == p)).collect();
-    let recovery: Vec<&Device> = ours.iter().copied().filter(|d| d.mode.in_recovery()).collect();
-    match (ours.len(), recovery.as_slice()) {
-        (0, _) => Discovery::NoDevice,
-        (_, []) => Discovery::NotInRecovery,
-        (_, [d]) => Discovery::Found((*d).clone()),
-        _ => Discovery::Multiple,
+/// The detection every command starts with (docs/app/recovery-flash.md section 6). With
+/// `usbpath` only that path is looked at (FUN_140166c10).
+pub fn detect(devices: Vec<Device>, usbpath: Option<&str>) -> Detection {
+    let mut v: Vec<Device> = devices.into_iter().filter(|d| usbpath.is_none_or(|p| d.usbpath == p)).collect();
+    match v.len() {
+        0 => Detection::NoDevice,
+        1 => Detection::One(v.remove(0)),
+        _ => Detection::Multiple(v),
+    }
+}
+
+/// The detection result's usb_id and boot_mode: `imx93`/`IPL` for boot ROM mode with family 2,
+/// 4 or 5, `imx8`/`IPL` with family 1, else None (`UNKNOWN`, status FAIL).
+pub fn recovery_target(d: &Device) -> Option<(&'static str, &'static str)> {
+    match (d.mode, d.family) {
+        (Mode::ImxSdp, Some(2 | 4 | 5)) => Some(("imx93", "IPL")),
+        (Mode::ImxSdp, Some(1)) => Some(("imx8", "IPL")),
+        _ => None,
     }
 }
 
@@ -124,6 +161,8 @@ mod tests {
         assert_eq!(mode_of(0x0525, 0xa4a5), Some(Mode::ImxSdp));
         assert_eq!(mode_of(0x2edd, 0x1051), Some(Mode::Linux));
         assert_eq!(mode_of(0x1d6b, 0x0002), None);
+        assert_eq!((family_of(0x04b3, 0x4010), family_of(0x2edd, 0x0140), family_of(0x1fc9, 0x0134)), (None, Some(4), Some(1)));
+        assert_eq!((product(4), product(1), product(2), product(6)), (Some("chiappa"), Some("ferrari"), Some("tatsu"), None));
     }
 
     #[test]
@@ -140,11 +179,10 @@ mod tests {
         unsafe { std::env::remove_var("RM_RECOVER_SYSFS") };
         std::fs::remove_dir_all(&root).ok();
         assert_eq!(d.iter().map(|d| (d.usbpath.as_str(), d.mode)).collect::<Vec<_>>(), [("1:2", Mode::Linux), ("3:1.4", Mode::ImxSdp)]);
-        assert!(matches!(discover(&d, None), Discovery::Found(ref x) if x.usbpath == "3:1.4"));
-        assert_eq!(discover(&d, Some("1:2")), Discovery::NotInRecovery);
-        assert_eq!(discover(&d, Some("9:9")), Discovery::NoDevice);
-        assert_eq!(discover(&[], None), Discovery::NoDevice);
-        let two = [d[1].clone(), Device { usbpath: "4:1".into(), ..d[1].clone() }];
-        assert_eq!(discover(&two, None), Discovery::Multiple);
+        assert_eq!(detect(d.clone(), None), Detection::Multiple(d.clone()));
+        assert_eq!(detect(d.clone(), Some("3:1.4")), Detection::One(d[1].clone()));
+        assert_eq!(detect(d.clone(), Some("9:9")), Detection::NoDevice);
+        assert_eq!(recovery_target(&d[1]), Some(("imx93", "IPL")));
+        assert_eq!(recovery_target(&d[0]), None);
     }
 }

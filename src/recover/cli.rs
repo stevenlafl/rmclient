@@ -4,7 +4,7 @@
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
-#[command(name = "rm_recover", version, about = "Recovery Application for restoring device functionality")]
+#[command(name = "recovery-tools", version = super::store::VERSION, about = "Recovery Application for restoring device functionality")]
 pub struct Cli {
     /// Be more verbose. (-v=DEBUG -vv=TRACE)
     #[arg(short = 'v', action = clap::ArgAction::Count)]

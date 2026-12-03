@@ -8,10 +8,11 @@
 # <repo> is the GitHub owner/name. The build bakes in
 # RMCLIENT_UPDATE_FEED=https://github.com/<repo>/releases/latest/download/appcast.xml, and the
 # appcast's enclosure points at https://github.com/<repo>/releases/download/v<version>/.
-# Writes <out dir>/rmclient-<version>-linux-<arch>.tar.gz and <out dir>/appcast.xml.
+# Writes <out dir>/rmclient-<version>-linux-<arch>.tar.gz (rmclient and rm_recover) and
+# <out dir>/appcast.xml.
 # Fails if <version> is not the version in Cargo.toml.
 set -euo pipefail
-[[ $# -eq 4 ]] || { sed -n '2,12p' "$0" >&2; exit 2; }
+[[ $# -eq 4 ]] || { sed -n '2,13p' "$0" >&2; exit 2; }
 version=$1 repo=$2 notes=$3 out=$4
 here=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -29,7 +30,9 @@ feed="https://github.com/$repo/releases/latest/download/appcast.xml"
 
 mkdir -p "$out"
 tarball="rmclient-$version-linux-$arch.tar.gz"
-tar -C "$here/target/release" -czf "$out/$tarball" rmclient
+# rm_recover ships beside rmclient, where its Recovery page looks. reMarkable's uuu scripts
+# do not ship (scripts/extract-uuu-scripts.py makes them from rm_recover.exe).
+tar -C "$here/target/release" -czf "$out/$tarball" rmclient rm_recover
 length=$(stat -c %s "$out/$tarball")
 
 python3 -I - "$version" "https://github.com/$repo/releases/download/v$version/$tarball" "$os_arch" "$length" "$notes" "$out/appcast.xml" <<'PY'

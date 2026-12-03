@@ -1,7 +1,7 @@
 //! DeviceRecovery (docs/app/recovery.md section 3): runs the recovery tool with `--trace-json`
 //! and turns its tracing JSON lines into the progress, last task and results the Recovery
-//! popup shows. The tool is reMarkable's rm_recover on Windows; rmclient has no Linux tool yet,
-//! so `tool_path()` usually points at nothing and discovery ends without a result.
+//! popup shows. The tool is reMarkable's rm_recover on Windows; ours is the `rm_recover` binary
+//! built from src/recover, found beside rmclient by `tool_path()`.
 //!
 //! Never run a real recovery tool against Steven's tablet (../../CLAUDE.md).
 

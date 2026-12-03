@@ -1,0 +1,242 @@
+//! The Linux rm_recover end to end, entirely faked: a sysfs tree (RM_RECOVER_SYSFS), a uuu
+//! shell script that logs its arguments and flips the fake device to Linux mode on
+//! `FB: acmd reset`, and a local HTTP bucket (RM_RECOVER_BUCKET). Nothing reads real USB or the
+//! real bucket, and nothing reaches Steven's tablet.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Rig {
+    root: PathBuf,
+    sysfs: PathBuf,
+    bucket: String,
+    tmp: PathBuf,
+    uuu: PathBuf,
+    log: PathBuf,
+}
+
+fn serve(dir: PathBuf) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            if r.read_line(&mut line).is_err() {
+                continue;
+            }
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            let path = line.split(' ').nth(1).unwrap_or("/").trim_start_matches('/').to_string();
+            let mut s = s;
+            match std::fs::read(dir.join(&path)) {
+                Ok(b) if !path.contains("..") => {
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
+                    let _ = s.write_all(&b);
+                }
+                _ => {
+                    let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        }
+    });
+    format!("http://{addr}")
+}
+
+fn put(p: &Path, b: &[u8]) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, b).unwrap();
+}
+
+fn device(sysfs: &Path, name: &str, vid: &str, pid: &str) {
+    put(&sysfs.join(name).join("idVendor"), format!("{vid}\n").as_bytes());
+    put(&sysfs.join(name).join("idProduct"), format!("{pid}\n").as_bytes());
+}
+
+fn rig(tag: &str) -> Rig {
+    let root = std::env::temp_dir().join(format!("rm_recover-test-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let sysfs = root.join("sys");
+    std::fs::create_dir_all(&sysfs).unwrap();
+    let b = root.join("bucket");
+    put(&b.join("host/release-latest"), b"1.14.2\n");
+    put(&b.join("device/release-latest"), b"3.28.0.172\n");
+    let n = "remarkable-production-image-3.28.0.172-chiappa-public";
+    for (suffix, body) in [(".ext4.verity.gz", "rootfs"), ("-imx-boot", "boot"), (".wic.zst", "wic"), (".wic.bmap", "bmap")] {
+        put(&b.join(format!("device/3.28.0.172/public/chiappa/{n}/{n}{suffix}")), body.as_bytes());
+    }
+    let tmp = root.join("tmp");
+    // The scripts are reMarkable's and not in the repo; pre-placed stand-ins take the
+    // "exist, skipping extraction" path.
+    for s in ["flash-all-sdps.uuu", "flash-all.uuu", "flash-imxbootx-fb.uuu", "flash-rm2.uuu", "flash-rootfs.uuu"] {
+        put(&tmp.join("reMarkable/data/uuu-scripts").join(s), b"stand-in\n");
+    }
+    let log = root.join("uuu.log");
+    let uuu = root.join("uuu");
+    put(
+        &uuu,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{log}'\necho progress\necho note >&2\ncase \"$*\" in\n  *\"$FAIL_ON\"*) [ -n \"$FAIL_ON\" ] && exit 3;;\nesac\ncase \"$*\" in\n  *\"acmd reset\"*) echo 1040 > '{pid}';;\nesac\nexit 0\n",
+            log = log.display(),
+            pid = sysfs.join("3-1.4/idProduct").display()
+        )
+        .as_bytes(),
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&uuu, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Rig { bucket: serve(b), root, sysfs, tmp, uuu, log }
+}
+
+impl Rig {
+    fn run(&self, args: &[&str], fail_on: &str) -> (bool, String) {
+        let o = Command::new(env!("CARGO_BIN_EXE_rm_recover"))
+            .args(args)
+            .env("RM_RECOVER_SYSFS", &self.sysfs)
+            .env("RM_RECOVER_BUCKET", &self.bucket)
+            .env("RM_RECOVER_SCRIPTS", self.root.join("no-scripts"))
+            .env("RM_RECOVER_SECOND_MS", "1")
+            .env("TMPDIR", &self.tmp)
+            .env("FAIL_ON", fail_on)
+            .current_dir(&self.root)
+            .output()
+            .unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned())
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.log).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+}
+
+fn json_lines(out: &str) -> Vec<serde_json::Value> {
+    out.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+#[test]
+fn restore_runs_the_tatsu_family_sequence_and_waits_for_restart() {
+    let r = rig("restore");
+    device(&r.sysfs, "3-1.4", "2edd", "0140");
+    device(&r.sysfs, "1-2", "1d6b", "0002");
+    let uuu = r.uuu.to_string_lossy().into_owned();
+    let (ok, out) = r.run(&["--trace-json", "--delay", "0", "--uuu", &uuu, "restore"], "bootloader_b");
+    assert!(ok, "{out}");
+    let data = r.tmp.join("reMarkable/data");
+    let n = "remarkable-production-image-3.28.0.172-chiappa-public";
+    let (img, imx, s) = (data.join(format!("{n}.ext4.verity.gz")), data.join(format!("{n}-imx-boot")), data.join("uuu-scripts"));
+    let (img, imx, s) = (img.display(), imx.display(), s.display());
+    assert_eq!(
+        r.calls(),
+        [
+            format!("-m 3:1.4 SDPS: boot -scanterm -f {imx} -scanlimited 0x800000"),
+            format!("-m 3:1.4 -b {s}/flash-imxbootx-fb.uuu {imx} bootloader"),
+            format!("-m 3:1.4 -b {s}/flash-imxbootx-fb.uuu {imx} bootloader_b"),
+            format!("-m 3:1.4 -dm -b {s}/flash-rootfs.uuu root_a {img}/* -raw2sparse"),
+            format!("-m 3:1.4 -dm -b {s}/flash-rootfs.uuu root_b {img}/* -raw2sparse"),
+            "-m 3:1.4 FB: oem lock-reset".to_string(),
+            "-m 3:1.4 FB: acmd reset".to_string(),
+        ]
+    );
+    assert_eq!(std::fs::read(data.join(format!("{n}.ext4.verity.gz"))).unwrap(), b"rootfs");
+    assert!(out.contains("\nDetected a device in recovery mode, status: OK\n"));
+    assert!(out.contains("uuu.stderr: note\n"));
+    assert!(out.contains("Device has restarted, it seems like the recovery was successful!"));
+    let ev = json_lines(&out);
+    let detect = ev.iter().find(|e| e["fields"]["usb_id"].is_string()).unwrap();
+    assert_eq!((&detect["fields"]["usb_id"], &detect["fields"]["status"]), (&"imx93".into(), &"OK".into()));
+    let steps: Vec<_> = ev.iter().filter(|e| e["fields"]["status"] == "PENDING").collect();
+    assert_eq!(steps.len(), 7);
+    assert_eq!(steps[0]["fields"]["task"], "SDPSBoot");
+    assert_eq!(steps[6]["fields"]["progress"], 100.0);
+    // Step 9 (the second bootloader) may fail: logged at INFO and the run goes on.
+    assert!(ev.iter().any(|e| e["level"] == "INFO" && e["fields"]["message"].as_str().unwrap_or("").starts_with("uuu call failed")));
+    let last = ev.last().unwrap();
+    assert_eq!((&last["fields"]["status"], &last["fields"]["progress"]), (&"OK".into(), &100.0.into()));
+    let _ = std::fs::remove_dir_all(&r.root);
+}
+
+#[test]
+fn reset_downloads_the_disk_image_and_a_failed_step_stops_the_run() {
+    let r = rig("reset");
+    device(&r.sysfs, "3-1.4", "2edd", "0140");
+    let uuu = r.uuu.to_string_lossy().into_owned();
+    let (ok, out) = r.run(&["--trace-json", "--delay", "0", "--uuu", &uuu, "reset"], "flash-all-sdps");
+    assert!(!ok, "{out}");
+    let calls = r.calls();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(calls[3].contains("-bmap -b") && calls[3].contains(".wic.zst/* -raw2sparse"));
+    assert!(out.contains("bmap-download, Ok(())"));
+    assert!(json_lines(&out).iter().any(|e| e["level"] == "ERROR"));
+    assert!(!out.contains("Device has restarted"));
+    let _ = std::fs::remove_dir_all(&r.root);
+}
+
+#[test]
+fn discovery_refuses_what_is_not_one_device_in_boot_rom_mode() {
+    let r = rig("discover");
+    let (ok, out) = r.run(&["discover-device"], "");
+    assert!(ok);
+    assert!(out.contains("No device detected, connect with usb-cable and push power button to enter recovery mode, status: FAIL"));
+    // A running tablet (Steven's, 04b3:4010) is found but not in recovery.
+    device(&r.sysfs, "3-1", "04b3", "4010");
+    let (_, out) = r.run(&["discover-device"], "");
+    assert!(out.contains("possible device detected, but not in recovery mode"), "{out}");
+    assert!(out.contains("No device in recovery mode detected, status: FAIL"));
+    let (ok, out) = r.run(&["--uuu", &r.uuu.to_string_lossy(), "restore"], "");
+    assert!(!ok && r.calls().is_empty(), "{out}");
+    device(&r.sysfs, "3-2", "2edd", "0150");
+    let (_, out) = r.run(&["discover-device"], "");
+    assert!(out.contains("Mode: Linux, ProcessorFamily: None, usb-path: 3:1\nMode: ImxSdp, ProcessorFamily: Some(5), usb-path: 3:2\n"), "{out}");
+    assert!(out.contains("Multiple devices detected"));
+    let (_, out) = r.run(&["--usbpath", "3:2", "discover-device"], "");
+    assert!(out.contains("Detected a device in recovery mode, status: OK"), "{out}");
+    let (_, out) = r.run(&["artifacts"], "");
+    assert!(out.contains("Artifacts dir: ") && out.contains("uuu-scripts") && out.contains("SUM: "), "{out}");
+    let (_, out) = r.run(&["artifacts", "--clear"], "");
+    assert!(out.ends_with("SUM: 0\n"), "{out}");
+    let (_, out) = r.run(&["check-version"], "");
+    assert!(out.contains("Latest release: \tVersion { major: 1, minor: 14, patch: 2 }\n\t\tthis version has changes based on a version older than the latest release"), "{out}");
+    let _ = std::fs::remove_dir_all(&r.root);
+}
+
+/// rmclient's Recovery page (src/recovery.rs) driving this binary, through a wrapper that sets
+/// the fakes, as the page runs `rm_recover --trace-json <command>`.
+#[tokio::test]
+async fn the_recovery_page_reads_this_tool() {
+    use rmclient::recovery::{Event, Outcome, State, run};
+    let r = rig("page");
+    device(&r.sysfs, "3-1.4", "2edd", "0140");
+    let tool = r.root.join("rm_recover");
+    put(
+        &tool,
+        format!(
+            "#!/bin/sh\nexport RM_RECOVER_SYSFS='{}' RM_RECOVER_BUCKET='{}' RM_RECOVER_SECOND_MS=1 TMPDIR='{}'\nexec '{}' --uuu '{}' --delay 0 \"$@\"\n",
+            r.sysfs.display(),
+            r.bucket,
+            r.tmp.display(),
+            env!("CARGO_BIN_EXE_rm_recover"),
+            r.uuu.display()
+        )
+        .as_bytes(),
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut s = State::default();
+    for (discover, command) in [(true, "discover-device"), (false, "restore")] {
+        s.start(discover);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run(tool.clone(), command, tx).await;
+        while let Ok(Event::Trace(t)) = rx.try_recv() {
+            s.apply(discover, &t);
+        }
+    }
+    assert_eq!(s.discover_result, Outcome::Ok);
+    assert_eq!((s.recovery_result, s.progress, s.last_task.as_str()), (Outcome::Ok, 100.0, "FBReset"));
+    assert_eq!(r.calls().len(), 7);
+    let _ = std::fs::remove_dir_all(&r.root);
+}
