@@ -3,11 +3,13 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
+use super::Error;
 use super::trace::{self, DOWNLOAD, Level, PUBLIC_ACCESS, Tracer};
+use super::usb;
 
 /// The public bucket. RM_RECOVER_BUCKET replaces it, for tests against a local server.
 pub fn bucket() -> String {
@@ -73,30 +75,58 @@ pub async fn text(path: &str) -> Result<String> {
     Ok(r.text().await?.trim().to_string())
 }
 
-/// FUN_1402f8f50: GET an object into `dir`, named as the object.
-pub async fn download(tracer: &Tracer, path: &str, dir: &Path) -> Result<PathBuf> {
+/// FUN_1402f8f50: GET an object into `dir`, named as the object. Nothing is reused: the GET
+/// comes first and the target is created (truncated) after it, every run
+/// (docs/traces/recovery-runtime.md Q5). Progress goes to stdout at most every 100 ms, then the
+/// `Downloaded:` line.
+pub async fn download(tracer: &Tracer, path: &str, dir: &Path) -> Result<PathBuf, Error> {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let mut r = client()?.get(format!("{}/{path}", bucket())).send().await?.error_for_status()?;
-    let len = r.content_length();
-    tracer.event(Level::Debug, PUBLIC_ACCESS, &format!("Need to download {name}: {len:?}"), &[]);
+    let dl = |e: &dyn std::fmt::Display| Error::Download(e.to_string());
+    let r = client().map_err(|e| dl(&e))?.get(format!("{}/{path}", bucket())).send().await.map_err(|e| dl(&e))?;
+    // public_access.rs:248 and 239.
+    tracer.event(Level::Debug, PUBLIC_ACCESS, &format!("Download object response: {r:?}"), &[]);
+    let mut r = r.error_for_status().map_err(|e| dl(&e))?;
+    let total = r.content_length().unwrap_or(0);
+    tracer.event(Level::Debug, PUBLIC_ACCESS, &format!("Need to download {}: {name}", size::Size::from_bytes(total)), &[]);
     let target = dir.join(name);
-    // Written beside and renamed, so a cut download never looks complete (rmclient's choice).
-    let part = dir.join(format!(".{name}.part"));
-    let mut f = tokio::fs::File::create(&part).await?;
+    let mut f = tokio::fs::File::create(&target).await.map_err(Error::Io)?;
+    let start = std::time::Instant::now();
+    let mut last = start;
     let mut got = 0u64;
-    while let Some(chunk) = r.chunk().await? {
+    while let Some(chunk) = r.chunk().await.map_err(|e| dl(&e))? {
         got += chunk.len() as u64;
-        f.write_all(&chunk).await?;
+        f.write_all(&chunk).await.map_err(Error::Io)?;
+        if last.elapsed() >= std::time::Duration::from_millis(100) {
+            last = std::time::Instant::now();
+            // The rate is a running average in the exe (running-average 0.1.0, window not
+            // traced); the average since the start stands in for it.
+            let rate = (got as f64 / start.elapsed().as_secs_f64()) as u64;
+            trace::print(&format!(
+                "{}\rDownloaded {} / {} [{}/s]",
+                progress_clear(),
+                size::Size::from_bytes(got),
+                size::Size::from_bytes(total.max(got)),
+                size::Size::from_bytes(rate)
+            ));
+        }
     }
-    f.flush().await?;
+    f.flush().await.map_err(Error::Io)?;
     drop(f);
-    if let Some(len) = len
-        && got != len
-    {
-        bail!("{name}: got {got} of {len} bytes");
-    }
-    tokio::fs::rename(&part, &target).await?;
+    trace::print(&format!(
+        "{}Downloaded: {} to {} in {:.1} seconds\n",
+        progress_clear(),
+        size::Size::from_bytes(got),
+        target.display(),
+        start.elapsed().as_secs_f64()
+    ));
     Ok(target)
+}
+
+/// The progress line's clearing (FUN_140168d00): `ESC[2K` when stdout is a terminal, then "\r"
+/// right-aligned in 120 columns.
+fn progress_clear() -> String {
+    use std::io::IsTerminal;
+    format!("{}{:>120}", if std::io::stdout().is_terminal() { "\x1b[2K" } else { "" }, "\r")
 }
 
 /// The host triple in the uuu object path.
@@ -104,29 +134,31 @@ pub fn host_triple() -> String {
     format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
 }
 
-/// uuu: `--uuu` as given, else `host/<major.minor.patch of VERSION>/<triple>-public/bin/uuu`
-/// into the artifacts folder: the exe fetches its own version's uuu, with no release-latest
-/// lookup (docs/traces/recovery-usb.md row 4; the Linux 1.14.1 object exists).
-pub async fn uuu(tracer: &Tracer, over: Option<&str>, dir: &Path) -> Result<PathBuf> {
-    if let Some(p) = over {
+/// uuu: `--uuu` when that path exists, else `host/<major.minor.patch of VERSION>/<triple>-
+/// public/bin/uuu` into the artifacts folder: the exe fetches its own version's uuu, with no
+/// release-latest lookup (docs/traces/recovery-usb.md row 4; the Linux 1.14.1 object exists).
+/// A `--uuu` that does not exist falls back to the download (recovery-runtime.md Q5; the std
+/// call the exe probes with was not identified, metadata stands in).
+pub async fn uuu(tracer: &Tracer, over: Option<&str>, dir: &Path) -> Result<PathBuf, Error> {
+    if let Some(p) = over.filter(|p| std::fs::metadata(p).is_ok()) {
         tracer.event(Level::Debug, trace::RECOVERY, &format!("Will use uuu from override: {p}"), &[]);
         return Ok(PathBuf::from(p));
     }
     let core = VERSION.split_once('-').map_or(VERSION, |(c, _)| c);
     let pre = VERSION.split_once('-').map(|(_, p)| format!(", pre: Prerelease(\"{p}\")")).unwrap_or_default();
-    let [a, b, c]: [&str; 3] = core.split('.').collect::<Vec<_>>().try_into().map_err(|_| anyhow::anyhow!("VERSION"))?;
+    let [a, b, c]: [&str; 3] = core.split('.').collect::<Vec<_>>().try_into().expect("VERSION is major.minor.patch");
     // public_access.rs:58, the semver Version's Debug.
     tracer.event(Level::Debug, PUBLIC_ACCESS, &format!("version: Version {{ major: {a}, minor: {b}, patch: {c}{pre} }}"), &[]);
     let path = format!("host/{a}.{b}.{c}/{}-public/bin/uuu", host_triple());
     tracer.event(
         Level::Debug,
         PUBLIC_ACCESS,
-        &format!("uuu to be downloaded from site: {} path: {path}", bucket()),
+        &format!("uuu to be downloaded from site: <{}> path: <{path}>", bucket()),
         &[],
     );
     let p = download(tracer, &path, dir).await?;
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).map_err(Error::Io)?;
     Ok(p)
 }
 
@@ -144,31 +176,21 @@ pub const SCRIPTS: [(&str, &str); 5] = [
 
 /// FUN_1402f7190: each script into `<artifacts>/uuu-scripts`, skipped only when the file there
 /// has the embedded script's SHA-256 (FUN_14015da60); a missing or changed file is rewritten
-/// (download.rs:164, 170, 172). The logged hash is the SHA-256 of our script, where the exe logs
-/// its own.
-pub fn install_scripts(tracer: &Tracer, dir: &Path) -> Result<PathBuf> {
+/// (download.rs:164, 170, 172: the hash as a `[u8; 32]` Debug list, paths Debug-quoted). The
+/// logged hash is the SHA-256 of our script, where the exe logs its own.
+pub fn install_scripts(tracer: &Tracer, dir: &Path) -> Result<PathBuf, Error> {
     let target = dir.join("uuu-scripts");
-    std::fs::create_dir_all(&target)?;
+    std::fs::create_dir_all(&target).map_err(Error::Io)?;
     for (name, text) in SCRIPTS {
-        let sum = hex::encode(Sha256::digest(text.as_bytes()));
-        tracer.event(
-            Level::Debug,
-            DOWNLOAD,
-            &format!("Filename: {name} hash: {sum} target folder: {}", target.display()),
-            &[],
-        );
+        let sum: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+        tracer.event(Level::Debug, DOWNLOAD, &format!("Filename: {name} hash: {sum:?} target folder: {target:?}"), &[]);
         let t = target.join(name);
-        if std::fs::read(&t).is_ok_and(|b| hex::encode(Sha256::digest(&b)) == sum) {
-            tracer.event(Level::Debug, DOWNLOAD, &format!("target {} exist, skipping extraction", t.display()), &[]);
+        if std::fs::read(&t).is_ok_and(|b| <[u8; 32]>::from(Sha256::digest(&b)) == sum) {
+            tracer.event(Level::Debug, DOWNLOAD, &format!("target {t:?} exist, skipping extraction"), &[]);
             continue;
         }
-        tracer.event(
-            Level::Debug,
-            DOWNLOAD,
-            &format!("target {} missing - here should we extract the uuu script file <>...", t.display()),
-            &[],
-        );
-        std::fs::write(&t, text)?;
+        tracer.event(Level::Debug, DOWNLOAD, &format!("target {t:?} missing - here should we extract the uuu script file <{name}>..."), &[]);
+        std::fs::write(&t, text).map_err(Error::Io)?;
     }
     Ok(target)
 }
@@ -184,19 +206,23 @@ pub fn image_path(version: &str, product: &str, suffix: &str) -> String {
     format!("device/{version}/public/{product}/{n}/{n}{suffix}")
 }
 
-/// Downloads the files for `product`, returning (image, imx-boot).
-pub async fn images(tracer: &Tracer, reset: bool, product: &str, dir: &Path) -> Result<(PathBuf, PathBuf)> {
-    let version = text("device/release-latest").await?;
+/// FUN_1402f54f0: the device check (docs/traces/recovery-runtime.md Q2), then the version
+/// (`device/release-latest`), then the product's files. Returns the device, the image and the
+/// imx-boot file.
+pub async fn images(tracer: &Tracer, reset: bool, usbpath: Option<&str>, dir: &Path) -> Result<(usb::Device, PathBuf, PathBuf), Error> {
+    let dev = usb::recovery_device(tracer, usbpath)?;
+    let product = dev.family.and_then(usb::product).ok_or(Error::NoDeviceInRecovery)?;
+    let version = text("device/release-latest").await.map_err(|_| Error::BucketVersionNotFound)?;
     let mut got = Vec::new();
     for suffix in image_files(reset) {
         let p = download(tracer, &image_path(&version, product, suffix), dir).await;
         if *suffix == ".wic.bmap" {
-            trace::print(&format!("bmap-download, {:?}\n", p.as_ref().map(|_| ()).map_err(|e| e.to_string())));
+            trace::print(&format!("bmap-download, {:?}\n", p.as_ref().map(|_| ())));
         }
         got.push(p?);
     }
     let imx = got.pop().expect("-imx-boot is last");
-    Ok((got.swap_remove(0), imx))
+    Ok((dev, got.swap_remove(0), imx))
 }
 
 #[cfg(test)]

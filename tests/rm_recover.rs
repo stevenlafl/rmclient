@@ -101,6 +101,12 @@ fn rig(tag: &str) -> Rig {
 
 impl Rig {
     fn run(&self, args: &[&str], fail_on: &str) -> (bool, String) {
+        let (ok, out, _) = self.run_full(args, fail_on);
+        (ok, out)
+    }
+
+    /// Exit status, stdout and stderr.
+    fn run_full(&self, args: &[&str], fail_on: &str) -> (bool, String, String) {
         let _r = SPAWN.read().unwrap_or_else(|e| e.into_inner());
         let o = Command::new(env!("CARGO_BIN_EXE_rm_recover"))
             .args(args)
@@ -112,7 +118,7 @@ impl Rig {
             .current_dir(&self.root)
             .output()
             .unwrap();
-        (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned())
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
     }
 
     fn calls(&self) -> Vec<String> {
@@ -152,12 +158,14 @@ fn restore_runs_the_tatsu_family_sequence_and_waits_for_restart() {
     // Our own scripts are written out on first use.
     let ours = include_str!("../src/recover/uuu/flash-rootfs.uuu");
     assert_eq!(std::fs::read_to_string(data.join("uuu-scripts/flash-rootfs.uuu")).unwrap(), ours);
-    assert!(out.contains("\nDetected a device in recovery mode, status: OK\n"));
+    // No discover-style detection and no artifacts listing in restore (recovery-runtime.md Q1),
+    // and every file is downloaded again with the progress's last line.
+    assert!(!out.contains("Detected a device") && !out.contains("Artifacts dir:"), "{out}");
+    assert!(out.contains(&format!("Downloaded: 6 bytes to {img} in ")), "{out}");
     assert!(out.contains("uuu.stderr: note\n"));
     assert!(out.contains("Device has restarted, it seems like the recovery was successful!"));
     let ev = json_lines(&out);
-    let detect = ev.iter().find(|e| e["fields"]["usb_id"].is_string()).unwrap();
-    assert_eq!((&detect["fields"]["usb_id"], &detect["fields"]["status"]), (&"imx93".into(), &"OK".into()));
+    assert!(!ev.iter().any(|e| e["fields"]["usb_id"].is_string()));
     let steps: Vec<_> = ev.iter().filter(|e| e["fields"]["status"] == "PENDING").collect();
     assert_eq!(steps.len(), 7);
     assert_eq!(steps[0]["fields"]["task"], "SDPSBoot");
@@ -188,29 +196,50 @@ fn reset_downloads_the_disk_image_and_a_failed_step_stops_the_run() {
 #[test]
 fn discovery_refuses_what_is_not_one_device_in_boot_rom_mode() {
     let r = rig("discover");
-    let (ok, out) = r.run(&["discover-device"], "");
-    assert!(ok);
+    // Every FAIL is an error: exit 1 and the variant's Debug name on stderr (Q3).
+    let (ok, out, err) = r.run_full(&["discover-device"], "");
+    assert!(!ok && err == "Error: NoDeviceInRecovery\n", "{err}");
     assert!(out.contains("No device detected, connect with usb-cable and push power button to enter recovery mode, status: FAIL"));
     // A running tablet (Steven's, 04b3:4010) is found but not in recovery.
     device(&r.sysfs, "3-1", "04b3", "4010");
-    let (_, out) = r.run(&["--trace-json", "discover-device"], "");
-    assert!(out.contains("possible device detected, but not in recovery mode"), "{out}");
+    let (ok, out) = r.run(&["--trace-json", "discover-device"], "");
+    assert!(!ok && out.contains("possible device detected, but not in recovery mode"), "{out}");
     assert!(out.contains("No device in recovery mode detected, status: FAIL"));
-    let (ok, out) = r.run(&["--uuu", &r.uuu.to_string_lossy(), "restore"], "");
-    assert!(!ok && r.calls().is_empty(), "{out}");
+    // restore: one device, not in boot ROM mode, fails in the image download's check, after
+    // the scripts and uuu, with the error's Display as the message (recovery.rs:493).
+    let (ok, out, err) = r.run_full(&["--trace-json", "--uuu", &r.uuu.to_string_lossy(), "restore"], "");
+    assert!(!ok && r.calls().is_empty() && err == "Error: NoDeviceInRecovery\n", "{out}");
+    let last = json_lines(&out).pop().unwrap();
+    assert_eq!((&last["level"], &last["fields"]["message"]), (&"ERROR".into(), &"No device in recovery mode detected".into()));
+    assert!(!out.contains("Waiting"), "the one device's path is found");
     device(&r.sysfs, "3-2", "2edd", "0150");
-    let (_, out) = r.run(&["discover-device"], "");
+    let (ok, out, err) = r.run_full(&["discover-device"], "");
     assert!(out.contains("Mode: Linux, ProcessorFamily: None, usb-path: 3:1\nMode: ImxSdp, ProcessorFamily: Some(Tatsu), usb-path: 3:2\n"), "{out}");
-    assert!(out.contains("Multiple devices detected"));
-    let (_, out) = r.run(&["--usbpath", "3:2", "discover-device"], "");
-    assert!(out.contains("Detected a device in recovery mode, status: OK"), "{out}");
-    let (_, out) = r.run(&["--trace-json", "--usbpath", "9:9", "discover-device"], "");
+    assert!(!ok && out.contains("Multiple devices detected") && err == "Error: MultipleDevicesInRecovery\n");
+    let (ok, out) = r.run(&["--usbpath", "3:2", "discover-device"], "");
+    assert!(ok && out.contains("Detected a device in recovery mode, status: OK"), "{out}");
+    let (ok, out) = r.run(&["--trace-json", "--usbpath", "9:9", "discover-device"], "");
+    assert!(!ok && out.starts_with("Waiting\n"), "{out}");
     assert!(out.contains("No device in recovery mode detected, status: FAIL") && out.contains(r#""usb_id":"UNKNOWN""#), "{out}");
+    assert!(!out.contains("possible device detected"), "no 405 on the --usbpath branch");
+    // restore among several: the Mode lines, then the one in boot ROM mode; two of them are
+    // MultipleDevicesInRecovery.
+    device(&r.sysfs, "3-3", "2edd", "0150");
+    let (ok, out, err) = r.run_full(&["--trace-json", "--uuu", &r.uuu.to_string_lossy(), "restore"], "");
+    assert!(!ok && err == "Error: MultipleDevicesInRecovery\n" && out.contains("usb-path: 3:3\n"), "{out}");
+    assert_eq!(
+        json_lines(&out).pop().unwrap()["fields"]["message"],
+        "Multiple devices in recovery mode detected, use usbpath argument to differentiate or disconnect!"
+    );
+    let (ok, out) = r.run(&["--usbpath", "9:9", "--uuu", &r.uuu.to_string_lossy(), "restore"], "");
+    assert!(!ok && out.contains("Waiting\n"), "{out}");
     put(&r.tmp.join("reMarkable/data/leftover.bin"), b"12345");
     let (_, out) = r.run(&["artifacts"], "");
-    assert!(out.contains("Artifacts dir: ") && out.contains("F leftover.bin 5 bytes\n") && out.contains("SUM: 5 bytes\n"), "{out}");
-    let (_, out) = r.run(&["artifacts", "--clear"], "");
-    assert!(out.ends_with("SUM: 0 bytes\n"), "{out}");
+    assert!(out.contains("Artifacts dir: ") && out.contains("F leftover.bin 5 bytes\n"), "{out}");
+    // --clear prints the folder and removes it, with no listing.
+    let (ok, out) = r.run(&["artifacts", "--clear"], "");
+    assert!(ok && out.starts_with("Artifacts dir: ") && out.lines().count() == 1, "{out}");
+    assert!(!r.tmp.join("reMarkable/data").exists());
     let (_, out) = r.run(&["check-version"], "");
     assert!(out.contains("Latest release: \tVersion { major: 1, minor: 14, patch: 2 }\n\t\tthis version has changes based on a version older than the latest release"), "{out}");
     let _ = std::fs::remove_dir_all(&r.root);
@@ -271,6 +300,9 @@ fn uuu_comes_from_the_exes_own_version() {
     };
     let (ok, out) = r.run(&["--trace-json", "--delay", "0", "restore"], "");
     assert!(!ok);
+    assert_eq!(level(&out).as_deref(), Some("INFO"), "{out}");
+    // A --uuu path that does not exist falls back to the bucket (Q5).
+    let (_, out) = r.run(&["--trace-json", "--delay", "0", "--uuu", "/nonexistent/uuu", "restore"], "");
     assert_eq!(level(&out).as_deref(), Some("INFO"), "{out}");
     let (_, out) = r.run(&["--trace-json", "--delay", "0", "reset"], "");
     assert_eq!(level(&out).as_deref(), Some("ERROR"), "{out}");

@@ -3,6 +3,6 @@
 use clap::Parser;
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> Result<(), rmclient::recover::Error> {
     rmclient::recover::app::run(rmclient::recover::cli::Cli::parse()).await
 }

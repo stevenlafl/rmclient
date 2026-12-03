@@ -40,6 +40,7 @@ pub const RECOVERY: &str = "recovery_cli::recovery";
 pub const FLASH: &str = "recovery_cli::flash";
 pub const DOWNLOAD: &str = "recovery_core::download";
 pub const PUBLIC_ACCESS: &str = "recovery_core::public_access";
+pub const USB: &str = "recovery_core::usb";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Tracer {

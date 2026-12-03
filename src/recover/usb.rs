@@ -141,6 +141,75 @@ pub fn detect(devices: Vec<Device>, usbpath: Option<&str>) -> Detection {
     }
 }
 
+/// Option<ProcessorFamily>'s derived Debug (0x14030ac80, inner FUN_140163f50).
+pub fn family_debug(f: Option<u8>) -> String {
+    const NAMES: [&str; 6] = ["rM2", "Imx8", "Imx93", "Ferrari", "Chiappa", "Tatsu"];
+    match f.and_then(|n| NAMES.get(n as usize)) {
+        Some(n) => format!("Some({n})"),
+        None => "None".into(),
+    }
+}
+
+/// The `Mode: .., ProcessorFamily: .., usb-path: ..` line printed for each of several devices.
+pub fn mode_line(d: &Device) -> String {
+    format!("Mode: {}, ProcessorFamily: {}, usb-path: {}\n", d.mode.debug_name(), family_debug(d.family), d.usbpath)
+}
+
+/// FUN_140166c10, the lookup by usb path: one pass over the devices for an exact match. Not
+/// found prints `Waiting` to stdout and returns at once (no wait). Found logs DEBUG usb.rs:480
+/// with the ids in decimal (recorded as Debug, so JSON strings; inferred from
+/// tracing-subscriber's JSON visitor).
+pub fn lookup(tracer: &super::trace::Tracer, usbpath: &str) -> Option<Device> {
+    let Some(d) = devices().into_iter().find(|d| d.usbpath == usbpath) else {
+        super::trace::print("Waiting\n");
+        return None;
+    };
+    tracer.event(
+        super::trace::Level::Debug,
+        super::trace::USB,
+        "Found USB device by enumeration",
+        &[("usb_vendor_id", serde_json::json!(d.vid.to_string())), ("usb_product_id", serde_json::json!(d.pid.to_string()))],
+    );
+    Some(d)
+}
+
+/// The device check restore and reset make inside the image download (FUN_1402f54f0,
+/// docs/traces/recovery-runtime.md Q2). Without --usbpath: none is NoDeviceInRecovery; one is
+/// looked up by its path, whatever its mode; several print a Mode line each and the one in boot
+/// ROM mode is taken (more than one is MultipleDevicesInRecovery, none looks up an empty path,
+/// which finds nothing). The device found must be in boot ROM mode with a family; families 0
+/// and 3 pass here where discover-device reports them FAIL.
+pub fn recovery_device(tracer: &super::trace::Tracer, usbpath: Option<&str>) -> Result<Device, super::Error> {
+    use super::Error;
+    let path = match usbpath {
+        Some(p) => p.to_string(),
+        None => {
+            let all = devices();
+            match all.len() {
+                0 => return Err(Error::NoDeviceInRecovery),
+                1 => all[0].usbpath.clone(),
+                _ => {
+                    let mut sdp = Vec::new();
+                    for d in &all {
+                        super::trace::print(&mode_line(d));
+                        if d.mode == Mode::ImxSdp {
+                            sdp.push(d.usbpath.clone());
+                        }
+                    }
+                    if sdp.len() > 1 {
+                        return Err(Error::MultipleDevicesInRecovery);
+                    }
+                    sdp.pop().unwrap_or_default()
+                }
+            }
+        }
+    };
+    match lookup(tracer, &path) {
+        Some(d) if d.mode == Mode::ImxSdp && d.family.is_some() => Ok(d),
+        _ => Err(Error::NoDeviceInRecovery),
+    }
+}
+
 /// The detection result's usb_id and boot_mode: `imx93`/`IPL` for boot ROM mode with family 2,
 /// 4 or 5, `imx8`/`IPL` with family 1, else None (`UNKNOWN`, status FAIL).
 pub fn recovery_target(d: &Device) -> Option<(&'static str, &'static str)> {

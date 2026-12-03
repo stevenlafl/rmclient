@@ -107,8 +107,9 @@ impl Flash<'_> {
 
     /// The routine from the mode check to the restart wait.
     pub async fn run(&self) -> Result<(), FlashError> {
-        let dev = usb::devices().into_iter().find(|d| d.usbpath == self.usbpath);
-        let Some(dev) = dev else { return Err(FlashError::NoDevice) };
+        // The lookup by path again at the start (0x1402ef3bc); which error a missing device gives
+        // there was not traced.
+        let Some(dev) = usb::lookup(self.tracer, &self.usbpath) else { return Err(FlashError::NoDevice) };
         let family = match (dev.mode, dev.family) {
             (Mode::ImxSdp, Some(f)) if [1, 2, 4, 5].contains(&f) => f,
             (m, _) => return Err(FlashError::UnExpectedDeviceMode(m.name().into())),
@@ -197,13 +198,15 @@ impl Flash<'_> {
     }
 
     /// Up to 55 s of dots, polling after 1, 3, 6 ... 55 s for a Linux-mode id at the same path.
+    /// Each poll is the lookup by path (0x1402f20d4, 0x1402f3309), which prints "Waiting" while
+    /// nothing is at the path (the interleaving with the dots is inferred).
     async fn wait_for_restart(&self, command: &str) -> Result<(), FlashError> {
         for n in 1..=10 {
             for _ in 0..n {
                 tokio::time::sleep(self.second).await;
                 trace::print(".");
             }
-            let back = usb::devices().iter().any(|d| d.usbpath == self.usbpath && d.mode == Mode::Linux);
+            let back = usb::lookup(self.tracer, &self.usbpath).is_some_and(|d| d.mode == Mode::Linux);
             if back {
                 trace::print(".\n");
                 trace::print("\nDevice has restarted, it seems like the recovery was successful!\n");

@@ -3,8 +3,9 @@
 
 use std::time::Duration;
 
-use anyhow::{Result, bail};
 use serde_json::json;
+
+use super::Error;
 
 use super::cli::{Cli, Command};
 use super::flash::{Flash, Op};
@@ -12,20 +13,24 @@ use super::store;
 use super::trace::{self, Level, RECOVERY, Tracer};
 use super::usb::{self, Detection};
 
-pub async fn run(cli: Cli) -> Result<()> {
+pub async fn run(cli: Cli) -> Result<(), Error> {
     let tracer = Tracer::new(cli.trace_json, cli.verbose);
     tracer.event(Level::Debug, RECOVERY, "Loaded config for: Linux", &[]);
     match &cli.command {
         Command::CheckVersion => check_version().await,
-        Command::DiscoverDevice => detect(&tracer, &cli, "discover-device").map(|_| ()),
+        Command::DiscoverDevice => discover(&tracer, &cli),
         Command::Restore => recover(&tracer, &cli, Op::Restore).await,
         Command::Reset => recover(&tracer, &cli, Op::Reset).await,
         Command::Artifacts { clear } => {
-            let dir = store::artifacts_dir()?;
+            let dir = store::artifacts_dir().map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
             if *clear {
-                store::clear(&dir)?;
+                // FUN_14015ee40: the folder's name, then the folder removed (remove_dir_all,
+                // inferred from the decompile); no listing.
+                trace::print(&format!("Artifacts dir: {}\n", dir.display()));
+                std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
+            } else {
+                trace::print(&store::listing(&dir));
             }
-            trace::print(&store::listing(&dir));
             Ok(())
         }
         Command::CliMarkdown => {
@@ -37,15 +42,6 @@ pub async fn run(cli: Cli) -> Result<()> {
 }
 
 /// `Version { major: 1, minor: 14, patch: 2 }`, as the semver crate's Debug prints it.
-/// Option<ProcessorFamily>'s derived Debug (0x14030ac80, inner FUN_140163f50).
-fn family_debug(f: Option<u8>) -> String {
-    const NAMES: [&str; 6] = ["rM2", "Imx8", "Imx93", "Ferrari", "Chiappa", "Tatsu"];
-    match f.and_then(|n| NAMES.get(n as usize)) {
-        Some(n) => format!("Some({n})"),
-        None => "None".into(),
-    }
-}
-
 fn version_debug(v: &str) -> Option<(String, (u64, u64, u64), bool)> {
     let (core, pre) = match v.split_once('-') {
         Some((c, p)) => (c, Some(p)),
@@ -58,10 +54,10 @@ fn version_debug(v: &str) -> Option<(String, (u64, u64, u64), bool)> {
 }
 
 /// check-version, as captured from rm_recover.exe under Wine (2026-12-02).
-async fn check_version() -> Result<()> {
-    let latest = store::text("host/release-latest").await?;
+async fn check_version() -> Result<(), Error> {
+    let latest = store::text("host/release-latest").await.map_err(|e| Error::Download(format!("{e:#}")))?;
     let (ours_s, ours, ours_pre) = version_debug(store::VERSION).expect("VERSION parses");
-    let Some((latest_s, theirs, _)) = version_debug(&latest) else { bail!("BucketVersionNotFound: {latest:?}") };
+    let Some((latest_s, theirs, _)) = version_debug(&latest) else { return Err(Error::BucketVersionNotFound) };
     let verdict = match (ours.cmp(&theirs), ours_pre) {
         (std::cmp::Ordering::Less, true) => "this version has changes based on a version older than the latest release",
         (std::cmp::Ordering::Equal, true) => "this version has changes compared to latest release",
@@ -76,96 +72,84 @@ async fn check_version() -> Result<()> {
     Ok(())
 }
 
-/// The detection every command does; Some(device) when it is one device in boot ROM mode.
-fn detect(t: &Tracer, cli: &Cli, command: &str) -> Result<Option<usb::Device>> {
-    let fail = |msg: &str| -> Result<Option<usb::Device>> {
-        t.event(Level::Info, RECOVERY, msg, &[("command", json!(command)), ("status", json!("FAIL"))]);
-        Ok(None)
+/// discover-device (docs/app/recovery-flash.md section 6, docs/traces/recovery-runtime.md Q3):
+/// the events and texts, then Ok only for one device in boot ROM mode with family 1, 2, 4 or 5;
+/// every FAIL returns its error, so the exit code is 1.
+fn discover(t: &Tracer, cli: &Cli) -> Result<(), Error> {
+    const COMMAND: &str = "discover-device";
+    let result = |target: Option<(&str, &str)>| {
+        let (usb_id, boot_mode) = target.unwrap_or(("UNKNOWN", "UNKNOWN"));
+        let status = if target.is_some() { "OK" } else { "FAIL" };
+        t.event(
+            Level::Info,
+            RECOVERY,
+            COMMAND,
+            &[("command", json!(COMMAND)), ("usb_id", json!(usb_id)), ("boot_mode", json!(boot_mode)), ("status", json!(status))],
+        );
+        trace::print(if target.is_some() {
+            "\nDetected a device in recovery mode, status: OK\n"
+        } else {
+            "\nNo device in recovery mode detected, status: FAIL\n"
+        });
+        if target.is_some() { Ok(()) } else { Err(Error::NoDeviceInRecovery) }
     };
-    let found = usb::detect(usb::devices(), cli.usbpath.as_deref());
-    // With --usbpath the exe looks up that one path (FUN_140166c10) and reports it as found or
-    // UNKNOWN / FAIL (recovery.rs:359), never as "no devices".
-    let found = match (found, cli.usbpath.is_some()) {
-        (Detection::NoDevice, true) => {
-            t.event(
-                Level::Info,
-                RECOVERY,
-                command,
-                &[
-                    ("command", json!(command)),
-                    ("usb_id", json!("UNKNOWN")),
-                    ("boot_mode", json!("UNKNOWN")),
-                    ("status", json!("FAIL")),
-                ],
-            );
-            trace::print("\nNo device in recovery mode detected, status: FAIL\n");
-            return Ok(None);
-        }
-        (f, _) => f,
-    };
-    let one = match found {
+    // With --usbpath: the lookup by path (which prints "Waiting" when it finds nothing), then
+    // recovery.rs:359 only, with no 405.
+    if let Some(p) = cli.usbpath.as_deref() {
+        let d = usb::lookup(t, p);
+        return result(d.as_ref().and_then(usb::recovery_target));
+    }
+    let fail = |msg: &str| t.event(Level::Info, RECOVERY, msg, &[("command", json!(COMMAND)), ("status", json!("FAIL"))]);
+    match usb::detect(usb::devices(), None) {
         Detection::NoDevice => {
-            fail(&format!("{command}: no devices detected, connect and enter recovery mode"))?;
+            fail(&format!("{COMMAND}: no devices detected, connect and enter recovery mode"));
             trace::print("\nNo device detected, connect with usb-cable and push power button to enter recovery mode, status: FAIL\n");
-            return Ok(None);
+            Err(Error::NoDeviceInRecovery)
         }
-        Detection::Multiple(v) => {
-            for d in &v {
-                trace::print(&format!("Mode: {}, ProcessorFamily: {}, usb-path: {}\n", d.mode.debug_name(), family_debug(d.family), d.usbpath));
+        Detection::Multiple(_) => {
+            // The exe enumerates again before printing the list (0x140307d98).
+            for d in &usb::devices() {
+                trace::print(&usb::mode_line(d));
             }
             fail(&format!(
-                "{command}: multiple devices detected, specify which device to recover by passing --usbpath <USBPATH> or disconnect the other devices"
-            ))?;
+                "{COMMAND}: multiple devices detected, specify which device to recover by passing --usbpath <USBPATH> or disconnect the other devices"
+            ));
             trace::print("\n\tMultiple devices detected, specify which device to recover by passing --usbpath <USBPATH> or disconnect other devices, status: FAIL\n");
-            return Ok(None);
+            Err(Error::MultipleDevicesInRecovery)
         }
-        Detection::One(d) => d,
-    };
-    let target = usb::recovery_target(&one);
-    if target.is_none() {
-        t.event(Level::Info, RECOVERY, &format!("{command}: possible device detected, but not in recovery mode"), &[]);
+        Detection::One(d) => {
+            let target = usb::recovery_target(&d);
+            if target.is_none() {
+                t.event(Level::Info, RECOVERY, &format!("{COMMAND}: possible device detected, but not in recovery mode"), &[]);
+            }
+            result(target)
+        }
     }
-    let (usb_id, boot_mode) = target.unwrap_or(("UNKNOWN", "UNKNOWN"));
-    let status = if target.is_some() { "OK" } else { "FAIL" };
-    t.event(
-        Level::Info,
-        RECOVERY,
-        command,
-        &[
-            ("command", json!(command)),
-            ("usb_id", json!(usb_id)),
-            ("boot_mode", json!(boot_mode)),
-            ("status", json!(status)),
-        ],
-    );
-    trace::print(if target.is_some() {
-        "\nDetected a device in recovery mode, status: OK\n"
-    } else {
-        "\nNo device in recovery mode detected, status: FAIL\n"
-    });
-    Ok(target.map(|_| one))
 }
 
-async fn recover(t: &Tracer, cli: &Cli, op: Op) -> Result<()> {
-    let command = op.command();
-    let Some(dev) = detect(t, cli, command)? else { bail!("NoDeviceInRecovery") };
-    let dir = store::artifacts_dir()?;
-    let uuu = match store::uuu(t, cli.uuu.as_deref(), &dir).await {
-        Ok(p) => p,
+/// restore and reset (recovery-runtime.md Q1): the scripts and uuu (FUN_1402f7190), then the
+/// device check, version and images (FUN_1402f54f0), then the flash. There is no discover-style
+/// detection and no artifacts listing.
+async fn recover(t: &Tracer, cli: &Cli, op: Op) -> Result<(), Error> {
+    let restore = op == Op::Restore;
+    let dir = store::artifacts_dir().map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+    let prepared = match store::install_scripts(t, &dir) {
+        Ok(scripts) => store::uuu(t, cli.uuu.as_deref(), &dir).await.map(|u| (scripts, u)),
+        Err(e) => Err(e),
+    };
+    let (scripts, uuu) = match prepared {
+        Ok(x) => x,
         Err(e) => {
-            // Two copies in the source: recovery.rs:473 (restore) logs INFO, 539 (reset) ERROR.
-            let level = if op == Op::Restore { Level::Info } else { Level::Error };
-            t.event(level, RECOVERY, &format!("No uuu in path error {e:#}"), &[]);
+            // recovery.rs:473 (restore) logs INFO, 539 (reset) ERROR.
+            t.event(if restore { Level::Info } else { Level::Error }, RECOVERY, &format!("No uuu in path error {e}"), &[]);
             return Err(e);
         }
     };
-    let scripts = store::install_scripts(t, &dir)?;
-    trace::print(&store::listing(&dir));
-    let product = dev.family.and_then(usb::product).expect("recovery targets have a family");
-    let (image, imx) = match store::images(t, op == Op::Reset, product, &dir).await {
+    let (dev, image, imx) = match store::images(t, !restore, cli.usbpath.as_deref(), &dir).await {
         Ok(x) => x,
         Err(e) => {
-            t.event(Level::Error, RECOVERY, &format!("{e:#}"), &[]);
+            // recovery.rs:493 / 559: the message is the error's Display.
+            t.event(Level::Error, RECOVERY, &e.to_string(), &[]);
             return Err(e);
         }
     };
@@ -183,16 +167,16 @@ async fn recover(t: &Tracer, cli: &Cli, op: Op) -> Result<()> {
         second: Duration::from_millis(second),
         tracer: t,
     };
-    flash.run().await.map_err(|e| anyhow::anyhow!("Flash({e:?})"))
+    flash.run().await.map_err(Error::Flash)
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn family_debug_is_the_option_of_the_name() {
-        assert_eq!(super::family_debug(Some(4)), "Some(Chiappa)");
-        assert_eq!(super::family_debug(Some(0)), "Some(rM2)");
-        assert_eq!(super::family_debug(None), "None");
+        assert_eq!(usb::family_debug(Some(4)), "Some(Chiappa)");
+        assert_eq!(usb::family_debug(Some(0)), "Some(rM2)");
+        assert_eq!(usb::family_debug(None), "None");
     }
 
     use super::*;
