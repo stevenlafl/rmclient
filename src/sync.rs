@@ -679,6 +679,21 @@ impl std::fmt::Display for ChangedDuringSync {
 impl std::error::Error for ChangedDuringSync {}
 
 /// One sync run over a library folder (sync.md, Sync run).
+/// rm-parent-hash for an entry's blob uploads (createFileUpload FUN_1402773c0, sync.md PUT
+/// /sync/v3/files): the entry schema's hash on the server (node slot 2, +0x40), when the server
+/// has the entry and the local `.metadata` reads as a document (metadataFileIsDocument
+/// FUN_140272fe0: the metadata reader's type 1). The app also needs a run mode, the sync
+/// context's virtual +0x28, to be 1, and no MissingUpstream mark on the entry. rmclient never
+/// marks MissingUpstream, and assumes its runs are mode 1: which run that value names was not
+/// traced (ISSUES.md).
+fn parent_hash(library: &Path, id: &str, server: Option<&Entry>) -> Option<String> {
+    let s = server.filter(|e| !e.hash.is_empty())?;
+    let meta = std::fs::read(library.join(format!("{id}.metadata"))).ok()?;
+    let v: Value = serde_json::from_slice(&meta).ok()?;
+    let kind = crate::library::Kind::parse(v.get("type").and_then(Value::as_str).unwrap_or(""));
+    (kind == crate::library::Kind::Document).then(|| s.hash.clone())
+}
+
 pub struct Syncer {
     pub t: Transport,
     pub library: PathBuf,
@@ -917,7 +932,8 @@ impl Syncer {
         // (removeTombstones FUN_140283ea0, "Removing tombstone for {}").
         let mut tombstones: Vec<String> = Vec::new();
         let mut kept_entries: Vec<(String, Entry)> = Vec::new();
-        let mut uploads: Vec<FileRec> = Vec::new();
+        // Each upload with the rm-parent-hash it carries.
+        let mut uploads: Vec<(FileRec, Option<String>)> = Vec::new();
         let mut schema_uploads: Vec<(String, String, String)> = Vec::new();
         for id in &ids {
             let s = server.entries.get(id);
@@ -948,6 +964,7 @@ impl Syncer {
                 }
             }
             let entry_tomb = self.library.join(tombstone_name(id)).is_file();
+            let parent = parent_hash(&self.library, id, s);
             let local_entry = local.contains_key(&format!("{id}.metadata"));
             // Each file's page: the last .rm before it in name order. The app takes the last .rm
             // before it in the node's child order; its local scan and the schemas it writes put
@@ -1016,7 +1033,7 @@ impl Syncer {
                     Res::Upload => {
                         let f = lf.clone().unwrap();
                         log::info!(" - resolve: upload needed: {n}");
-                        uploads.push(f.clone());
+                        uploads.push((f.clone(), parent.clone()));
                         *final_slot = Some(f);
                         *server_slot = sf.cloned();
                     }
@@ -1194,20 +1211,20 @@ impl Syncer {
                 // Blobs, then entry schemas, then the root index, then the root (sync.md, the
                 // order a server can rely on). Entries with a conflict carry the server's hash
                 // for the file, so their schema is the server's own and needs no upload.
-                for f in &uploads {
+                for (f, parent) in &uploads {
                     let body = std::fs::read(self.library.join(&f.name))?;
                     // Edited since it was hashed: start over rather than send new bytes under
                     // the old hash.
                     ensure!(hex::encode(Sha256::digest(&body)) == f.hash, ChangedDuringSync(f.name.clone()));
-                    self.put_file(&f.hash, &f.name, body).await?;
+                    self.put_file(&f.hash, &f.name, body, parent.as_deref()).await?;
                 }
                 for (name, hash, text) in &schema_uploads {
-                    self.put_file(hash, name, text.clone().into_bytes()).await?;
+                    self.put_file(hash, name, text.clone().into_bytes(), None).await?;
                 }
                 let root_version = client_version.max(server.root_version);
                 let root_lines: Vec<Child> = lines.iter().map(|c| Child { hints: if root_version >= 4 { c.hints } else { 0x8000_0000 }, ..c.clone() }).collect();
                 let (text, root_hash) = node(root_version, ".", server.root_hints, root_lines);
-                self.put_file(&root_hash, "root.docSchema", text.into_bytes()).await?;
+                self.put_file(&root_hash, "root.docSchema", text.into_bytes(), None).await?;
                 let generation = self.put_root(&root_hash, server.generation).await?;
                 log::info!(" - uploaded new root hash {root_hash}, got generation {generation}");
                 for t in &tombstones {
@@ -1238,10 +1255,14 @@ impl Syncer {
     /// PUT /sync/v3/files/{hash} (UploadBlobJob, UploadSchemaJob): x-goog-hash over the body,
     /// and the content-type the request's body setter adds: a schema's text body
     /// `text/plain; charset=UTF-8` (FUN_1403048e0), a blob's file body
-    /// `application/octet-stream` (FUN_140304aa0). rm-parent-hash is not sent; see ISSUES.md.
-    async fn put_file(&mut self, hash: &str, name: &str, body: Vec<u8>) -> Result<()> {
+    /// `application/octet-stream` (FUN_140304aa0). A blob may carry rm-parent-hash (see
+    /// parent_hash); the job adds it after rm-filename (FUN_1402e4180).
+    async fn put_file(&mut self, hash: &str, name: &str, body: Vec<u8>, parent: Option<&str>) -> Result<()> {
         let ct = if name.ends_with(".docSchema") { "text/plain; charset=UTF-8" } else { "application/octet-stream" };
-        let extra = [("x-goog-hash", goog_hash(&body)), ("content-type", ct.to_owned())];
+        let mut extra = vec![("x-goog-hash", goog_hash(&body)), ("content-type", ct.to_owned())];
+        if let Some(p) = parent {
+            extra.push(("rm-parent-hash", p.to_owned()));
+        }
         let r = self.t.send(Method::PUT, &format!("/sync/v3/files/{hash}"), Some(name), &extra, Some(body)).await?;
         if !r.ok() {
             if String::from_utf8_lossy(&r.body).contains("invalid checksum") {
@@ -1629,15 +1650,32 @@ mod tests {
         let dir = std::env::temp_dir();
         let mut d = Syncer { t: Transport::new(api).unwrap(), library: dir.clone(), tree_file: dir.join("unused.json") };
         rt.block_on(async {
-            d.put_file(&h("s"), "x.docSchema", b"3\n".to_vec()).await.unwrap();
-            d.put_file(&h("b"), "x/p.rm", b"bytes".to_vec()).await.unwrap();
+            d.put_file(&h("s"), "x.docSchema", b"3\n".to_vec(), None).await.unwrap();
+            d.put_file(&h("b"), "x/p.rm", b"bytes".to_vec(), Some(&h("e"))).await.unwrap();
             assert_eq!(d.put_root(&h("r"), 1).await.unwrap(), 2);
         });
         let seen = server.join().unwrap();
         assert!(seen[0].0.contains("\r\ncontent-type: text/plain; charset=utf-8\r\n"), "{}", seen[0].0);
         assert!(seen[1].0.contains("\r\ncontent-type: application/octet-stream\r\n"), "{}", seen[1].0);
+        assert!(seen[1].0.contains(&format!("\r\nrm-parent-hash: {}\r\n", h("e"))), "{}", seen[1].0);
+        assert!(!seen[0].0.contains("rm-parent-hash"), "{}", seen[0].0);
         assert!(seen[2].0.contains("\r\ncontent-type: application/json\r\n"), "{}", seen[2].0);
         assert_eq!(seen[2].1, format!("{{\n    \"broadcast\": true,\n    \"generation\": 1,\n    \"hash\": \"{}\"\n}}\n", h("r")));
+    }
+
+    #[test]
+    fn parent_hash_is_the_server_schema_of_a_document() {
+        let dir = std::env::temp_dir().join(format!("rmclient-parent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = |hash: &str| Entry { hash: hash.into(), version: 3, hints: 0, files: vec![] };
+        std::fs::write(dir.join("d.metadata"), br#"{"type":"DocumentType","visibleName":"x"}"#).unwrap();
+        std::fs::write(dir.join("c.metadata"), br#"{"type":"CollectionType","visibleName":"x"}"#).unwrap();
+        assert_eq!(parent_hash(&dir, "d", Some(&e(&h("s")))), Some(h("s")));
+        assert_eq!(parent_hash(&dir, "d", None), None, "not on the server");
+        assert_eq!(parent_hash(&dir, "d", Some(&e(""))), None, "no server schema");
+        assert_eq!(parent_hash(&dir, "c", Some(&e(&h("s")))), None, "a folder");
+        assert_eq!(parent_hash(&dir, "gone", Some(&e(&h("s")))), None, "no local metadata");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
