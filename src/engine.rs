@@ -70,6 +70,10 @@ pub enum Event {
     Updated(u16, u16, u16, u16),
     Cursor(Option<(u16, u16)>),
     Rotation(i32),
+    /// The account's `SyncComplete` notification: another device moved the root.
+    SyncComplete,
+    /// A sync run finished (sent by main.rs's router, not the engine): reload the library.
+    LibraryChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +264,7 @@ impl Engine {
             return;
         }
         match n.event.as_str() {
+            "SyncComplete" => self.emit(Event::SyncComplete),
             "ScreenshareRoomCreated" => {
                 if self.state == State::Active {
                     log::info!("Client has an ongoing session - avoid new notification");
@@ -509,7 +514,8 @@ impl Engine {
 /// The notifications socket: reconnects with backoff (500 ms growing by 1.5 plus jitter, up to
 /// 30 s), pings every 45 s and reopens if no pong within 10 s, refreshes the token on auth
 /// errors. Interval values are the tablet's (same Notifications class; the desktop's config was
-/// not traced). Forwards only the two Screenshare events, as the app's roomNotification does.
+/// not traced). Forwards the two Screenshare events, as the app's roomNotification does, and
+/// SyncComplete, which onNotificationReceived (FUN_1402e9270) turns into a sync.
 async fn notifications(mut api: Api, tx: UnboundedSender<Notification>) {
     let mut delay = Duration::from_millis(500);
     loop {
@@ -534,7 +540,7 @@ async fn notifications(mut api: Api, tx: UnboundedSender<Notification>) {
                         m = ws.next() => match m {
                             Some(Ok(Message::Text(t))) => {
                                 if let Some(n) = Notification::parse(&t)
-                                    && matches!(n.event.as_str(), "ScreenshareRoomCreated" | "ScreenshareMessage")
+                                    && matches!(n.event.as_str(), "ScreenshareRoomCreated" | "ScreenshareMessage" | "SyncComplete")
                                 {
                                     tx.send(n).ok();
                                 }

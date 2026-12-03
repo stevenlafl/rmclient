@@ -182,3 +182,67 @@ async fn download_mirrors_the_cloud() {
 fn uuid_without_braces(s: &str) -> bool {
     s.len() == 36 && !s.contains('{') && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
+
+/// A tablet's broadcast root update reaches the desktop as SyncComplete on its notifications
+/// socket; the engine forwards it and the sync task runs again.
+#[tokio::test]
+async fn sync_complete_triggers_a_sync() {
+    use rmclient::engine::{self, Event};
+    use rmclient::sync::service;
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-2", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-2", "desktop-windows").await;
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("sync-kick-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+
+    let (ctx, crx) = tokio::sync::mpsc::unbounded_channel();
+    let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(engine::run(desk.clone(), engine::SharedFb::default(), crx, etx));
+    let (ktx, krx) = tokio::sync::mpsc::unbounded_channel();
+    let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(service(desk.clone(), dir.clone(), krx, move |s| {
+        stx.send(s).ok();
+    }));
+    let o = next_done(&mut srx).await;
+    assert_eq!(o.root, None, "startup sync of an empty account");
+    // Give the engine's socket time to connect before the broadcast.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let id = "44444444-4444-4444-8444-444444444444";
+    let mut docs = BTreeMap::new();
+    docs.insert(id.to_owned(), vec![(format!("{id}.metadata"), meta("From tablet", "DocumentType", ""))]);
+    w.publish(&docs).await;
+    let e = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(Event::SyncComplete) = erx.recv().await {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(e.is_ok(), "SyncComplete reached the engine");
+    ktx.send(()).unwrap();
+    let o = next_done(&mut srx).await;
+    assert_eq!(o.entries_fetched, 1);
+    let entries = rmclient::library::load(&dir.join("library"));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "From tablet");
+    ctx.send(engine::Cmd::Stop).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+async fn next_done(srx: &mut tokio::sync::mpsc::UnboundedReceiver<rmclient::sync::Status>) -> rmclient::sync::Outcome {
+    use rmclient::sync::Status;
+    let fut = async {
+        loop {
+            match srx.recv().await.unwrap() {
+                Status::Done(o) => return o,
+                Status::Failed(e) => panic!("{e}"),
+                Status::Syncing => {}
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), fut).await.expect("sync run timed out")
+}

@@ -563,6 +563,46 @@ pub fn clear_library(library: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What the sync task reports.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Status {
+    Syncing,
+    Done(Outcome),
+    Failed(String),
+}
+
+/// The app's sync driver, download side: a full sync at start (login and startup request one),
+/// another on each kick (SyncComplete), a kick during a run queued once ("Delay request while
+/// syncing", then "Sync again: pending request").
+pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::UnboundedReceiver<()>, status: impl Fn(Status) + Send) {
+    loop {
+        status(Status::Syncing);
+        let r = async {
+            api.user_token().await?;
+            let user = api.user.as_ref().map(crate::api::UserToken::user_id).unwrap_or_default();
+            ensure!(!user.is_empty(), "No user id set, aborting sync execute");
+            let mut d = Downloader { t: Transport::new(api.clone())?, library: dir.join("library"), tree_file: dir.join("tree.json") };
+            d.run(&user).await
+        }
+        .await;
+        match r {
+            Ok(o) => {
+                log::info!("sync done: generation {}, {} entries and {} files fetched, {} removed", o.generation, o.entries_fetched, o.files_fetched, o.entries_removed);
+                status(Status::Done(o));
+            }
+            Err(e) => {
+                log::warn!("sync failed: {e:#}");
+                status(Status::Failed(format!("{e:#}")));
+            }
+        }
+        // Wait for the next request; any that came in during the run count as one.
+        if kicks.recv().await.is_none() {
+            return;
+        }
+        while kicks.try_recv().is_ok() {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

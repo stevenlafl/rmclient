@@ -57,6 +57,8 @@ struct Auth {
     retry_count: usize,
     /// When the next fetchUserToken runs: a retry or the refresh before expiry.
     next_fetch: Option<Instant>,
+    /// The shared user token (the app's one UserToken): the engine and sync read it.
+    tokens: tokio::sync::watch::Sender<Option<UserToken>>,
 }
 
 pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver<Request>, events: UnboundedSender<Event>, engine: EngineSwitch) {
@@ -67,7 +69,7 @@ pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver
             return;
         }
     };
-    let mut a = Auth { cloud, profile, api, events, engine, engine_running: false, refreshing: false, retry_count: 0, next_fetch: None };
+    let mut a = Auth { cloud, profile, api, events, engine, engine_running: false, refreshing: false, retry_count: 0, next_fetch: None, tokens: tokio::sync::watch::channel(None).0 };
     // At start with a stored device token the app fetches a user token.
     if a.api.device_token.is_some() {
         a.refresh_auth_token().await;
@@ -132,6 +134,7 @@ impl Auth {
     fn clear_user_token(&mut self) {
         log::info!("Clearing user token");
         self.api.set_user_token(None);
+        self.tokens.send_replace(None);
         self.next_fetch = None;
     }
 
@@ -163,9 +166,10 @@ impl Auth {
             self.emit(Event::DeviceMissing(false));
             self.schedule_refresh(&token);
             self.api.set_user_token(Some(token.clone()));
+            self.tokens.send_replace(Some(token.clone()));
             self.emit(Event::UserToken(token.raw.clone()));
             if !self.engine_running {
-                let mut api = self.api.clone();
+                let mut api = self.api.clone().with_shared_token(self.tokens.subscribe());
                 api.set_user_token(Some(token));
                 (self.engine)(Some(api));
                 self.engine_running = true;
@@ -232,6 +236,17 @@ impl Auth {
         // token" and no user token ever comes. We end the refresh with the session.
         self.refreshing = false;
         self.retry_count = 0;
+        // The app's library reset (cleanupFilesystem) after its logout sync. Our library is a
+        // download-only mirror with nothing to upload, so it is cleared at once.
+        match store::data_dir(&self.cloud) {
+            Ok(dir) => {
+                if let Err(e) = crate::sync::clear_library(&dir.join("library")) {
+                    log::warn!("{e:#}");
+                }
+                std::fs::remove_file(dir.join("tree.json")).ok();
+            }
+            Err(e) => log::warn!("{e:#}"),
+        }
         self.emit(Event::LoggedOut);
         if let Some(t) = old {
             match self.api.device_delete(&t).await {

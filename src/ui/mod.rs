@@ -82,6 +82,9 @@ pub struct App {
     library: library::Library,
     settings: sheets::Settings,
     recovery: recovery::Recovery,
+    /// The synced library folder and its entries (reloaded after each sync run).
+    library_dir: Option<std::path::PathBuf>,
+    pub entries: Vec<crate::library::Entry>,
     dialog: Option<Dialog>,
     /// UserInfo: filled from the user token once that is read.
     email: String,
@@ -118,6 +121,8 @@ impl App {
             library: library::Library::default(),
             settings: sheets::Settings::default(),
             recovery: recovery::Recovery::default(),
+            library_dir: None,
+            entries: Vec::new(),
             dialog: None,
             email: String::new(),
             name: String::new(),
@@ -271,8 +276,23 @@ impl App {
         }
     }
 
+    /// Where sync writes the library; its entries load now and after each run.
+    pub fn with_library(mut self, dir: std::path::PathBuf) -> Self {
+        self.entries = crate::library::load(&dir);
+        self.library_dir = Some(dir);
+        self
+    }
+
     fn event(&mut self, ctx: &egui::Context, e: Event) {
         match e {
+            Event::LibraryChanged => {
+                if let Some(d) = &self.library_dir {
+                    self.entries = crate::library::load(d);
+                    log::info!("library: {} entries", self.entries.len());
+                }
+            }
+            // main.rs routes it to the sync task; nothing for the UI.
+            Event::SyncComplete => {}
             Event::ServerAvailable => {
                 // main.qml: on serverAvailableChanged while not active, hide the disconnect
                 // dialog and show the accept dialog.

@@ -113,16 +113,47 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
             }
         }
     });
-    let (efb, eev) = (fb.clone(), ev_tx.clone());
+    // The engine's events go to the UI, except SyncComplete, which kicks the sync task.
+    let (engine_tx, mut engine_rx) = mpsc::unbounded_channel::<engine::Event>();
+    let kick: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>> = Arc::default();
+    let (k, ui_ev) = (kick.clone(), ev_tx.clone());
+    rt.spawn(async move {
+        while let Some(e) = engine_rx.recv().await {
+            if e == engine::Event::SyncComplete {
+                if let Some(tx) = k.lock().unwrap().as_ref() {
+                    tx.send(()).ok();
+                }
+            } else {
+                ui_ev.send(e).ok();
+            }
+        }
+    });
+    let data = store::data_dir(&cloud)?;
+    let (efb, eev, sev, sdata) = (fb.clone(), engine_tx, ev_tx.clone(), data.clone());
+    let sync_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
     let switch: auth::EngineSwitch = Box::new(move |api| match api {
         Some(api) => {
             let (tx, rx) = mpsc::unbounded_channel();
             *current.lock().unwrap() = Some(tx);
-            tokio::spawn(engine::run(api, efb.clone(), rx, eev.clone()));
+            tokio::spawn(engine::run(api.clone(), efb.clone(), rx, eev.clone()));
+            // Login and startup request a full sync; SyncComplete requests more.
+            let (ktx, krx) = mpsc::unbounded_channel();
+            *kick.lock().unwrap() = Some(ktx);
+            let sev = sev.clone();
+            let status = move |s: rmclient::sync::Status| {
+                if matches!(s, rmclient::sync::Status::Done(_)) {
+                    sev.send(engine::Event::LibraryChanged).ok();
+                }
+            };
+            *sync_task.lock().unwrap() = Some(tokio::spawn(rmclient::sync::service(api, sdata.clone(), krx, status)));
         }
         None => {
             if let Some(tx) = current.lock().unwrap().take() {
                 tx.send(engine::Cmd::Stop).ok();
+            }
+            kick.lock().unwrap().take();
+            if let Some(t) = sync_task.lock().unwrap().take() {
+                t.abort();
             }
         }
     });
@@ -150,7 +181,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
         Box::new(move |cc| {
             ctx_tx.send(cc.egui_ctx.clone()).ok();
             ctx2_tx.send(cc.egui_ctx.clone()).ok();
-            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx)))
+            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library"))))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
