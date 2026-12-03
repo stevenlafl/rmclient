@@ -175,6 +175,12 @@ impl Drop for Slot<'_> {
 }
 
 impl Session {
+    /// Whether the rate-limited state is on (+0x450), which DocumentProgress shows as
+    /// "Syncing (throttled)" (FUN_140204fa0, called from the rateLimited handler).
+    pub fn throttled(&self) -> bool {
+        self.limited_until.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     /// The queue's limit now.
     pub fn jobs(&self) -> usize {
         self.limit.load(std::sync::atomic::Ordering::Relaxed)
@@ -961,6 +967,51 @@ pub struct Syncer {
     pub tree_file: PathBuf,
     /// The session's SyncReport; the sync service hands the same one to every run.
     pub reports: crate::sync_report::Reporter,
+    /// progressCounts for the library's sync bar.
+    pub progress: Progress,
+}
+
+/// DocumentSyncInterface's progressCounts (docs/traces/library.md 7): documents whose transfers
+/// finished, documents scheduled, the throttled flag (the Synchronizer's rate-limited state),
+/// and progress in 0..1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Counts {
+    pub transferred: u32,
+    pub scheduled: u32,
+    pub throttled: bool,
+    pub progress: f64,
+}
+
+/// DocumentProgress for one run: the counts, and the bytes behind `progress`, which
+/// onJobScheduled (FUN_140204220) totals as transfer jobs are scheduled and onProgress
+/// (FUN_140204850) advances. rmclient has one batch, so progress is done / total, clamped. It
+/// advances as each job ends, where the app counts bytes as they arrive.
+#[derive(Default)]
+pub struct Progress {
+    /// Where the counts go: the sync service's status.
+    pub sink: Option<std::sync::Arc<dyn Fn(Counts) + Send + Sync>>,
+    c: Counts,
+    total: u64,
+    done: u64,
+}
+
+impl Progress {
+    /// Counts sent to `sink` as they change.
+    pub fn to(sink: impl Fn(Counts) + Send + Sync + 'static) -> Progress {
+        Progress { sink: Some(std::sync::Arc::new(sink)), ..Default::default() }
+    }
+
+    fn reset(&mut self) {
+        (self.c, self.total, self.done) = (Counts::default(), 0, 0);
+    }
+
+    fn emit(&mut self, throttled: bool) {
+        self.c.throttled = throttled;
+        self.c.progress = if self.total == 0 { 0.0 } else { (self.done as f64 / self.total as f64).clamp(0.0, 1.0) };
+        if let Some(f) = &self.sink {
+            f(self.c);
+        }
+    }
 }
 
 /// The server's tree as one run sees it.
@@ -1477,7 +1528,34 @@ impl Syncer {
         // server lacks (rm-recovered-missing-hash).
         let mut uploads: Vec<(FileRec, Option<String>, bool)> = Vec::new();
         let mut schema_uploads: Vec<(String, String, String, bool)> = Vec::new();
+        // progressCounts.scheduled (FUN_140273f80): the entries this run changes on either
+        // side, counted before the transfers. The app counts entries with a file marked for
+        // upload or download, or whose final hash differs from the server's; rmclient counts
+        // entries whose server hash moved or whose local files differ from the last run, which
+        // is the same set except where resolution ends in no change (a rollback, a conflict
+        // resolved to the server's copy with nothing to fetch).
+        self.progress.reset();
+        let mut changed = 0u32;
         for id in &ids {
+            let (s, p) = (server.entries.get(id), prev.entries.get(id));
+            let server_moved = s.map(|e| e.hash.as_str()) != p.map(|e| e.hash.as_str());
+            let mut local: BTreeMap<String, String> = BTreeMap::new();
+            for n in self.entry_files(id) {
+                if let Some((h, _)) = self.local_hash(&mut cache, &n)? {
+                    local.insert(n, h);
+                }
+            }
+            let before: BTreeMap<String, String> = p.map(|e| e.files.iter().map(|f| (f.name.clone(), f.hash.clone())).collect()).unwrap_or_default();
+            if server_moved || local != before {
+                changed += 1;
+            }
+        }
+        self.progress.c.scheduled = changed;
+        self.progress.emit(self.t.session.throttled());
+        // Entries whose uploads count toward `transferred` once the upload phase ends.
+        let mut upload_entries = 0u32;
+        for id in &ids {
+            let uploads_before = uploads.len();
             let s = server.entries.get(id);
             let p = prev.entries.get(id);
             // Names in schema order: the server's, then the previous tree's, then files the
@@ -1640,8 +1718,12 @@ impl Syncer {
             // Every job's report messages are logged as it ends, even when an earlier file's
             // failure ends the run before its blob is used.
             let mut prefetched: BTreeMap<String, Result<Vec<u8>>> = BTreeMap::new();
+            self.progress.total += need.iter().map(|c| c.size).sum::<u64>();
             for (c, (r, rep)) in need.iter().zip(fetch_blobs(&self.t, need.clone()).await) {
                 self.log_reports(rep);
+                if r.is_ok() {
+                    self.progress.done += c.size;
+                }
                 prefetched.insert(c.name.clone(), r);
             }
             for i in order {
@@ -1782,6 +1864,15 @@ impl Syncer {
                     }
                 }
             }
+            // onDocumentTransfersFinished (FUN_140204030): an entry's transfers are done; one with
+            // uploads finishes after the upload phase.
+            if uploads.len() > uploads_before {
+                upload_entries += 1;
+            } else if !need.is_empty() {
+                self.progress.c.transferred += 1;
+                self.progress.c.scheduled = self.progress.c.scheduled.max(self.progress.c.transferred);
+                self.progress.emit(self.t.session.throttled());
+            }
             let final_files: Vec<FileRec> = final_slots.into_iter().flatten().collect();
             let server_files: Vec<FileRec> = server_slots.into_iter().flatten().collect();
             if s.is_some() && res.iter().any(|(_, r)| *r == Res::Download) {
@@ -1863,7 +1954,14 @@ impl Syncer {
                     ensure!(hex::encode(Sha256::digest(&body)) == f.hash, ChangedDuringSync(f.name.clone()));
                     blobs.push((f.hash.clone(), f.name.clone(), body, parent.clone(), *recovered));
                 }
+                let bytes: u64 = blobs.iter().map(|b| b.2.len() as u64).sum();
+                self.progress.total += bytes;
+                self.progress.emit(self.t.session.throttled());
                 put_files(&self.t, blobs).await?;
+                self.progress.done += bytes;
+                self.progress.c.transferred += upload_entries;
+                self.progress.c.scheduled = self.progress.c.scheduled.max(self.progress.c.transferred);
+                self.progress.emit(self.t.session.throttled());
                 put_files(&self.t, schema_uploads.iter().map(|(name, hash, text, recovered)| (hash.clone(), name.clone(), text.clone().into_bytes(), None, *recovered)).collect()).await?;
                 let root_version = client_version.max(server.root_version);
                 let root_lines: Vec<Child> = lines.iter().map(|c| Child { hints: if root_version >= 4 { c.hints } else { 0x8000_0000 }, ..c.clone() }).collect();
@@ -1986,6 +2084,8 @@ pub fn status_name(r: &Result<Outcome>) -> &'static str {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Syncing,
+    /// progressCounts changed during a run.
+    Progress(Counts),
     Done(Outcome),
     Failed(String),
 }
@@ -1993,7 +2093,8 @@ pub enum Status {
 /// The app's sync driver, download side: a full sync at start (login and startup request one),
 /// another on each kick (SyncComplete), a kick during a run queued once ("Delay request while
 /// syncing", then "Sync again: pending request").
-pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::UnboundedReceiver<Request>, status: impl Fn(Status) + Send) {
+pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::UnboundedReceiver<Request>, status: impl Fn(Status) + Send + Sync + 'static) {
+    let status = std::sync::Arc::new(status);
     // Startup and login request a full sync.
     let mut req = Request::default();
     // The Synchronizer's SyncReport lives for the session: one reporter for every run.
@@ -2013,7 +2114,10 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
             api.user_token().await?;
             let user = api.user.as_ref().map(crate::api::UserToken::user_id).unwrap_or_default();
             ensure!(!user.is_empty(), "No user id set, aborting sync execute");
-            let mut d = Syncer { t: Transport::with_session(api.clone(), session.clone())?, library: dir.join("library"), tree_file: dir.join("tree.json"), reports: std::mem::take(&mut reports) };
+            let mut d = Syncer { t: Transport::with_session(api.clone(), session.clone())?, library: dir.join("library"), tree_file: dir.join("tree.json"), reports: std::mem::take(&mut reports), progress: Progress::to({
+                let status = status.clone();
+                move |c| status(Status::Progress(c))
+            }) };
             let r = d.run_with(&user, &req).await;
             reports = d.reports;
             r
@@ -2414,7 +2518,7 @@ mod tests {
         let mut api = Api::new(Cloud::Bench(base), "dev".into(), None).unwrap();
         api.user = Some(crate::api::UserToken { raw: "t".into(), exp: i64::MAX / 2, tectonic: None });
         let dir = std::env::temp_dir();
-        let mut d = Syncer { t: Transport::new(api).unwrap(), library: dir.clone(), tree_file: dir.join("unused.json"), reports: Default::default() };
+        let mut d = Syncer { t: Transport::new(api).unwrap(), library: dir.clone(), tree_file: dir.join("unused.json"), reports: Default::default(), progress: Default::default() };
         rt.block_on(async {
             put_file(&d.t, &h("s"), "x.docSchema", b"3\n".to_vec(), None, false).await.unwrap();
             put_file(&d.t, &h("b"), "x/p.rm", b"bytes".to_vec(), Some(&h("e")), false).await.unwrap();

@@ -55,7 +55,11 @@ pub struct Library {
     syncing: bool,
     sync_delay_until: f64,
     sync_complete_until: f64,
-    sync_progress: bool,
+    /// DocumentSync.progressCounts as last sent; its state is "" outside a run's phases.
+    sync_counts: crate::sync::Counts,
+    sync_state_set: bool,
+    /// DocumentSync.hasFailure after the last run.
+    sync_failed: bool,
     /// TagsView: the tab (0 All, 1 Pages, 2 Documents), TagFilter's selected tags and whether
     /// it shows every tag.
     tags_tab: usize,
@@ -97,7 +101,9 @@ impl Default for Library {
             syncing: false,
             sync_delay_until: 0.0,
             sync_complete_until: 0.0,
-            sync_progress: false,
+            sync_counts: Default::default(),
+            sync_state_set: false,
+            sync_failed: false,
             tags_tab: 0,
             tags_selected: Vec::new(),
             tags_expanded: false,
@@ -515,12 +521,23 @@ impl Library {
             if self.syncing || now < self.sync_complete_until {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
             }
-            if let Some(text) = self.sync_bar(now) {
+            if let Some((text, value)) = self.sync_bar(now) {
                 let full = ui.max_rect();
                 let bar = egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - HEADER_HEIGHT), full.max);
                 let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("sync-bar")));
                 p.rect_filled(bar, 0.0, DARK);
-                p.text(egui::pos2(bar.left() + 24.0, bar.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(18.0), LIGHT);
+                let r = p.text(egui::pos2(bar.left() + 24.0, bar.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(18.0), LIGHT);
+                // ArkControls.ProgressBar after the text, at most syncProgressBarWidth wide
+                // (approximated: 200 px, a thin track and fill).
+                if let Some(v) = value {
+                    let left = r.right() + 24.0;
+                    let w = (bar.right() - 24.0 - left).min(200.0);
+                    if w > 0.0 {
+                        let track = egui::Rect::from_min_size(egui::pos2(left, bar.center().y - 2.0), egui::vec2(w, 4.0));
+                        p.rect_filled(track, 2.0, LIGHT.gamma_multiply(0.3));
+                        p.rect_filled(egui::Rect::from_min_size(track.min, egui::vec2(w * v as f32, 4.0)), 2.0, LIGHT);
+                    }
+                }
             }
             if let Some(draw) = settings {
                 draw(ui);
@@ -1095,32 +1112,56 @@ impl Library {
         match s {
             SyncState::Syncing => {
                 self.syncing = true;
+                self.sync_failed = false;
+                self.sync_counts = Default::default();
+                self.sync_state_set = false;
                 self.sync_complete_until = 0.0;
                 self.sync_delay_until = now + 20.0;
             }
-            SyncState::Done { transferred } => {
+            SyncState::Progress(c) => {
+                self.sync_counts = c;
+                self.sync_state_set = true;
+            }
+            SyncState::Done | SyncState::Failed => {
                 self.syncing = false;
-                self.sync_progress = transferred;
+                self.sync_failed = s == SyncState::Failed;
+                // The phase goes back to 0 at the end of a run (FUN_1401cf860): state "".
+                self.sync_state_set = false;
                 if now >= self.sync_delay_until {
                     self.sync_complete_until = now + 3.0;
                 }
             }
-            SyncState::Failed => {
-                self.syncing = false;
-                self.sync_progress = false;
-            }
         }
     }
 
-    /// The bar's text: "Syncing" once a run has lasted 20 s (showProgress), "Sync completed"
-    /// while the complete timer runs after a run that moved something and did not fail.
-    /// progressCounts' state strings and the progress bar are not traced (open question 8), so
-    /// the progress row shows the "Syncing" text alone.
-    fn sync_bar(&self, now: f64) -> Option<&'static str> {
-        if self.syncing && now >= self.sync_delay_until {
-            Some("Syncing")
-        } else if !self.syncing && self.sync_progress && now < self.sync_complete_until {
-            Some("Sync completed")
+    /// progressCounts.state (FUN_14011fe20): "Syncing (throttled)" or "Syncing" while a run's
+    /// phase is set, else "".
+    fn sync_state_text(&self) -> &'static str {
+        match (self.sync_state_set, self.sync_counts.throttled) {
+            (false, _) => "",
+            (true, true) => "Syncing (throttled)",
+            (true, false) => "Syncing",
+        }
+    }
+
+    /// SyncNotification.qml: the progress row (shouldShowProgress: syncing, progress > 0 or a
+    /// state, and the 20 s delay over) with makeTransferCountLabel's text and the progress
+    /// value, or "Sync completed" while the 3 s timer runs after a run with progress > 0 and no
+    /// failure. Returns the text and, for the progress row, the bar's value.
+    fn sync_bar(&self, now: f64) -> Option<(String, Option<f64>)> {
+        let c = &self.sync_counts;
+        let state = self.sync_state_text();
+        if self.syncing && (c.progress > 0.0 || !state.is_empty()) && now >= self.sync_delay_until {
+            let label = if state.is_empty() {
+                "Syncing".to_owned()
+            } else if c.scheduled <= 1 {
+                state.to_owned()
+            } else {
+                format!("{state} ({} of {})", c.transferred, c.scheduled)
+            };
+            Some((label, Some(c.progress)))
+        } else if !self.syncing && c.progress > 0.0 && !self.sync_failed && now < self.sync_complete_until {
+            Some(("Sync completed".to_owned(), None))
         } else {
             None
         }
@@ -1573,19 +1614,33 @@ mod tests {
     #[test]
     fn sync_bar_timers() {
         use crate::engine::SyncState::*;
+        use crate::sync::Counts;
+        let text = |l: &Library, t: f64| l.sync_bar(t).map(|(s, _)| s);
         let mut l = Library::default();
         l.sync_status(Syncing, 0.0);
-        assert_eq!(l.sync_bar(19.0), None, "progress waits 20 s");
-        assert_eq!(l.sync_bar(20.0), Some("Syncing"));
-        l.sync_status(Done { transferred: true }, 25.0);
-        assert_eq!(l.sync_bar(27.0), Some("Sync completed"));
-        assert_eq!(l.sync_bar(28.5), None, "for 3 s");
+        assert_eq!(text(&l, 25.0), None, "no state, no progress yet: nothing");
+        l.sync_status(Progress(Counts { scheduled: 1, ..Default::default() }), 1.0);
+        assert_eq!(text(&l, 19.0), None, "progress waits 20 s");
+        assert_eq!(text(&l, 20.0).as_deref(), Some("Syncing"), "scheduled <= 1: the bare state");
+        l.sync_status(Progress(Counts { transferred: 3, scheduled: 5, throttled: false, progress: 0.4 }), 21.0);
+        assert_eq!(l.sync_bar(21.0), Some(("Syncing (3 of 5)".to_owned(), Some(0.4))));
+        l.sync_status(Progress(Counts { transferred: 8, scheduled: 11, throttled: true, progress: 0.7 }), 22.0);
+        assert_eq!(text(&l, 22.0).as_deref(), Some("Syncing (throttled) (8 of 11)"));
+        l.sync_status(Done, 25.0);
+        assert_eq!(text(&l, 27.0).as_deref(), Some("Sync completed"));
+        assert_eq!(text(&l, 28.5), None, "for 3 s");
         l.sync_status(Syncing, 30.0);
-        l.sync_status(Done { transferred: true }, 35.0);
-        assert_eq!(l.sync_bar(36.0), None, "a short run shows nothing");
+        l.sync_status(Progress(Counts { scheduled: 2, transferred: 2, progress: 1.0, ..Default::default() }), 31.0);
+        l.sync_status(Done, 35.0);
+        assert_eq!(text(&l, 36.0), None, "a short run shows nothing");
         l.sync_status(Syncing, 40.0);
-        l.sync_status(Done { transferred: false }, 70.0);
-        assert_eq!(l.sync_bar(71.0), None, "nothing moved: no progress, no message");
+        l.sync_status(Progress(Counts::default()), 41.0);
+        l.sync_status(Done, 70.0);
+        assert_eq!(text(&l, 71.0), None, "progress 0: no message");
+        l.sync_status(Syncing, 80.0);
+        l.sync_status(Progress(Counts { progress: 0.5, ..Default::default() }), 81.0);
+        l.sync_status(Failed, 110.0);
+        assert_eq!(text(&l, 111.0), None, "a failed run: no message");
     }
 
     #[test]

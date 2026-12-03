@@ -71,6 +71,7 @@ async fn sync_once(cloud: Cloud) -> Result<()> {
         library: dir.join("library"),
         tree_file: dir.join("tree.json"),
         reports: Default::default(),
+        progress: Default::default(),
     };
     // A resolved conflict asks for another run at once, as in sync::service.
     loop {
@@ -156,9 +157,10 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
             let status = move |s: rmclient::sync::Status| {
                 let st = match &s {
                     rmclient::sync::Status::Syncing => engine::SyncState::Syncing,
-                    rmclient::sync::Status::Done(o) => {
+                    rmclient::sync::Status::Progress(c) => engine::SyncState::Progress(*c),
+                    rmclient::sync::Status::Done(_) => {
                         sev.send(engine::Event::LibraryChanged).ok();
-                        engine::SyncState::Done { transferred: o.files_fetched + o.files_uploaded + o.entries_removed > 0 }
+                        engine::SyncState::Done
                     }
                     rmclient::sync::Status::Failed(_) => engine::SyncState::Failed,
                 };

@@ -4,6 +4,7 @@
 //! with ResolveTree's rules (upload, download, conflict, removal, a 412 restart).
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use rmclient::api::{Api, Cloud};
 use rmclient::sync::{Syncer, Transport, goog_hash};
@@ -110,7 +111,7 @@ async fn download_mirrors_the_cloud() {
 
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("sync-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
-    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json"), reports: Default::default() };
+    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json"), reports: Default::default(), progress: Default::default() };
 
     // A new account: nothing to fetch.
     let o = d.run(&user).await.unwrap();
@@ -158,7 +159,7 @@ async fn download_mirrors_the_cloud() {
     fault(json!({"path": "/sync/v3/files/", "redirect": format!("http://localhost:{}", addr.port())})).await.unwrap();
     // Then the retried page comes back short and is resumed with a range request.
     fault(json!({"path": format!("/sync/v3/files/{page}"), "truncate": 2000})).await.unwrap();
-    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: lib.clone(), tree_file: dir.join("tree.json"), reports: Default::default() };
+    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: lib.clone(), tree_file: dir.join("tree.json"), reports: Default::default(), progress: Default::default() };
     let o = d.run(&user).await.unwrap();
     assert_eq!(o.generation, 2);
     assert_eq!(o.entries_removed, 1);
@@ -259,7 +260,7 @@ async fn next_done(srx: &mut tokio::sync::mpsc::UnboundedReceiver<rmclient::sync
             match srx.recv().await.unwrap() {
                 Status::Done(o) => return o,
                 Status::Failed(e) => panic!("{e}"),
-                Status::Syncing => {}
+                Status::Syncing | Status::Progress(_) => {}
             }
         }
     };
@@ -277,7 +278,7 @@ async fn local_edits_upload() {
     let user = desk.user.as_ref().unwrap().user_id();
     let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("upload-{}", std::process::id()));
     std::fs::remove_dir_all(&tmp).ok();
-    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default() };
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default(), progress: Default::default() };
     let mut a = syncer("a");
     let lib = a.library.clone();
 
@@ -589,7 +590,7 @@ async fn lost_blobs_are_uploaded_again() {
     let user = desk.user.as_ref().unwrap().user_id();
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("lost-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
-    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json"), reports: Default::default() };
+    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json"), reports: Default::default(), progress: Default::default() };
 
     let doc = "44444444-4444-4444-8444-444444444444";
     let (page, content) = (b"page one".to_vec(), br#"{"fileType":"notebook"}"#.to_vec());
@@ -647,7 +648,7 @@ async fn parent_hash_follows_the_sync_scope() {
         let user = desk.user.as_ref().unwrap().user_id();
         let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("parent-{scopes}-{}", std::process::id()));
         std::fs::remove_dir_all(&tmp).ok();
-        let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default() };
+        let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
         let doc = "11111111-1111-4111-8111-111111111111";
         let mut docs = BTreeMap::new();
         docs.insert(doc.to_owned(), vec![(format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()), (format!("{doc}.metadata"), meta("Notes", "DocumentType", ""))]);
@@ -668,7 +669,7 @@ async fn parent_hash_follows_the_sync_scope() {
     let desk = paired(&base, "desk-n", "desktop-windows").await;
     let user = desk.user.as_ref().unwrap().user_id();
     let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("nosync-{}", std::process::id()));
-    let mut a = Syncer { t: Transport::new(desk).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default() };
+    let mut a = Syncer { t: Transport::new(desk).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
     assert!(a.run(&user).await.is_err(), "no sync scope, no sync");
     std::fs::remove_dir_all(&tmp).ok();
 }
@@ -686,7 +687,7 @@ async fn a_missing_pdf_follows_deleted_immutable_action() {
     let user = desk.user.as_ref().unwrap().user_id();
     let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("immutable-{}", std::process::id()));
     std::fs::remove_dir_all(&tmp).ok();
-    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default() };
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default(), progress: Default::default() };
     let c = reqwest::Client::new();
     let set = |a: &'static str| {
         let (c, u) = (c.clone(), base.join("/bench/v1/sync/schema").unwrap());
@@ -755,7 +756,7 @@ async fn sync_reports_follow_the_app() {
     );
     w.publish(&docs).await;
 
-    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default() };
+    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
     a.run(&user).await.unwrap();
     let r = reports().await;
     assert_eq!(r.len(), 1, "{r:?}");
@@ -794,7 +795,7 @@ async fn sync_reports_follow_the_app() {
 
     // A fresh session: a bad checksum on the root schema fails the run and reports the root's
     // node id ".", then one on the pdf is retried and reports the file.
-    let mut b = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("b/library"), tree_file: tmp.join("b/tree.json"), reports: Default::default() };
+    let mut b = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("b/library"), tree_file: tmp.join("b/tree.json"), reports: Default::default(), progress: Default::default() };
     let fault = |path: String| {
         let (c, u) = (c.clone(), base.join("/bench/v1/sync/fault").unwrap());
         async move { c.post(u).json(&serde_json::json!({"path": path, "badCrc": true})).send().await.unwrap() }
@@ -853,7 +854,7 @@ async fn network_jobs_follow_the_root_reply() {
     add(&mut docs, 5);
     w.publish(&docs).await;
     post("/bench/v1/sync/fault", serde_json::json!({"path": "/sync/v3/files/", "delayMs": 200, "times": 10000})).await;
-    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default() };
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default(), progress: Default::default() };
 
     // No maxNetworkJobs: 16, so all 12 files of the entry at once.
     syncer("a0").run(&user).await.unwrap();
@@ -884,4 +885,61 @@ async fn network_jobs_follow_the_root_reply() {
     a.run(&user).await.unwrap();
     assert_eq!(peak().await, 8);
     std::fs::remove_dir_all(&tmp).ok();
+}
+
+/// progressCounts (library.md 7): scheduled counts the entries a run changes, transferred the
+/// entries whose transfers finished, progress reaches 1, and the throttled flag follows the
+/// rate-limited state.
+#[tokio::test]
+async fn progress_counts_follow_the_app() {
+    use rmclient::sync::{Counts, Progress};
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-P", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-p", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("progress-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let seen: Arc<Mutex<Vec<Counts>>> = Arc::default();
+    let s2 = seen.clone();
+    let mut d = Syncer {
+        t: Transport::new(desk.clone()).unwrap(),
+        library: tmp.join("library"),
+        tree_file: tmp.join("tree.json"),
+        reports: Default::default(),
+        progress: Progress::to(move |c| s2.lock().unwrap().push(c)),
+    };
+    let take = || std::mem::take(&mut *seen.lock().unwrap());
+
+    let ids = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"];
+    let mut docs = BTreeMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        docs.insert(id.to_string(), vec![(format!("{id}.metadata"), meta(&format!("Doc {i}"), "DocumentType", "")), (format!("{id}/p1.rm"), vec![b'x'; 100 * (i + 1)])]);
+    }
+    w.publish(&docs).await;
+    d.run(&user).await.unwrap();
+    let c = take();
+    assert_eq!(c.first().map(|c| (c.transferred, c.scheduled)), Some((0, 3)), "{c:?}");
+    let transferred: Vec<u32> = c.iter().map(|c| c.transferred).collect();
+    assert_eq!(transferred, [0, 1, 2, 3], "one step per finished document");
+    let last = *c.last().unwrap();
+    assert_eq!((last.scheduled, last.progress, last.throttled), (3, 1.0, false));
+
+    // Nothing changed: scheduled 0, nothing transferred.
+    d.run(&user).await.unwrap();
+    assert_eq!(take(), [Counts::default()]);
+
+    // Two local edits upload; both finish together after the upload phase. A 429 on the root
+    // puts the session into the rate-limited state, so the run is throttled.
+    for id in &ids[..2] {
+        std::fs::write(tmp.join("library").join(format!("{id}/p1.rm")), b"edited").unwrap();
+    }
+    let c2 = reqwest::Client::new();
+    c2.post(base.join("/bench/v1/sync/fault").unwrap()).json(&json!({"path": "/sync/v4/root", "status": 429, "retryAfter": 1})).send().await.unwrap();
+    d.run(&user).await.unwrap();
+    let c = take();
+    let last = *c.last().unwrap();
+    assert_eq!((last.transferred, last.scheduled, last.progress, last.throttled), (2, 2, 1.0, true), "{c:?}");
+    assert!(c.iter().all(|c| c.throttled));
 }

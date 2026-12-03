@@ -78,11 +78,12 @@ pub enum Event {
     Sync(SyncState),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SyncState {
     Syncing,
-    /// A run ended; `transferred` stands in for progressCounts.progress > 0.
-    Done { transferred: bool },
+    /// progressCounts changed.
+    Progress(crate::sync::Counts),
+    Done,
     Failed,
 }
 
