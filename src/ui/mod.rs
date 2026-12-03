@@ -154,7 +154,7 @@ impl App {
             logged_in,
             device_missing: false,
             wizard: login::Wizard::new(logged_in),
-            library: library::Library::default(),
+            library: library::Library::with_settings(),
             settings: sheets::Settings::default(),
             recovery: recovery::Recovery::default(),
             library_dir: None,
@@ -308,7 +308,7 @@ impl App {
                 self.name.clear();
                 self.wizard.signed_out();
                 self.settings.hide();
-                self.library = library::Library::default();
+                self.library = library::Library::with_settings();
                 // Logout clears the library on disk (auth.rs); drop the old user's entries too.
                 self.entries.clear();
                 self.dialog = None;
@@ -718,6 +718,14 @@ impl App {
                 library::Out::OpenSettings => self.settings.show(),
                 library::Out::TopLevel => self.settings.hide(),
                 library::Out::Open => log::info!("open document: the viewer is not built yet"),
+                library::Out::SortOrder(o) => {
+                    self.library.sort_order = o;
+                    let mut st = crate::store::load_settings();
+                    st.home_sort_order = o as i64;
+                    if let Err(e) = crate::store::save_settings(&st) {
+                        log::warn!("saving settings: {e:#}");
+                    }
+                }
                 library::Out::Rename(id, name) => {
                     // setVisibleName refuses a name that is empty after trimming, silently.
                     if name.trim().is_empty() {

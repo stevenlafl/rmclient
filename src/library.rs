@@ -51,6 +51,10 @@ pub struct Entry {
     /// ms since epoch.
     pub last_modified: i64,
     pub created: i64,
+    /// `.metadata` lastOpened (ms); lastModified when absent (FUN_14084cef0, document.md).
+    pub last_opened: i64,
+    /// `.content` sizeInBytes, a decimal string (Document +0x240, inferred; 0 when absent).
+    pub size_bytes: i64,
     pub pinned: bool,
     /// `.content` tags: name and timestamp (ms), as Tag's fromJson (FUN_14087b800) reads them.
     pub tags: Vec<(String, i64)>,
@@ -74,6 +78,8 @@ pub fn parse_metadata(id: &str, text: &[u8]) -> Option<Entry> {
         parent: v["parent"].as_str().unwrap_or_default().to_owned(),
         last_modified: ms(&v["lastModified"]),
         created: ms(&v["createdTime"]),
+        last_opened: if v.get("lastOpened").is_some() { ms(&v["lastOpened"]) } else { ms(&v["lastModified"]) },
+        size_bytes: 0,
         pinned: v["pinned"].as_bool().unwrap_or(false),
         tags: Vec::new(),
     })
@@ -172,6 +178,7 @@ pub fn load(dir: &Path) -> Vec<Entry> {
                     e.file_type = file_type(dir, id, c["fileType"].as_str().unwrap_or_default());
                 }
                 e.page_count = page_count(&c);
+                e.size_bytes = ms(&c["sizeInBytes"]);
                 e.tags = content_tags(&c);
                 out.push(e)
             }
@@ -247,16 +254,64 @@ pub fn name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Sort (FUN_140bbe050) with SortOrder LastModifiedDate (HomeSortOrder's default): collections
-/// first, by name; documents newest first. Stable, as library.md 2.8 asks of rmclient.
-fn sort(v: &mut [&Entry]) {
+/// LibraryView.SortOrder (library.md 2.3); Settings HomeSortOrder holds its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    #[default]
+    LastModifiedDate = 0,
+    Size = 1,
+    Alphabetically = 2,
+    RecentlyOpenedDate = 3,
+    FileSize = 4,
+    DateCreated = 5,
+}
+
+impl SortOrder {
+    /// The dropdown's rows in SortOrderButton.qml's order (library.md 6).
+    pub const MENU: [SortOrder; 6] = [
+        SortOrder::LastModifiedDate,
+        SortOrder::RecentlyOpenedDate,
+        SortOrder::DateCreated,
+        SortOrder::Alphabetically,
+        SortOrder::FileSize,
+        SortOrder::Size,
+    ];
+
+    pub fn from_i64(n: i64) -> SortOrder {
+        Self::MENU.into_iter().find(|o| *o as i64 == n).unwrap_or_default()
+    }
+
+    /// The row's label; LastModifiedDate reads "Date removed" in the Trash.
+    pub fn label(self, in_trash: bool) -> &'static str {
+        match self {
+            SortOrder::LastModifiedDate if in_trash => "Date removed",
+            SortOrder::LastModifiedDate => "Last modified",
+            SortOrder::RecentlyOpenedDate => "Last opened",
+            SortOrder::DateCreated => "Date created",
+            SortOrder::Alphabetically => "Alphabetical (A-Z)",
+            SortOrder::FileSize => "File size",
+            SortOrder::Size => "Page count",
+        }
+    }
+}
+
+/// Sort (FUN_140bbe050): collections first, and any pair that is not two documents by name;
+/// documents by the order's key (library.md 2.8 table). Stable, as library.md 2.8 asks of
+/// rmclient.
+fn sort(v: &mut [&Entry], order: SortOrder) {
     v.sort_by(|a, b| {
         let (ac, bc) = (a.kind == Kind::Collection, b.kind == Kind::Collection);
         bc.cmp(&ac).then_with(|| {
             if a.kind != Kind::Document || b.kind != Kind::Document {
-                name_cmp(&a.name, &b.name)
-            } else {
-                b.last_modified.cmp(&a.last_modified)
+                return name_cmp(&a.name, &b.name);
+            }
+            match order {
+                SortOrder::LastModifiedDate => b.last_modified.cmp(&a.last_modified),
+                SortOrder::Size => b.page_count.cmp(&a.page_count),
+                SortOrder::Alphabetically => name_cmp(&a.name, &b.name),
+                SortOrder::RecentlyOpenedDate => b.last_opened.cmp(&a.last_opened),
+                SortOrder::FileSize => b.size_bytes.cmp(&a.size_bytes),
+                SortOrder::DateCreated => b.created.cmp(&a.created).then(b.last_modified.cmp(&a.last_modified)),
             }
         })
     });
@@ -274,7 +329,7 @@ fn descendants<'a>(all: &'a [Entry], dir: &str, out: &mut Vec<&'a Entry>) {
 /// LibraryNavigator::updateEntries (FUN_140bbe500): the current directory's children, or with
 /// ignoreParent everything under it, filtered and sorted. Trash is reached only as its own
 /// directory (open question 7 in library.md; inferred: "trash" is not a child of root).
-pub fn view<'a>(all: &'a [Entry], dir: &str, f: u32, ignore_parent: bool) -> Vec<&'a Entry> {
+pub fn view<'a>(all: &'a [Entry], dir: &str, f: u32, ignore_parent: bool, order: SortOrder) -> Vec<&'a Entry> {
     let mut v = Vec::new();
     if ignore_parent {
         descendants(all, dir, &mut v);
@@ -282,7 +337,7 @@ pub fn view<'a>(all: &'a [Entry], dir: &str, f: u32, ignore_parent: bool) -> Vec
         v.extend(all.iter().filter(|e| e.parent == dir));
     }
     v.retain(|e| admits(e, f));
-    sort(&mut v);
+    sort(&mut v, order);
     v
 }
 
@@ -750,7 +805,34 @@ mod tests {
     use super::*;
 
     fn ent(id: &str, name: &str, kind: Kind, ft: FileType, parent: &str, lm: i64, pinned: bool) -> Entry {
-        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, pinned, tags: Vec::new() }
+        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new() }
+    }
+
+    #[test]
+    fn sort_orders_follow_the_comparator_table() {
+        let mk = |id: &str, name: &str, kind, lm, created, opened, pages, size| Entry {
+            last_opened: opened,
+            page_count: pages,
+            size_bytes: size,
+            created,
+            ..ent(id, name, kind, FileType::Notebook, "", lm, false)
+        };
+        let all = vec![
+            mk("a", "Doc 10", Kind::Document, 30, 1, 5, 2, 900),
+            mk("b", "doc 2", Kind::Document, 20, 3, 50, 9, 100),
+            mk("c", "Doc 1", Kind::Document, 10, 3, 40, 5, 500),
+            mk("f", "Zed", Kind::Collection, 0, 0, 0, 0, 0),
+        ];
+        let order = |o| view(&all, "", filter::DOCUMENTS | filter::COLLECTIONS, false, o).iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(",");
+        assert_eq!(order(SortOrder::LastModifiedDate), "f,a,b,c");
+        assert_eq!(order(SortOrder::Size), "f,b,c,a", "page count, largest first");
+        assert_eq!(order(SortOrder::Alphabetically), "f,c,b,a", "lowercase, numeric");
+        assert_eq!(order(SortOrder::RecentlyOpenedDate), "f,b,c,a");
+        assert_eq!(order(SortOrder::FileSize), "f,a,c,b");
+        assert_eq!(order(SortOrder::DateCreated), "f,b,c,a", "ties by lastModified");
+        assert_eq!(SortOrder::from_i64(5), SortOrder::DateCreated);
+        assert_eq!(SortOrder::from_i64(9), SortOrder::LastModifiedDate);
+        assert_eq!(SortOrder::LastModifiedDate.label(true), "Date removed");
     }
 
     #[test]
@@ -766,12 +848,12 @@ mod tests {
             ent("u", "Odd", Kind::Document, FileType::Undefined, "", 1, false),
         ];
         let ids = |v: Vec<&Entry>| v.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(",");
-        assert_eq!(ids(view(&all, "", DOCUMENTS, false)), "p,n", "newest first; folders are the other model's");
-        assert_eq!(ids(view(&all, "", COLLECTIONS, false)), "f2,f10", "numeric names");
-        assert_eq!(ids(view(&all, "", PDFS, true)), "p,q", "PDFs everywhere under root");
-        assert_eq!(ids(view(&all, "", PINNED | DOCUMENTS, true)), "p");
-        assert_eq!(ids(view(&all, "", PINNED | COLLECTIONS, true)), "f2");
-        assert_eq!(ids(view(&all, TRASH_ID, DOCUMENTS, false)), "t");
+        assert_eq!(ids(view(&all, "", DOCUMENTS, false, SortOrder::default())), "p,n", "newest first; folders are the other model's");
+        assert_eq!(ids(view(&all, "", COLLECTIONS, false, SortOrder::default())), "f2,f10", "numeric names");
+        assert_eq!(ids(view(&all, "", PDFS, true, SortOrder::default())), "p,q", "PDFs everywhere under root");
+        assert_eq!(ids(view(&all, "", PINNED | DOCUMENTS, true, SortOrder::default())), "p");
+        assert_eq!(ids(view(&all, "", PINNED | COLLECTIONS, true, SortOrder::default())), "f2");
+        assert_eq!(ids(view(&all, TRASH_ID, DOCUMENTS, false, SortOrder::default())), "t");
         assert!(dir_exists(&all, "f2") && !dir_exists(&all, "n") && !dir_exists(&all, "gone"));
         assert_eq!(subtext(&all, &all[1]), "1 item");
         assert_eq!(subtext(&all, &all[2]), "Page 1 of 3");

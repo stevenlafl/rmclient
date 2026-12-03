@@ -37,6 +37,8 @@ pub struct Library {
     pub selection: Vec<String>,
     pub search_visible: bool,
     pub grid_zoom: f32,
+    /// entryModel.sortOrder, copied from Settings HomeSortOrder (ContentEntries.qml:47).
+    pub sort_order: lib::SortOrder,
     /// selection.renameId and the tile's text field (library.md 4.1, Rename).
     pub rename_id: Option<String>,
     rename_text: String,
@@ -53,6 +55,7 @@ impl Default for Library {
             selection: Vec::new(),
             search_visible: false,
             grid_zoom: 1.0,
+            sort_order: lib::SortOrder::default(),
             rename_id: None,
             rename_text: String::new(),
             rename_focus: false,
@@ -111,6 +114,8 @@ pub enum Out {
     Open,
     /// updateVisibleName: LibraryController.setVisibleName(id, text).
     Rename(String, String),
+    /// A dropdown row: Settings HomeSortOrder and entryModel.sortOrder.
+    SortOrder(lib::SortOrder),
 }
 
 /// Tile sizes (library.md 3.2).
@@ -123,6 +128,11 @@ const GRAY4: Color32 = Color32::from_rgb(0xec, 0xe6, 0xda);
 const GRAY1: Color32 = Color32::from_rgb(0x37, 0x32, 0x2f);
 
 impl Library {
+    /// A fresh library view with the saved HomeSortOrder.
+    pub fn with_settings() -> Self {
+        Self { sort_order: lib::SortOrder::from_i64(crate::store::load_settings().home_sort_order), ..Self::default() }
+    }
+
     pub fn in_trash(&self) -> bool {
         self.dir == TRASH_ID || self.under_trash
     }
@@ -190,8 +200,8 @@ impl Library {
     pub fn view<'a>(&self, all: &'a [Entry]) -> (Vec<&'a Entry>, Vec<&'a Entry>) {
         let (f, ignore) = self.entry_filter();
         let c = self.collection_filter();
-        let folders = if c == 0 { Vec::new() } else { lib::view(all, &self.dir, c, ignore) };
-        (folders, lib::view(all, &self.dir, f, ignore))
+        let folders = if c == 0 { Vec::new() } else { lib::view(all, &self.dir, c, ignore, self.sort_order) };
+        (folders, lib::view(all, &self.dir, f, ignore, self.sort_order))
     }
 
     /// LibraryNavigator::navigateTo for a collection: into the folder, path extended.
@@ -399,6 +409,10 @@ impl Library {
             }
             ui.add_space(10.0);
             // ContentEntriesHeader: breadcrumbs (the sort button hides while the view is empty).
+            let empty = {
+                let (f, d) = self.view(entries);
+                f.is_empty() && d.is_empty()
+            };
             ui.horizontal(|ui| {
                 ui.set_height(HEADER_HEIGHT);
                 ui.add_space(8.0);
@@ -415,6 +429,25 @@ impl Library {
                     if i < last {
                         ui.label(RichText::new("\u{203a}").size(16.0).color(DARK));
                     }
+                }
+                // SortOrderButton (library.md 6): hidden in the Tags view and while empty.
+                if self.filter != Filter::Tags && !empty {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(16.0);
+                        let trash = self.in_trash();
+                        let cur = self.sort_order;
+                        ui.menu_button(RichText::new(format!("{} \u{2304}", cur.label(trash))).size(16.0).color(DARK), |ui| {
+                            ui.set_min_width(195.0);
+                            ui.label(RichText::new("Sort by").strong());
+                            for o in lib::SortOrder::MENU {
+                                let mark = if o == cur { "\u{2713} " } else { "    " };
+                                if ui.button(format!("{mark}{}", o.label(trash))).clicked() {
+                                    out.push(Out::SortOrder(o));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
                 }
             });
             let (folders, files) = self.view(entries);
@@ -692,7 +725,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let e = |id: &str, kind, ft, parent: &str, pinned| Entry {
             id: id.into(), name: id.into(), kind, file_type: ft, parent: parent.into(), pinned,
-            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, tags: Vec::new(),
+            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(),
         };
         let all = vec![
             e("dir", Kind::Collection, FileType::Undefined, "", true),
@@ -723,7 +756,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let dir = |id: &str, parent: &str, pinned| Entry {
             id: id.into(), name: id.to_uppercase(), kind: Kind::Collection, file_type: FileType::Undefined,
-            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0, tags: Vec::new(),
+            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(),
         };
         let mut all = vec![dir("a", "", false), dir("b", "a", true), dir("t", TRASH_ID, false)];
         let mut l = Library::default();

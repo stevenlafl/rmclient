@@ -71,6 +71,40 @@ pub fn save(cloud: &Cloud, p: &Profile) -> Result<()> {
     Ok(())
 }
 
+/// App settings the app keeps in QSettings, shared by every cloud profile:
+/// $XDG_CONFIG_HOME/rmclient/settings.json, keyed by the app's setting names.
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+pub struct Settings {
+    /// Settings key 8 (getter FUN_14038abc0, setter FUN_14038ac40), a LibraryView.SortOrder.
+    #[serde(rename = "HomeSortOrder", default)]
+    pub home_sort_order: i64,
+}
+
+fn settings_path() -> Result<PathBuf> {
+    Ok(config_base()?.join("rmclient").join("settings.json"))
+}
+
+/// Missing or unreadable settings give the defaults (logged), as QSettings does.
+pub fn load_settings() -> Settings {
+    let Ok(p) = settings_path() else { return Settings::default() };
+    match std::fs::read(&p) {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+            log::warn!("reading {}: {e}", p.display());
+            Settings::default()
+        }),
+        Err(_) => Settings::default(),
+    }
+}
+
+pub fn save_settings(s: &Settings) -> Result<()> {
+    let p = settings_path()?;
+    std::fs::create_dir_all(p.parent().unwrap())?;
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)?;
+    std::fs::rename(tmp, &p)?;
+    Ok(())
+}
+
 /// Per-cloud data: $XDG_DATA_HOME/rmclient/<profile>/ (default ~/.local/share), holding the
 /// synced library (xochitl's layout) and the sync tree.
 pub fn data_dir(cloud: &Cloud) -> Result<PathBuf> {
