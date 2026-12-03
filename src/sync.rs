@@ -131,7 +131,7 @@ pub fn goog_hash(body: &[u8]) -> String {
 /// The Synchronizer's network settings that outlive a run (../cloud/docs/api/sync.md, Retries
 /// and rate limiting, and the root reply's keys; docs/traces/sync-cloud.md row 11): the network
 /// task queue's limit, HTTP/2 and the rate-limited state. The app has one Synchronizer per
-/// process, so the sync service and the logout run share session(); tests make their own.
+/// process, so the sync service uses session(); tests make their own.
 pub struct Session {
     /// The queue's concurrency limit (queue+0x18): set by a root reply's maxNetworkJobs, 1 on
     /// entering the rate-limited state, the settings value (16) on leaving it.
@@ -1286,7 +1286,9 @@ impl Syncer {
     /// RequestMissingHashes (state 4; request-missing-hashes.cpp FUN_1401f77f0): hashes the
     /// server says it lacks. GET /sync/v3/missing when the root reply had hasMissingHashes
     /// (DownloadMissingHashesJob FUN_1402b0460), and POST /sync/v3/check-files on a logout run
-    /// for every server entry with reason Logout ("Logout request - checking {} entries").
+    /// for every server entry with reason Logout ("Logout request - checking {} entries"). Only
+    /// LogoutHandler::checkReadyForLogout asks for a logout run, and the desktop never calls it
+    /// (docs/traces/sync-cloud.md row 12), so rmclient keeps this for the shared engine only.
     /// Reason Archive goes only to the request's archive set (+0x20), which on desktop nothing
     /// fills (Library::requestEntryLocality has no caller), so an entry sync sends none
     /// (docs/traces/sync-cloud.md row 3). Per

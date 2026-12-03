@@ -262,37 +262,27 @@ impl Auth {
         }
     }
 
-    /// The sync request with the logout flag (request+0x30), which checks every entry with
-    /// check-files before the library goes (sync.md, check-files). Run while the tokens are still
-    /// held. That it comes before the token is dropped, and that a failed run does not stop the
-    /// logout, are inferred: the caller chain from LogoutHandler was not traced.
-    async fn logout_sync(&mut self) {
-        let dir = match store::data_dir(&self.cloud) {
-            Ok(d) if d.join("tree.json").is_file() => d,
-            Ok(_) => return,
-            Err(e) => return log::warn!("{e:#}"),
-        };
-        let r = async {
-            self.api.user_token().await?;
-            let user = self.api.user.as_ref().map(crate::api::UserToken::user_id).unwrap_or_default();
-            anyhow::ensure!(!user.is_empty(), "No user id set, aborting sync execute");
-            let mut d = crate::sync::Syncer { t: crate::sync::Transport::with_session(self.api.clone(), crate::sync::session())?, library: dir.join("library"), tree_file: dir.join("tree.json"), reports: Default::default() };
-            d.run_with(&user, &crate::sync::Request { logout: true, entries: Vec::new() }).await
-        }
-        .await;
-        if let Err(e) = r {
-            log::warn!("logout sync failed: {e:#}");
-        }
-    }
-
-    /// PlatformApp::logout down to Authentication::logout (dialogs.md 2.12).
+    /// PlatformApp::logout down to Authentication::logout (dialogs.md 2.12;
+    /// docs/traces/sync-cloud.md row 12): stop sync and Screen Share, clear the library (memory
+    /// and files), then the tokens and device/delete. No logout sync: the desktop never calls
+    /// LogoutHandler::checkReadyForLogout, the only way to request one.
     async fn logout(&mut self) {
         log::info!("Logout requested");
         if self.engine_running {
             (self.engine)(None);
             self.engine_running = false;
         }
-        self.logout_sync().await;
+        // Step 5, Metadata::clear, ends in cleanupFilesystem (FUN_1404cb5d0): the library folder
+        // goes now, at logout, before Authentication::logout.
+        match store::data_dir(&self.cloud) {
+            Ok(dir) => {
+                if let Err(e) = crate::sync::clear_library(&dir.join("library")) {
+                    log::warn!("{e:#}");
+                }
+                std::fs::remove_file(dir.join("tree.json")).ok();
+            }
+            Err(e) => log::warn!("{e:#}"),
+        }
         let old = self.api.device_token.take();
         self.profile.device_token = None;
         if let Err(e) = store::save(&self.cloud, &self.profile) {
@@ -306,16 +296,6 @@ impl Auth {
         // token" and no user token ever comes. We end the refresh with the session.
         self.refreshing = false;
         self.retry_count = 0;
-        // The app's library reset (cleanupFilesystem), after its logout sync.
-        match store::data_dir(&self.cloud) {
-            Ok(dir) => {
-                if let Err(e) = crate::sync::clear_library(&dir.join("library")) {
-                    log::warn!("{e:#}");
-                }
-                std::fs::remove_file(dir.join("tree.json")).ok();
-            }
-            Err(e) => log::warn!("{e:#}"),
-        }
         self.emit(Event::LoggedOut);
         if let Some(t) = old {
             match self.api.device_delete(&t).await {

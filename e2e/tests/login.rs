@@ -155,9 +155,18 @@ async fn logout_clears_the_token_stops_the_engine_and_deletes_the_device() {
     s.req.send(Request::Login(otc(&base).await)).unwrap();
     while !matches!(s.next().await, Event::UserToken(_)) {}
     let token = store::load(&Cloud::Bench(base.clone())).unwrap().device_token.unwrap();
+    // A synced library: the app deletes it at logout and sends no sync (no logout sync on the
+    // desktop; docs/traces/sync-cloud.md row 12).
+    let data = store::data_dir(&Cloud::Bench(base.clone())).unwrap();
+    std::fs::create_dir_all(data.join("library")).unwrap();
+    std::fs::write(data.join("library/doc.metadata"), b"{}").unwrap();
+    std::fs::write(data.join("tree.json"), b"{}").unwrap();
 
     s.req.send(Request::Logout).unwrap();
     assert_eq!(s.next().await, Event::LoggedOut);
+    let log: Vec<[String; 6]> = reqwest::get(base.join("/bench/v1/sync/log").unwrap()).await.unwrap().json().await.unwrap();
+    assert!(log.is_empty(), "logout sent sync requests: {log:?}");
+    assert!(!data.join("tree.json").exists() && !data.join("library/doc.metadata").exists());
     assert_eq!(*s.switches.lock().unwrap(), vec![true, false]);
     let p = store::load(&Cloud::Bench(base.clone())).unwrap();
     assert_eq!((p.device_id.as_str(), p.device_token.is_none(), p.user_token.is_none()), ("login-out", true, true));
