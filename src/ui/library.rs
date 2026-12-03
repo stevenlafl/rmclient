@@ -527,11 +527,12 @@ impl Library {
                 let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("sync-bar")));
                 p.rect_filled(bar, 0.0, DARK);
                 let r = p.text(egui::pos2(bar.left() + 24.0, bar.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(18.0), LIGHT);
-                // ArkControls.ProgressBar after the text, at most syncProgressBarWidth wide
-                // (approximated: 200 px, a thin track and fill).
+                // ArkControls.ProgressBar after the text, Row spacing contentMargin (16), width
+                // min(syncProgressBarWidth 183, the space left). The track and fill are drawn
+                // thin, approximating the Ark bar.
                 if let Some(v) = value {
-                    let left = r.right() + 24.0;
-                    let w = (bar.right() - 24.0 - left).min(200.0);
+                    let left = r.right() + 16.0;
+                    let w = (bar.right() - 16.0 - left).min(183.0);
                     if w > 0.0 {
                         let track = egui::Rect::from_min_size(egui::pos2(left, bar.center().y - 2.0), egui::vec2(w, 4.0));
                         p.rect_filled(track, 2.0, LIGHT.gamma_multiply(0.3));

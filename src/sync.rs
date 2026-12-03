@@ -984,8 +984,9 @@ pub struct Counts {
 
 /// DocumentProgress for one run: the counts, and the bytes behind `progress`, which
 /// onJobScheduled (FUN_140204220) totals as transfer jobs are scheduled and onProgress
-/// (FUN_140204850) advances. rmclient has one batch, so progress is done / total, clamped. It
-/// advances as each job ends, where the app counts bytes as they arrive.
+/// (FUN_140204850) advances. The app's progress is (byte fraction + batch index) / batch count
+/// (docs/traces/library.md 7); rmclient has one batch, so it is bytes done / bytes scheduled,
+/// clamped, and it advances as each job ends, where the app counts bytes as they arrive.
 #[derive(Default)]
 pub struct Progress {
     /// Where the counts go: the sync service's status.
@@ -993,6 +994,8 @@ pub struct Progress {
     c: Counts,
     total: u64,
     done: u64,
+    /// The counts last sent: like progressCountsChanged, a send happens only on a change.
+    sent: Option<Counts>,
 }
 
 impl Progress {
@@ -1002,12 +1005,26 @@ impl Progress {
     }
 
     fn reset(&mut self) {
-        (self.c, self.total, self.done) = (Counts::default(), 0, 0);
+        (self.c, self.total, self.done, self.sent) = (Counts::default(), 0, 0, None);
+    }
+
+    /// onDocumentTransfersFinished (FUN_140204030): one more document done; scheduled is
+    /// raised to at least transferred.
+    fn finish(&mut self, n: u32, throttled: bool) {
+        if n > 0 {
+            self.c.transferred += n;
+            self.c.scheduled = self.c.scheduled.max(self.c.transferred);
+            self.emit(throttled);
+        }
     }
 
     fn emit(&mut self, throttled: bool) {
         self.c.throttled = throttled;
         self.c.progress = if self.total == 0 { 0.0 } else { (self.done as f64 / self.total as f64).clamp(0.0, 1.0) };
+        if self.sent == Some(self.c) {
+            return;
+        }
+        self.sent = Some(self.c);
         if let Some(f) = &self.sink {
             f(self.c);
         }
@@ -1469,6 +1486,10 @@ impl Syncer {
         // No helper exists for None: the app never syncs ("m_config.protocolFlag !=
         // ProtocolFlag::None").
         ensure!(flag != ProtocolFlag::None, "no sync protocol in the user token's scopes");
+        // gentree LoadPreviousTreeAction, the run's first action, sets the sync phase to 1, so
+        // progressCounts.state reads "Syncing" from here on.
+        self.progress.reset();
+        self.progress.emit(self.t.session.throttled());
         let (mut prev, loaded) = Tree::load(&self.tree_file, user);
         let had_tree = loaded.is_ok();
         // LoadPreviousTree (FUN_140280eb0): a failed load reports MissingTreeFile when there is
@@ -1534,25 +1555,45 @@ impl Syncer {
         // entries whose server hash moved or whose local files differ from the last run, which
         // is the same set except where resolution ends in no change (a rollback, a conflict
         // resolved to the server's copy with nothing to fetch).
-        self.progress.reset();
-        let mut changed = 0u32;
+        // The app schedules every transfer job of the run before any finishes, so its byte total
+        // is the whole run's from the start. rmclient estimates each entry's bytes here (a file
+        // whose server and local hashes differ: an upload when only the local side moved since
+        // the last run, else a download) and swaps in the real figure when the transfer starts.
+        let mut changed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut est_down: BTreeMap<String, u64> = BTreeMap::new();
+        let mut est_up = 0u64;
         for id in &ids {
             let (s, p) = (server.entries.get(id), prev.entries.get(id));
             let server_moved = s.map(|e| e.hash.as_str()) != p.map(|e| e.hash.as_str());
-            let mut local: BTreeMap<String, String> = BTreeMap::new();
+            let mut local: BTreeMap<String, (String, u64)> = BTreeMap::new();
             for n in self.entry_files(id) {
-                if let Some((h, _)) = self.local_hash(&mut cache, &n)? {
+                if let Some(h) = self.local_hash(&mut cache, &n)? {
                     local.insert(n, h);
                 }
             }
-            let before: BTreeMap<String, String> = p.map(|e| e.files.iter().map(|f| (f.name.clone(), f.hash.clone())).collect()).unwrap_or_default();
-            if server_moved || local != before {
-                changed += 1;
+            let before: BTreeMap<&str, &str> = p.map(|e| e.files.iter().map(|f| (f.name.as_str(), f.hash.as_str())).collect()).unwrap_or_default();
+            let local_moved = local.len() != before.len() || local.iter().any(|(n, (h, _))| before.get(n.as_str()) != Some(&h.as_str()));
+            if !(server_moved || local_moved) {
+                continue;
+            }
+            changed.insert(id.clone());
+            for (n, (h, size)) in &local {
+                let sv = s.and_then(|e| e.get(n)).map(|f| f.hash.as_str());
+                if sv != Some(h.as_str()) && sv == before.get(n.as_str()).copied() {
+                    est_up += size;
+                }
+            }
+            if let Some(e) = s {
+                let down: u64 = e.files.iter().filter(|f| local.get(&f.name).map(|l| l.0.as_str()) != Some(f.hash.as_str()) && before.get(f.name.as_str()) != Some(&f.hash.as_str())).map(|f| f.size).sum();
+                est_down.insert(id.clone(), down);
             }
         }
-        self.progress.c.scheduled = changed;
+        self.progress.total = est_down.values().sum::<u64>() + est_up;
+        self.progress.c.scheduled = changed.len() as u32;
         self.progress.emit(self.t.session.throttled());
-        // Entries whose uploads count toward `transferred` once the upload phase ends.
+        // Each scheduled entry counts toward `transferred` once, when its turn below ends (its
+        // downloads done, or a removal or rollback with nothing to fetch), or for entries with
+        // uploads after the upload phase.
         let mut upload_entries = 0u32;
         for id in &ids {
             let uploads_before = uploads.len();
@@ -1626,6 +1667,9 @@ impl Syncer {
                         }
                         if let Some(e) = s {
                             kept_entries.push((id.clone(), e.clone()));
+                        }
+                        if changed.remove(id) {
+                            self.progress.finish(1, self.t.session.throttled());
                         }
                         continue;
                     }
@@ -1718,7 +1762,7 @@ impl Syncer {
             // Every job's report messages are logged as it ends, even when an earlier file's
             // failure ends the run before its blob is used.
             let mut prefetched: BTreeMap<String, Result<Vec<u8>>> = BTreeMap::new();
-            self.progress.total += need.iter().map(|c| c.size).sum::<u64>();
+            self.progress.total = self.progress.total - est_down.remove(id).unwrap_or(0) + need.iter().map(|c| c.size).sum::<u64>();
             for (c, (r, rep)) in need.iter().zip(fetch_blobs(&self.t, need.clone()).await) {
                 self.log_reports(rep);
                 if r.is_ok() {
@@ -1866,12 +1910,12 @@ impl Syncer {
             }
             // onDocumentTransfersFinished (FUN_140204030): an entry's transfers are done; one with
             // uploads finishes after the upload phase.
-            if uploads.len() > uploads_before {
-                upload_entries += 1;
-            } else if !need.is_empty() {
-                self.progress.c.transferred += 1;
-                self.progress.c.scheduled = self.progress.c.scheduled.max(self.progress.c.transferred);
-                self.progress.emit(self.t.session.throttled());
+            if changed.remove(id) {
+                if uploads.len() > uploads_before {
+                    upload_entries += 1;
+                } else {
+                    self.progress.finish(1, self.t.session.throttled());
+                }
             }
             let final_files: Vec<FileRec> = final_slots.into_iter().flatten().collect();
             let server_files: Vec<FileRec> = server_slots.into_iter().flatten().collect();
@@ -1912,6 +1956,9 @@ impl Syncer {
             tree_entries.push((id.clone(), e));
         }
 
+        // Estimates for entries that fetched nothing (a rollback, a removal) leave the total.
+        self.progress.total -= std::mem::take(&mut est_down).into_values().sum::<u64>();
+
         // The root index: every node keeps its children sorted by name in byte order (one
         // lower_bound find-or-create path, docs/traces/sync-cloud.md rows 5 and 6).
         final_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1937,10 +1984,16 @@ impl Syncer {
             cache: BTreeMap::new(),
             last_sync: 0,
         };
+        if !root_changed || !writes_allowed(&self.t.cloud) {
+            // No upload phase: its estimate leaves the total too.
+            self.progress.total -= std::mem::take(&mut est_up);
+        }
         if root_changed {
             if !writes_allowed(&self.t.cloud) {
                 log::warn!("cloud writes are off (RMCLIENT_CLOUD_WRITES): {} files and {} entries wait for upload", uploads.len(), schema_uploads.len());
                 out.writes_skipped = true;
+                // rmclient's gate, not the app's: the entries are done for this run.
+                self.progress.finish(std::mem::take(&mut upload_entries), self.t.session.throttled());
             } else {
                 // Blobs, then entry schemas, then the root index, then the root (sync.md, the
                 // order a server can rely on). Entries with a conflict carry the server's hash
@@ -1955,13 +2008,11 @@ impl Syncer {
                     blobs.push((f.hash.clone(), f.name.clone(), body, parent.clone(), *recovered));
                 }
                 let bytes: u64 = blobs.iter().map(|b| b.2.len() as u64).sum();
-                self.progress.total += bytes;
+                self.progress.total = self.progress.total - std::mem::take(&mut est_up) + bytes;
                 self.progress.emit(self.t.session.throttled());
                 put_files(&self.t, blobs).await?;
                 self.progress.done += bytes;
-                self.progress.c.transferred += upload_entries;
-                self.progress.c.scheduled = self.progress.c.scheduled.max(self.progress.c.transferred);
-                self.progress.emit(self.t.session.throttled());
+                self.progress.finish(std::mem::take(&mut upload_entries), self.t.session.throttled());
                 put_files(&self.t, schema_uploads.iter().map(|(name, hash, text, recovered)| (hash.clone(), name.clone(), text.clone().into_bytes(), None, *recovered)).collect()).await?;
                 let root_version = client_version.max(server.root_version);
                 let root_lines: Vec<Child> = lines.iter().map(|c| Child { hints: if root_version >= 4 { c.hints } else { 0x8000_0000 }, ..c.clone() }).collect();

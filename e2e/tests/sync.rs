@@ -225,7 +225,7 @@ async fn sync_complete_triggers_a_sync() {
     tokio::spawn(service(desk.clone(), dir.clone(), krx, move |s| {
         stx.send(s).ok();
     }));
-    let o = next_done(&mut srx).await;
+    let (o, _) = next_done(&mut srx).await;
     assert_eq!(o.root, None, "startup sync of an empty account");
     // Give the engine's socket time to connect before the broadcast.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -244,8 +244,10 @@ async fn sync_complete_triggers_a_sync() {
     .await;
     assert!(e.is_ok(), "SyncComplete reached the engine");
     ktx.send(rmclient::sync::Request::default()).unwrap();
-    let o = next_done(&mut srx).await;
+    let (o, counts) = next_done(&mut srx).await;
     assert_eq!(o.entries_fetched, 1);
+    // The service hands the run's progressCounts on before its end.
+    assert_eq!(counts.last().map(|c| (c.transferred, c.scheduled)), Some((1, 1)), "{counts:?}");
     let entries = rmclient::library::load(&dir.join("library"));
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "From tablet");
@@ -253,14 +255,17 @@ async fn sync_complete_triggers_a_sync() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-async fn next_done(srx: &mut tokio::sync::mpsc::UnboundedReceiver<rmclient::sync::Status>) -> rmclient::sync::Outcome {
+/// The next run's outcome, with the progressCounts sent during it.
+async fn next_done(srx: &mut tokio::sync::mpsc::UnboundedReceiver<rmclient::sync::Status>) -> (rmclient::sync::Outcome, Vec<rmclient::sync::Counts>) {
     use rmclient::sync::Status;
     let fut = async {
+        let mut counts = Vec::new();
         loop {
             match srx.recv().await.unwrap() {
-                Status::Done(o) => return o,
+                Status::Done(o) => return (o, counts),
                 Status::Failed(e) => panic!("{e}"),
-                Status::Syncing | Status::Progress(_) => {}
+                Status::Syncing => counts.clear(),
+                Status::Progress(c) => counts.push(c),
             }
         }
     };
@@ -912,7 +917,13 @@ async fn progress_counts_follow_the_app() {
     };
     let take = || std::mem::take(&mut *seen.lock().unwrap());
 
-    let ids = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"];
+    let ids = [
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+        "33333333-3333-4333-8333-333333333333",
+        "44444444-4444-4444-8444-444444444444",
+        "55555555-5555-4555-8555-555555555555",
+    ];
     let mut docs = BTreeMap::new();
     for (i, id) in ids.iter().enumerate() {
         docs.insert(id.to_string(), vec![(format!("{id}.metadata"), meta(&format!("Doc {i}"), "DocumentType", "")), (format!("{id}/p1.rm"), vec![b'x'; 100 * (i + 1)])]);
@@ -920,20 +931,40 @@ async fn progress_counts_follow_the_app() {
     w.publish(&docs).await;
     d.run(&user).await.unwrap();
     let c = take();
-    assert_eq!(c.first().map(|c| (c.transferred, c.scheduled)), Some((0, 3)), "{c:?}");
-    let transferred: Vec<u32> = c.iter().map(|c| c.transferred).collect();
-    assert_eq!(transferred, [0, 1, 2, 3], "one step per finished document");
+    // The run's first action sets the phase (state "Syncing") before anything is counted.
+    assert_eq!(c.first(), Some(&Counts::default()), "{c:?}");
+    assert_eq!(c.get(1).map(|c| (c.transferred, c.scheduled)), Some((0, 5)), "{c:?}");
+    let mut transferred: Vec<u32> = c.iter().map(|c| c.transferred).collect();
+    transferred.dedup();
+    assert_eq!(transferred, [0, 1, 2, 3, 4, 5], "one step per finished document");
     let last = *c.last().unwrap();
-    assert_eq!((last.scheduled, last.progress, last.throttled), (3, 1.0, false));
+    assert_eq!((last.scheduled, last.progress, last.throttled), (5, 1.0, false));
+    // The byte total covers the whole run from the start: progress only rises, and reaches 1
+    // only with the last document.
+    assert!(c.windows(2).all(|w| w[0].progress <= w[1].progress), "{c:?}");
+    assert!(c.iter().filter(|c| c.transferred < 5).all(|c| c.progress < 1.0), "{c:?}");
 
-    // Nothing changed: scheduled 0, nothing transferred.
+    // Nothing changed: only the run's start is sent (changes only, as progressCountsChanged).
     d.run(&user).await.unwrap();
     assert_eq!(take(), [Counts::default()]);
 
+    // A download, a removal on the server and a local delete: every scheduled entry finishes,
+    // including the two with nothing to transfer.
+    docs.get_mut(ids[0]).unwrap()[1].1 = b"changed".to_vec();
+    docs.remove(ids[1]);
+    w.publish(&docs).await;
+    let lib = tmp.join("library");
+    std::fs::remove_file(lib.join(format!("{}.metadata", ids[2]))).unwrap();
+    std::fs::remove_dir_all(lib.join(ids[2])).unwrap();
+    std::fs::write(lib.join(format!("{}.tombstone", ids[2])), b"").unwrap();
+    d.run(&user).await.unwrap();
+    let last = *take().last().unwrap();
+    assert_eq!((last.transferred, last.scheduled, last.progress), (3, 3, 1.0), "{last:?}");
+
     // Two local edits upload; both finish together after the upload phase. A 429 on the root
     // puts the session into the rate-limited state, so the run is throttled.
-    for id in &ids[..2] {
-        std::fs::write(tmp.join("library").join(format!("{id}/p1.rm")), b"edited").unwrap();
+    for id in &ids[3..] {
+        std::fs::write(lib.join(format!("{id}/p1.rm")), b"edited").unwrap();
     }
     let c2 = reqwest::Client::new();
     c2.post(base.join("/bench/v1/sync/fault").unwrap()).json(&json!({"path": "/sync/v4/root", "status": 429, "retryAfter": 1})).send().await.unwrap();
@@ -941,5 +972,5 @@ async fn progress_counts_follow_the_app() {
     let c = take();
     let last = *c.last().unwrap();
     assert_eq!((last.transferred, last.scheduled, last.progress, last.throttled), (2, 2, 1.0, true), "{c:?}");
-    assert!(c.iter().all(|c| c.throttled));
+    assert!(c.iter().skip(1).all(|c| c.throttled), "throttled once the 429 came back: {c:?}");
 }

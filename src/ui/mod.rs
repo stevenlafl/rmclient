@@ -1105,9 +1105,13 @@ impl App {
 
 /// Dev hook: with RMCLIENT_SCREENSHOT=<file.png> the app saves its own main window after a
 /// few frames and quits (for checking the UI without capturing anything else on screen).
+/// RMCLIENT_SCREENSHOT_AFTER=<seconds> waits that long first (e.g. past the sync bar's 20 s).
 fn self_screenshot(ctx: &egui::Context, frames: &mut u32) {
     let Some(path) = std::env::var_os("RMCLIENT_SCREENSHOT") else { return };
-    *frames += 1;
+    let after: f64 = std::env::var("RMCLIENT_SCREENSHOT_AFTER").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    if *frames < 29 || ctx.input(|i| i.time) >= after {
+        *frames += 1;
+    }
     // egui repaints only on input; keep frames coming until the shot is taken.
     if *frames <= 30 {
         ctx.request_repaint();
