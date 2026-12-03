@@ -97,21 +97,15 @@ pub async fn download(tracer: &Tracer, path: &str, dir: &Path) -> Result<PathBuf
     let start = std::time::Instant::now();
     let mut last = start;
     let mut got = 0u64;
+    let mut avg = RunningAverage::new(start);
     while let Some(chunk) = r.chunk().await.map_err(|e| dl(&e))? {
         got += chunk.len() as u64;
+        let now = std::time::Instant::now();
+        avg.insert(now, chunk.len() as u64);
         f.write_all(&chunk).await.map_err(Error::Io)?;
-        if last.elapsed() >= std::time::Duration::from_millis(100) {
-            last = std::time::Instant::now();
-            // The rate is a running average in the exe (running-average 0.1.0, window not
-            // traced); the average since the start stands in for it.
-            let rate = (got as f64 / start.elapsed().as_secs_f64()) as u64;
-            trace::print(&format!(
-                "{}\rDownloaded {} / {} [{}/s]",
-                progress_clear(),
-                size::Size::from_bytes(got),
-                size::Size::from_bytes(total.max(got)),
-                size::Size::from_bytes(rate)
-            ));
+        if now.duration_since(last) >= std::time::Duration::from_millis(100) {
+            last = now;
+            trace::print(&progress_line(got, total.max(got), avg.rate(now)));
         }
     }
     f.flush().await.map_err(Error::Io)?;
@@ -124,6 +118,62 @@ pub async fn download(tracer: &Tracer, path: &str, dir: &Path) -> Result<PathBuf
         start.elapsed().as_secs_f64()
     ));
     Ok(target)
+}
+
+/// One progress tick: the clearing, then `\rDownloaded <done> / <total> [<rate>/s]`, no newline.
+fn progress_line(done: u64, total: u64, rate: u64) -> String {
+    format!(
+        "{}\rDownloaded {} / {} [{}/s]",
+        progress_clear(),
+        size::Size::from_bytes(done),
+        size::Size::from_bytes(total),
+        size::Size::from_bytes(rate)
+    )
+}
+
+/// The download rate: bytes in a 3 s window of 16 buckets, divided by the window's width, as
+/// the running-average 0.1.0 crate the exe links computes it (its measurement is the window's
+/// sum over its duration). The 3 s width is inferred from the capture: 16.0 KiB gave 5.33 KiB/s
+/// (docs/traces/recovery-runtime.md Q5); the constructor call was not found.
+struct RunningAverage {
+    buckets: std::collections::VecDeque<u64>,
+    front: std::time::Instant,
+}
+
+impl RunningAverage {
+    const WIDTH: std::time::Duration = std::time::Duration::from_secs(3);
+    const BUCKETS: u32 = 16;
+
+    fn new(now: std::time::Instant) -> Self {
+        RunningAverage { buckets: std::iter::repeat_n(0, Self::BUCKETS as usize).collect(), front: now }
+    }
+
+    /// Moves the window to `now`: each whole bucket width since the front bucket opened starts a
+    /// new empty bucket and drops the oldest.
+    fn shift(&mut self, now: std::time::Instant) {
+        let slot = Self::WIDTH / Self::BUCKETS;
+        let mut left = Self::BUCKETS;
+        while now.duration_since(self.front) >= slot {
+            if left == 0 {
+                self.front = now;
+                break;
+            }
+            self.buckets.pop_back();
+            self.buckets.push_front(0);
+            self.front += slot;
+            left -= 1;
+        }
+    }
+
+    fn insert(&mut self, now: std::time::Instant, n: u64) {
+        self.shift(now);
+        self.buckets[0] += n;
+    }
+
+    fn rate(&mut self, now: std::time::Instant) -> u64 {
+        self.shift(now);
+        (self.buckets.iter().sum::<u64>() as f64 / Self::WIDTH.as_secs_f64()) as u64
+    }
 }
 
 /// The progress line's clearing (FUN_140168d00): `ESC[2K` when stdout is a terminal, then "\r"
@@ -232,6 +282,18 @@ pub async fn images(tracer: &Tracer, reset: bool, usbpath: Option<&str>, dir: &P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_tick_matches_the_capture() {
+        // docs/traces/captures/rm_recover-vv-json-uuu-missing-restore-nodevice.txt, piped (no
+        // ESC[2K): 119 spaces, \r, then the tick.
+        let t0 = std::time::Instant::now();
+        let mut a = RunningAverage::new(t0);
+        a.insert(t0, 16384);
+        let rate = a.rate(t0 + std::time::Duration::from_millis(100));
+        assert_eq!(progress_line(16384, 1347072, rate), format!("{}\r\rDownloaded 16.0 KiB / 1.28 MiB [5.33 KiB/s]", " ".repeat(119)));
+        assert_eq!(a.rate(t0 + std::time::Duration::from_secs(4)), 0, "out of the window");
+    }
 
     #[test]
     fn object_paths_match_the_bucket() {
