@@ -41,6 +41,12 @@ pub struct Library {
     /// The tile with active focus (ContentEntriesBase forceActiveFocus); None while the grid
     /// itself has it.
     focus: Option<String>,
+    /// The ids being dragged (DropManager.startDrag), and the drop targets drawn this frame:
+    /// folder tiles and breadcrumbs, with their rects.
+    drag: Option<Vec<String>>,
+    drop_targets: Vec<(String, egui::Rect)>,
+    /// The folder under the drag and when it was entered (dragOpenTimer).
+    drag_hover: Option<(String, f64)>,
     /// Scroll the focused tile into view next frame.
     scroll_focus: bool,
     pub search_visible: bool,
@@ -70,6 +76,9 @@ impl Default for Library {
             selection: Vec::new(),
             first_selected: String::new(),
             focus: None,
+            drag: None,
+            drop_targets: Vec::new(),
+            drag_hover: None,
             scroll_focus: false,
             search_visible: false,
             search_text: String::new(),
@@ -138,6 +147,8 @@ pub enum Out {
     Rename(String, String),
     /// A dropdown row: Settings HomeSortOrder and entryModel.sortOrder.
     SortOrder(lib::SortOrder),
+    /// A drop (DropManager): moveEntries(ids, target), or moveEntriesToTrash for "trash".
+    Move(Vec<String>, String),
 }
 
 /// The zoom rule of library.md 3.2: no change once the columns sit at 2 (zooming in) or 16
@@ -467,6 +478,7 @@ impl Library {
                 });
             });
 
+        self.drop_targets.clear();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(LIGHT)).show(ui, |ui| {
             if let Some(draw) = settings {
                 draw(ui);
@@ -546,7 +558,12 @@ impl Library {
                 for (i, (id, name)) in crumbs.iter().enumerate() {
                     let size = if i == 0 { 20.0 } else { 16.0 };
                     let label = egui::Label::new(RichText::new(name).size(size).color(DARK)).sense(if i < last { Sense::click() } else { Sense::hover() });
-                    if ui.add(label).clicked() {
+                    let lr = ui.add(label);
+                    if i < last {
+                        let target = if i == 0 { if self.in_trash() { TRASH_ID.to_string() } else { String::new() } } else { id.clone() };
+                        self.drop_targets.push((target, lr.rect));
+                    }
+                    if lr.clicked() {
                         self.selection.clear();
                         self.dir = if i == 0 { if self.in_trash() { TRASH_ID.into() } else { String::new() } } else { id.clone() };
                     }
@@ -590,6 +607,7 @@ impl Library {
                 });
             }
         });
+        self.drag_frame(ui, &mut out);
         out
     }
 }
@@ -645,6 +663,8 @@ impl Library {
         let renaming = self.rename_id.clone();
         let (rename_text, rename_focus) = (&mut self.rename_text, &mut self.rename_focus);
         let mut rename_done: Option<(String, String)> = None;
+        let mut folder_rects: Vec<(String, egui::Rect)> = Vec::new();
+        let mut drag_start: Option<String> = None;
         let mut area = egui::ScrollArea::vertical().auto_shrink(false);
         if std::mem::take(&mut self.scroll_top) {
             area = area.vertical_scroll_offset(0.0);
@@ -657,7 +677,13 @@ impl Library {
                     let top = ui.cursor().top();
                     for (i, e) in chunk.iter().enumerate() {
                         let rect = egui::Rect::from_min_size(egui::pos2(left + i as f32 * w, top), Vec2::new(w, h));
-                        let resp = ui.interact(rect, ui.scope_id().with(&e.id), Sense::click());
+                        let resp = ui.interact(rect, ui.scope_id().with(&e.id), Sense::click_and_drag());
+                        if folder {
+                            folder_rects.push((e.id.clone(), rect.shrink(8.0)));
+                        }
+                        if resp.drag_started() {
+                            drag_start = Some(e.id.clone());
+                        }
                         let selected = selection.contains(&e.id);
                         let r = rect.shrink(8.0);
                         let editing = renaming.as_deref() == Some(e.id.as_str());
@@ -714,6 +740,15 @@ impl Library {
             }
             row(ui, files, columns, tile_w, tile_h, false);
         });
+        // Folder tiles clipped by the scroll area are only targets where visible.
+        let clip = ui.clip_rect();
+        self.drop_targets.extend(folder_rects.into_iter().filter_map(|(id, r)| {
+            let r = r.intersect(clip);
+            r.is_positive().then_some((id, r))
+        }));
+        if let Some(id) = drag_start {
+            self.start_drag(id);
+        }
         if let Some((id, text)) = rename_done {
             self.rename_id = None;
             out.push(Out::Rename(id, text));
@@ -739,6 +774,64 @@ impl Library {
                 self.selection = vec![id];
             }
         }
+    }
+
+    /// drag.onActiveChanged (ContentEntriesBase; library.md 3.4, 9.1): unless renaming, select
+    /// the tile if it is not selected; outside the Trash and only in the Documents filter, the
+    /// selection is dragged.
+    fn start_drag(&mut self, id: String) {
+        if self.rename_id.is_some() {
+            return;
+        }
+        if !self.selection.contains(&id) {
+            self.selection = vec![id];
+        }
+        let (f, _) = self.entry_filter();
+        if !self.in_trash() && f == fb::DOCUMENTS {
+            self.drag = Some(self.selection.clone());
+        }
+    }
+
+    /// The drag in flight: the count under the pointer, the hovered target darkened, a folder
+    /// opened after 1500 ms of hovering (autoOpenDelay), and the drop on release. Dropping a
+    /// folder onto itself is refused (inferred: the app's DropArea rule for it was not traced).
+    fn drag_frame(&mut self, ui: &egui::Ui, out: &mut Vec<Out>) {
+        let Some(ids) = self.drag.clone() else { return };
+        let (pos, down, now) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.time));
+        let target = pos.and_then(|p| self.drop_targets.iter().find(|(id, r)| r.contains(p) && !ids.contains(id)).cloned());
+        if !down {
+            self.drag = None;
+            self.drag_hover = None;
+            if let Some((t, _)) = target {
+                out.push(Out::Move(ids, t));
+            }
+            return;
+        }
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("drag")));
+        if let Some((t, r)) = &target {
+            painter.rect_filled(*r, 2.0, DARK.gamma_multiply(0.4));
+            // Only folder tiles open on hover; breadcrumbs are the folders above.
+            let folder = !t.is_empty() && t != TRASH_ID && self.path.iter().all(|(p, _)| p != t);
+            match &self.drag_hover {
+                Some((h, since)) if h == t => {
+                    if folder && now - since >= 1.5 {
+                        let t = t.clone();
+                        self.drag_hover = None;
+                        self.navigate_to(&t);
+                    }
+                }
+                _ => self.drag_hover = Some((t.clone(), now)),
+            }
+        } else {
+            self.drag_hover = None;
+        }
+        if let Some(p) = pos {
+            // The drag icon (image://dragicon/N): the count, offset like the Windows hot spot.
+            let at = egui::Rect::from_min_size(p + Vec2::new(-20.0, -20.0), Vec2::new(28.0, 28.0));
+            painter.rect_filled(at, 14.0, DARK);
+            painter.text(at.center(), egui::Align2::CENTER_CENTER, ids.len().to_string(), egui::FontId::proportional(14.0), LIGHT);
+        }
+        ui.ctx().request_repaint();
     }
 
     /// ContentSearch.show(): clear the field, show it, focus it.
@@ -1115,6 +1208,23 @@ mod tests {
         l.activate_result(&n1);
         assert!(!l.search_visible && l.search_text.is_empty());
         assert_eq!((l.dir.as_str(), l.selection.clone()), ("d", vec!["n1".to_string()]), "its folder, selected");
+    }
+
+    #[test]
+    fn drags_start_only_in_my_files_outside_the_trash() {
+        let mut l = Library { selection: vec!["a".into(), "b".into()], ..Library::default() };
+        l.start_drag("b".into());
+        assert_eq!(l.drag, Some(vec!["a".to_string(), "b".to_string()]), "a selected tile drags the selection");
+        l.drag = None;
+        l.start_drag("c".into());
+        assert_eq!(l.drag, Some(vec!["c".to_string()]), "an unselected tile is selected first");
+        l.drag = None;
+        l.set_top_level(Filter::Pdfs, "");
+        l.start_drag("c".into());
+        assert_eq!(l.drag, None, "filtered views do not drag");
+        l.set_top_level(Filter::Documents, TRASH_ID);
+        l.start_drag("c".into());
+        assert_eq!(l.drag, None, "nor the Trash");
     }
 
     #[test]

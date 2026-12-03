@@ -724,6 +724,13 @@ impl App {
                 library::Out::OpenSettings => self.settings.show(),
                 library::Out::TopLevel => self.settings.hide(),
                 library::Out::Open => log::info!("open document: the viewer is not built yet"),
+                library::Out::Move(ids, target) => {
+                    if target == crate::library::TRASH_ID {
+                        self.edit("moveEntriesToTrash", |d, _| crate::library::edit::trash(d, &ids));
+                    } else {
+                        self.edit("moveEntries", |d, _| crate::library::edit::move_entries(d, &ids, &target));
+                    }
+                }
                 library::Out::SortOrder(o) => {
                     self.library.sort_order = o;
                     let mut st = crate::store::load_settings();
