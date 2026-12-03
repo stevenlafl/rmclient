@@ -1,6 +1,6 @@
-//! Export as PNG and SVG (docs/traces/export.md sections 0, 2, 3, 4 and 6): what the document
-//! worker writes for ExportType 1 and 2, one file per page, `<visibleName> - page N.<ext>` in
-//! the folder ExportTask made. PDF (type 0) is not built here yet.
+//! Export as PDF, PNG and SVG (docs/traces/export.md): what the document worker writes for
+//! ExportType 0, 1 and 2. PNG and SVG are one file per page, `<visibleName> - page N.<ext>`, in
+//! the folder ExportTask made; PDF is one file.
 //!
 //! Not drawn yet, as in the viewer: templates, typed text and images, so a page shows less than
 //! the app's. The vectorizer's raster tracing is the app's in outline (an aliased raster of the
@@ -13,6 +13,7 @@ use crate::scene::{Doc, Page, Scene};
 use anyhow::{Context, Result};
 use base64::Engine;
 use std::collections::HashMap;
+use pdfium_render::prelude::PdfiumLibraryBindingsAccessor;
 use std::path::{Path, PathBuf};
 
 /// m: 5 mm at 227 per inch (DAT_140c8cf18).
@@ -77,10 +78,14 @@ pub fn content_bounds(scene: &Scene) -> Option<(f64, f64, f64, f64)> {
 /// FUN_1408a8a70(scene, landscape) (section 6), then for a PDF-backed page in PNG and SVG the
 /// union with the PDF page; returned as toAlignedRect (x, y, w, h).
 pub fn page_rect(page: &Page, landscape: bool) -> (i64, i64, i64, i64) {
-    let (sw, sh) = page.scene.as_ref().map(|s| s.paper()).unwrap_or(crate::scene::DEFAULT_PAPER);
+    rect_of(page.scene.as_ref(), page.pdf.as_ref(), landscape)
+}
+
+fn rect_of(scene: Option<&Scene>, pdf: Option<&crate::pdf::OpenPage>, landscape: bool) -> (i64, i64, i64, i64) {
+    let (sw, sh) = scene.map(|s| s.paper()).unwrap_or(crate::scene::DEFAULT_PAPER);
     let p = (-sw / 2.0, 0.0, sw, sh);
     let l = (-sh / 2.0, 0.0, sh, sw);
-    let c = page.scene.as_ref().and_then(content_bounds);
+    let c = scene.and_then(content_bounds);
     let (x, w, mut h);
     if landscape {
         (x, w, h) = (l.0, l.2, l.3);
@@ -95,7 +100,7 @@ pub fn page_rect(page: &Page, landscape: bool) -> (i64, i64, i64, i64) {
         h = c.3 + MARGIN;
     }
     let (mut l0, mut t0, mut r0, mut b0): (f64, f64, f64, f64) = (x, 0.0, x + w, h);
-    if let Some(pdf) = &page.pdf {
+    if let Some(pdf) = pdf {
         let (pw, ph) = pdf.scene_size();
         let (pl, pt, pr, pb) = (-pw / 2.0, 0.0, pw / 2.0, ph);
         // The primary content rect: the PDF page.
@@ -504,6 +509,232 @@ pub fn is_landscape(dir: &Path, id: &str) -> bool {
         .is_some_and(|v| v["orientation"] == "landscape")
 }
 
+/// The exported page list (section 0): the selection, numbered by source page, or every page.
+fn page_list(doc: &Doc, pages: Option<&[usize]>) -> Vec<usize> {
+    match pages {
+        Some(p) => p.to_vec(),
+        None => (0..doc.pages.len()).collect(),
+    }
+}
+
+/// FPDF_FILEWRITE with the bytes it collects (the app writes to its opened output file).
+#[repr(C)]
+struct Sink {
+    fw: pdfium_render::prelude::FPDF_FILEWRITE,
+    out: Vec<u8>,
+}
+
+unsafe extern "C" fn write_block(this: *mut pdfium_render::prelude::FPDF_FILEWRITE, data: *const std::ffi::c_void, size: std::ffi::c_ulong) -> std::ffi::c_int {
+    // SAFETY: `this` is the first field of a live Sink (repr C); pdfium passes `size` bytes.
+    unsafe {
+        let sink = &mut *(this as *mut Sink);
+        sink.out.extend_from_slice(std::slice::from_raw_parts(data as *const u8, size as usize));
+    }
+    1
+}
+
+/// The PDF render matrix (FUN_14059dcf0 / FUN_14059e160): scene to page points. `dx` in scene
+/// units, the box (left, bottom, right, top) the crop box else the media box, `rot` /Rotate.
+#[derive(Clone, Copy)]
+struct PdfXf {
+    dx: f64,
+    rot: i32,
+    bx: (f64, f64, f64, f64),
+}
+
+impl PdfXf {
+    const K: f64 = 72.0 / 227.0;
+    fn map(&self, x: f64, y: f64) -> (f64, f64) {
+        let (px, py) = ((x + self.dx) * Self::K, y * Self::K);
+        let (l, b, r, t) = self.bx;
+        let (u, v) = match self.rot {
+            1 => (l + py, b + px),
+            2 => (r - px, b + py),
+            3 => (r - py, t - px),
+            _ => (l + px, t - py),
+        };
+        // FUN_1405a0960: coordinates under 0.01 become 0.
+        let z = |c: f64| if c.abs() < 0.01 { 0.0 } else { c };
+        (z(u), z(v))
+    }
+}
+
+/// doExportDocument for PDF (section 1): the whole file's bytes. `keep_password` is the
+/// dialog's "Keep password protection" (FPDF_SaveAsCopy flags 2, else 3). Not done: the
+/// AnnotatePdfs branch (off by default), inserted images, the progress and abort.
+/// APPROX: the PDF-based target drops every page and re-imports the kept ones in order where
+/// the app deletes only unwanted pages and re-imports out-of-order ones (same pages, same
+/// Info dictionary; the page objects are copies).
+pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_password: bool) -> Result<Vec<u8>> {
+    let list = page_list(doc, pages);
+    anyhow::ensure!(!list.is_empty(), "no pages specified..");
+    let b = crate::pdf::pdfium()?.bindings();
+    let pw = doc.password.as_deref();
+    // SAFETY: every document and page handle is closed on all paths below; the source bytes
+    // outlive both documents loaded from them.
+    unsafe {
+        let src_bytes = doc.pdf.clone();
+        let (orig, target) = match (&src_bytes, doc.is_pdf) {
+            (Some(bytes), true) => {
+                let o = b.FPDF_LoadMemDocument(bytes, pw);
+                let t = b.FPDF_LoadMemDocument(bytes, pw);
+                if o.is_null() || t.is_null() {
+                    if !o.is_null() {
+                        b.FPDF_CloseDocument(o);
+                    }
+                    if !t.is_null() {
+                        b.FPDF_CloseDocument(t);
+                    }
+                    anyhow::bail!("Loading the original document failed!");
+                }
+                for i in (0..b.FPDF_GetPageCount(t)).rev() {
+                    b.FPDFPage_Delete(t, i);
+                }
+                (Some(o), t)
+            }
+            (None, true) => anyhow::bail!("Failed to find {}.pdf", doc.id),
+            _ => (None, b.FPDF_CreateNewDocument()),
+        };
+        let res = (|| -> Result<()> {
+            for (k, &i) in list.iter().enumerate() {
+                anyhow::ensure!(i < doc.pages.len(), "invalid page while exporting.. {i}/{}", doc.pages.len());
+                let (page, err) = doc.page(i);
+                if let Some(e) = err {
+                    log::warn!("export of {} page {i}: {e}", doc.id);
+                }
+                let src = doc.source_index(i).filter(|_| orig.is_some());
+                let bg = page.scene.as_ref().is_none_or(|s| s.background_visible);
+                let k = k as i32;
+                log::debug!("exporting page={i} ({k}), pageInPdf={src:?}, {}", if src.is_some() { "pdf-page" } else { "note-page" });
+                // Section 6 without the PDF union: the note page's rect R.
+                let rect = {
+                    let r = rect_of(page.scene.as_ref(), None, landscape);
+                    (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64)
+                };
+                match (src, orig) {
+                    (Some(s), Some(o)) => {
+                        anyhow::ensure!(b.FPDF_ImportPages(target, o, &(s + 1).to_string(), k) != 0, "importing source page {s}");
+                        if !bg {
+                            // " -> background not visible in page {}, replace with blank page"
+                            let pg = b.FPDF_LoadPage(target, k);
+                            #[allow(deprecated)]
+                            let (w, h) = (b.FPDF_GetPageWidth(pg), b.FPDF_GetPageHeight(pg));
+                            b.FPDF_ClosePage(pg);
+                            b.FPDFPage_Delete(target, k);
+                            let np = b.FPDFPage_New(target, k, w, h);
+                            b.FPDF_ClosePage(np);
+                        }
+                    }
+                    _ => {
+                        // createNotePageInTarget: R / 227 inches (template and typed text not drawn).
+                        let np = b.FPDFPage_New(target, k, rect.2 * PdfXf::K, rect.3 * PdfXf::K);
+                        anyhow::ensure!(!np.is_null(), "Failed to create notepage in PDF, page={i}");
+                        b.FPDF_ClosePage(np);
+                    }
+                }
+                let pg = b.FPDF_LoadPage(target, k);
+                anyhow::ensure!(!pg.is_null(), "page {k} failed to load");
+                let mut bx = (0f32, 0f32, 0f32, 0f32);
+                let has = b.FPDFPage_GetCropBox(pg, &mut bx.0, &mut bx.1, &mut bx.2, &mut bx.3) != 0
+                    || b.FPDFPage_GetMediaBox(pg, &mut bx.0, &mut bx.1, &mut bx.2, &mut bx.3) != 0;
+                let mut bxf = (bx.0 as f64, bx.1 as f64, bx.2 as f64, bx.3 as f64);
+                if !has {
+                    #[allow(deprecated)]
+                    let (w, h) = (b.FPDF_GetPageWidth(pg), b.FPDF_GetPageHeight(pg));
+                    bxf = (0.0, 0.0, w as f64, h as f64);
+                    b.FPDFPage_SetMediaBox(pg, 0.0, 0.0, w as f32, h as f32);
+                    b.FPDFPage_SetCropBox(pg, 0.0, 0.0, w as f32, h as f32);
+                }
+                let dx = match &page.pdf {
+                    Some(p) if src.is_some() => p.scene_size().0 / 2.0,
+                    _ => -rect.0,
+                };
+                let xf = PdfXf { dx, rot: if src.is_some() { b.FPDFPage_GetRotation(pg) } else { 0 }, bx: bxf };
+                if let Some(sc) = &page.scene {
+                    // Grow the page boxes by 5 mm around ink that overflows (PDF pages only).
+                    if src.is_some()
+                        && let Some((l, t, r, bt)) = content_bounds(sc)
+                    {
+                        let pts = [xf.map(l, t), xf.map(r, t), xf.map(l, bt), xf.map(r, bt)];
+                        let (mut nl, mut nb, mut nr, mut nt) = bxf;
+                        let m = 14.1732;
+                        let minx = pts.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+                        let maxx = pts.iter().map(|p| p.0).fold(f64::MIN, f64::max);
+                        let miny = pts.iter().map(|p| p.1).fold(f64::MAX, f64::min);
+                        let maxy = pts.iter().map(|p| p.1).fold(f64::MIN, f64::max);
+                        if minx < nl { nl = minx - m }
+                        if maxx > nr { nr = maxx + m }
+                        if miny < nb { nb = miny - m }
+                        if maxy > nt { nt = maxy + m }
+                        if (nl, nb, nr, nt) != bxf {
+                            log::debug!(" -> expanding page: horizontal={}->{}, vertical={}->{}", bxf.2 - bxf.0, nr - nl, bxf.3 - bxf.1, nt - nb);
+                            b.FPDFPage_SetMediaBox(pg, nl as f32, nb as f32, nr as f32, nt as f32);
+                            b.FPDFPage_SetCropBox(pg, nl as f32, nb as f32, nr as f32, nt as f32);
+                        }
+                    }
+                    for vp in vectorize(sc) {
+                        add_path(b, pg, &vp, &xf);
+                    }
+                }
+                b.FPDFPage_GenerateContent(pg);
+                b.FPDF_ClosePage(pg);
+            }
+            Ok(())
+        })();
+        let out = res.and_then(|()| {
+            let mut sink = Sink { fw: pdfium_render::prelude::FPDF_FILEWRITE { version: 1, WriteBlock: Some(write_block) }, out: Vec::new() };
+            let flags = if keep_password { 2 } else { 3 };
+            anyhow::ensure!(b.FPDF_SaveAsCopy(target, &mut sink.fw, flags) != 0, "saving the PDF failed");
+            Ok(sink.out)
+        });
+        b.FPDF_CloseDocument(target);
+        if let Some(o) = orig {
+            b.FPDF_CloseDocument(o);
+        }
+        out
+    }
+}
+
+/// The PDF painter (vtable 0x140ffde98): one path object per vectorizer path.
+unsafe fn add_path(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, pg: pdfium_render::prelude::FPDF_PAGE, p: &VPath, xf: &PdfXf) {
+    // SAFETY: pg is a loaded page; the object is handed to it by InsertObject.
+    unsafe {
+        let obj = b.FPDFPageObj_CreateNewPath(0.0, 0.0);
+        if obj.is_null() {
+            return;
+        }
+        if p.darken {
+            b.FPDFPageObj_SetBlendMode(obj, "Darken");
+        }
+        let (r, g, bl, a) = ((p.color >> 16) & 0xff, (p.color >> 8) & 0xff, p.color & 0xff, p.color >> 24);
+        match &p.kind {
+            Style::Stroke { width, cap, join } => {
+                b.FPDFPageObj_SetStrokeColor(obj, r, g, bl, a);
+                b.FPDFPath_SetDrawMode(obj, 0, 1);
+                b.FPDFPageObj_SetStrokeWidth(obj, (*width * PdfXf::K) as f32);
+                // Qt Flat -> 0 butt, Square -> 2 projecting, Round -> 1; Bevel -> 2, Miter 0, Round 1.
+                b.FPDFPageObj_SetLineCap(obj, [0, 2, 1][*cap as usize]);
+                b.FPDFPageObj_SetLineJoin(obj, [2, 0, 1][*join as usize]);
+            }
+            Style::Fill { even_odd } => {
+                b.FPDFPageObj_SetFillColor(obj, r, g, bl, a);
+                b.FPDFPath_SetDrawMode(obj, if *even_odd { 1 } else { 2 }, 0);
+            }
+        }
+        for run in &p.runs {
+            for (i, &(x, y)) in run.iter().enumerate() {
+                let (u, v) = xf.map(x, y);
+                if i == 0 {
+                    b.FPDFPath_MoveTo(obj, u as f32, v as f32);
+                } else {
+                    b.FPDFPath_LineTo(obj, u as f32, v as f32);
+                }
+            }
+        }
+        b.FPDFPage_InsertObject(pg, obj);
+    }
+}
+
 /// doExportDocument for PNG or SVG into `folder`: the selected pages (file numbers keep the
 /// source page, settings +0x6c) or every page. Returns the paths written; a page that fails is
 /// left out ("failed to write image to file"). `cancel` is checked before each page.
@@ -557,6 +788,59 @@ mod tests {
         assert_eq!(page_rect(&blank, false), (-702, 0, 1404, 1872));
         assert_eq!(page_rect(&blank, true), (-936, 0, 1872, 1404));
         assert_eq!(page_path(Path::new("/x"), "Notes v1.2", 3, "png"), Path::new("/x/Notes v1_2 - page 3.png"));
+    }
+
+    /// Page sizes and object counts of a PDF, through pdfium.
+    fn inspect(bytes: &[u8]) -> Vec<(f32, f32, i32)> {
+        let b = crate::pdf::pdfium().unwrap().bindings();
+        unsafe {
+            let d = b.FPDF_LoadMemDocument(bytes, None);
+            assert!(!d.is_null());
+            let v = (0..b.FPDF_GetPageCount(d))
+                .map(|i| {
+                    let p = b.FPDF_LoadPage(d, i);
+                    #[allow(deprecated)]
+                    let r = (b.FPDF_GetPageWidth(p) as f32, b.FPDF_GetPageHeight(p) as f32, b.FPDFPage_CountObjects(p));
+                    b.FPDF_ClosePage(p);
+                    r
+                })
+                .collect();
+            b.FPDF_CloseDocument(d);
+            v
+        }
+    }
+
+    #[test]
+    fn pdf_export_of_a_notebook_and_of_a_pdf() {
+        crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        let dir = std::env::temp_dir().join(format!("rmclient-pdfexport-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let (nb, pd) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222");
+        std::fs::create_dir_all(dir.join(nb)).unwrap();
+        std::fs::create_dir_all(dir.join(pd)).unwrap();
+        std::fs::write(dir.join(format!("{nb}.content")), r#"{"fileType":"notebook","formatVersion":1,"pages":["a","b"]}"#).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Normal_A_stroke_2_layers_v3.3.2.rm"), dir.join(nb).join("a.rm")).unwrap();
+        let out = pdf_document(&Doc::open(&dir, nb), false, None, false).unwrap();
+        let pages = inspect(&out);
+        // A default portrait page: 1404 x 1872 scene units = 445.32 x 593.76 pt (section 6).
+        assert_eq!(pages.len(), 2);
+        assert!((pages[1].0 - 445.32).abs() < 0.01 && (pages[1].1 - 593.76).abs() < 0.01, "{pages:?}");
+        assert!(pages[0].2 > 0, "ink paths on the first page");
+        assert_eq!(pages[1].2, 0, "an empty page has no objects");
+        // A PDF: its page kept at its size, with the ink added; a page added on the tablet
+        // (redirection -1) becomes a note page.
+        std::fs::write(dir.join(format!("{pd}.pdf")), crate::pdf::tests::square_pdf()).unwrap();
+        std::fs::write(dir.join(format!("{pd}.content")), r#"{"fileType":"pdf","formatVersion":2,"cPages":{"pages":[{"id":"q","idx":{"timestamp":"1:2","value":"ba"},"redir":{"timestamp":"1:2","value":0}},{"id":"n","idx":{"timestamp":"1:2","value":"bb"},"redir":{"timestamp":"1:2","value":-1}}]}}"#).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Lines_v2.rm"), dir.join(pd).join("q.rm")).unwrap();
+        let out = pdf_document(&Doc::open(&dir, pd), false, None, false).unwrap();
+        let pages = inspect(&out);
+        assert_eq!(pages.len(), 2, "{pages:?}");
+        assert!(pages[0].2 > 1, "the square plus ink: {pages:?}");
+        assert!((pages[1].0 - 445.32).abs() < 0.01, "{pages:?}");
+        // A selection keeps only the chosen pages.
+        let out = pdf_document(&Doc::open(&dir, pd), false, Some(&[1]), false).unwrap();
+        assert_eq!(inspect(&out).len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -327,18 +327,29 @@ impl App {
             }
         });
         if go {
-            // saveAs(): the folder dialog (PDF of one document would use a save-file dialog;
-            // PDF export itself is not built).
+            // saveAs(): PDF of one document asks for a file name; anything else for a folder
+            // (accept label "Save items" for PDF, "Place folder here" otherwise, which the
+            // portal dialog cannot show).
             let f = self.export_dialog.0;
             self.export_format = Some(f);
-            let label = if f == Format::Pdf { "Save items" } else { "Place folder here" };
-            log::info!("export: folder dialog ({label})");
+            let file = f == Format::Pdf && one;
             let (slot, ctx) = (self.export_folder.clone(), ui.ctx().clone());
             std::thread::spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-                if let Some(d) = rt.block_on(rfd::AsyncFileDialog::new().set_title("Choose a folder").pick_folder()) {
-                    *slot.lock().unwrap() = Some(d.path().to_owned());
-                    ctx.request_repaint();
+                let picked = if file {
+                    // On Windows the folder starts at the Desktop; the portal picks its own here.
+                    let d = rfd::AsyncFileDialog::new().set_title("Choose a filename for PDF export").add_filter("PDF files", &["pdf"]);
+                    rt.block_on(d.save_file())
+                } else {
+                    rt.block_on(rfd::AsyncFileDialog::new().set_title("Choose a folder").pick_folder())
+                };
+                match picked {
+                    Some(d) => {
+                        *slot.lock().unwrap() = Some(d.path().to_owned());
+                        ctx.request_repaint();
+                    }
+                    None if file => log::info!("File name not set while exporting PDF"),
+                    None => {}
                 }
             });
             close = true;
@@ -366,7 +377,15 @@ impl App {
     }
 
     fn export_one(&self, dir: &std::path::Path, e: &crate::library::Entry, format: crate::export::Format, folder: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
-        anyhow::ensure!(format != crate::export::Format::Pdf, "PDF export is not built yet");
+        if format == crate::export::Format::Pdf {
+            // A single PDF goes to the file the save dialog returned; several into the folder
+            // as validUniqueFilePath(folder, name, "pdf").
+            let target = if folder.is_dir() { crate::library::edit::unique_file_path(folder, &e.name, "pdf") } else { folder.to_owned() };
+            let doc = crate::scene::Doc::open(dir, &e.id);
+            let bytes = crate::export::pdf_document(&doc, crate::export::is_landscape(dir, &e.id), None, false)?;
+            std::fs::write(&target, bytes).map_err(|err| anyhow::anyhow!("failed to open output file {} for writing: {err}", target.display()))?;
+            return Ok(target);
+        }
         let target = crate::library::edit::unique_file_path(folder, &e.name, "");
         std::fs::create_dir_all(&target).map_err(|_| anyhow::anyhow!("Unable to create '{}'", target.display()))?;
         let doc = crate::scene::Doc::open(dir, &e.id);
@@ -1991,6 +2010,13 @@ mod tests {
                 assert!(folder.join(format!("Notes v1_2 - page {n}.{ext}")).is_file(), "{folder:?} page {n}");
             }
         }
+        // PDF into a folder: <name>.pdf there.
+        app.export_ids = vec![id.into()];
+        app.export_documents(crate::export::Format::Pdf, &out);
+        assert!(app.toast.as_ref().unwrap().0.starts_with("Finished exporting"), "{:?}", app.toast);
+        assert!(std::fs::read(out.join("Notes v1_2.pdf")).unwrap().starts_with(b"%PDF"));
+        // A document that cannot load reports the app's failure text.
+        std::fs::write(dir.join(format!("{id}.content")), r#"{"fileType":"pdf","formatVersion":1,"pages":["p1"]}"#).unwrap();
         app.export_ids = vec![id.into()];
         app.export_documents(crate::export::Format::Pdf, &out);
         assert_eq!(app.toast.as_ref().unwrap().0, "Unable to export Notes v1.2 as PDF");
