@@ -3805,6 +3805,7 @@ dependencies = [
  "md-5",
  "pdfium-render",
  "png 0.18.1",
+ "regex",
  "reqwest",
  "rfd",
  "roxmltree",

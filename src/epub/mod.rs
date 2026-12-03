@@ -1,0 +1,5 @@
+//! EPUB import as reMarkable's desktop app does it (src/epub in the app: epubcontext.cpp,
+//! epubcontainer.cpp; docs/traces/epub.md): the app rewrites each book's stylesheets and XHTML
+//! before Qt's QTextDocument lays them out, and client/qtext ports that Qt side.
+
+pub mod css;
