@@ -38,6 +38,11 @@ pub struct Library {
     /// selection.firstSelected (Navigator.qml:109): the Shift range anchor. Set on a Ctrl
     /// select and when a range starts from a single selection; never cleared.
     first_selected: String,
+    /// The tile with active focus (ContentEntriesBase forceActiveFocus); None while the grid
+    /// itself has it.
+    focus: Option<String>,
+    /// Scroll the focused tile into view next frame.
+    scroll_focus: bool,
     pub search_visible: bool,
     pub grid_zoom: f32,
     /// The grid's last available width, for the zoom rule (library.md 3.2).
@@ -61,6 +66,8 @@ impl Default for Library {
             under_trash: false,
             selection: Vec::new(),
             first_selected: String::new(),
+            focus: None,
+            scroll_focus: false,
             search_visible: false,
             grid_zoom: 1.0,
             grid_avail: 0.0,
@@ -133,6 +140,75 @@ pub enum Out {
 fn zoom_allowed(avail: f32, old: f32, new: f32) -> bool {
     let columns = ((avail / GRID_ITEM).round() - old).clamp(2.0, 16.0);
     new != old && !(columns <= 2.0 && new > old) && !(columns >= 16.0 && new < old)
+}
+
+/// Where an arrow key leads from a tile.
+#[derive(Debug, PartialEq)]
+enum Nav {
+    To(usize),
+    /// Up past the top row (the breadcrumb header) or Left past the first column (the sidebar).
+    Out,
+    Stay,
+}
+
+/// The grid as drawn: folder rows of `fcols` tiles `fw` wide over file rows of `cols` tiles
+/// `tw` wide, indexed folders first.
+struct GridLayout {
+    folders: usize,
+    files: usize,
+    fcols: usize,
+    fw: f32,
+    cols: usize,
+    tw: f32,
+}
+
+impl GridLayout {
+    /// navigateTo's 25 px probe past the tile edge, worked out on the layout: horizontal moves
+    /// wrap to the neighbouring row; vertical ones keep the tile's centre x and cross between
+    /// the folder rows and the file rows (skipping the gap between them). No tile under the
+    /// probe means no move.
+    fn step(&self, idx: usize, dx: i32, dy: i32, shift: bool) -> Nav {
+        let total = self.folders + self.files;
+        let (sec, i, cols, w) =
+            if idx < self.folders { (0, idx, self.fcols, self.fw) } else { (1, idx - self.folders, self.cols, self.tw) };
+        let (row, col) = (i / cols.max(1), i % cols.max(1));
+        if dx < 0 {
+            if col == 0 && !shift {
+                return Nav::Out;
+            }
+            return if idx == 0 { Nav::Stay } else { Nav::To(idx - 1) };
+        }
+        if dx > 0 {
+            return if idx + 1 < total { Nav::To(idx + 1) } else { Nav::Stay };
+        }
+        let cx = (col as f32 + 0.5) * w;
+        let pick = |base: usize, count: usize, cols: usize, w: f32, row: usize| -> Nav {
+            let c = (cx / w).floor() as usize;
+            let k = row * cols + c;
+            if c < cols && k < count { Nav::To(base + k) } else { Nav::Stay }
+        };
+        if dy < 0 {
+            if row > 0 {
+                return if sec == 0 { pick(0, self.folders, self.fcols, self.fw, row - 1) } else { pick(self.folders, self.files, self.cols, self.tw, row - 1) };
+            }
+            if sec == 1 && self.folders > 0 {
+                let last = (self.folders - 1) / self.fcols.max(1);
+                return pick(0, self.folders, self.fcols, self.fw, last);
+            }
+            return Nav::Out;
+        }
+        let rows = |n: usize, c: usize| n.div_ceil(c.max(1));
+        if sec == 0 {
+            if row + 1 < rows(self.folders, self.fcols) {
+                return pick(0, self.folders, self.fcols, self.fw, row + 1);
+            }
+            return if self.files > 0 { pick(self.folders, self.files, self.cols, self.tw, 0) } else { Nav::Stay };
+        }
+        if row + 1 < rows(self.files, self.cols) {
+            return pick(self.folders, self.files, self.cols, self.tw, row + 1);
+        }
+        Nav::Stay
+    }
 }
 
 /// Tile sizes (library.md 3.2).
@@ -542,6 +618,12 @@ impl Library {
             (n, (avail / n).floor())
         };
         let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        if c.active && self.rename_id.is_none() && ui.ctx().memory(|m| m.focused().is_none()) {
+            let layout = GridLayout { folders: folders.len(), files: files.len(), fcols: fcols as usize, fw, cols: columns as usize, tw: tile_w };
+            let items: Vec<&Entry> = folders.iter().chain(files).copied().collect();
+            self.keys(ui, &layout, &items, out);
+        }
+        let scroll_to = if std::mem::take(&mut self.scroll_focus) { self.focus.clone() } else { None };
         let mut clicked: Option<(String, bool, bool)> = None;
         let mut right: Option<String> = None;
         let mut enter: Option<Entry> = None;
@@ -605,6 +687,9 @@ impl Library {
                         } else if resp.clicked() {
                             clicked = Some((e.id.clone(), ctrl, shift));
                         }
+                        if scroll_to.as_deref() == Some(e.id.as_str()) {
+                            ui.scroll_to_rect(rect, None);
+                        }
                     }
                     ui.allocate_space(Vec2::new(ui.available_width(), h));
                 }
@@ -622,6 +707,7 @@ impl Library {
         if let Some(e) = enter {
             self.enter(&e);
         } else if let Some((id, ctrl, shift)) = clicked {
+            self.focus = Some(id.clone());
             if shift && !ctrl {
                 let items: Vec<String> = folders.iter().chain(files).map(|e| e.id.clone()).collect();
                 self.select_range(&items, id);
@@ -629,10 +715,78 @@ impl Library {
                 self.click(id, ctrl);
             }
         } else if let Some(id) = right {
+            self.focus = Some(id.clone());
             // openContextMenu: select it if not selected.
             if !self.selection.contains(&id) {
                 self.selection = vec![id];
             }
+        }
+    }
+
+    /// Keys on the grid (EntryGridView.qml:33-39) and on a focused tile
+    /// (ContentEntriesBase.qml:193-206, navigateTo :65-182; library.md 3.3, 4.1).
+    fn keys(&mut self, ui: &egui::Ui, g: &GridLayout, items: &[&Entry], out: &mut Vec<Out>) {
+        use egui::Key;
+        let (shift, pressed) = ui.input(|i| {
+            let p = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Space, Key::Enter].into_iter().find(|k| i.key_pressed(*k));
+            (i.modifiers.shift, p)
+        });
+        let Some(key) = pressed else { return };
+        let ids: Vec<String> = items.iter().map(|e| e.id.clone()).collect();
+        let at = self.focus.as_ref().and_then(|f| ids.iter().position(|i| i == f));
+        let Some(idx) = at else {
+            self.focus = None;
+            // The grid itself: Right and Down select the first item (selectFirstItem); Up and
+            // Left move focus to the header and sidebar, which take no keys here.
+            if matches!(key, Key::ArrowRight | Key::ArrowDown) && !ids.is_empty() {
+                self.focus = Some(ids[0].clone());
+                self.scroll_focus = true;
+                self.selection = vec![ids[0].clone()];
+            }
+            return;
+        };
+        let to = match key {
+            Key::Space => {
+                // Space: clear the whole selection if this tile is selected, else add it.
+                if self.selection.contains(&ids[idx]) {
+                    self.selection.clear();
+                } else {
+                    self.selection.push(ids[idx].clone());
+                }
+                return;
+            }
+            Key::Enter => {
+                // activate(): with exactly one selected, open it.
+                if let [one] = self.selection.as_slice()
+                    && let Some(e) = items.iter().find(|e| &e.id == one)
+                {
+                    if e.kind == lib::Kind::Collection {
+                        let e = (*e).clone();
+                        self.enter(&e);
+                    } else {
+                        out.push(Out::Open);
+                    }
+                }
+                return;
+            }
+            Key::ArrowLeft => g.step(idx, -1, 0, shift),
+            Key::ArrowRight => g.step(idx, 1, 0, shift),
+            Key::ArrowUp => g.step(idx, 0, -1, shift),
+            _ => g.step(idx, 0, 1, shift),
+        };
+        match to {
+            Nav::To(n) => {
+                self.focus = Some(ids[n].clone());
+                self.scroll_focus = true;
+                if shift {
+                    self.select_range(&ids, ids[n].clone());
+                } else {
+                    self.selection = vec![ids[n].clone()];
+                }
+            }
+            // The header and sidebar take focus; the grid's tile focus goes.
+            Nav::Out => self.focus = None,
+            Nav::Stay => {}
         }
     }
 
@@ -812,6 +966,24 @@ fn sidebar_item(ui: &mut egui::Ui, label: &str, highlighted: bool, width: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrows_follow_the_grid_layout() {
+        // Two folder rows of 3 (wide tiles), then files in rows of 4.
+        let g = GridLayout { folders: 5, files: 6, fcols: 3, fw: 200.0, cols: 4, tw: 150.0 };
+        assert_eq!(g.step(0, -1, 0, false), Nav::Out, "left of the first column: sidebar");
+        assert_eq!(g.step(3, -1, 0, true), Nav::To(2), "Shift wraps to the row above");
+        assert_eq!(g.step(2, 1, 0, false), Nav::To(3), "right wraps to the next row");
+        assert_eq!(g.step(4, 1, 0, false), Nav::To(5), "from the last folder into the files");
+        assert_eq!(g.step(1, 0, -1, false), Nav::Out, "up past the top: header");
+        assert_eq!(g.step(1, 0, 1, false), Nav::To(4));
+        assert_eq!(g.step(2, 0, 1, false), Nav::Stay, "no folder under the probe in the row below");
+        assert_eq!(g.step(4, 0, 1, false), Nav::To(7), "folder centre 300 px -> file column 2");
+        assert_eq!(g.step(5, 0, -1, false), Nav::To(3), "file column 0 up into the last folder row");
+        assert_eq!(g.step(8, 0, -1, false), Nav::Stay, "x 525 has no folder in the last row");
+        assert_eq!(g.step(10, 0, 1, false), Nav::Stay);
+        assert_eq!(g.step(10, 1, 0, false), Nav::Stay);
+    }
 
     #[test]
     fn shift_selects_a_range_around_the_anchor() {
