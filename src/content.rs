@@ -974,5 +974,6 @@ fn even_tie(d: f64, digits: String, exp: i64) -> String {
     }
 }
 
+pub mod edit;
 #[cfg(test)]
 mod tests;
