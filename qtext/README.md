@@ -42,8 +42,9 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   ../../docs/epub-port.md section 7).
 - src/layout.rs: QTextDocumentLayout's layoutFrame, layoutFlow and layoutBlock for a root frame of
   blocks, with the page-break loop and page count, and list indents (blockIndent reads the list
-  object), and inline images with both width and height set (never decoded, as in Qt). Tables,
-  floating images, images Qt would have to decode, tabs and other inline objects return
+  object), and images with both width and height set (never decoded, as in Qt), inline or
+  floating (positionFloat, floatMargins, findY, pendingFloats, and the frame growing to its
+  lowest float). Tables, images Qt would have to decode, tabs and other inline objects return
   Unsupported.
 - src/line.rs: QTextLayout::createLine and QTextLine::setLineWidth/setNumColumns with
   layout_helper, over items that are already shaped. Fonts (bearings, default height, tab
@@ -136,7 +137,7 @@ the document Qt built (root frame format, and every block's text, block format, 
 format and ranges, which catch Qt's order-sensitive format splits, and the list object each
 block names), then lays it out and diffs as compare-layout.sh does. css.html is the fixture
 aimed at the parser, CSS and importer, lists.html the one for lists, blocks.html the one for pre
-and hr, images.html the one for inline images. Last run of both
+and hr, images.html and floats.html the ones for images. Last run of both
 (2026-12-03), 0 differences in the model and in the layout:
 
     File            Mode   Blocks   Lines   Pages   Differ
@@ -152,3 +153,5 @@ and hr, images.html the one for inline images. Last run of both
     blocks.html     B          30      39       2        0
     images.html     A          13      29       4        0
     images.html     B          13      29       4        0
+    floats.html     A          18     102       4        0
+    floats.html     B          18     102       4        0

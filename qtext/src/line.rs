@@ -94,10 +94,10 @@ pub trait Fonts {
     fn default_height(&self) -> (Fixed, Fixed, Fixed);
     /// QTextEngine::calculateTabWidth.
     fn tab_width(&self, item: usize, x: Fixed) -> Fixed;
-    /// QTextDocumentLayout::positionInlineObject (floats); None outside a document.
-    fn position_inline_object(&self, _item: usize) -> bool {
-        true
-    }
+    /// QTextDocumentLayout::positionInlineObject (floats). `line_text_width` is
+    /// QTextLine::naturalTextWidth of the line being laid out at that moment: Qt's layout_helper
+    /// works on eng->lines[index] in place, so positionFloat sees the width committed so far.
+    fn position_inline_object(&self, _item: usize, _line_text_width: Fixed) {}
 }
 
 /// QScriptLine.
@@ -458,7 +458,7 @@ impl Engine<'_> {
                     lbh.white_space_or_object = true;
                     lbh.tmp.length += 1;
                     if self.in_document {
-                        fonts.position_inline_object(it);
+                        fonts.position_inline_object(it, line.text_width);
                         if cur.valign != VAlign::Top && cur.valign != VAlign::Bottom {
                             lbh.tmp.ascent = lbh.tmp.ascent.max(cur.ascent);
                             lbh.tmp.descent = lbh.tmp.descent.max(cur.descent);

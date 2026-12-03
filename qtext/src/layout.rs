@@ -70,6 +70,105 @@ struct LayoutStruct {
     page_bottom: Fixed,
     page_top_margin: Fixed,
     page_bottom_margin: Fixed,
+    /// The root frame's QTextFrameData::floats, in the order positionFloat added them.
+    floats: Vec<FloatFrame>,
+    /// QTextLayoutStruct::pendingFloats: indexes into floats.
+    pending_floats: Vec<usize>,
+}
+
+/// A floating image's frame (QTextFrameData): its object index, side, size and position.
+#[derive(Clone, Copy, Debug)]
+struct FloatInfo {
+    object: i32,
+    left: bool,
+    width: Fixed,
+    height: Fixed,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FloatFrame {
+    info: FloatInfo,
+    x: Fixed,
+    y: Fixed,
+    layout_dirty: bool,
+}
+
+impl LayoutStruct {
+    /// floatMargins: the frame's edges narrowed by every positioned float that spans y.
+    fn float_margins(&self, y: Fixed) -> (Fixed, Fixed) {
+        let (mut left, mut right) = (self.x_left, self.x_right);
+        for f in &self.floats {
+            if !f.layout_dirty && f.y <= y && f.y + f.info.height > y {
+                if f.info.left {
+                    left = left.max(f.x + f.info.width);
+                } else {
+                    right = right.min(f.x);
+                }
+            }
+        }
+        (left, right)
+    }
+
+    /// findY: the first y from y_from down where required_width fits beside the floats.
+    fn find_y(&self, mut y_from: Fixed, required_width: Fixed) -> Fixed {
+        let required_width = required_width.min(self.x_right - self.x_left);
+        loop {
+            let (left, right) = self.float_margins(y_from);
+            if right - left >= required_width {
+                break;
+            }
+            let mut new_y = FIXED_MAX;
+            for f in &self.floats {
+                if !f.layout_dirty && f.y <= y_from && f.y + f.info.height > y_from {
+                    new_y = new_y.min(f.y + f.info.height);
+                }
+            }
+            if new_y == FIXED_MAX {
+                break;
+            }
+            y_from = new_y;
+        }
+        y_from
+    }
+
+    /// positionFloat. `current_line` is the text width of the line the float's character is in,
+    /// when it is called from inside that line's layout.
+    fn position_float(&mut self, info: FloatInfo, current_line: Option<Fixed>) {
+        let k = match self.floats.iter().position(|f| f.info.object == info.object) {
+            Some(k) => k,
+            None => {
+                self.floats.push(FloatFrame { info, x: Fixed::ZERO, y: Fixed::ZERO, layout_dirty: true });
+                self.floats.len() - 1
+            }
+        };
+        self.floats[k].layout_dirty = true;
+        let mut y = self.y;
+        if let Some(w) = current_line {
+            let (left, right) = self.float_margins(y);
+            if right - left < Fixed::from_real(w.to_real()) + info.width {
+                self.pending_floats.push(k);
+                return;
+            }
+        }
+        let spans = y + self.frame_y + info.height > self.page_bottom;
+        if spans && info.height <= self.page_height {
+            self.new_page();
+            y = self.y;
+        }
+        y = self.find_y(y, info.width);
+        let (left, right) = self.float_margins(y);
+        let f = &mut self.floats[k];
+        f.x = if info.left { left } else { right - info.width };
+        f.y = y;
+        f.layout_dirty = false;
+    }
+
+    /// Runs the positionFloat calls positionInlineObject made during one setLineWidth.
+    fn run_float_requests(&mut self, fonts: &BlockFonts) {
+        for (info, w) in fonts.float_requests.borrow_mut().drain(..) {
+            self.position_float(info, Some(w));
+        }
+    }
 }
 
 impl LayoutStruct {
@@ -96,6 +195,12 @@ fn round_real(v: f64) -> Fixed {
 struct BlockFonts<'a> {
     db: &'a FontDb,
     block_engine: usize,
+    /// Per item: the float its object character stands for.
+    floats: Vec<Option<FloatInfo>>,
+    /// positionFloat calls positionInlineObject made, in order, with the line's text width.
+    /// layout_helper reads nothing they change, so layoutBlock runs them when setLineWidth
+    /// returns.
+    float_requests: std::cell::RefCell<Vec<(FloatInfo, Fixed)>>,
 }
 
 impl Fonts for BlockFonts<'_> {
@@ -115,11 +220,18 @@ impl Fonts for BlockFonts<'_> {
     fn tab_width(&self, _item: usize, _x: Fixed) -> Fixed {
         unreachable!("tabs are refused before layout")
     }
+    fn position_inline_object(&self, item: usize, line_text_width: Fixed) {
+        // An inline image has a width and returns here; a float's item has width 0.
+        if let Some(info) = self.floats[item] {
+            self.float_requests.borrow_mut().push((info, line_text_width));
+        }
+    }
 }
 
 /// Itemize and shape one block (QTextEngine::itemize, then shape per item).
 /// Returns the shaped items and the (position, script) runs QTextEngine::attributes passes on.
-fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize) -> Result<(Vec<Item>, Vec<(usize, u8)>), Unsupported> {
+#[allow(clippy::type_complexity)]
+fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize) -> Result<(Vec<Item>, Vec<(usize, u8)>, Vec<Option<FloatInfo>>), Unsupported> {
     let s = &b.text;
     let default_caps = doc.default_font.capitalization;
     let caps_of = |f: &Format| {
@@ -135,6 +247,7 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize) -> Resu
     let runs: Vec<(usize, Caps)> = b.ranges.iter().map(|(_, len, f)| (*len, caps_of(f))).collect();
     let script_items = itemize(s, &runs, ItemizeOptions { object_handlers: true, ..Default::default() }).map_err(Unsupported::Itemize)?;
     let mut items = Vec::with_capacity(script_items.len());
+    let mut floats = Vec::with_capacity(script_items.len());
     for (k, si) in script_items.iter().enumerate() {
         let end = script_items.get(k + 1).map_or(s.len(), |n| n.position);
         match si.flags {
@@ -142,7 +255,9 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize) -> Resu
             Flags::Object => {
                 let f = b.ranges.iter().find(|(st, len, _)| si.position >= *st && si.position < st + len).map(|r| &r.2);
                 let prev_lc = items.last().and_then(|it: &Item| it.log_clusters.last().copied()).unwrap_or(0);
-                items.push(inline_object(doc, f, si.position, prev_lc).map_err(|w| Unsupported::Feature(index, w))?);
+                let (item, float) = inline_object(doc, f, si.position, prev_lc).map_err(|w| Unsupported::Feature(index, w))?;
+                items.push(item);
+                floats.push(float);
                 continue;
             }
             _ => {}
@@ -155,15 +270,17 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize) -> Resu
         }
         let e = db.engine_for(&spec).map_err(Unsupported::Font)?;
         items.push(shape_text(s, si, end - si.position, db.engine(e), e).map_err(Unsupported::Shape)?);
+        floats.push(None);
     }
-    Ok((items, script_items.iter().map(|si| (si.position, si.script)).collect()))
+    Ok((items, script_items.iter().map(|si| (si.position, si.script)).collect(), floats))
 }
 
 /// QTextEngine::shape for an object item: QTextDocumentLayout::resizeInlineObject with the image
 /// handler's size. Only what an image with both width and height set needs (the app sets both on
 /// every img, epub.md 3.5): the image is never decoded, its size is (qRound(w), qRound(h)), and
-/// with the default vertical alignment its ascent is the height and its descent 0.
-fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_cluster: u16) -> Result<Item, &'static str> {
+/// with the default vertical alignment its ascent is the height and its descent 0. A floating
+/// image's item is empty (inlineSize 0 x 0); its frame takes the size.
+fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_cluster: u16) -> Result<(Item, Option<FloatInfo>), &'static str> {
     let f = f.ok_or("object without a format")?;
     if f.int(prop::OBJECT_TYPE) != 1 {
         return Err("object other than an image");
@@ -174,16 +291,29 @@ fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_c
     if f.has(prop::IMAGE_MAX_WIDTH) {
         return Err("image max-width");
     }
-    // The frame insertImage made for it: a float is laid out as a frame, not inline.
-    if doc.object_for_format(f).is_some_and(|ff| ff.int(prop::CSS_FLOAT) != 0) {
-        return Err("floating image");
-    }
     if f.int(prop::TEXT_VERTICAL_ALIGNMENT) != 0 {
         return Err("image vertical alignment");
     }
     let w = crate::css::qstring::q_round(f.double(prop::IMAGE_WIDTH)) as f64;
     let h = crate::css::qstring::q_round(f.double(prop::IMAGE_HEIGHT)) as f64;
-    Ok(Item {
+    // The frame insertImage made for it: InFlow (0), FloatLeft (1) or FloatRight (2).
+    let position_kind = doc.object_for_format(f).map_or(0, |ff| ff.int(prop::CSS_FLOAT));
+    let float = match position_kind {
+        0 => None,
+        1 | 2 => Some(FloatInfo {
+            object: f.int(prop::OBJECT_INDEX),
+            left: position_kind == 1,
+            width: Fixed::from_real(w),
+            height: Fixed::from_real(h),
+        }),
+        _ => return Err("image frame position"),
+    };
+    // positionInlineObject treats any item of width 0 as a float, even an InFlow image.
+    if float.is_none() && w == 0.0 {
+        return Err("zero-width inline image");
+    }
+    let (w, h) = if float.is_some() { (0.0, 0.0) } else { (w, h) };
+    let item = Item {
         position,
         kind: ItemKind::Object,
         font: 0,
@@ -199,7 +329,8 @@ fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_c
         dont_print: vec![],
         cluster_start: vec![],
         log_clusters: vec![prev_log_cluster],
-    })
+    };
+    Ok((item, float))
 }
 
 /// QTextDocumentLayout::pageCount after the app's setup: the whole document laid out.
@@ -227,6 +358,8 @@ pub fn layout(doc: &Document, db: &mut FontDb) -> Result<DocumentLayout, Unsuppo
         page_bottom: Fixed::ZERO,
         page_top_margin: eff_top,
         page_bottom_margin: eff_bottom,
+        floats: vec![],
+        pending_floats: vec![],
     };
     if ls.page_height < Fixed::ZERO {
         ls.page_height = FIXED_MAX;
@@ -249,6 +382,12 @@ pub fn layout(doc: &Document, db: &mut FontDb) -> Result<DocumentLayout, Unsuppo
         previous = Some(bf);
     }
 
+    // A float at the bottom of the frame may make it taller.
+    for f in &ls.floats {
+        if !f.layout_dirty {
+            ls.y = ls.y.max(f.y + f.info.height);
+        }
+    }
     let height = ls.y + border + padding + bm;
     let page_count = if doc.page_height < 0.0 { 1 } else { (height.to_real() / doc.page_height).ceil() as i32 };
     Ok(DocumentLayout { blocks: out, height: height.to_real(), page_count })
@@ -297,9 +436,9 @@ fn layout_block(
     let total_right = Fixed::from_real(bf.double(prop::BLOCK_RIGHT_MARGIN));
     let pos = (ls.x_left.to_real(), ls.y.to_real());
 
-    let (mut items, script_runs) = shape_block(doc, b, db, index)?;
+    let (mut items, script_runs, floats) = shape_block(doc, b, db, index)?;
     let block_engine = db.block_font(doc, &b.char_format).map_err(Unsupported::Font)?;
-    let fonts = BlockFonts { db, block_engine };
+    let fonts = BlockFonts { db, block_engine, floats, float_requests: Default::default() };
     let attrs = init_char_attributes(&b.text, &script_runs, opt::TEXT_ENGINE);
     let mut option = TextOption::default();
     if bf.bool(prop::BLOCK_NON_BREAKABLE_LINES) || doc.page_width < 0.0 {
@@ -327,26 +466,35 @@ fn layout_block(
     let mut lines = Vec::new();
     while let Some(k) = e.create_line() {
         e.lines[k].leading_included = true;
-        // floatMargins: no floats, so the frame's edges.
-        let mut left = ls.x_left.max(l);
-        let right = ls.x_right.min(r);
+        let margins = |ls: &LayoutStruct, text_indent: Fixed| {
+            let (left, right) = ls.float_margins(ls.y);
+            (left.max(l) + text_indent, right.min(r))
+        };
         let mut text_indent = Fixed::ZERO;
         if first_line {
             text_indent = Fixed::from_real(bf.double(prop::TEXT_INDENT));
-            left = left + text_indent;
             first_line = false;
         }
+        let (left, right) = margins(ls, text_indent);
         e.set_line_width(k, (right - left).to_real());
-        let left = ls.x_left.max(l) + text_indent;
+        ls.run_float_requests(&fonts);
+        let (mut left, mut right) = margins(ls, text_indent);
         if Fixed::from_real(e.lines[k].text_width.to_real()) > right - left {
+            // A float has been added in the meantime: redo.
+            ls.pending_floats.clear();
             e.set_line_width(k, (right - left).to_real());
+            ls.run_float_requests(&fonts);
             if Fixed::from_real(e.lines[k].text_width.to_real()) > right - left {
                 if have_word_or_any {
                     e.option.wrap = WrapMode::WrapAnywhere;
                 }
-                // findY with no floats leaves y where it is.
+                ls.pending_floats.clear();
+                // The line's minimum width is more than there is: below the floats.
+                ls.y = ls.find_y(ls.y, Fixed::from_real(e.lines[k].text_width.to_real()));
+                (left, right) = margins(ls, text_indent);
                 let natural = e.lines[k].text_width.to_real();
                 e.set_line_width(k, natural.max((right - left).to_real()));
+                ls.run_float_requests(&fonts);
                 if have_word_or_any {
                     e.option.wrap = WrapMode::WordWrap;
                 }
@@ -359,7 +507,9 @@ fn layout_block(
                 break;
             }
             ls.new_page();
+            (left, right) = margins(ls, text_indent);
         }
+        let _ = right;
         let sl = &e.lines[k];
         let lx = Fixed::from_real((left - ls.x_left).to_real());
         let ly = Fixed::from_real((ls.y - cy - adj).to_real());
@@ -377,6 +527,10 @@ fn layout_block(
         bottom = ls.y + line_bottom;
         ls.y = ls.y + line_height;
         ls.contents_width = ls.contents_width.max(Fixed::from_real(lx.to_real() + sl.text_width.to_real()) + total_right);
+        for f in std::mem::take(&mut ls.pending_floats) {
+            let info = ls.floats[f].info;
+            ls.position_float(info, None);
+        }
     }
     ls.y = ls.y.max(bottom);
     Ok(BlockLayout { x: pos.0, y: pos.1, lines })
