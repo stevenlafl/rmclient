@@ -393,16 +393,11 @@ fn download_failures_print_the_exes_variant() {
 
 /// check-version's GET failing: Download carrying FUN_1402fe110's Anyhow, the error's Display.
 #[test]
-fn check_version_without_a_bucket_is_download_anyhow() {
-    let _r = SPAWN.read().unwrap_or_else(|e| e.into_inner());
-    // Nothing listens on a port just bound and released.
-    let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_rm_recover"))
-        .arg("check-version")
-        .env("RM_RECOVER_BUCKET", format!("http://{addr}"))
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert!(!o.status.success());
-    assert_eq!(err, format!("Error: Download(Anyhow(\"error sending request for url (http://{addr}/host/release-latest)\"))\n"));
+fn check_version_without_an_answer_is_download_anyhow() {
+    let r = rig("cvdrop");
+    put(&r.root.join("bucket/host/release-latest.mode"), b"drop");
+    let (ok, _, err) = r.run_full(&["check-version"], "");
+    assert!(!ok);
+    assert_eq!(err, format!("Error: Download(Anyhow(\"error sending request for url ({}/host/release-latest)\"))\n", r.bucket));
+    let _ = std::fs::remove_dir_all(&r.root);
 }
