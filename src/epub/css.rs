@@ -41,19 +41,55 @@ fn to_double(s: &str) -> f64 {
     s.parse().unwrap_or(0.0)
 }
 
-/// QString::fromLocal8Bit on the app's Windows: the ANSI code page, Windows-1252 on an English or
-/// Western European system (the code page depends on the Windows locale; this assumes 1252).
+/// QString::fromLocal8Bit as the app gets it: reMarkable.exe's manifest sets
+/// `<activeCodePage>UTF-8</activeCodePage>`, so GetACP() is CP_UTF8 (Windows 10 1903 and later)
+/// and Qt decodes with its own UTF-8 decoder, stateless (qstringconverter_p.h:387-404,
+/// qstringconverter.cpp:958-995, the sequence rules at qstringconverter_p.h:199-290). An
+/// initial byte-order mark is dropped, noncharacters are kept, and every byte that does not
+/// start a valid sequence (a stray continuation, C0, C1, F5 and up, an overlong form, a
+/// surrogate, past U+10FFFF, or a sequence cut short) becomes one U+FFFD and decoding resumes at
+/// the next byte. That is not String::from_utf8_lossy, which replaces a maximal subpart once.
 pub fn from_local_8bit(b: &[u8]) -> String {
-    const HIGH: [u16; 32] = [
-        0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
-        0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
-    ];
-    b.iter()
-        .map(|&c| match c {
-            0x80..=0x9f => char::from_u32(HIGH[(c - 0x80) as usize] as u32).expect("cp1252"),
-            _ => c as char,
-        })
-        .collect()
+    let b = b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b);
+    let mut out = String::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let (need, min, init) = match c {
+            0x00..=0x7f => {
+                out.push(c as char);
+                i += 1;
+                continue;
+            }
+            0xc2..=0xdf => (2, 0x80, (c & 0x1f) as u32),
+            0xe0..=0xef => (3, 0x800, (c & 0x0f) as u32),
+            0xf0..=0xf4 => (4, 0x10000, (c & 0x07) as u32),
+            _ => (0, 0, 0),
+        };
+        let mut uc = init;
+        let mut ok = need > 0 && i + need <= b.len();
+        if ok {
+            for k in 1..need {
+                let d = b[i + k];
+                if d & 0xc0 != 0x80 {
+                    ok = false;
+                    break;
+                }
+                uc = (uc << 6) | (d & 0x3f) as u32;
+            }
+        }
+        match ok.then(|| char::from_u32(uc)).flatten() {
+            Some(ch) if uc >= min => {
+                out.push(ch);
+                i += need;
+            }
+            _ => {
+                out.push('\u{fffd}');
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// The loop every rewrite shares: for each match, `edit` returns the replacements (start, end,
@@ -170,7 +206,14 @@ mod tests {
     }
 
     #[test]
-    fn local_8bit() {
-        assert_eq!(from_local_8bit(b"a\x93b\x94\xe9"), "a\u{201c}b\u{201d}\u{e9}");
+    fn local_8bit_is_qt_utf8() {
+        assert_eq!(from_local_8bit("\u{feff}caf\u{e9} \u{1f600}".as_bytes()), "caf\u{e9} \u{1f600}");
+        // One U+FFFD per bad byte: a cut sequence before ASCII, a stray continuation, an overlong
+        // form, a surrogate, a cut sequence at the end.
+        assert_eq!(from_local_8bit(b"\xe2\x82A\x80\xc0\xaf\xed\xa0\x80\xe2\x82"), "\u{fffd}\u{fffd}A\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}");
+        // Noncharacters are kept.
+        assert_eq!(from_local_8bit("\u{fffe}".as_bytes()), "\u{fffe}");
+        // A lone Windows-1252 byte is invalid UTF-8.
+        assert_eq!(from_local_8bit(b"\x93"), "\u{fffd}");
     }
 }

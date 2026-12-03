@@ -6,6 +6,9 @@
 #   qtext-oracle.sh layout <html file> <A|B>   JSON: pageCount, blockCount, every line
 #   qtext-oracle.sh breaks <hex file> [opts]   JSON: QCharAttributes bytes per position; each
 #                                              input line is hex UTF-16 code units
+#   qtext-oracle.sh xml <hex file>             JSON: per document (one hex line each), Qt's
+#                                              XML reader tokens, error, and the writer's
+#                                              bytes for the app's token copy loop
 #   qtext-oracle.sh linebreaktest [N] [opts]   compare the first N (default all) cases of the
 #                                              UCD 17.0.0 LineBreakTest.txt with Qt's line breaks
 #
@@ -53,6 +56,13 @@ breaks)
     [[ $# -ge 2 && -f $2 ]] || { echo "usage: $0 breaks <hex file> [options]" >&2; exit 2; }
     cp -- "$2" "$work/in.hex"
     run breaks in.hex out.json ${3:-0x39}
+    [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
+    cat "$work/out.json"
+    ;;
+xml)
+    [[ $# -eq 2 && -f $2 ]] || { echo "usage: $0 xml <hex document lines>" >&2; exit 2; }
+    cp -- "$2" "$work/in.hex"
+    run xml in.hex out.json
     [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
     cat "$work/out.json"
     ;;
