@@ -8,8 +8,8 @@
 // Lists are modelled as Qt keeps them: a list is a text object whose index a block format's
 // ObjectIndex names, and a block is in the list while its format names it (QTextBlockGroup).
 // A list whose last block leaves it is deleted (QTextBlockGroup::blockRemoved), and indices are
-// never reused (QTextFormatCollection::createObjectIndex). Tables, images and horizontal rules
-// return Unsupported: layout doesn't handle them yet (docs/epub-port.md phases 2-4).
+// never reused (QTextFormatCollection::createObjectIndex). Tables and images return Unsupported:
+// layout doesn't handle them yet (docs/epub-port.md phases 3-4).
 
 use crate::document::Block;
 use crate::format::{prop, Format, Value};
@@ -20,7 +20,6 @@ use crate::unicode::is_space;
 pub enum Unsupported {
     Table,
     Image,
-    HorizontalRule,
     /// A CSS construct the port doesn't model (css_glue).
     Css(String),
 }
@@ -545,7 +544,20 @@ impl<'p, 'r> Importer<'p, 'r> {
             }
             el::TABLE | el::TR => return Err(Unsupported::Table),
             el::IMG => return Err(Unsupported::Image),
-            el::HR => return Err(Unsupported::HorizontalRule),
+            el::HR => {
+                let mut bf = node.block_format.clone();
+                bf.set_double(prop::BLOCK_TOP_MARGIN, self.p.top_margin(self.current) as f64);
+                bf.set_double(prop::BLOCK_BOTTOM_MARGIN, self.p.bottom_margin(self.current) as f64);
+                bf.set(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH, Value::Length(node.width.0, node.width.1));
+                if self.has_block {
+                    self.merge_block_format(&bf);
+                } else {
+                    self.append_block(bf, Format::char());
+                }
+                self.has_block = false;
+                self.compress = Ws::Remove;
+                return Ok(Next::NextNode);
+            }
             el::H1 => self.heading_level = 1,
             el::H2 => self.heading_level = 2,
             el::H3 => self.heading_level = 3,

@@ -65,8 +65,10 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   colors and pens are kept by type only; layout never reads them.
 - src/import.rs: QTextHtmlImporter (qtextdocumentfragment.cpp) writing into a model of the
   piece table, with lists as Qt keeps them (text objects by index; a list deleted when its last
-  block leaves; the root frame taking an index when the body has a background). Tables, images,
-  hr and the few CSS constructs css_glue refuses return Unsupported.
+  block leaves; the root frame taking an index when the body has a background), and hr. Tables,
+  images and the few CSS constructs css_glue refuses return Unsupported. pre, tt, code and kbd
+  import, but their default fonts (the system fixed font, Noto Sans Mono) are not ones the app
+  registers, so layout returns Unsupported for them unless the book's CSS names one it does.
 - src/app.rs: the app's pipeline around setHtml (default font and style sheet, root frame
   margins, the block pass for direction and justification): HTML in, Document out.
 - examples/layout_para.rs: lays out one plain paragraph and prints its lines as JSON.
@@ -130,7 +132,8 @@ document from the HTML (parser, CSS, importer, the app's setup and block pass), 
 the document Qt built (root frame format, and every block's text, block format, block char
 format and ranges, which catch Qt's order-sensitive format splits, and the list object each
 block names), then lays it out and diffs as compare-layout.sh does. css.html is the fixture
-aimed at the parser, CSS and importer, lists.html the one for lists. Last run of both
+aimed at the parser, CSS and importer, lists.html the one for lists, blocks.html the one for pre
+and hr. Last run of both
 (2026-12-03), 0 differences in the model and in the layout:
 
     File            Mode   Blocks   Lines   Pages   Differ
@@ -142,3 +145,5 @@ aimed at the parser, CSS and importer, lists.html the one for lists. Last run of
     css.html        B          58     159       7        0
     lists.html      A          68     142       5        0
     lists.html      B          68     142       5        0
+    blocks.html     A          30      39       2        0
+    blocks.html     B          30      39       2        0
