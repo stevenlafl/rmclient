@@ -21,6 +21,15 @@ pub struct Scene {
     pub background_visible: bool,
     /// SceneInfo paper size, when the page has one (the scene's explicitPaperSize).
     pub paper_size: Option<(f64, f64)>,
+    /// Anchored groups' offsets (SceneTreeNode +0x1f0/+0x1f8), docs/traces/anchors.md.
+    offsets: HashMap<Id, (f64, f64)>,
+}
+
+/// A tree node's anchor: ID, type, and origin_x when its LWW has a timestamp.
+struct Anchor {
+    id: Id,
+    kind: u8,
+    origin_x: Option<f32>,
 }
 
 impl Scene {
@@ -29,14 +38,35 @@ impl Scene {
         let mut background_visible = true;
         let mut paper_size = None;
         let mut by_parent: HashMap<Id, Vec<Item>> = HashMap::new();
+        let mut anchors: HashMap<Id, Anchor> = HashMap::new();
+        let mut root_text = None;
         for b in &f.blocks {
             match &b.body {
                 BlockBody::TreeNode(n) => {
                     if let Some(id) = n.id {
                         let v = n.visible.as_ref().and_then(|l| l.value).map(|v| v != 0).unwrap_or(true);
                         visible.insert(id, v);
+                        // FUN_1409f4b50: the new form (fields 7 to 10) only when field 4 is
+                        // absent or zero; the old form has no origin_x.
+                        let old = n.anchor_old.filter(|a| *a != Id::default());
+                        let a = match old {
+                            Some(a) => Some(Anchor { id: a, kind: n.anchor_type_old.unwrap_or(0), origin_x: None }),
+                            None => n.anchor_id.as_ref().and_then(|l| l.value).filter(|a| *a != Id::default()).map(|a| Anchor {
+                                id: a,
+                                kind: n.anchor_type.as_ref().and_then(|l| l.value).unwrap_or(0),
+                                origin_x: n
+                                    .anchor_origin_x
+                                    .as_ref()
+                                    .filter(|l| l.timestamp.is_some_and(|t| t.counter != 0))
+                                    .and_then(|l| l.value),
+                            }),
+                        };
+                        if let Some(a) = a {
+                            anchors.insert(id, a);
+                        }
                     }
                 }
+                BlockBody::RootText(t) => root_text = Some(t),
                 BlockBody::SceneInfo(s) => {
                     if let Some(v) = s.background_visible.as_ref().and_then(|l| l.value) {
                         background_visible = v != 0;
@@ -58,7 +88,25 @@ impl Scene {
         let uuids: HashMap<u16, [u8; 16]> = f.authors().map(|a| (a.index, a.uuid)).collect();
         let uuid = |a: u16| uuids.get(&a).copied().unwrap_or([0; 16]);
         let children = by_parent.into_iter().map(|(p, items)| (p, crate::crdt::order(items, &uuid))).collect();
-        Scene { visible, children, background_visible, paper_size }
+        let mut offsets = HashMap::new();
+        if !anchors.is_empty()
+            && let (Some(rt), Some(fonts)) = (root_text, crate::text::fonts())
+        {
+            let doc = crate::text::Doc::from_root(rt, &uuid);
+            for (node, a) in anchors {
+                // An ID the text does not hold drops the entry: the offset stays (0, 0).
+                let Some(i) = doc.index_of(a.id) else { continue };
+                let (px, py) = doc.char_pos(fonts, i);
+                // Type 2 (Vertical) keeps its origin_x; without one the app falls back to
+                // the character's x (and stores it, in memory only here).
+                let x = match (a.kind, a.origin_x) {
+                    (2, Some(ox)) => f64::from(ox),
+                    _ => px,
+                };
+                offsets.insert(node, (x, py));
+            }
+        }
+        Scene { visible, children, background_visible, paper_size, offsets }
     }
 
     /// The note page's paper rect in scene units: QRectF(-pw/2, 0, pw, ph).
@@ -97,9 +145,16 @@ impl Scene {
                     r.flush();
                     batch = None;
                     if let Some(n) = g.node_id {
-                        // APPROX: anchored groups are offset by (+0x1f0, +0x1f8), which was not
-                        // traced; drawn unshifted.
+                        // An anchored group draws translated by its offset, in scene units,
+                        // before the scene-to-pixel transform (anchors.md section 8).
+                        let saved = r.xf;
+                        if let Some(&(ox, oy)) = self.offsets.get(&n) {
+                            r.xf.dx += ox * r.xf.m11;
+                            r.xf.dy += oy * r.xf.m22;
+                        }
                         self.draw_group(r, n);
+                        r.flush();
+                        r.xf = saved;
                     }
                 }
                 Some(ItemValue::Line(l)) => {
@@ -234,5 +289,29 @@ impl Page {
             s.draw_tree(tile, xf);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// docs/traces/anchors.md section 6: Vertical anchors keep origin_x; y is the baseline of
+    /// the anchor character's line (234 + 4 + 29.6, then 45.552 + 24 per plain line). Needs
+    /// the app's fonts (scripts/extract.sh); skipped without them.
+    #[test]
+    fn anchored_groups_sit_on_their_lines() {
+        if crate::text::fonts().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Normal_A_stroke_2_layers_v3.3.2.rm");
+        let s = Scene::from_file(&File::read(&std::fs::read(p).unwrap()).unwrap());
+        let o = |c| s.offsets[&Id { author: 1, counter: c }];
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3;
+        assert!(near(o(20), (-464.0, 267.6)), "{:?}", o(20));
+        assert!(near(o(26), (-464.0, 267.6)), "{:?}", o(26));
+        assert!(near(o(39), (-396.59375, 337.152)), "{:?}", o(39));
+        assert!(near(o(68), (-221.203125, 406.704)), "{:?}", o(68));
     }
 }

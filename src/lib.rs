@@ -15,6 +15,7 @@ pub mod rfb;
 pub mod store;
 pub mod scene;
 pub mod sync;
+pub mod text;
 pub mod thumbs;
 pub mod sync_report;
 pub mod ui;

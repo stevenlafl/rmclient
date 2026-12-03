@@ -14,8 +14,9 @@ struct Run {
     left: Id,
     right: Id,
     deleted: bool,
-    /// Index of the item this run came from.
+    /// Index of the item this run came from, and the run's first ID's offset in it.
     item: usize,
+    off: u64,
 }
 
 impl Run {
@@ -91,7 +92,7 @@ impl Seq<'_> {
                 // the second's left is the split point (body not read; trace section 7).
                 let cut = x.left.counter + 1 - run.ctr;
                 let a = Run { len: cut, ..run };
-                let b = Run { ctr: run.ctr + cut, len: run.len - cut, left: x.left, ..run };
+                let b = Run { ctr: run.ctr + cut, len: run.len - cut, left: x.left, off: run.off + cut, ..run };
                 self.runs[l] = a;
                 self.runs.insert(l + 1, b);
             } else if run.deleted
@@ -149,31 +150,68 @@ impl Seq<'_> {
     }
 }
 
+/// One sequence entry: its ID, origins, run length, and whether it is a deleted run.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry {
+    pub id: Id,
+    pub left: Id,
+    pub right: Id,
+    pub len: u64,
+    pub deleted: bool,
+}
+
+/// A piece of an entry in list order: entry index, offset of its first ID, length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seg {
+    pub entry: usize,
+    pub off: u64,
+    pub len: u64,
+}
+
+/// Integrates `entries` one at a time in the given order (FUN_1408c95a0) and returns the list.
+/// Runs split by later inserts come back as several segments.
+pub fn integrate_all(entries: &[Entry], uuid: &dyn Fn(u16) -> [u8; 16]) -> Vec<Seg> {
+    let mut s = Seq { runs: Vec::new(), highest: HashMap::new(), uuid };
+    for (i, e) in entries.iter().enumerate() {
+        s.integrate(Run {
+            author: e.id.author,
+            ctr: e.id.counter,
+            len: e.len.max(1),
+            left: e.left,
+            right: e.right,
+            deleted: e.deleted,
+            item: i,
+            off: 0,
+        });
+    }
+    s.runs.into_iter().map(|r| Seg { entry: r.item, off: r.off, len: r.len }).collect()
+}
+
+/// FUN_140a98550: counter first, then the authors' raw UUID bytes.
+pub fn less_sort(a: Id, b: Id, uuid: &dyn Fn(u16) -> [u8; 16]) -> bool {
+    if a.counter != b.counter {
+        a.counter < b.counter
+    } else {
+        uuid(a.author) < uuid(b.author)
+    }
+}
+
 /// The items of one parent in list order (tombstones included, each item once).
 pub fn order(items: Vec<Item>, uuid: &dyn Fn(u16) -> [u8; 16]) -> Vec<Item> {
-    let mut s = Seq { runs: Vec::new(), highest: HashMap::new(), uuid };
+    let mut idx = Vec::new();
+    let mut entries = Vec::new();
     for (i, it) in items.iter().enumerate() {
         let Some(id) = it.id else { continue };
         let del = it.deleted_length.unwrap_or(0) as u64;
-        s.integrate(Run {
-            author: id.author,
-            ctr: id.counter,
-            len: del.max(1),
-            left: it.left.unwrap_or_default(),
-            right: it.right.unwrap_or_default(),
-            deleted: del > 0,
-            item: i,
-        });
+        idx.push(i);
+        entries.push(Entry { id, left: it.left.unwrap_or_default(), right: it.right.unwrap_or_default(), len: del.max(1), deleted: del > 0 });
     }
-    let mut seen = vec![false; items.len()];
-    let mut out = Vec::with_capacity(items.len());
     let mut items: Vec<Option<Item>> = items.into_iter().map(Some).collect();
-    for r in s.runs {
-        if !seen[r.item] {
-            seen[r.item] = true;
-            if let Some(it) = items[r.item].take() {
-                out.push(it);
-            }
+    let mut out = Vec::with_capacity(items.len());
+    for s in integrate_all(&entries, uuid) {
+        // A joined or split run's item is emitted once, at its first segment.
+        if let Some(it) = items[idx[s.entry]].take() {
+            out.push(it);
         }
     }
     out
