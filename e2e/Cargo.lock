@@ -3874,6 +3874,7 @@ dependencies = [
  "env_logger",
  "flate2",
  "futures-util",
+ "harfrust",
  "hex",
  "log",
  "md-5",
