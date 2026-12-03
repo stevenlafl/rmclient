@@ -177,6 +177,8 @@ impl App {
                 self.wizard.signed_out();
                 self.settings.hide();
                 self.library = library::Library::default();
+                // Logout clears the library on disk (auth.rs); drop the old user's entries too.
+                self.entries.clear();
                 self.dialog = None;
             }
         }
@@ -729,8 +731,10 @@ mod tests {
         app.auth_event(&ctx, AuthEvent::DeviceMissing(false));
 
         app.settings.show();
+        app.entries.push(crate::library::parse_metadata("x", br#"{"visibleName":"old"}"#).unwrap());
         app.auth_event(&ctx, AuthEvent::LoggedOut);
         assert!(!app.logged_in && !app.settings.open());
+        assert!(app.entries.is_empty(), "the old user's library is gone");
         assert_eq!(app.wizard.page, login::Page::Intro);
     }
 

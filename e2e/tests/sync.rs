@@ -137,7 +137,9 @@ async fn download_mirrors_the_cloud() {
 
     // Change a page, drop the folder, add a document; and queue faults for the next run.
     let doc2 = "33333333-3333-4333-8333-333333333333";
-    docs.get_mut(doc).unwrap()[2].1 = b"page one, edited".to_vec();
+    // Big enough that a transfer broken after 2000 bytes may resume (1024 bytes of progress).
+    let edited: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    docs.get_mut(doc).unwrap()[2].1 = edited.clone();
     docs.remove(folder);
     docs.insert(doc2.to_owned(), vec![(format!("{doc2}.metadata"), meta("Second", "DocumentType", ""))]);
     w.publish(&docs).await;
@@ -145,17 +147,17 @@ async fn download_mirrors_the_cloud() {
     let fault = |f: Value| c.post(base.join("/bench/v1/sync/fault").unwrap()).json(&f).send();
     fault(json!({"path": "/sync/v4/root", "status": 429, "retryAfter": 1})).await.unwrap();
     // A bad crc on a blob is retried once; on a schema it fails the job (sync.md, x-goog-hash).
-    let page = sha(b"page one, edited");
+    let page = sha(&edited);
     fault(json!({"path": format!("/sync/v3/files/{page}"), "badCrc": true})).await.unwrap();
     fault(json!({"path": "/sync/v3/files/", "redirect": format!("http://localhost:{}", addr.port())})).await.unwrap();
     // Then the retried page comes back short and is resumed with a range request.
-    fault(json!({"path": format!("/sync/v3/files/{page}"), "truncate": 3})).await.unwrap();
+    fault(json!({"path": format!("/sync/v3/files/{page}"), "truncate": 2000})).await.unwrap();
     let mut d = Downloader { t: Transport::new(desk.clone()).unwrap(), library: lib.clone(), tree_file: dir.join("tree.json") };
     let o = d.run(&user).await.unwrap();
     assert_eq!(o.generation, 2);
     assert_eq!(o.entries_removed, 1);
     assert!(o.hash_mismatches.is_empty());
-    assert_eq!(read(&lib, &format!("{doc}/p1.rm")), b"page one, edited");
+    assert_eq!(read(&lib, &format!("{doc}/p1.rm")), edited);
     assert!(lib.join(format!("{doc2}.metadata")).exists());
     assert!(!lib.join(format!("{folder}.metadata")).exists(), "removed entry's files are gone");
 
@@ -169,13 +171,24 @@ async fn download_mirrors_the_cloud() {
     assert!(ours.iter().any(|l| l[2] == "root.docSchema"));
     assert!(ours.iter().any(|l| l[2] == format!("{doc}.docSchema")));
     let page_requests = ours.iter().filter(|l| l[2] == format!("{doc}/p1.rm")).count();
-    assert_eq!(page_requests, 3, "bad crc, retry (short), range resume");
+    assert_eq!(page_requests, 3, "bad crc, retry broken at 2000 bytes, range resume");
     let root_requests = ours.iter().filter(|l| l[1] == "/sync/v4/root").count();
     assert_eq!(root_requests, 2, "429 then the retry");
 
     // Another user's tree is not reused: the library is cleared and fetched again.
     let o = d.run("auth0|someone-else").await.unwrap();
     assert_eq!(o.entries_fetched, 2);
+
+    // A break before 1024 bytes of progress is not resumed: the run fails, the next one works.
+    let small = "55555555-5555-4555-8555-555555555555";
+    docs.insert(small.to_owned(), vec![(format!("{small}/p.rm"), b"tiny page".to_vec())]);
+    w.publish(&docs).await;
+    fault(json!({"path": format!("/sync/v3/files/{}", sha(b"tiny page")), "truncate": 3})).await.unwrap();
+    let e = d.run("auth0|someone-else").await.unwrap_err();
+    assert!(format!("{e:#}").contains("Incomplete response with no more retries"), "{e:#}");
+    let o = d.run("auth0|someone-else").await.unwrap();
+    assert_eq!(read(&lib, &format!("{small}/p.rm")), b"tiny page");
+    assert!(o.files_fetched >= 1);
     std::fs::remove_dir_all(&dir).ok();
 }
 

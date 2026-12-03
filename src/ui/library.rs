@@ -29,8 +29,11 @@ pub struct Library {
     pub filter: Filter,
     /// entryModel.currentDirectoryId; rootDirectoryId is the same except inside folders.
     pub dir: String,
-    /// pathIds and pathNames below the root crumb.
+    /// pathIds and pathNames below the root crumb, rebuilt from the entries every frame
+    /// (updatePath FUN_140bbec20).
     pub path: Vec<(String, String)>,
+    /// The walk up from `dir` ended at the trash collection.
+    under_trash: bool,
     pub selection: Vec<String>,
     pub search_visible: bool,
     pub grid_zoom: f32,
@@ -38,7 +41,7 @@ pub struct Library {
 
 impl Default for Library {
     fn default() -> Self {
-        Self { filter: Filter::Documents, dir: String::new(), path: Vec::new(), selection: Vec::new(), search_visible: false, grid_zoom: 1.0 }
+        Self { filter: Filter::Documents, dir: String::new(), path: Vec::new(), under_trash: false, selection: Vec::new(), search_visible: false, grid_zoom: 1.0 }
     }
 }
 
@@ -104,7 +107,7 @@ const GRAY1: Color32 = Color32::from_rgb(0x37, 0x32, 0x2f);
 
 impl Library {
     pub fn in_trash(&self) -> bool {
-        self.dir == TRASH_ID || self.path.first().is_some_and(|(id, _)| id == TRASH_ID)
+        self.dir == TRASH_ID || self.under_trash
     }
 
     /// Sidebar.qml:119-215 highlighted: Settings alone while the settings panel shows;
@@ -179,7 +182,43 @@ impl Library {
         self.selection.clear();
         self.filter = Filter::Documents;
         self.dir = e.id.clone();
-        self.path.push((e.id.clone(), e.name.clone()));
+    }
+
+    /// updatePath: for the Documents and Collections filters, walk from the current folder to
+    /// the top collecting ids and names, root first; otherwise no path.
+    fn update_path(&mut self, all: &[Entry]) {
+        self.path.clear();
+        self.under_trash = false;
+        if self.filter != Filter::Documents {
+            return;
+        }
+        let mut id = self.dir.clone();
+        // A parent cycle in synced metadata must not hang the UI.
+        for _ in 0..all.len() + 1 {
+            if id.is_empty() {
+                break;
+            }
+            if id == TRASH_ID {
+                self.under_trash = true;
+                break;
+            }
+            let Some(e) = all.iter().find(|e| e.id == id) else { break };
+            self.path.push((e.id.clone(), e.name.clone()));
+            id = e.parent.clone();
+        }
+        self.path.reverse();
+    }
+
+    /// navigateUp (FUN_140bbd4c0): the parent folder; at a top level, root with Documents.
+    fn navigate_up(&mut self, all: &[Entry]) {
+        match all.iter().find(|e| e.id == self.dir) {
+            Some(e) => self.dir = e.parent.clone(),
+            None => {
+                self.dir.clear();
+                self.filter = Filter::Documents;
+            }
+        }
+        self.selection.clear();
     }
 
     /// Values.emptyViewTitle / emptyViewDescription; shown only for filters other than
@@ -209,8 +248,8 @@ impl Library {
         if !lib::dir_exists(entries, &self.dir) {
             log::warn!("Current directory deleted, moving to toplevel");
             self.dir.clear();
-            self.path.clear();
         }
+        self.update_path(entries);
         let settings_open = settings.is_some();
         let mut out = Vec::new();
         let font = FontId::proportional(16.0);
@@ -264,9 +303,8 @@ impl Library {
             // ActionHeader: the NavigationBar (no selection yet, so the ActionBar never shows).
             ui.horizontal(|ui| {
                 ui.set_height(HEADER_HEIGHT);
-                if self.path.len() > 0 && ui.button("Back").clicked() {
-                    self.path.pop();
-                    self.dir = self.path.last().map(|p| p.0.clone()).unwrap_or_default();
+                if !self.path.is_empty() && ui.button("Back").clicked() {
+                    self.navigate_up(entries);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(16.0);
@@ -299,8 +337,7 @@ impl Library {
                     let size = if i == 0 { 20.0 } else { 16.0 };
                     let label = egui::Label::new(RichText::new(name).size(size).color(DARK)).sense(if i < last { Sense::click() } else { Sense::hover() });
                     if ui.add(label).clicked() {
-                        let keep = i;
-                        self.path.truncate(keep);
+                        self.selection.clear();
                         self.dir = if i == 0 { if self.in_trash() { TRASH_ID.into() } else { String::new() } } else { id.clone() };
                     }
                     if i < last {
@@ -526,6 +563,7 @@ mod tests {
         let mut l = Library::default();
         assert_eq!(ids(l.view(&all)), (vec!["dir".into()], vec!["nb".into()]));
         l.enter(&all[0]);
+        l.update_path(&all);
         assert_eq!((l.dir.as_str(), l.path.len()), ("dir", 1));
         assert_eq!(ids(l.view(&all)), (vec![], vec!["pdf".into()]));
         l.set_top_level(Filter::Pdfs, "");
@@ -537,5 +575,40 @@ mod tests {
         l.click("old".into(), false);
         l.click("old".into(), false);
         assert!(l.selection.is_empty(), "a second click on the only selected tile deselects");
+    }
+
+    #[test]
+    fn path_from_parents() {
+        use crate::library::{FileType, Kind};
+        let dir = |id: &str, parent: &str, pinned| Entry {
+            id: id.into(), name: id.to_uppercase(), kind: Kind::Collection, file_type: FileType::Undefined,
+            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0,
+        };
+        let mut all = vec![dir("a", "", false), dir("b", "a", true), dir("t", TRASH_ID, false)];
+        let mut l = Library::default();
+        // From Favorites into a nested folder: the whole chain shows.
+        l.set_top_level(Filter::Favorites, "");
+        l.enter(&all[1].clone());
+        l.update_path(&all);
+        assert_eq!(l.path, vec![("a".into(), "A".into()), ("b".into(), "B".into())]);
+        // Renamed by sync: the crumb follows.
+        all[0].name = "Renamed".into();
+        l.update_path(&all);
+        assert_eq!(l.path[0].1, "Renamed");
+        l.navigate_up(&all);
+        assert_eq!(l.dir, "a");
+        // A folder inside Trash stays in Trash, and up goes back to Trash.
+        l.set_top_level(Filter::Documents, TRASH_ID);
+        l.enter(&all[2].clone());
+        l.update_path(&all);
+        assert!(l.in_trash());
+        assert_eq!(l.location_name(), "Trash");
+        l.navigate_up(&all);
+        assert_eq!(l.dir, TRASH_ID);
+        // A parent cycle ends.
+        let cyc = vec![dir("x", "y", false), dir("y", "x", false)];
+        l.dir = "x".into();
+        l.update_path(&cyc);
+        assert!(l.path.len() <= 3);
     }
 }

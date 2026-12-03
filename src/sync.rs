@@ -57,6 +57,9 @@ pub struct Reply {
     pub status: u16,
     pub headers: reqwest::header::HeaderMap,
     pub body: Vec<u8>,
+    /// The body broke off mid-read (http::Error 5, "Error during response receipt"); `body`
+    /// holds what arrived.
+    pub incomplete: bool,
 }
 
 impl Reply {
@@ -87,13 +90,20 @@ impl Reply {
 /// `x-goog-hash` check (FUN_140235dd0): the header's `crc32c=` or `md5=` part must match the
 /// body; with neither the reply fails ("No verification found").
 pub fn verify_goog_hash(headers: &reqwest::header::HeaderMap, body: &[u8]) -> Result<(), SyncError> {
-    let Some(h) = headers.get("x-goog-hash").and_then(|v| v.to_str().ok()) else {
-        log::warn!("No verification found");
-        return Err(SyncError::Checksum);
-    };
-    let crc = h.split(',').find_map(|p| p.trim().strip_prefix("crc32c="));
+    // Storage may send crc32c and md5 as separate header lines; look at all of them.
+    let parts: Vec<String> = headers
+        .get_all("x-goog-hash")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|h| h.split(',').map(|p| p.trim().to_owned()).collect::<Vec<_>>())
+        .collect();
+    let crc = parts.iter().find_map(|p| p.strip_prefix("crc32c="));
     if let Some(c) = crc {
         return if c == STANDARD.encode(crc32c::crc32c(body).to_be_bytes()) { Ok(()) } else { Err(SyncError::Checksum) };
+    }
+    if let Some(m) = parts.iter().find_map(|p| p.strip_prefix("md5=")) {
+        use md5::Digest as _;
+        return if m == STANDARD.encode(md5::Md5::digest(body)) { Ok(()) } else { Err(SyncError::Checksum) };
     }
     log::warn!("No verification found");
     Err(SyncError::Checksum)
@@ -212,8 +222,21 @@ impl Transport {
             }
             ensure!(!(300..400).contains(&status) || status == 304, "redirect status {status} is not followed");
             let headers = r.headers().clone();
-            let body = r.bytes().await?.to_vec();
-            return Ok(Reply { status, headers, body });
+            let mut r = r;
+            let mut body = Vec::new();
+            let mut incomplete = false;
+            loop {
+                match r.chunk().await {
+                    Ok(Some(c)) => body.extend_from_slice(&c),
+                    Ok(None) => break,
+                    Err(e) => {
+                        log::warn!("Error during response receipt: {e}");
+                        incomplete = true;
+                        break;
+                    }
+                }
+            }
+            return Ok(Reply { status, headers, body, incomplete });
         }
         unreachable!()
     }
@@ -413,19 +436,39 @@ impl Downloader {
     }
 
     /// DownloadBlobJob: crc32c on the reply, sha256 of the file against its hash; a checksum
-    /// mismatch is retried once, a hash mismatch once with rm-sha256-mismatch; a short body is
-    /// resumed with a range request.
+    /// mismatch is retried once, a hash mismatch once with rm-sha256-mismatch. A body that
+    /// breaks off is resumed with `range: bytes=N-` (tryRangeDownload FUN_1402c6750) when the
+    /// reply had `accept-ranges: bytes`, fewer than 5 attempts were made, fewer bytes than the
+    /// schema size arrived, and at least 1024 more than at the last resume; the parts are
+    /// appended to one file and x-goog-hash is checked over the whole (FUN_1402363a0 on the file).
     async fn blob(&mut self, c: &Child) -> Result<Vec<u8>> {
         let path = format!("/sync/v3/files/{}", c.hash);
         let mut mismatch: Option<String> = None;
         let mut crc_retry = false;
         loop {
             let extra: Vec<(&str, String)> = mismatch.iter().map(|m| ("rm-sha256-mismatch", m.clone())).collect();
-            let r = self.t.send(Method::GET, &path, Some(&c.name), &extra, None).await?;
+            let mut r = self.t.send(Method::GET, &path, Some(&c.name), &extra, None).await?;
             if !r.ok() {
                 return Err(r.error().into());
             }
-            if verify_goog_hash(&r.headers, &r.body).is_err() {
+            let mut data = std::mem::take(&mut r.body);
+            let (mut attempts, mut last) = (0u32, 0u64);
+            while r.incomplete {
+                let ranges = r.headers.get("accept-ranges").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("bytes"));
+                let got = data.len() as u64;
+                log::info!("Received {got}/{} bytes", c.size);
+                if !(ranges && attempts < 5 && got < c.size && last + 1024 <= got) {
+                    bail!("Incomplete response with no more retries");
+                }
+                last = got;
+                attempts += 1;
+                r = self.t.send(Method::GET, &path, Some(&c.name), &[("range", format!("bytes={got}-"))], None).await?;
+                if !r.ok() {
+                    return Err(r.error().into());
+                }
+                data.append(&mut r.body);
+            }
+            if verify_goog_hash(&r.headers, &data).is_err() {
                 if crc_retry {
                     return Err(SyncError::Checksum.into());
                 }
@@ -433,14 +476,6 @@ impl Downloader {
                 crc_retry = true;
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
-            }
-            let mut data = r.body;
-            if (data.len() as u64) < c.size {
-                let range = format!("bytes={}-", data.len());
-                let r2 = self.t.send(Method::GET, &path, Some(&c.name), &[("range", range)], None).await?;
-                ensure!(r2.ok(), "range request for {} failed: {}", c.name, r2.status);
-                verify_goog_hash(&r2.headers, &r2.body)?;
-                data.extend_from_slice(&r2.body);
             }
             let got = hex::encode(Sha256::digest(&data));
             if got != c.hash {
@@ -650,6 +685,15 @@ mod tests {
         assert!(verify_goog_hash(&hm, b"y").is_err());
         hm.insert("x-goog-hash", format!("md5=abc, {}", goog_hash(b"x")).parse().unwrap());
         assert!(verify_goog_hash(&hm, b"x").is_ok());
+        let mut two = reqwest::header::HeaderMap::new();
+        two.append("x-goog-hash", "md5=abc".parse().unwrap());
+        two.append("x-goog-hash", goog_hash(b"x").parse().unwrap());
+        assert!(verify_goog_hash(&two, b"x").is_ok(), "crc32c on a second header line");
+        use md5::Digest as _;
+        let mut m = reqwest::header::HeaderMap::new();
+        m.insert("x-goog-hash", format!("md5={}", STANDARD.encode(md5::Md5::digest(b"x"))).parse().unwrap());
+        assert!(verify_goog_hash(&m, b"x").is_ok(), "md5 alone verifies");
+        assert!(verify_goog_hash(&m, b"y").is_err());
     }
 
     #[test]
