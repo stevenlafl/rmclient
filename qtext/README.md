@@ -40,12 +40,15 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   one face and weight 600+ gets DWrite's bold simulation, which font.rs reproduces from Wine's
   source; real Windows most likely uses the font's named instances instead (not built yet,
   ../../docs/epub-port.md section 7).
-- src/layout.rs: QTextDocumentLayout's layoutFrame, layoutFlow and layoutBlock for a root frame of
-  blocks, with the page-break loop and page count, and list indents (blockIndent reads the list
-  object), and images with both width and height set (never decoded, as in Qt), inline or
-  floating (positionFloat, floatMargins, findY, pendingFloats, and the frame growing to its
-  lowest float). Tables (not laid out yet), images Qt would have to decode, tabs and other inline
-  objects return Unsupported.
+- src/layout.rs: QTextDocumentLayout's layoutFrame, layoutFlow and layoutBlock, with the
+  page-break loop and page count, list indents (blockIndent reads the list object), images with
+  both width and height set (never decoded, as in Qt), inline or floating (positionFloat,
+  floatMargins, findY, pendingFloats, and the frame growing to its lowest float), and tables
+  (layoutTable, layoutCell, the cell padding and border-collapse edge helpers, header rows, rows
+  and tables dropped to the next page, spans, the empty blocks Qt hides around a table). The
+  frame tree is rebuilt from the separator that starts each block. Images Qt would have to
+  decode, superscript and subscript, floats inside a table, floating tables, tabs and other
+  inline objects return Unsupported.
 - src/line.rs: QTextLayout::createLine and QTextLine::setLineWidth/setNumColumns with
   layout_helper, over items that are already shaped. Fonts (bearings, default height, tab
   width) come in through a trait.
@@ -137,10 +140,14 @@ HTML importer. scripts/compare-import.sh runs the whole port instead: it builds 
 document from the HTML (parser, CSS, importer, the app's setup and block pass), diffs it against
 the document Qt built (root frame format, and every block's text, block format, block char
 format and ranges, which catch Qt's order-sensitive format splits, the separator that starts
-the block, and the list or table object its formats name), then lays it out and diffs as compare-layout.sh does. css.html is the fixture
-aimed at the parser, CSS and importer, lists.html the one for lists, blocks.html the one for pre
-and hr, images.html and floats.html the ones for images. Last run of both
-(2026-12-03), 0 differences in the model and in the layout:
+the block, and the list or table object its formats name), then lays it out and diffs as
+compare-layout.sh does. Both layout diffs also check every block's blockBoundingRect top left
+and every table's frameBoundingRect, which catch cell and table positions. css.html is the
+fixture aimed at the parser, CSS and importer, lists.html the one for lists, blocks.html the one
+for pre and hr, images.html and floats.html the ones for images, and the four table files the
+ones for tables (table-edges.html reaches the paths the other three miss: a table or its header
+dropped to the next page, right alignment, a collapsed header, vertical alignment). Last run of
+both (2026-12-03), 0 differences in the model and in the layout:
 
     File            Mode   Blocks   Lines   Pages   Differ
     headings.html   A          22     126       4        0
@@ -157,3 +164,11 @@ and hr, images.html and floats.html the ones for images. Last run of both
     images.html     B          13      29       4        0
     floats.html     A          18     102       4        0
     floats.html     B          18     102       4        0
+    tables.html     A         108     168       2        0
+    tables.html     B         108     166       2        0
+    table-spans.html A         45      76       2        0
+    table-spans.html B         45      76       2        0
+    table-pages.html A        191     566      15        0
+    table-pages.html B        191     560      14        0
+    table-edges.html A        348    1213      28        0
+    table-edges.html B        348    1213      28        0

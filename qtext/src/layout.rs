@@ -302,8 +302,10 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize) -> Resu
         // QTextEngine::format(si): the range holding the item's first position.
         let f = b.ranges.iter().find(|(st, len, _)| si.position >= *st && si.position < st + len).map(|r| &r.2);
         let spec = resolve_font(f.unwrap_or(&b.char_format), &doc.default_font);
-        if f.is_some_and(|f| f.int(prop::TEXT_VERTICAL_ALIGNMENT) != 0) {
-            return Err(Unsupported::Feature(index, "vertical alignment"));
+        // Of the vertical alignments only superscript and subscript change text (QTextEngine
+        // shrinks the font to two thirds); the others move inline objects only.
+        if f.is_some_and(|f| matches!(f.int(prop::TEXT_VERTICAL_ALIGNMENT), 1 | 2)) {
+            return Err(Unsupported::Feature(index, "superscript or subscript"));
         }
         let e = db.engine_for(&spec).map_err(Unsupported::Font)?;
         items.push(shape_text(s, si, end - si.position, db.engine(e), e).map_err(Unsupported::Shape)?);
