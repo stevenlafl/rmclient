@@ -1392,6 +1392,13 @@ impl File {
             "lines file version {:?} (only 6 is read)",
             file.version()
         );
+        // parseMandatoryHeader fails the whole load ("File missing uuidmap" is only a warning:
+        // the first block is then the Conversion header).
+        ensure!(
+            mandatory_header(b).is_some(),
+            "parseMandatoryHeader (FUN_140a02290) refuses the first blocks"
+        );
+        let header_at = if b.get(50) == Some(&tag::UUID2INDEX) { 1 } else { 0 };
         let log = Rc::new(RefCell::new(Vec::new()));
         let mut p = 43;
         let mut blocks = Vec::new();
@@ -1414,7 +1421,7 @@ impl File {
                 break;
             }
             let end = start + len;
-            let body = Self::body(b, start, end, blocks.len(), tag, version, min_version, &log)
+            let body = Self::body(b, start, end, blocks.len(), header_at, tag, version, min_version, &log)
                 .with_context(|| format!("block {} (tag {tag:#x}) at {p}", blocks.len()))?;
             blocks.push(Block {
                 tag,
@@ -1440,6 +1447,7 @@ impl File {
         start: usize,
         end: usize,
         at: usize,
+        header_at: usize,
         tag: u8,
         version: u8,
         min: u8,
@@ -1447,11 +1455,13 @@ impl File {
     ) -> Result<BlockBody> {
         let raw = || BlockBody::Raw(b[start..end].to_vec());
         let mut r = Rd::new(b, start, end, log.clone());
-        // parseMandatoryHeader: the first block as the author table, the second as Conversion.
-        match (at, tag) {
-            (0, tag::UUID2INDEX) => return Ok(BlockBody::Authors(Authors::read(&mut r)?)),
-            (1, tag::CONVERSION) => return Ok(BlockBody::Conversion(Conversion::read(&mut r)?)),
-            _ => {}
+        // parseMandatoryHeader: the first block as the author table when it is one, then the
+        // Conversion header (the first block itself when the table is missing).
+        if at == 0 && header_at == 1 {
+            return Ok(BlockBody::Authors(Authors::read(&mut r)?));
+        }
+        if at == header_at {
+            return Ok(BlockBody::Conversion(Conversion::read(&mut r)?));
         }
         let s = supported_version(tag);
         if s < version && (s == 0 || s < min) {

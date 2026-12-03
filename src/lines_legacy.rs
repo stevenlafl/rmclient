@@ -140,6 +140,383 @@ fn read_line(r: &mut R, version: u32, page_points: u64) -> Result<Line> {
     Ok(Line { tool, color, thickness_scale, starting_length, points: Points::V1(v1).v2() })
 }
 
+/// The whole-document `<id>.lines` headers legacydocument.cpp converts (0x140e9e6a8, 0x140e9e6d8):
+/// version 1 and version 2 of the notebook format, which predates per-page files.
+pub const NOTEBOOK_V1: &[u8; 43] = b"reMarkable lines with selections and layers";
+pub const NOTEBOOK_V2: &[u8; 43] = b"reMarkable .lines file, version=2          ";
+pub const MAX_PAGES: i32 = 5000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notebook {
+    pub version: u32,
+    /// Per page, per layer, the lines.
+    pub pages: Vec<Vec<Vec<Line>>>,
+    pub trailing: usize,
+}
+
+/// Reads a whole-document `.lines` file as FUN_140bc6700 does. Version 2 points are 24 bytes and
+/// convert like version 1 block points. Version 1 points are 20 bytes of raw pen input (x, y,
+/// pressure, tilt x, tilt y), which the app runs through its stroke builder (Pen, below).
+/// Counts are compared as signed: a negative page, layer or line count reads as none (the loops
+/// are `0 < count`); a negative point count is refused here, where the app's behaviour was not
+/// traced.
+pub fn read_notebook(b: &[u8]) -> Result<Notebook> {
+    let version = match b.get(..43) {
+        Some(h) if h == NOTEBOOK_V1 => 1,
+        Some(h) if h == NOTEBOOK_V2 => 2,
+        _ => bail!("Invalid header in line file"),
+    };
+    let mut r = R { b, p: 43 };
+    let n_pages = r.i32("page count")?;
+    ensure!(n_pages <= MAX_PAGES, "Invalid file, too many pages ({n_pages})");
+    let mut total = 0u64;
+    let mut pages = Vec::new();
+    for _ in 0..n_pages.max(0) {
+        let n_layers = r.i32("layer count")?;
+        ensure!(n_layers <= MAX_LAYERS, "Invalid number of layers ({n_layers})");
+        let mut layers = Vec::new();
+        for _ in 0..n_layers.max(0) {
+            let n_lines = r.i32("line count")?;
+            ensure!(n_lines <= MAX_LINES, "Invalid number of lines ({n_lines})");
+            let mut lines = Vec::new();
+            for _ in 0..n_lines.max(0) {
+                let tool = r.i32("tool")? as u32;
+                let color = r.i32("color")? as u32;
+                // Read as f64, narrowed to f32 and widened back (cvtpd2ps, cvtps2pd at 0x140bc6e12).
+                let thickness_scale = r.f64("thickness")? as f32 as f64;
+                let n = r.i32("point count")?;
+                ensure!((0..=MAX_POINTS as i32).contains(&n), "Invalid number of points ({n})");
+                ensure!(n as u64 + total < MAX_PAGE_POINTS, "too many points");
+                total += n as u64;
+                let points = if version == 1 {
+                    let raw = r.take(n as usize * 20, "points")?;
+                    let mut pen = Pen::new(tool, thickness_scale);
+                    for c in raw.chunks_exact(20) {
+                        pen.add(std::array::from_fn(|i| f32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap())));
+                    }
+                    pen.points
+                } else {
+                    let raw = r.take(n as usize * 24, "points")?;
+                    let v1 = raw
+                        .chunks_exact(24)
+                        .map(|c| std::array::from_fn(|i| f32::from_le_bytes(c[i * 4..i * 4 + 4].try_into().unwrap())))
+                        .collect();
+                    Points::V1(v1).v2()
+                };
+                lines.push(Line { tool, color, thickness_scale, starting_length: 0.0, points });
+            }
+            layers.push(lines);
+        }
+        pages.push(layers);
+    }
+    Ok(Notebook { version, pages, trailing: b.len() - r.p })
+}
+
+/// The desktop app's stroke builder (FUN_140b40df0, and FUN_140b41680 for the version 2 tools),
+/// as the notebook reader calls it: scale 1.0, both flags set, angle offset 0.0
+/// (0x140bc6fa6). It turns raw pen samples into version 2 points.
+///
+/// Every static the builder reads from .data (0x14121d6b0 to 0x14121d6c0) is zero in the file
+/// and has no writer in this build, so on the desktop the speed term is always 0 and
+/// Calligraphy's own width term is 0. libm here and the UCRT the app links may differ by an ulp
+/// in powf, atan2f and friends, which can move a rounded byte by one.
+pub struct Pen {
+    tool: u32,
+    thickness: f64,
+    started: bool,
+    prev: [f32; 5],
+    prev2: [f32; 5],
+    pub points: Vec<Point>,
+}
+
+const SPEED_SCALE: f32 = 0.0; // 0x14121d6b0
+const CALLI_MUL: f32 = 0.0; // 0x14121d6b8
+const CALLI_ADD: f32 = 0.0; // 0x14121d6b4
+const CALLI_KEEP: f32 = 0.0; // 0x14121d6bc
+const CALLI_MIN: f32 = 0.0; // 0x14121d6c0
+
+fn fuzzy_eq(a: f32, b: f32) -> bool {
+    (a - b).abs() * 100000.0 <= a.abs().min(b.abs())
+}
+
+/// FUN_140b41f10: an angle into [0, 2π].
+fn wrap(a: f32) -> f32 {
+    use std::f32::consts::TAU;
+    if a < 0.0 {
+        a % TAU + TAU
+    } else if a > TAU {
+        a % TAU
+    } else {
+        a
+    }
+}
+
+/// The condition of the app's `comiss b, a` then `cmovbe`/`jbe`: below or equal, or unordered
+/// (comiss sets CF and ZF for NaN), so NaN takes the branch.
+#[allow(clippy::nonminimal_bool, clippy::neg_cmp_op_on_partial_ord)] // `a <= b` differs for NaN
+fn le(a: f32, b: f32) -> bool {
+    !(a > b)
+}
+
+/// SSE maxss/minss semantics: `max(d, s)` is `d > s ? d : s`.
+fn maxss(d: f32, s: f32) -> f32 {
+    if d > s { d } else { s }
+}
+fn minss(d: f32, s: f32) -> f32 {
+    if d < s { d } else { s }
+}
+
+/// FUN_140b40a30: distance from `c` to the line through `a` and `p`.
+fn line_distance(p: [f32; 2], a: [f32; 2], c: [f32; 2]) -> f32 {
+    let dx3 = (c[0] - a[0]) as f64;
+    let dy6 = (c[1] - a[1]) as f64;
+    if fuzzy_eq(p[0], a[0]) && fuzzy_eq(p[1], a[1]) {
+        return (dy6 * dy6 + dx3 * dx3).sqrt() as f32;
+    }
+    let d2 = (p[0] - a[0]) as f64;
+    let d4 = (p[1] - a[1]) as f64;
+    let len = (d2 * d2 + d4 * d4).sqrt();
+    if len.abs() * 1e12 <= 0.0 {
+        return 0.0;
+    }
+    let proj = (d2 / len) * dx3 + (d4 / len) * dy6;
+    let rem = (dy6 * dy6 + dx3 * dx3) - proj * proj;
+    if rem < 0.0 { 0.0 } else { rem.sqrt() as f32 }
+}
+
+fn r16(x: f32) -> u16 {
+    x.round() as i32 as u16
+}
+fn r8(x: f32) -> u8 {
+    x.round() as i32 as u8
+}
+
+impl Pen {
+    pub fn new(tool: u32, thickness: f64) -> Self {
+        Pen { tool, thickness, started: false, prev: [0.0; 5], prev2: [0.0; 5], points: Vec::new() }
+    }
+
+    /// One raw sample: x, y, pressure, tilt x, tilt y.
+    pub fn add(&mut self, s: [f32; 5]) {
+        if !self.started {
+            self.prev = s;
+            self.prev2 = s;
+            self.started = true;
+        }
+        let tool = self.tool;
+        if tool < 0x18 && (0xb9e000u32 >> tool) & 1 != 0 {
+            return self.add_v2(s);
+        }
+        if tool > 0x16 {
+            return;
+        }
+        let [x, y, p, tx, ty] = s;
+        let mut pressure = (p + self.prev[2]) * 0.5;
+        if pressure > 1.0 {
+            pressure = 1.0;
+        }
+        let dy = y - self.prev[1];
+        let dx = x - self.prev[0];
+        let mut dir = wrap(dy.atan2(dx)) + wrap((self.prev[1] - self.prev2[1]).atan2(self.prev[0] - self.prev2[0]));
+        let tilt_angle = ty.atan2(tx);
+        let tilt_mag = (tx.powf(2.0) + ty.powf(2.0)).sqrt();
+        let tilt_pt = [tilt_angle.cos() + x, tilt_angle.sin() + y];
+        let dist35 = line_distance([x, y], [self.prev[0], self.prev[1]], tilt_pt).powf(3.5);
+        let seg_prev = ((self.prev[1] - self.prev2[1]).powi(2) + (self.prev[0] - self.prev2[0]).powi(2)).sqrt();
+        let seg = (dx * dx + dy * dy).sqrt();
+        let speed = (seg_prev + seg) * 1.0 * 0.5 * SPEED_SCALE;
+        let mut t = self.thickness as f32;
+        let mut width: f32;
+        let mut trunc = (1..=4).contains(&tool) || tool == 7;
+        match tool {
+            0 | 12 => {
+                let pr = maxss(0.25, pressure);
+                let v = pr.powf(4.5) * 10.0 + tilt_mag.powf(4.0) * 5.0;
+                width = maxss(2.0, v);
+                pressure = pr;
+            }
+            1 => {
+                let v = (tilt_mag.powf(4.0) - 0.5) * 20.0 * dist35;
+                let lo = if le(1.5, v) { v } else { 1.5 };
+                width = pressure * 1.5 + if le(v, 40.0) { lo } else { 40.0 };
+                t /= 1.5;
+                trunc = true;
+            }
+            2 => {
+                if t > 1.0 {
+                    t /= 1.35;
+                } else if fuzzy_eq(t, 1.0) {
+                    let lo = if le(0.7, pressure) { pressure } else { 0.7 };
+                    pressure = if le(pressure, 1.0) { lo } else { 1.0 };
+                }
+                width = maxss(2.0, pressure * 3.0);
+            }
+            3 => {
+                let a = ty.atan2(tx);
+                let c = [a.cos() + x, a.sin() + y];
+                let (aty, atx) = (ty.abs(), tx.abs());
+                let k = pressure.powf(2.0) * 4.0;
+                let kmax = if le(0.0, k) { k } else { 0.0 };
+                let d = line_distance([x, y], [self.prev[0], self.prev[1]], c).powf(3.5) * 10.0;
+                let m = minss(if le(aty, atx) { atx } else { aty }, 1.0).powf(6.0);
+                let v = d * m + 2.5 + if le(k, 4.0) { kmax } else { 4.0 };
+                let lo = if le(2.0, v) { v } else { 2.0 };
+                width = if le(v, 20.0) { lo } else { 20.0 };
+            }
+            4 | 17 => width = 2.0,
+            5 | 18 => {
+                width = 30.0;
+                t = 1.0;
+            }
+            6 | 22 => width = self.thickness as f32 * 10.0,
+            7 => {
+                if t > 1.0 {
+                    t /= 1.35;
+                }
+                width = 3.0;
+            }
+            8 | 10 | 11 => {
+                width = 2.0;
+                t = 2.0;
+            }
+            _ => return,
+        }
+        dir *= 0.5;
+        if trunc {
+            width = (width as i32) as f32;
+        }
+        let w = maxss(width * t, 2.0);
+        self.push(Point {
+            x,
+            y,
+            speed: r16(speed * 4.0),
+            width: r16(w * 4.0),
+            direction: r8(dir * 255.0 / std::f32::consts::TAU),
+            pressure: r8(pressure * 255.0),
+        });
+        self.prev2 = self.prev;
+        self.prev = s;
+    }
+
+    /// FUN_140b41680: tools SharpPencilv2, Pencilv2, Ballpointv2, Markerv2, SolidPen,
+    /// ReservedPen, Calligraphy and ShadingMarker.
+    fn add_v2(&mut self, s: [f32; 5]) {
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU};
+        let [x, y, p, tx, ty] = s;
+        let tilt = (tx.tan().powi(2) + ty.tan().powi(2)).sqrt().atan();
+        let dx = x - self.prev[0];
+        let dy = y - self.prev[1];
+        let mut speed = (dx * dx + dy * dy).sqrt() * 1.0 * SPEED_SCALE;
+        let a = dy.atan2(dx);
+        let dir = if a < 0.0 { a % TAU + TAU } else if a > TAU { a % TAU } else { a };
+        let t = self.thickness as f32;
+        let mut pressure = p;
+        let ramp = minss(1.0, tilt);
+        let last = self.points.last().copied();
+        let width = match self.tool {
+            15 => maxss(2.0, p * 3.0) * if t > 1.0 { t / 1.35 } else { t },
+            13 => {
+                let s = if 0.0 > p {
+                    0.0
+                } else if p > 1.0 {
+                    1.0
+                } else {
+                    (3.0 - (p + p)) * (p * p)
+                };
+                pressure = s * f32::from_bits(0x3e99999a) + f32::from_bits(0x3f333333);
+                (if t > 1.0 { t / 1.35 } else { t }) * 4.0
+            }
+            14 => {
+                let lo = std::f32::consts::FRAC_PI_6;
+                let k = if lo > ramp {
+                    0.0
+                } else if ramp > f32::from_bits(0x3f75be0b) {
+                    1.0
+                } else {
+                    (ramp - lo) / f32::from_bits(0x3edf66f2)
+                };
+                let v = k.powf(2.0);
+                if let Some(l) = last {
+                    pressure = p * f32::from_bits(0x3e4ccccc) + l.pressure as f32 / 255.0 * f32::from_bits(0x3f4ccccd);
+                }
+                (v * 15.0 + (pressure + 2.0)) * t
+            }
+            16 => (ramp * ramp) * (p * 0.5 + 0.5) * 10.0 + 2.5,
+            19 | 20 => t + t,
+            21 => {
+                let off = (40.0 + 0.0) * PI / 180.0;
+                let mut a = ty.sin().atan2(tx.sin());
+                if 0.0 > a {
+                    a += TAU;
+                }
+                let mut b = dir - a;
+                if 0.0 > b {
+                    b += TAU;
+                }
+                b -= FRAC_PI_2 - off;
+                if 0.0 > b {
+                    b += TAU;
+                }
+                if b > PI {
+                    b += -TAU;
+                }
+                let v = maxss((FRAC_PI_3 - b.abs()) / FRAC_PI_3, 0.0);
+                let v = maxss((v * p * CALLI_MUL + CALLI_ADD) * t, CALLI_MIN);
+                match last {
+                    Some(l) => l.width as f32 * 0.25 * (1.0 - CALLI_KEEP) + CALLI_KEEP * v,
+                    None => v,
+                }
+            }
+            23 => {
+                let k = if 0.1 > p {
+                    0.0
+                } else if p > f32::from_bits(0x3e99999a) {
+                    1.0
+                } else {
+                    (p - 0.1) / f32::from_bits(0x3e4cccce)
+                };
+                // FUN_140b3e5f0 for ShadingMarker: thickness * 10 * 1.0 + 2.0.
+                let base = t * 10.0 * 1.0 + 2.0;
+                if let Some(l) = last {
+                    speed = speed * 0.1 + l.speed as f32 * 0.25 * f32::from_bits(0x3f666666);
+                }
+                base * ((1.0 - k) * f32::from_bits(0x3eaaaaab) + k)
+            }
+            _ => 0.0, // "bad tool type!"
+        };
+        let width = if self.tool == 16 { width * t } else { width };
+        self.push(Point {
+            x,
+            y,
+            speed: r16(speed * 4.0),
+            width: r16(width * 4.0),
+            direction: r8(dir * 255.0 / TAU),
+            pressure: r8(pressure * 255.0),
+        });
+        self.prev2 = self.prev;
+        self.prev = s;
+    }
+
+    /// FUN_140b3cf40: append, then while the first point has no width give the first two the
+    /// third's speed, width, direction and pressure (each through the app's float round trip).
+    fn push(&mut self, pt: Point) {
+        use std::f32::consts::{PI, TAU};
+        self.points.push(pt);
+        if self.points.len() > 2 && self.points[0].width as f32 * 0.25 == 0.0 {
+            let q = self.points[2];
+            let speed = r16(q.speed as f32 * 0.25 * 4.0);
+            let width = r16(q.width as f32 * 0.25 * 4.0);
+            let d = q.direction as f32;
+            let direction = r8((((d + d) * PI) / 255.0 * 255.0) / TAU);
+            let pressure = r8(q.pressure as f32 / 255.0 * 255.0);
+            for i in 0..2 {
+                let o = &mut self.points[i];
+                (o.speed, o.width, o.direction, o.pressure) = (speed, width, direction, pressure);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +594,48 @@ mod tests {
             }
             eprintln!("{name}: {} layers, {lines} lines", p.layers.len());
         }
+    }
+
+    #[test]
+    fn pen_follows_the_traced_rules() {
+        let pts = |tool, samples: &[[f32; 5]]| {
+            let mut p = Pen::new(tool, 2.0);
+            samples.iter().for_each(|s| p.add(*s));
+            p.points.iter().map(|q| (q.speed, q.width, q.direction, q.pressure)).collect::<Vec<_>>()
+        };
+        let s = [[0.0, 0.0, 0.5, 0.0, 0.0], [10.0, 0.0, 0.5, 0.0, 0.0], [10.0, 10.0, 0.5, 0.0, 0.0]];
+        // Ballpoint: thickness 2 / 1.35, width max(2, 3p) truncated, at least 2; direction
+        // averages this segment's angle and the previous one's.
+        assert_eq!(pts(2, &s), [(0, 12, 0, 128), (0, 12, 0, 128), (0, 12, 32, 128)]);
+        // Eraser: thickness times 10, times the thickness again.
+        assert_eq!(pts(6, &s[..1]), [(0, 160, 0, 128)]);
+        // Highlighter: 30 with the thickness factor forced to 1.
+        assert_eq!(pts(5, &s[..1]), [(0, 120, 0, 128)]);
+        // ClearPage adds no points.
+        assert!(pts(9, &s).is_empty());
+        // SharpPencilv2 goes through FUN_140b41680: pressure smoothstep * 0.3 + 0.7, width
+        // thickness / 1.35 * 4.
+        assert_eq!(pts(13, &s[..1]), [(0, 24, 0, 217)]);
+    }
+
+    #[test]
+    fn notebook_v2_reads_24_byte_points() {
+        let mut b = NOTEBOOK_V2.to_vec();
+        for v in [1i32, 1, 1, 2, 0] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(2.0f64.to_le_bytes());
+        b.extend(1i32.to_le_bytes());
+        for f in [1.0f32, 2.0, 1.0, std::f32::consts::PI, 3.0, 0.5] {
+            b.extend(f.to_le_bytes());
+        }
+        let n = read_notebook(&b).unwrap();
+        assert_eq!((n.version, n.trailing), (2, 0));
+        let l = &n.pages[0][0][0];
+        assert_eq!((l.tool, l.color, l.thickness_scale), (2, 0, 2.0));
+        assert_eq!(l.points, [Point { x: 1.0, y: 2.0, speed: 4, width: 12, direction: 128, pressure: 128 }]);
+        let mut big = NOTEBOOK_V2.to_vec();
+        big.extend(5001i32.to_le_bytes());
+        assert!(read_notebook(&big).is_err());
     }
 }
