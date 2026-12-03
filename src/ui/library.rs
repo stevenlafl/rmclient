@@ -50,6 +50,12 @@ pub struct Library {
     /// Scroll the focused tile into view next frame.
     scroll_focus: bool,
     pub search_visible: bool,
+    /// SyncNotification: syncing now, when syncMessageDelayTimer (20000 ms) ends, when
+    /// syncCompleteMessageTimer (3000 ms) ends, and whether the last run moved anything.
+    syncing: bool,
+    sync_delay_until: f64,
+    sync_complete_until: f64,
+    sync_progress: bool,
     /// TagsView: the tab (0 All, 1 Pages, 2 Documents), TagFilter's selected tags and whether
     /// it shows every tag.
     tags_tab: usize,
@@ -86,6 +92,10 @@ impl Default for Library {
             drag_hover: None,
             scroll_focus: false,
             search_visible: false,
+            syncing: false,
+            sync_delay_until: 0.0,
+            sync_complete_until: 0.0,
+            sync_progress: false,
             tags_tab: 0,
             tags_selected: Vec::new(),
             tags_expanded: false,
@@ -494,6 +504,18 @@ impl Library {
 
         self.drop_targets.clear();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(LIGHT)).show(ui, |ui| {
+            // SyncNotification (Navigator.qml:193): a dark bar along the navigator's bottom.
+            let now = ui.input(|i| i.time);
+            if self.syncing || now < self.sync_complete_until {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            }
+            if let Some(text) = self.sync_bar(now) {
+                let full = ui.max_rect();
+                let bar = egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - HEADER_HEIGHT), full.max);
+                let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("sync-bar")));
+                p.rect_filled(bar, 0.0, DARK);
+                p.text(egui::pos2(bar.left() + 24.0, bar.center().y), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(18.0), LIGHT);
+            }
             if let Some(draw) = settings {
                 draw(ui);
                 return;
@@ -1002,6 +1024,44 @@ impl Library {
         }
     }
 
+    /// SyncNotification.onSyncStatusChanged: a start stops the complete message and starts the
+    /// 20 s delay; an end starts the 3 s complete message only if the delay already ran out.
+    pub fn sync_status(&mut self, s: crate::engine::SyncState, now: f64) {
+        use crate::engine::SyncState;
+        match s {
+            SyncState::Syncing => {
+                self.syncing = true;
+                self.sync_complete_until = 0.0;
+                self.sync_delay_until = now + 20.0;
+            }
+            SyncState::Done { transferred } => {
+                self.syncing = false;
+                self.sync_progress = transferred;
+                if now >= self.sync_delay_until {
+                    self.sync_complete_until = now + 3.0;
+                }
+            }
+            SyncState::Failed => {
+                self.syncing = false;
+                self.sync_progress = false;
+            }
+        }
+    }
+
+    /// The bar's text: "Syncing" once a run has lasted 20 s (showProgress), "Sync completed"
+    /// while the complete timer runs after a run that moved something and did not fail.
+    /// progressCounts' state strings and the progress bar are not traced (open question 8), so
+    /// the progress row shows the "Syncing" text alone.
+    fn sync_bar(&self, now: f64) -> Option<&'static str> {
+        if self.syncing && now >= self.sync_delay_until {
+            Some("Syncing")
+        } else if !self.syncing && self.sync_progress && now < self.sync_complete_until {
+            Some("Sync completed")
+        } else {
+            None
+        }
+    }
+
     /// ContentSearch.show(): clear the field, show it, focus it.
     pub fn show_search(&mut self) {
         self.search_text.clear();
@@ -1393,6 +1453,24 @@ mod tests {
         l.set_top_level(Filter::Documents, TRASH_ID);
         l.start_drag("c".into());
         assert_eq!(l.drag, None, "nor the Trash");
+    }
+
+    #[test]
+    fn sync_bar_timers() {
+        use crate::engine::SyncState::*;
+        let mut l = Library::default();
+        l.sync_status(Syncing, 0.0);
+        assert_eq!(l.sync_bar(19.0), None, "progress waits 20 s");
+        assert_eq!(l.sync_bar(20.0), Some("Syncing"));
+        l.sync_status(Done { transferred: true }, 25.0);
+        assert_eq!(l.sync_bar(27.0), Some("Sync completed"));
+        assert_eq!(l.sync_bar(28.5), None, "for 3 s");
+        l.sync_status(Syncing, 30.0);
+        l.sync_status(Done { transferred: true }, 35.0);
+        assert_eq!(l.sync_bar(36.0), None, "a short run shows nothing");
+        l.sync_status(Syncing, 40.0);
+        l.sync_status(Done { transferred: false }, 70.0);
+        assert_eq!(l.sync_bar(71.0), None, "nothing moved: no progress, no message");
     }
 
     #[test]

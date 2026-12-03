@@ -564,6 +564,15 @@ impl App {
             }
             // main.rs routes it to the sync task; nothing for the UI.
             Event::SyncComplete => {}
+            Event::Sync(s) => {
+                let now = ctx.input(|i| i.time);
+                self.library.sync_status(s, now);
+                // LibraryHelpers.qml:65: syncStatusChanged with status > 2 (a failure,
+                // inferred) shows "Unable to sync" for 10000 ms.
+                if s == crate::engine::SyncState::Failed {
+                    self.toast(ctx, "Unable to sync", 10.0);
+                }
+            }
             Event::ServerAvailable => {
                 // main.qml: on serverAvailableChanged while not active, hide the disconnect
                 // dialog and show the accept dialog.

@@ -74,6 +74,16 @@ pub enum Event {
     SyncComplete,
     /// A sync run finished (sent by main.rs's router, not the engine): reload the library.
     LibraryChanged,
+    /// DocumentSync's status for SyncNotification and LibraryHelpers (main.rs's router).
+    Sync(SyncState),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncState {
+    Syncing,
+    /// A run ended; `transferred` stands in for progressCounts.progress > 0.
+    Done { transferred: bool },
+    Failed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

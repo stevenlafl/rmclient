@@ -153,9 +153,15 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
             *kick.lock().unwrap() = Some(ktx);
             let sev = sev.clone();
             let status = move |s: rmclient::sync::Status| {
-                if matches!(s, rmclient::sync::Status::Done(_)) {
-                    sev.send(engine::Event::LibraryChanged).ok();
-                }
+                let st = match &s {
+                    rmclient::sync::Status::Syncing => engine::SyncState::Syncing,
+                    rmclient::sync::Status::Done(o) => {
+                        sev.send(engine::Event::LibraryChanged).ok();
+                        engine::SyncState::Done { transferred: o.files_fetched + o.files_uploaded + o.entries_removed > 0 }
+                    }
+                    rmclient::sync::Status::Failed(_) => engine::SyncState::Failed,
+                };
+                sev.send(engine::Event::Sync(st)).ok();
             };
             *sync_task.lock().unwrap() = Some(tokio::spawn(rmclient::sync::service(api, sdata.clone(), krx, status)));
         }
