@@ -23,3 +23,4 @@ pub mod script_tags;
 pub mod shape;
 pub mod tailored;
 pub mod unicode;
+pub mod xml;
