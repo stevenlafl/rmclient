@@ -6,9 +6,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 //
 // Brushes, colors and pens are stored as Value::Other with their type name: layout never reads
-// them, and the oracle dumps them the same way. Table cell borders and paddings are not kept,
-// since tables are refused (import.rs); their declarations still go through the extractor so its
-// state is what Qt's is.
+// them, and the oracle dumps them the same way; for table and cell borders only whether a brush
+// is set is kept, since the formats carry a brush only then.
 
 use std::cell::RefCell;
 
@@ -432,6 +431,16 @@ fn set_font_specified_only(cf: &mut Format, f: &Font) {
     }
 }
 
+/// toQTextFrameFormat: a CSS border style as QTextFrameFormat::BorderStyle (None for unknown,
+/// none and native).
+fn frame_border_style(s: crate::css::BorderStyle) -> i32 {
+    use crate::css::BorderStyle::*;
+    match s {
+        BorderStyle_Unknown | BorderStyle_None | BorderStyle_Native | NumKnownBorderStyles => 0,
+        other => other as i32 - 1,
+    }
+}
+
 /// QTextHtmlParserNode::applyCssDeclarations.
 pub fn apply_css_declarations(p: &mut Parser, n: usize, decls: &[Declaration]) {
     let css = &mut p.css;
@@ -440,14 +449,22 @@ pub fn apply_css_declarations(p: &mut Parser, n: usize, decls: &[Declaration]) {
     extractor.extract_box(&mut node.margin, &mut node.padding, None);
 
     let mut refused: Option<&str> = None;
-    if node.id == el::TD || node.id == el::TH {
+    // getBorderValues: extractBorder, styles mapped to QTextFrameFormat's, widths as qreal.
+    let border_values = |extractor: &mut ValueExtractor| {
         let mut borders = [0; 4];
         let mut brushes: [Brush; 4] = Default::default();
         let mut styles = [crate::css::BorderStyle::BorderStyle_None; 4];
         let mut radii: [crate::css::Size; 4] = Default::default();
-        if extractor.extract_border(&mut borders, &mut brushes, &mut styles, &mut radii).is_err() {
+        let hit = extractor.extract_border(&mut borders, &mut brushes, &mut styles, &mut radii);
+        let widths = borders.map(|b| b as f64);
+        (hit, widths, styles.map(frame_border_style), brushes.map(|b| b.style != BrushStyle::NoBrush))
+    };
+    if node.id == el::TD || node.id == el::TH {
+        let (hit, w, st, br) = border_values(&mut extractor);
+        if hit.is_err() {
             refused = Some("table cell border brush");
         }
+        (node.table_cell_border, node.table_cell_border_style, node.table_cell_border_brush) = (w, st, br);
     }
 
     for decl in decls {
@@ -634,8 +651,31 @@ pub fn apply_css_declarations(p: &mut Parser, n: usize, decls: &[Declaration]) {
                 Err(_) => refused = Some("-qt-foreground"),
             },
             Property::MaximumWidth if node.id == el::IMG => refused = Some("max-width on img"),
-            // Table borders: the table is refused by the importer.
-            Property::BorderColor | Property::BorderStyles | Property::BorderWidth | Property::Border | Property::BorderCollapse => {}
+            // The table's border brush only reaches the format as a QBrush, which is always set.
+            Property::BorderColor => {}
+            Property::BorderStyles => {
+                let st = decl.style_value();
+                if st != crate::css::BorderStyle::BorderStyle_Unknown && st != crate::css::BorderStyle::BorderStyle_Native {
+                    node.border_style = st as i32 - 1;
+                }
+            }
+            Property::BorderWidth => {
+                let mut borders = [0; 4];
+                extractor.length_values(decl, &mut borders);
+                node.table_border = borders[0] as f64;
+            }
+            Property::Border => {
+                let (hit, w, st, _) = border_values(&mut extractor);
+                match hit {
+                    Ok(true) => {
+                        node.table_border = w[0];
+                        node.border_style = st[0];
+                    }
+                    Ok(false) => {}
+                    Err(_) => refused = Some("table border brush"),
+                }
+            }
+            Property::BorderCollapse => node.border_collapse = decl.border_collapse_value(),
             _ => {}
         }
     }

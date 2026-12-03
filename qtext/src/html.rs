@@ -231,6 +231,13 @@ pub struct Node {
     pub table_cell_spacing: f64,
     pub table_cell_padding: f64,
     pub border_collapse: bool,
+    /// QTextFrameFormat::BorderStyle of a table (BorderStyle_Outset by default).
+    pub border_style: i32,
+    /// A td or th's CSS borders by QCss::Edge (top, right, bottom, left): width, frame border
+    /// style, and whether the brush is not Qt::NoBrush.
+    pub table_cell_border: [f64; 4],
+    pub table_cell_border_style: [i32; 4],
+    pub table_cell_border_brush: [bool; 4],
     pub user_state: i32,
     pub css_list_indent: i32,
     pub wsm: WhiteSpace,
@@ -275,6 +282,10 @@ impl Default for Node {
             table_cell_spacing: 2.0,
             table_cell_padding: 0.0,
             border_collapse: false,
+            border_style: 10,
+            table_cell_border: [0.0; 4],
+            table_cell_border_style: [0; 4],
+            table_cell_border_brush: [false; 4],
             user_state: -1,
             css_list_indent: 0,
             wsm: WhiteSpace::Undefined,

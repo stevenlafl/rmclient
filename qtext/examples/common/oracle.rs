@@ -31,8 +31,22 @@ pub fn format(j: &J) -> Format {
 }
 
 
+/// Every table in the oracle's frame tree, depth first: (object index, format, cell first
+/// positions, last position), the last being where its QTextEndOfFrame sits.
+fn tables(f: &J, out: &mut Vec<(usize, Format, Vec<u64>, u64)>) {
+    if let Some(cells) = f.get("cells") {
+        let firsts = cells.as_array().unwrap().iter().map(|c| c["first"].as_u64().unwrap()).collect();
+        out.push((f["object"].as_u64().unwrap() as usize, format(&f["format"]), firsts, f["last"].as_u64().unwrap()));
+    }
+    for k in f["children"].as_array().unwrap() {
+        tables(k, out);
+    }
+}
+
 /// The document the oracle built, as layout reads it.
 pub fn load_doc(j: &J) -> Document {
+    let mut tbl = vec![];
+    tables(&j["rootFrame"], &mut tbl);
     Document {
         page_width: 1404.0,
         page_height: 1872.0,
@@ -50,6 +64,12 @@ pub fn load_doc(j: &J) -> Document {
                     v[i] = Some(format(&o["format"]));
                 }
             }
+            for (i, f, _, _) in &tbl {
+                if v.len() <= *i {
+                    v.resize(i + 1, None);
+                }
+                v[*i] = Some(f.clone());
+            }
             v
         },
         blocks: j["blocks"]
@@ -66,6 +86,16 @@ pub fn load_doc(j: &J) -> Document {
                     .iter()
                     .map(|r| (r["start"].as_u64().unwrap() as usize, r["length"].as_u64().unwrap() as usize, format(&r["format"])))
                     .collect(),
+                sep: {
+                    let pos = b["position"].as_u64().unwrap();
+                    if tbl.iter().any(|t| t.2.contains(&pos)) {
+                        qtext::document::BEGIN_FRAME
+                    } else if tbl.iter().any(|t| t.3 + 1 == pos) {
+                        qtext::document::END_FRAME
+                    } else {
+                        qtext::document::PARAGRAPH
+                    }
+                },
             })
             .collect(),
     }

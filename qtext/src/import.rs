@@ -9,8 +9,14 @@
 // ObjectIndex names, and a block is in the list while its format names it (QTextBlockGroup).
 // A list whose last block leaves it is deleted (QTextBlockGroup::blockRemoved), and indices are
 // never reused (QTextFormatCollection::createObjectIndex). An image is an object character whose
-// format names a frame object (insertImage). Tables return Unsupported (docs/epub-port.md
-// phase 4).
+// format names a frame object (insertImage).
+//
+// The cursor is a block index, always at the end of its block: that is the only place the
+// importer inserts. Tables need it, because insertTable makes every cell's block up front (one
+// QTextBeginningOfFrame per cell, a QTextEndOfFrame after them) and the importer then moves into
+// each cell to fill it, and a caption goes in before the table. Blocks carry stable ids standing
+// in for Qt's fragment numbers, which the table grid holds. Tables that are text frames
+// (-qt-table-type: frame) return Unsupported.
 
 use crate::document::Block;
 use crate::format::{prop, Format, Value};
@@ -19,6 +25,7 @@ use crate::unicode::is_space;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unsupported {
+    /// A table the HTML makes a plain frame (-qt-table-type: frame).
     Table,
     /// A CSS construct the port doesn't model (css_glue).
     Css(String),
@@ -41,6 +48,10 @@ enum Next {
 /// One block of the piece table model.
 #[derive(Clone, Debug)]
 struct PBlock {
+    /// Stands in for the fragment number of the block's separator.
+    id: u32,
+    /// The separator that starts the block (document::PARAGRAPH, BEGIN_FRAME, END_FRAME).
+    sep: u16,
     format: Format,
     char_format: Format,
     text: Vec<u16>,
@@ -65,6 +76,41 @@ struct List {
     list_node: usize,
     /// The QPointer<QTextList>: the object index once created.
     list: Option<i32>,
+}
+
+/// A table's piece table state (QTextTablePrivate): its cells' separator ids in document order,
+/// its end separator, and the grid of cell ids, row major.
+struct TableData {
+    cells: Vec<u32>,
+    end: u32,
+    n_rows: i32,
+    n_cols: i32,
+    grid: Vec<u32>,
+}
+
+/// QTextHtmlImporter::TableCellIterator.
+#[derive(Clone, Copy)]
+struct CellIter {
+    /// The table's object index; None for no table (atEnd).
+    table: Option<i32>,
+    row: i32,
+    column: i32,
+}
+
+/// QTextHtmlImporter::Table.
+struct Table {
+    current_row: i32,
+    current_cell: CellIter,
+    last_indent: i32,
+}
+
+/// QTextHtmlImporter::RowColSpanInfo.
+#[derive(Clone, Copy, Default)]
+struct Span {
+    row: i32,
+    col: i32,
+    row_span: i32,
+    col_span: i32,
 }
 
 /// QTextFormat::objectIndex: -1 unless the property holds an int.
@@ -99,6 +145,12 @@ fn next_list_style(s: i32) -> i32 {
 struct Importer<'p, 'r> {
     p: &'p Parser<'r>,
     blocks: Vec<PBlock>,
+    /// The cursor: at the end of this block.
+    cur: usize,
+    next_id: u32,
+    tables: Vec<Table>,
+    /// Table piece table state by object index.
+    table_data: std::collections::HashMap<i32, TableData>,
     /// QTextCursorPrivate::currentCharFormat; nothing the supported subset does sets it.
     indent: i32,
     heading_level: i32,
@@ -146,7 +198,18 @@ pub fn set_html(html: &str, resources: &dyn Resources, css: crate::css_glue::Css
     }
     let mut imp = Importer {
         p: &parser,
-        blocks: vec![PBlock { format: Format::block(), char_format: Format::char(), text: vec![], frags: vec![] }],
+        blocks: vec![PBlock {
+            id: 0,
+            sep: crate::document::PARAGRAPH,
+            format: Format::block(),
+            char_format: Format::char(),
+            text: vec![],
+            frags: vec![],
+        }],
+        cur: 0,
+        next_id: 1,
+        tables: vec![],
+        table_data: std::collections::HashMap::new(),
         indent: 0,
         heading_level: 0,
         compress: Ws::Preserve,
@@ -174,7 +237,7 @@ pub fn set_html(html: &str, resources: &dyn Resources, css: crate::css_glue::Css
                 ranges.push((start, len, f));
                 start += len;
             }
-            Block { text: b.text, format: b.format, char_format: b.char_format, ranges }
+            Block { text: b.text, format: b.format, char_format: b.char_format, ranges, sep: b.sep }
         })
         .collect();
     Ok(Imported { blocks, title: imp.title, root_frame_background: imp.root_frame_background, objects: imp.objects })
@@ -194,34 +257,38 @@ impl<'p, 'r> Importer<'p, 'r> {
         self.node_char_formats[i].as_ref().unwrap_or(&self.p.at(i).char_format)
     }
 
-    // ---- the QTextCursor operations the importer uses, at the end of the document ----
+    // ---- the QTextCursor operations the importer uses, at the end of block `cur` ----
 
     fn last(&mut self) -> &mut PBlock {
-        self.blocks.last_mut().expect("block")
+        &mut self.blocks[self.cur]
     }
     fn cursor_block_format(&self) -> Format {
-        self.blocks.last().expect("block").format.clone()
+        self.blocks[self.cur].format.clone()
     }
     fn cursor_block_char_format(&self) -> Format {
-        self.blocks.last().expect("block").char_format.clone()
+        self.blocks[self.cur].char_format.clone()
     }
-    /// QTextCursor::position at the end of the document.
+    /// QTextCursor::position.
     fn cursor_position(&self) -> usize {
-        self.blocks.iter().map(|b| b.text.len() + 1).sum::<usize>() - 1
+        self.blocks[..=self.cur].iter().map(|b| b.text.len() + 1).sum::<usize>() - 1
     }
-    /// QTextDocument::characterAt(position() - 1).
+    /// QTextDocument::characterAt(position() - 1): the block's last character, or the separator
+    /// that starts it.
     fn char_before_cursor(&self) -> u16 {
-        let b = self.blocks.last().expect("block");
+        let b = &self.blocks[self.cur];
         match b.text.last() {
             Some(&c) => c,
-            None => 0x2029,
+            None => b.sep,
         }
+    }
+    fn index_of_id(&self, id: u32) -> usize {
+        self.blocks.iter().position(|b| b.id == id).expect("block id")
     }
     /// QTextCursor::charFormat with currentCharFormat unset: the format of the character
     /// before the cursor, or the block char format at the start of an empty block (the
     /// separator before it carries it).
     fn cursor_char_format(&self) -> Format {
-        let b = self.blocks.last().expect("block");
+        let b = &self.blocks[self.cur];
         let mut f = match b.frags.last() {
             Some((_, f)) => f.clone(),
             None => b.char_format.clone(),
@@ -265,13 +332,34 @@ impl<'p, 'r> Importer<'p, 'r> {
         self.merge_block_format(&modifier);
         i
     }
+    /// QTextCursor::setBlockCharFormat: ObjectIndex cleared, then SetFormatAndPreserveObjectIndices
+    /// puts the separator's own index back (at the end), as a table cell's separator keeps it.
     fn set_block_char_format(&mut self, mut f: Format) {
         f.clear(prop::OBJECT_INDEX);
+        let old = object_index(&self.last().char_format);
+        if old != -1 {
+            set_object_index(&mut f, old);
+        }
         self.last().char_format = f;
     }
+    /// QTextCursor::mergeBlockCharFormat.
+    fn merge_block_char_format(&mut self, modifier: &Format) {
+        let mut m = modifier.clone();
+        m.clear(prop::OBJECT_INDEX);
+        self.last().char_format.merge(&m);
+    }
+    /// QTextCursor::insertBlock: a new block after the cursor's, the cursor at its end.
     fn insert_block(&mut self, format: Format, mut char_format: Format) {
         char_format.clear(prop::OBJECT_INDEX);
-        self.blocks.push(PBlock { format, char_format, text: vec![], frags: vec![] });
+        self.insert_separator(crate::document::PARAGRAPH, format, char_format);
+    }
+    /// QTextDocumentPrivate::insertBlock at the cursor, formats as given.
+    fn insert_separator(&mut self, sep: u16, format: Format, char_format: Format) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.blocks.insert(self.cur + 1, PBlock { id, sep, format, char_format, text: vec![], frags: vec![] });
+        self.cur += 1;
+        id
     }
     fn append_fragment(&mut self, text: &[u16], format: &Format) {
         if text.is_empty() {
@@ -544,7 +632,14 @@ impl<'p, 'r> Importer<'p, 'r> {
                     return Ok(Next::NextNode);
                 }
             }
-            el::TABLE | el::TR => return Err(Unsupported::Table),
+            el::TABLE => {
+                let t = self.scan_table(self.current)?;
+                self.tables.push(t);
+                self.has_block = false;
+                self.compress = Ws::Remove;
+                return Ok(Next::NextNode);
+            }
+            el::TR => return Ok(Next::NextNode),
             el::IMG => {
                 // QTextImageFormat(): ObjectType ImageObject (1).
                 let mut f = Format::char();
@@ -634,12 +729,52 @@ impl<'p, 'r> Importer<'p, 'r> {
                         block_tag_closed = true;
                     }
                 }
-                // Tables never get this far (process_special_nodes refuses them).
-                el::TR | el::TH | el::TD => {
+                el::TR => {
+                    if let Some(t) = self.tables.last_mut() {
+                        t.current_row += 1;
+                        let row = t.current_row;
+                        // Broken HTML with rowspans but missing tr tags.
+                        loop {
+                            let c = self.tables.last().expect("table").current_cell;
+                            if self.cell_iter_at_end(c) || c.row >= row {
+                                break;
+                            }
+                            let next = self.cell_iter_next(c);
+                            self.tables.last_mut().expect("table").current_cell = next;
+                        }
+                    }
                     block_tag_closed = true;
-                    if node.id != el::TR {
+                }
+                el::TABLE => {
+                    if let Some(t) = self.tables.pop() {
+                        self.indent = t.last_indent;
+                        match self.tables.last() {
+                            None => {
+                                // doc->rootFrame()->lastCursorPosition(): the end of the document.
+                                self.root_frame();
+                                self.cur = self.blocks.len() - 1;
+                            }
+                            Some(outer) => {
+                                let c = outer.current_cell;
+                                if !self.cell_iter_at_end(c) {
+                                    if let Some(id) = self.cell_at(c.table.expect("table"), c.row, c.column) {
+                                        self.cur = self.cell_last_block(c.table.expect("table"), id);
+                                    }
+                                }
+                            }
+                        }
+                        // No extra block after a table: it does not count as a closed block.
+                        block_tag_closed = false;
                         self.compress = Ws::Remove;
                     }
+                }
+                el::TH | el::TD => {
+                    if let Some(t) = self.tables.last() {
+                        let next = self.cell_iter_next(t.current_cell);
+                        self.tables.last_mut().expect("table").current_cell = next;
+                    }
+                    block_tag_closed = true;
+                    self.compress = Ws::Remove;
                 }
                 el::BR => self.compress = Ws::Remove,
                 el::DIV => {
@@ -673,6 +808,26 @@ impl<'p, 'r> Importer<'p, 'r> {
         let mut char_fmt = Format::char();
         let mut modified_block = true;
         let mut modified_char = true;
+
+        if node.is_table_cell() && !self.tables.is_empty() {
+            let c = self.tables.last().expect("table").current_cell;
+            if !self.cell_iter_at_end(c) {
+                let t = c.table.expect("table");
+                if let Some(id) = self.cell_at(t, c.row, c.column) {
+                    self.set_cell_format(t, id, idx);
+                    self.cur = self.index_of_id(id);
+                }
+            }
+            self.has_block = true;
+            self.compress = Ws::Remove;
+            if let Some(bg) = self.node_char_format(idx).get(prop::BACKGROUND_BRUSH) {
+                if crate::css_glue::brush_is_visible(bg) {
+                    let mut m = Format::char();
+                    m.set(prop::BACKGROUND_BRUSH, bg.clone());
+                    self.merge_block_char_format(&m);
+                }
+            }
+        }
 
         if self.has_block {
             block = self.cursor_block_format();
@@ -818,6 +973,343 @@ impl<'p, 'r> Importer<'p, 'r> {
             self.compress = Ws::Remove;
         }
     }
+}
+
+// ---- tables (qtextdocumentfragment.cpp scanTable, qtexttable.cpp) ----
+impl<'p, 'r> Importer<'p, 'r> {
+    /// QTextHtmlImporter::scanTable.
+    fn scan_table(&mut self, table_node: usize) -> Result<Table, Unsupported> {
+        let p = self.p;
+        let mut columns = 0;
+        let mut column_widths: Vec<(i32, f64)> = vec![];
+        let mut header_rows = 0;
+        let mut row_nodes = vec![];
+        for &row in &p.at(table_node).children {
+            match p.at(row).id {
+                el::TR => row_nodes.push(row),
+                el::THEAD | el::TBODY | el::TFOOT => {
+                    for &r in &p.at(row).children {
+                        if p.at(r).id == el::TR {
+                            row_nodes.push(r);
+                            if p.at(row).id == el::THEAD {
+                                header_rows += 1;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut row_col_spans: Vec<Span> = vec![];
+        let mut span_for_column: Vec<Span> = vec![];
+        let mut effective_row = 0;
+        for &row in &row_nodes {
+            let mut cols_in_row = 0;
+            for &cell in &p.at(row).children {
+                let c = p.at(cell);
+                if !c.is_table_cell() {
+                    continue;
+                }
+                // Skip the columns spans from earlier rows cover.
+                while (cols_in_row as usize) < span_for_column.len() {
+                    let s = span_for_column[cols_in_row as usize];
+                    if s.row + s.row_span > effective_row {
+                        cols_in_row += s.col_span;
+                    } else {
+                        break;
+                    }
+                }
+                let current_column = cols_in_row;
+                cols_in_row += c.table_cell_col_span;
+                let span = Span { row: effective_row, col: current_column, row_span: c.table_cell_row_span, col_span: c.table_cell_col_span };
+                if span.col_span > 1 || span.row_span > 1 {
+                    row_col_spans.push(span);
+                }
+                let n = column_widths.len().max(cols_in_row as usize);
+                column_widths.resize(n, (0, 0.0));
+                span_for_column.resize(n, Span::default());
+                for i in current_column..current_column + c.table_cell_col_span {
+                    let i = i as usize;
+                    if column_widths[i].0 == 0 {
+                        let mut w = c.width;
+                        if c.table_cell_col_span > 1 && w.0 != 0 {
+                            // QTextLength::value(100.): a percentage's value is the number itself.
+                            w = (w.0, w.1 / c.table_cell_col_span as f64);
+                        }
+                        column_widths[i] = w;
+                    }
+                    span_for_column[i] = span;
+                }
+            }
+            columns = columns.max(cols_in_row);
+            effective_row += 1;
+        }
+        let rows = effective_row;
+        let last_indent = self.indent;
+        self.indent = 0;
+        let none = Table { current_row: 0, current_cell: CellIter { table: None, row: 0, column: 0 }, last_indent };
+        if rows == 0 || columns == 0 {
+            return Ok(none);
+        }
+        let node = p.at(table_node);
+        if node.is_text_frame {
+            return Err(Unsupported::Table);
+        }
+        // QTextTableFormat(): QTextFrameFormat's border style and brush, then its own defaults.
+        let mut fmt = Format { format_type: crate::format::format_type::FRAME, props: vec![] };
+        fmt.set_int(prop::FRAME_BORDER_STYLE, 10);
+        fmt.set(prop::FRAME_BORDER_BRUSH, Value::Other("QBrush".into()));
+        fmt.set_int(prop::OBJECT_TYPE, 2);
+        fmt.set_double(prop::TABLE_CELL_PADDING, 4.0);
+        fmt.set_bool(prop::TABLE_BORDER_COLLAPSE, true);
+        fmt.set_double(prop::FRAME_BORDER, 1.0);
+        fmt.set_double(prop::TABLE_CELL_SPACING, node.table_cell_spacing);
+        fmt.set_double(prop::TABLE_CELL_PADDING, node.table_cell_padding);
+        if node.block_format.has(prop::BLOCK_ALIGNMENT) {
+            fmt.set_int(prop::BLOCK_ALIGNMENT, node.block_format.int(prop::BLOCK_ALIGNMENT));
+        }
+        fmt.set_int(prop::TABLE_COLUMNS, if columns == 1 { 0 } else { columns });
+        fmt.set(prop::TABLE_COLUMN_WIDTH_CONSTRAINTS, Value::Lengths(column_widths));
+        fmt.set_int(prop::TABLE_HEADER_ROW_COUNT, header_rows);
+        fmt.set_bool(prop::TABLE_BORDER_COLLAPSE, node.border_collapse);
+        let (top, bottom) = (p.top_margin(table_node) as f64, p.bottom_margin(table_node) as f64);
+        let left = (p.left_margin(table_node) + last_indent * 40) as f64;
+        let right = p.right_margin(table_node) as f64;
+        fmt.set_double(prop::FRAME_TOP_MARGIN, top);
+        fmt.set_double(prop::FRAME_BOTTOM_MARGIN, bottom);
+        fmt.set_double(prop::FRAME_LEFT_MARGIN, left);
+        fmt.set_double(prop::FRAME_RIGHT_MARGIN, right);
+        if fuzzy_compare(left, right) && fuzzy_compare(left, top) && fuzzy_compare(left, bottom) {
+            fmt.set_double(prop::FRAME_MARGIN, left);
+        }
+        fmt.set_int(prop::FRAME_BORDER_STYLE, node.border_style);
+        fmt.set(prop::FRAME_BORDER_BRUSH, Value::Other("QBrush".into()));
+        fmt.set_double(prop::FRAME_BORDER, node.table_border);
+        fmt.set(prop::FRAME_WIDTH, Value::Length(node.width.0, node.width.1));
+        fmt.set(prop::FRAME_HEIGHT, Value::Length(node.height.0, node.height.1));
+        if node.block_format.has(prop::PAGE_BREAK_POLICY) {
+            fmt.set_int(prop::PAGE_BREAK_POLICY, node.block_format.int(prop::PAGE_BREAK_POLICY));
+        }
+        if node.block_format.has(prop::LAYOUT_DIRECTION) {
+            fmt.set_int(prop::LAYOUT_DIRECTION, node.block_format.int(prop::LAYOUT_DIRECTION));
+        }
+        if let Some(bg) = node.char_format.get(prop::BACKGROUND_BRUSH) {
+            if crate::css_glue::brush_is_visible(bg) {
+                fmt.set(prop::BACKGROUND_BRUSH, bg.clone());
+            }
+        }
+        fmt.set_int(prop::CSS_FLOAT, node.css_float);
+
+        // cursor.insertTable, then mergeCells per span; the cursor goes back to where the table
+        // starts (for a caption).
+        let t = self.create_table(rows, columns, fmt);
+        for s in &row_col_spans {
+            self.merge_cells(t, s.row, s.col, s.row_span, s.col_span);
+        }
+        Ok(Table { current_row: 0, current_cell: CellIter { table: Some(t), row: 0, column: 0 }, last_indent })
+    }
+
+    /// QTextTablePrivate::createTable at the cursor; the cursor stays where it was.
+    fn create_table(&mut self, rows: i32, cols: i32, mut fmt: Format) -> i32 {
+        fmt.set_int(prop::TABLE_COLUMNS, if cols == 1 { 0 } else { cols });
+        let t = self.objects.len() as i32;
+        self.objects.push(Some(fmt));
+        let mut char_fmt = Format::char();
+        set_object_index(&mut char_fmt, t);
+        char_fmt.set_int(prop::OBJECT_TYPE, 3);
+        let at = self.cur;
+        let mut cells = vec![];
+        for _ in 0..rows * cols {
+            cells.push(self.insert_separator(crate::document::BEGIN_FRAME, Format::block(), char_fmt.clone()));
+        }
+        let end = self.insert_separator(crate::document::END_FRAME, Format::block(), char_fmt);
+        self.cur = at;
+        let grid = cells.clone();
+        self.table_data.insert(t, TableData { cells, end, n_rows: rows, n_cols: cols, grid });
+        t
+    }
+
+    /// QTextTable::cellAt(row, column): the cell's separator id, None when out of range.
+    fn cell_at(&self, t: i32, row: i32, col: i32) -> Option<u32> {
+        let d = &self.table_data[&t];
+        if row < 0 || col < 0 || row >= d.n_rows || col >= d.n_cols {
+            return None;
+        }
+        Some(d.grid[(row * d.n_cols + col) as usize])
+    }
+
+    /// QTextTableCell::row and column: where the cell sits first in the grid (cellIndices).
+    fn cell_row_col(&self, t: i32, id: u32) -> (i32, i32) {
+        let d = &self.table_data[&t];
+        let k = d.grid.iter().position(|&g| g == id).expect("cell in grid") as i32;
+        (k / d.n_cols, k % d.n_cols)
+    }
+
+    /// QTextCharFormat::tableCellRowSpan and tableCellColumnSpan of a cell (0 reads as 1).
+    fn cell_spans(&self, id: u32) -> (i32, i32) {
+        let f = &self.blocks[self.index_of_id(id)].char_format;
+        let get = |p| match f.get(p) {
+            Some(Value::Int(s)) if *s != 0 => *s,
+            _ => 1,
+        };
+        (get(prop::TABLE_CELL_ROW_SPAN), get(prop::TABLE_CELL_COLUMN_SPAN))
+    }
+
+    fn set_spans(f: &mut Format, rows: i32, cols: i32) {
+        for (p, v) in [(prop::TABLE_CELL_ROW_SPAN, rows), (prop::TABLE_CELL_COLUMN_SPAN, cols)] {
+            if v <= 1 {
+                f.clear(p);
+            } else {
+                f.set_int(p, v);
+            }
+        }
+    }
+
+    /// QTextTable::mergeCells, at import time, when every cell is still empty: the covered cells'
+    /// separators go, and the first cell's format gets the spans.
+    fn merge_cells(&mut self, t: i32, row: i32, column: i32, num_rows: i32, num_cols: i32) {
+        let Some(cell) = self.cell_at(t, row, column) else { return };
+        if self.cell_row_col(t, cell) != (row, column) {
+            return;
+        }
+        let (row_span, col_span) = self.cell_spans(cell);
+        let (n_rows, n_cols) = (self.table_data[&t].n_rows, self.table_data[&t].n_cols);
+        let num_rows = num_rows.min(n_rows - row);
+        let num_cols = num_cols.min(n_cols - column);
+        if num_rows < row_span || num_cols < col_span {
+            return;
+        }
+        for r in row..row + num_rows {
+            if self.cell_at(t, r, column) == self.cell_at(t, r, column - 1) {
+                return;
+            }
+            if self.cell_at(t, r, column + num_cols) == self.cell_at(t, r, column + num_cols - 1) {
+                return;
+            }
+        }
+        for c in column..column + num_cols {
+            if self.cell_at(t, row, c) == self.cell_at(t, row - 1, c) {
+                return;
+            }
+            if self.cell_at(t, row + num_rows, c) == self.cell_at(t, row + num_rows - 1, c) {
+                return;
+            }
+        }
+        for r in row..row + num_rows {
+            let first_column = if r < row + row_span { column + col_span } else { column };
+            for c in first_column..column + num_cols {
+                let frag = self.table_data[&t].grid[(r * n_cols + c) as usize];
+                if frag == cell {
+                    continue;
+                }
+                let (crs, ccs) = self.cell_spans(frag);
+                let d = self.table_data.get_mut(&t).expect("table");
+                for i in r..r + crs {
+                    for j in c..c + ccs {
+                        d.grid[(i * n_cols + j) as usize] = cell;
+                    }
+                }
+                d.cells.retain(|&x| x != frag);
+                let k = self.index_of_id(frag);
+                assert!(self.blocks[k].text.is_empty(), "mergeCells on a cell with content");
+                self.blocks.remove(k);
+                if self.cur >= k {
+                    self.cur -= 1;
+                }
+            }
+        }
+        let k = self.index_of_id(cell);
+        let mut fmt = self.blocks[k].char_format.clone();
+        fmt.set_int(prop::OBJECT_TYPE, 3);
+        Self::set_spans(&mut fmt, num_rows, num_cols);
+        self.blocks[k].char_format = fmt;
+    }
+
+    fn cell_iter_at_end(&self, c: CellIter) -> bool {
+        match c.table {
+            None => true,
+            Some(t) => c.row >= self.table_data[&t].n_rows,
+        }
+    }
+
+    /// TableCellIterator::operator++.
+    fn cell_iter_next(&self, mut c: CellIter) -> CellIter {
+        if self.cell_iter_at_end(c) {
+            return c;
+        }
+        let t = c.table.expect("table");
+        let (n_rows, n_cols) = (self.table_data[&t].n_rows, self.table_data[&t].n_cols);
+        loop {
+            let Some(cell) = self.cell_at(t, c.row, c.column) else { break };
+            c.column += self.cell_spans(cell).1;
+            if c.column >= n_cols {
+                c.column = 0;
+                c.row += 1;
+            }
+            if !(c.row < n_rows && self.cell_at(t, c.row, c.column).map(|x| self.cell_row_col(t, x).0) != Some(c.row)) {
+                break;
+            }
+        }
+        c
+    }
+
+    /// QTextTableCell::lastCursorPosition: the end of the block before the next cell's separator
+    /// (or the table's end).
+    fn cell_last_block(&self, t: i32, id: u32) -> usize {
+        let d = &self.table_data[&t];
+        let k = d.cells.iter().position(|&x| x == id).expect("cell");
+        let next = d.cells.get(k + 1).copied().unwrap_or(d.end);
+        self.index_of_id(next) - 1
+    }
+
+    /// processBlockNode's table cell branch: paddings and CSS borders into the cell format, then
+    /// QTextTableCell::setFormat (ObjectIndex cleared, the old spans kept, the index put back by
+    /// SetFormatAndPreserveObjectIndices).
+    fn set_cell_format(&mut self, _t: i32, id: u32, node: usize) {
+        let k = self.index_of_id(id);
+        let old = self.blocks[k].char_format.clone();
+        let mut fmt = old.clone();
+        fmt.set_int(prop::OBJECT_TYPE, 3);
+        let n = self.p.at(node);
+        // padding is by QTextHtmlParser::Margin (top, right, bottom, left); the setters go top,
+        // bottom, left, right.
+        for (pid, m) in prop::TABLE_CELL_PADDING_TBLR.iter().zip([0usize, 2, 3, 1]) {
+            if n.padding[m] >= 0 {
+                fmt.set_double(*pid, n.padding[m] as f64);
+            }
+        }
+        // QCss::Edge order: top, right, bottom, left.
+        let edges = [(0usize, 0usize), (1, 3), (2, 1), (3, 2)];
+        for &(e, tblr) in &edges {
+            if n.table_cell_border[e] > 0.0 {
+                fmt.set_double(prop::TABLE_CELL_BORDER_TBLR[tblr], n.table_cell_border[e]);
+            }
+        }
+        for &(e, tblr) in &edges {
+            if n.table_cell_border_style[e] != 0 {
+                fmt.set_int(prop::TABLE_CELL_BORDER_STYLE_TBLR[tblr], n.table_cell_border_style[e]);
+            }
+        }
+        for &(e, tblr) in &edges {
+            if n.table_cell_border_brush[e] {
+                fmt.set(prop::TABLE_CELL_BORDER_BRUSH_TBLR[tblr], Value::Other("QBrush".into()));
+            }
+        }
+        fmt.clear(prop::OBJECT_INDEX);
+        fmt.set_int(prop::OBJECT_TYPE, 3);
+        let (rs, cs) = self.cell_spans(id);
+        Self::set_spans(&mut fmt, rs, cs);
+        let oi = object_index(&old);
+        if oi != -1 {
+            set_object_index(&mut fmt, oi);
+        }
+        self.blocks[k].char_format = fmt;
+    }
+}
+
+/// qFuzzyCompare for doubles (zero compares equal only to zero).
+fn fuzzy_compare(a: f64, b: f64) -> bool {
+    (a - b).abs() * 1e12 <= a.abs().min(b.abs())
 }
 
 fn ucs4_to_utf16(c: u32) -> Vec<u16> {

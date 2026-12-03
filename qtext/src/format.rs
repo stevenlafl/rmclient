@@ -127,6 +127,19 @@ pub mod prop {
     pub const FRAME_RIGHT_MARGIN: u32 = 0x4008;
     pub const FRAME_BORDER_BRUSH: u32 = 0x4009;
     pub const FRAME_BORDER_STYLE: u32 = 0x4010;
+    pub const TABLE_COLUMNS: u32 = 0x4100;
+    pub const TABLE_COLUMN_WIDTH_CONSTRAINTS: u32 = 0x4101;
+    pub const TABLE_CELL_SPACING: u32 = 0x4102;
+    pub const TABLE_CELL_PADDING: u32 = 0x4103;
+    pub const TABLE_HEADER_ROW_COUNT: u32 = 0x4104;
+    pub const TABLE_BORDER_COLLAPSE: u32 = 0x4105;
+    pub const TABLE_CELL_ROW_SPAN: u32 = 0x4810;
+    pub const TABLE_CELL_COLUMN_SPAN: u32 = 0x4811;
+    /// Top, bottom, left, right (QTextFormat's order for cell paddings, borders, styles, brushes).
+    pub const TABLE_CELL_PADDING_TBLR: [u32; 4] = [0x4812, 0x4813, 0x4814, 0x4815];
+    pub const TABLE_CELL_BORDER_TBLR: [u32; 4] = [0x4816, 0x4817, 0x4818, 0x4819];
+    pub const TABLE_CELL_BORDER_STYLE_TBLR: [u32; 4] = [0x481a, 0x481b, 0x481c, 0x481d];
+    pub const TABLE_CELL_BORDER_BRUSH_TBLR: [u32; 4] = [0x481e, 0x481f, 0x4820, 0x4821];
     pub const PAGE_BREAK_POLICY: u32 = 0x7000;
 }
 

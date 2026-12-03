@@ -44,8 +44,8 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   blocks, with the page-break loop and page count, and list indents (blockIndent reads the list
   object), and images with both width and height set (never decoded, as in Qt), inline or
   floating (positionFloat, floatMargins, findY, pendingFloats, and the frame growing to its
-  lowest float). Tables, images Qt would have to decode, tabs and other inline objects return
-  Unsupported.
+  lowest float). Tables (not laid out yet), images Qt would have to decode, tabs and other inline
+  objects return Unsupported.
 - src/line.rs: QTextLayout::createLine and QTextLine::setLineWidth/setNumColumns with
   layout_helper, over items that are already shaped. Fonts (bearings, default height, tab
   width) come in through a trait.
@@ -68,9 +68,11 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   colors and pens are kept by type only; layout never reads them.
 - src/import.rs: QTextHtmlImporter (qtextdocumentfragment.cpp) writing into a model of the
   piece table, with lists as Qt keeps them (text objects by index; a list deleted when its last
-  block leaves; the root frame taking an index when it is first created), hr, and img (an object
-  character whose format names a frame object, as insertImage makes it). Tables and the few CSS
-  constructs css_glue refuses return Unsupported. pre, tt, code and kbd
+  block leaves; the root frame taking an index when it is first created), hr, img (an object
+  character whose format names a frame object, as insertImage makes it), and tables (scanTable,
+  insertTable's cell separators made up front and filled in place, mergeCells for spans, the cell
+  iterator, cell paddings and CSS borders). A table that is a plain frame (-qt-table-type: frame)
+  and the few CSS constructs css_glue refuses return Unsupported. pre, tt, code and kbd
   import, but their default fonts (the system fixed font, Noto Sans Mono) are not ones the app
   registers, so layout returns Unsupported for them unless the book's CSS names one it does.
 - src/app.rs: the app's pipeline around setHtml (default font and style sheet, root frame
@@ -134,8 +136,8 @@ ascent, descent, leading) and the page count. That tests layout, fonts and shapi
 HTML importer. scripts/compare-import.sh runs the whole port instead: it builds each file's
 document from the HTML (parser, CSS, importer, the app's setup and block pass), diffs it against
 the document Qt built (root frame format, and every block's text, block format, block char
-format and ranges, which catch Qt's order-sensitive format splits, and the list object each
-block names), then lays it out and diffs as compare-layout.sh does. css.html is the fixture
+format and ranges, which catch Qt's order-sensitive format splits, the separator that starts
+the block, and the list or table object its formats name), then lays it out and diffs as compare-layout.sh does. css.html is the fixture
 aimed at the parser, CSS and importer, lists.html the one for lists, blocks.html the one for pre
 and hr, images.html and floats.html the ones for images. Last run of both
 (2026-12-03), 0 differences in the model and in the layout:

@@ -338,6 +338,11 @@ fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_c
 
 /// QTextDocumentLayout::pageCount after the app's setup: the whole document laid out.
 pub fn layout(doc: &Document, db: &mut FontDb) -> Result<DocumentLayout, Unsupported> {
+    // Tables import (their cells are blocks that start with a frame separator) but are not laid
+    // out yet (docs/epub-port.md phase 4).
+    if let Some(i) = doc.blocks.iter().position(|b| b.sep != crate::document::PARAGRAPH) {
+        return Err(Unsupported::Feature(i, "table"));
+    }
     let ff = &doc.root_frame;
     // layoutFrame(root): width is the page width (QTextLength variable), height -1.
     let width = Fixed::from_real(doc.page_width.max(0.0));

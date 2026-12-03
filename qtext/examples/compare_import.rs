@@ -1,6 +1,7 @@
 //! The whole pipeline against the oracle: builds the document from the HTML with qtext (parser,
 //! CSS, importer, the app's setup and block pass), diffs it against the document the oracle's Qt
-//! built (root frame format, each block's text, block format, block char format and ranges),
+//! built (root frame format, each block's text, separator, block format, block char format,
+//! ranges, and the list or table object its formats name),
 //! then lays out qtext's own document and diffs the layout.
 //!   compare_import <html> <oracle json> <qrc dir> <A|B>
 #[path = "common/oracle.rs"]
@@ -74,6 +75,14 @@ fn main() {
         let po = port.object_for_format(&p.format).map(normal);
         if qo != po {
             report(format!("block {i} list object:\n  qt   {qo:?}\n  port {po:?}"));
+        }
+        if q.sep != p.sep {
+            report(format!("block {i} separator: qt {:#x}, port {:#x}", q.sep, p.sep));
+        }
+        let qt_t = qt.object_for_format(&q.char_format).map(normal);
+        let port_t = port.object_for_format(&p.char_format).map(normal);
+        if qt_t != port_t {
+            report(format!("block {i} table object:\n  qt   {qt_t:?}\n  port {port_t:?}"));
         }
         let qr: Vec<_> = q.ranges.iter().map(|(s, l, f)| (*s, *l, normal(f))).collect();
         let pr: Vec<_> = p.ranges.iter().map(|(s, l, f)| (*s, *l, normal(f))).collect();
