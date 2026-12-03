@@ -76,7 +76,7 @@ pub struct Entry {
 /// FUN_1406651d0 through FUN_14083df70: a document's size when `.content` has no sizeInBytes.
 /// The files beside the entry with the suffixes of table 0x14101bbb0, plus everything one level
 /// inside its folders (table 0x141013620); a folder counts 0 (inferred: QFileInfo-like sizes).
-fn disk_size(dir: &Path, id: &str) -> i64 {
+pub(crate) fn disk_size(dir: &Path, id: &str) -> i64 {
     const FILES: [&str; 9] = [".content", ".pagedata", ".metadata", ".pdf", ".epub", ".epubindex", ".crdt", ".local", ".template"];
     const DIRS: [&str; 4] = ["", ".thumbnails", ".textconversion", ".highlights"];
     let size = |p: &Path| std::fs::metadata(p).ok().filter(std::fs::Metadata::is_file).map_or(0, |m| m.len() as i64);
@@ -547,7 +547,7 @@ pub mod edit {
     }
 
     /// The app writes .metadata with QJsonDocument::Indented: keys sorted, four-space indent.
-    fn write_json(path: &Path, v: &Map<String, Value>) -> Result<()> {
+    pub(crate) fn write_json(path: &Path, v: &Map<String, Value>) -> Result<()> {
         let mut out = Vec::new();
         let mut ser = serde_json::Serializer::with_formatter(&mut out, serde_json::ser::PrettyFormatter::with_indent(b"    "));
         serde::Serialize::serialize(v, &mut ser)?;

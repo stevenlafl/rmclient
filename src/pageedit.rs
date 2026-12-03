@@ -1,0 +1,420 @@
+//! The page overview's page edits on disk (docs/traces/page-edits.md): DocumentController's
+//! checks, the DocumentWorker jobs' file work, and the document-thread handlers' current page,
+//! save and upload request. The cPages part is crate::content::edit.
+
+use crate::content::edit::{Doc, Edit};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+
+/// FUN_140491790 and the copy path: more than 512 MiB free on the document's volume.
+const MIN_FREE: u64 = 0x2000_0000;
+/// copyEntries FUN_14057a260: the page's size plus 50 MiB.
+const COPY_MARGIN: u64 = 0x320_0000;
+
+/// What every edit needs: the library folder and our CRDT author.
+pub struct Library<'a> {
+    pub dir: &'a Path,
+    pub author: [u8; 16],
+}
+
+/// A page id from cPages, used as a file name: refused unless it is a plain name, so a
+/// document from the cloud cannot point a remove or a copy outside its folder.
+fn safe(id: &str) -> Result<&str> {
+    ensure!(
+        !id.is_empty() && id != "." && id != ".." && !id.contains(['/', '\\', '\0']),
+        "invalid page id {id:?}"
+    );
+    Ok(id)
+}
+
+fn free_space(p: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c is a valid NUL-terminated path and s a writable statvfs.
+    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+}
+
+fn read_meta(dir: &Path, id: &str) -> Result<Map<String, Value>> {
+    match serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.metadata"))).with_context(|| format!("Invalid entry {id}"))?)? {
+        Value::Object(m) => Ok(m),
+        _ => bail!("Invalid entry {id}"),
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A document opened for one edit: its `.content` as an Edit and its `.metadata`.
+struct Open {
+    id: String,
+    edit: Edit,
+    meta: Map<String, Value>,
+}
+
+impl Open {
+    fn new(lib: &Library, id: &str) -> Result<Open> {
+        safe(id)?;
+        let meta = read_meta(lib.dir, id)?;
+        let content = std::fs::read(lib.dir.join(format!("{id}.content"))).unwrap_or_default();
+        // The .pagedata loader reads at most 10 MiB (FUN_140661df0).
+        let pd = std::fs::read(lib.dir.join(format!("{id}.pagedata"))).ok().filter(|b| b.len() <= 0xa0_0000).unwrap_or_default();
+        let last = meta.get("lastOpenedPage").and_then(Value::as_i64).unwrap_or(0);
+        let edit = Edit::open(&content, &String::from_utf8_lossy(&pd), &Doc { author: lib.author, last_opened_page: last })?;
+        Ok(Open { id: id.to_string(), edit, meta })
+    }
+
+    fn folder(&self, lib: &Library) -> PathBuf {
+        lib.dir.join(&self.id)
+    }
+
+    fn meta_page(&self) -> i64 {
+        self.meta.get("lastOpenedPage").and_then(Value::as_i64).unwrap_or(0)
+    }
+
+    /// The handler's tail (page-edits.md 2.4): the merge's lastModified, setCurrentPage, then
+    /// storeChangesAndUpload (`.content` when dirty with sizeInBytes, `.metadata`).
+    fn finish(mut self, lib: &Library, changed: bool, current: i64) -> Result<usize> {
+        let now = now_ms().to_string();
+        if changed || self.edit.tags_changed {
+            self.meta.insert("lastModified".into(), Value::String(now.clone()));
+        }
+        let (page, moved) = self.edit.set_current_page(current, self.meta_page());
+        if moved {
+            self.meta.insert("lastOpenedPage".into(), Value::from(page as i64));
+            self.meta.insert("lastModified".into(), Value::String(now));
+        }
+        let cp = lib.dir.join(format!("{}.content", self.id));
+        if self.edit.dirty {
+            crate::sync::write_atomic(&cp, &self.edit.bytes())?;
+            let size = crate::library::disk_size(lib.dir, &self.id);
+            self.edit.set("sizeInBytes", Value::String(size.to_string()));
+            crate::sync::write_atomic(&cp, &self.edit.bytes())?;
+        }
+        crate::library::edit::write_json(&lib.dir.join(format!("{}.metadata", self.id)), &self.meta)?;
+        Ok(page)
+    }
+}
+
+/// addPageWithTemplateAndPaperSizeFromPage as addNoteAction calls it (page-edits.md 3.1):
+/// template Blank at `pos` (the page count when out of range). Returns the new current page.
+pub fn add(lib: &Library, id: &str, pos: usize) -> Result<usize> {
+    if free_space(lib.dir).is_some_and(|f| f <= MIN_FREE) {
+        bail!("Cannot add page, running out of disk space..");
+    }
+    let mut d = Open::new(lib, id).context("Cannot add page, unable to ensure correct format version")?;
+    let n = d.edit.live().len();
+    let pos = if pos > n { n } else { pos };
+    let page = uuid::Uuid::new_v4().to_string();
+    log::info!("Adding page {page} to {id} at pos {pos}");
+    d.edit.insert(pos, &page, "Blank", -1);
+    let folder = d.folder(lib);
+    std::fs::create_dir_all(&folder).with_context(|| format!("Could not create directory {}", folder.display()))?;
+    d.finish(lib, true, pos as i64)
+}
+
+/// deletePageFiles FUN_14083f0d0. The stale resource marker is not modelled (how it is stored
+/// was not traced): the resource folder goes when the `.rm` removal did not fail.
+fn delete_page_files(lib: &Library, doc: &str, page: &str) -> Result<()> {
+    let page = safe(page)?;
+    let folder = lib.dir.join(doc);
+    let _ = std::fs::remove_file(lib.dir.join(format!("{doc}.thumbnails")).join(format!("{page}.png")));
+    let _ = std::fs::remove_file(folder.join(format!("{page}-metadata.json")));
+    let rm = folder.join(format!("{page}.rm"));
+    let rm_ok = !rm.exists() || std::fs::remove_file(&rm).map_err(|e| log::warn!("Failed to remove lines file {e}")).is_ok();
+    let _ = std::fs::remove_file(folder.join(format!("{page}.rm.tmp")));
+    let _ = std::fs::remove_file(folder.join(format!("{page}.rm.backup")));
+    let res = folder.join(page);
+    if rm_ok && res.is_dir() {
+        std::fs::remove_dir_all(&res).with_context(|| format!("Failed to delete resources for page {page} at {}", res.display()))?;
+    }
+    Ok(())
+}
+
+/// deletePages (page-edits.md 3.2). `blank_rm` is the `.rm` storePage writes for the page added
+/// when none is left. Returns the new current page.
+pub fn delete(lib: &Library, id: &str, indexes: &[usize], current: usize, blank_rm: &[u8]) -> Result<usize> {
+    let mut d = Open::new(lib, id).context("Cannot delete page, unable to ensure correct format version")?;
+    log::info!("Deleting pages {indexes:?} from {id}");
+    let before = d.edit.last_opened();
+    let n = d.edit.live().len();
+    let ids = d.edit.delete(indexes);
+    for p in &ids {
+        if let Err(e) = delete_page_files(lib, id, p) {
+            log::warn!("{e:#}");
+        }
+    }
+    if d.edit.live().is_empty() {
+        let page = uuid::Uuid::new_v4().to_string();
+        d.edit.insert(0, &page, "Blank", -1);
+        let folder = d.folder(lib);
+        std::fs::create_dir_all(&folder)?;
+        crate::sync::write_atomic(&folder.join(format!("{page}.rm")), blank_rm)?;
+    }
+    d.edit.fix_last_opened(before);
+    d.edit.drop_page_tags(&ids);
+    let below = indexes.iter().filter(|i| **i < current && **i < n).count();
+    let cur = current.saturating_sub(below).min(d.edit.live().len().saturating_sub(1));
+    d.finish(lib, !ids.is_empty(), cur as i64)
+}
+
+/// movePages within one document (page-edits.md 3.3). Returns the new current page.
+pub fn move_pages(lib: &Library, id: &str, indexes: &[usize], target: usize, current: usize) -> Result<usize> {
+    let mut d = Open::new(lib, id).context("Cannot move page, unable to ensure correct format version")?;
+    log::info!("Move pages {indexes:?} in {id} to {id} at position {target}");
+    let live = d.edit.live();
+    let cur_id = live.get(current).cloned();
+    d.edit.move_pages(indexes, target);
+    let cur = cur_id.and_then(|c| d.edit.live().iter().position(|x| *x == c)).unwrap_or(current);
+    d.finish(lib, true, cur as i64)
+}
+
+/// copyPageFiles FUN_14057a4e0: through `.workarea/<newId>/` into the target under the new id.
+fn copy_page_files(lib: &Library, src: &str, page: &str, dst: &str, new: &str) -> Result<()> {
+    let page = safe(page)?;
+    let from = [
+        (lib.dir.join(src).join(page), lib.dir.join(dst).join(new)),
+        (lib.dir.join(src).join(format!("{page}.rm")), lib.dir.join(dst).join(format!("{new}.rm"))),
+        (lib.dir.join(format!("{src}.highlights")).join(format!("{page}.json")), lib.dir.join(format!("{dst}.highlights")).join(format!("{new}.json"))),
+        (lib.dir.join(src).join(format!("{page}-metadata.json")), lib.dir.join(dst).join(format!("{new}-metadata.json"))),
+        (lib.dir.join(format!("{src}.thumbnails")).join(format!("{page}.png")), lib.dir.join(format!("{dst}.thumbnails")).join(format!("{new}.png"))),
+    ];
+    let have: Vec<&(PathBuf, PathBuf)> = from.iter().filter(|(s, _)| s.exists()).collect();
+    let size: u64 = have.iter().map(|(s, _)| tree_size(s)).sum();
+    if free_space(lib.dir).is_some_and(|f| f < size + COPY_MARGIN) {
+        bail!("Not enough space to copy page {page} in document {src}");
+    }
+    let work = lib.dir.join(".workarea").join(safe(new)?);
+    std::fs::create_dir_all(&work).with_context(|| format!("Unable to create temporary directory {}", work.display()))?;
+    let res = (|| -> Result<()> {
+        let mut staged = Vec::new();
+        for (k, (s, t)) in have.iter().enumerate() {
+            let w = work.join(k.to_string());
+            copy_tree(s, &w).with_context(|| format!("Failed to copy page {page} in document {src} to work area"))?;
+            staged.push((w, t));
+        }
+        for (w, t) in staged {
+            if let Some(p) = t.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::rename(&w, t).with_context(|| format!("Failed to move page {page} to document {dst} from work area"))?;
+        }
+        Ok(())
+    })();
+    if std::fs::remove_dir_all(&work).is_err() {
+        log::warn!("Unable to remove temporary directory {}", work.display());
+    }
+    res
+}
+
+fn tree_size(p: &Path) -> u64 {
+    if p.is_dir() {
+        std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| tree_size(&e.path())).sum()
+    } else {
+        std::fs::metadata(p).map_or(0, |m| m.len())
+    }
+}
+
+fn copy_tree(s: &Path, t: &Path) -> Result<()> {
+    if s.is_dir() {
+        std::fs::create_dir_all(t)?;
+        for e in std::fs::read_dir(s)? {
+            let e = e?;
+            copy_tree(&e.path(), &t.join(e.file_name()))?;
+        }
+    } else {
+        std::fs::copy(s, t)?;
+    }
+    Ok(())
+}
+
+/// copyPages (page-edits.md 3.4 and 4). Same document: the copies keep template and redir;
+/// another document: never redir. Returns the target's new current page and the source ids
+/// copied.
+pub fn copy(lib: &Library, src: &str, indexes: &[usize], dst: &str, position: usize, current: usize) -> Result<(usize, Vec<String>)> {
+    if free_space(lib.dir).is_some_and(|f| f <= MIN_FREE) {
+        bail!("Running low on disk space, not copying..");
+    }
+    log::info!("Copy pages {indexes:?} in {src} to {dst} at position {position}");
+    let same = src == dst;
+    let s = Open::new(lib, src).context("Cannot copy pages, unable to ensure correct format version")?;
+    let mut ix = indexes.to_vec();
+    ix.sort_unstable();
+    ix.dedup();
+    let live = s.edit.live();
+    let pages: Vec<(String, String, i64, Vec<String>)> = ix
+        .iter()
+        .filter_map(|i| {
+            let id = live.get(*i);
+            if id.is_none() {
+                log::warn!("invalid index while copying page {i}, pageCount={}", live.len());
+            }
+            id
+        })
+        .map(|id| (id.clone(), s.edit.template(id), s.edit.redir(id), s.edit.page_tags(id)))
+        .collect();
+    let mut d = if same { s } else { Open::new(lib, dst).context("Cannot copy pages, unable to ensure correct format version")? };
+    let n = d.edit.live().len();
+    let pos = if same { position.min(n) } else if position > n { n } else { position };
+    let mut copied = Vec::new();
+    let mut new_indexes = Vec::new();
+    let now = now_ms();
+    for (k, (page, template, redir, tags)) in pages.iter().enumerate() {
+        let new = uuid::Uuid::new_v4().to_string();
+        if let Err(e) = copy_page_files(lib, src, page, dst, &new) {
+            log::warn!("Failed to copy page {page} to {new}: {e:#}");
+            let _ = delete_page_files(lib, dst, &new);
+            break;
+        }
+        d.edit.insert(pos + k, &new, template, if same { *redir } else { -1 });
+        d.edit.add_page_tags(&new, tags, now);
+        copied.push(page.clone());
+        new_indexes.push(pos + k);
+    }
+    if copied.len() < pages.len() {
+        log::warn!("not all pages were copied: {} of {} from doc: {src:?}", copied.len(), pages.len());
+    }
+    let cur = current + new_indexes.iter().filter(|i| **i <= current).count();
+    let page = d.finish(lib, !copied.is_empty(), cur as i64)?;
+    Ok((page, copied))
+}
+
+/// movePages across documents (page-edits.md 3.3): CopyExternalPagesTask on the target, then
+/// DeletePagesTask on the source. Returns the target's current page.
+pub fn move_across(lib: &Library, src: &str, indexes: &[usize], dst: &str, position: usize, current: (usize, usize), blank_rm: &[u8]) -> Result<usize> {
+    let ft = std::fs::read(lib.dir.join(format!("{dst}.content"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    ensure!(ft.is_some(), "Invalid source and/or target while moving..");
+    let (page, copied) = copy(lib, src, indexes, dst, position, current.1)?;
+    let s = Open::new(lib, src)?;
+    let live = s.edit.live();
+    drop(s);
+    let gone: Vec<usize> = copied.iter().filter_map(|c| live.iter().position(|x| x == c)).collect();
+    delete(lib, src, &gone, current.0, blank_rm)?;
+    Ok(page)
+}
+
+/// QUuid::createUuidV5 (SHA-1, RFC 4122 section 4.3) of `name` in `ns`.
+pub fn uuid_v5(ns: &[u8; 16], name: &[u8]) -> [u8; 16] {
+    use sha1::Digest;
+    let mut h = sha1::Sha1::new();
+    h.update(ns);
+    h.update(name);
+    let d = h.finalize();
+    let mut u = [0u8; 16];
+    u.copy_from_slice(&d[..16]);
+    u[6] = (u[6] & 0x0f) | 0x50;
+    u[8] = (u[8] & 0x3f) | 0x80;
+    u
+}
+
+/// RFC 4122's X.500 namespace, 6ba7b814-9dad-11d1-80b4-00c04fd430c8.
+pub const X500: [u8; 16] = [0x6b, 0xa7, 0xb8, 0x14, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn uuid_v5_matches_python() {
+        // python3 -c "import uuid; print(uuid.uuid5(uuid.NAMESPACE_X500, 'abc'))"
+        assert_eq!(hex::encode(uuid_v5(&X500, b"abc")), "53e882a663b1578b8bf18f0878cfa6b7");
+    }
+
+    #[test]
+    fn page_ids_must_be_plain_names() {
+        for bad in ["", ".", "..", "../x", "a/b", "a\\b"] {
+            assert!(safe(bad).is_err(), "{bad}");
+        }
+        assert!(safe("6f0d6a6e-0000-4000-8000-000000000000").is_ok());
+    }
+
+    fn library() -> (tempdir::Dir, [u8; 16]) {
+        let t = tempdir::Dir::new();
+        let c = json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 3, "pages": ["A", "B", "C"]});
+        std::fs::write(t.0.join("D.content"), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(t.0.join("D.metadata"), br#"{"visibleName":"d","type":"DocumentType","lastOpenedPage":1,"lastModified":"1"}"#).unwrap();
+        std::fs::write(t.0.join("D.pagedata"), "Blank\nLined\nGrid\n").unwrap();
+        std::fs::create_dir_all(t.0.join("D")).unwrap();
+        std::fs::create_dir_all(t.0.join("D.thumbnails")).unwrap();
+        for p in ["A", "B", "C"] {
+            std::fs::write(t.0.join("D").join(format!("{p}.rm")), p).unwrap();
+            std::fs::write(t.0.join("D.thumbnails").join(format!("{p}.png")), p).unwrap();
+        }
+        (t, uuid_v5(&X500, b"client"))
+    }
+
+    fn content(dir: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join("D.content")).unwrap()).unwrap()
+    }
+
+    fn live(dir: &Path) -> Vec<String> {
+        crate::content::pages(&std::fs::read(dir.join("D.content")).unwrap(), "").into_iter().map(|p| p.0).collect()
+    }
+
+    #[test]
+    fn add_upgrades_and_inserts() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        assert_eq!(add(&lib, "D", 1).unwrap(), 1);
+        let c = content(&t.0);
+        assert_eq!(c["formatVersion"], 2);
+        assert_eq!(c["pageCount"], 4);
+        assert!(c["sizeInBytes"].as_str().unwrap().parse::<u64>().unwrap() > 0);
+        let l = live(&t.0);
+        assert_eq!((l[0].as_str(), l[2].as_str()), ("A", "B"));
+        assert_eq!(c["cPages"]["lastOpened"]["value"], l[1].as_str());
+        // .pagedata stays (page-edits.md 1.2).
+        assert!(t.0.join("D.pagedata").exists());
+        let m: Value = serde_json::from_slice(&std::fs::read(t.0.join("D.metadata")).unwrap()).unwrap();
+        assert_eq!(m["lastOpenedPage"], 1);
+        assert_ne!(m["lastModified"], "1");
+    }
+
+    #[test]
+    fn delete_removes_files_and_refills() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        assert_eq!(delete(&lib, "D", &[1], 2, b"blank").unwrap(), 1);
+        assert!(!t.0.join("D/B.rm").exists());
+        assert!(!t.0.join("D.thumbnails/B.png").exists());
+        assert_eq!(live(&t.0), ["A", "C"]);
+        delete(&lib, "D", &[0, 1], 1, b"blank").unwrap();
+        let l = live(&t.0);
+        assert_eq!(l.len(), 1);
+        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[0]))).unwrap(), b"blank");
+    }
+
+    #[test]
+    fn move_and_duplicate() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        assert_eq!(move_pages(&lib, "D", &[0], 3, 0).unwrap(), 2);
+        assert_eq!(live(&t.0), ["B", "C", "A"]);
+        let (cur, copied) = copy(&lib, "D", &[2], "D", 3, 0).unwrap();
+        assert_eq!((cur, copied), (0, vec!["A".to_string()]));
+        let l = live(&t.0);
+        assert_eq!(l.len(), 4);
+        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[3]))).unwrap(), b"A");
+        assert!(t.0.join("D.thumbnails").join(format!("{}.png", l[3])).exists());
+        assert!(!t.0.join(".workarea").read_dir().unwrap().next().is_some());
+    }
+
+    mod tempdir {
+        pub struct Dir(pub std::path::PathBuf);
+        impl Dir {
+            pub fn new() -> Dir {
+                let p = std::env::temp_dir().join(format!("rmclient-pageedit-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&p).unwrap();
+                Dir(p)
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+}

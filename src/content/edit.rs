@@ -436,6 +436,11 @@ impl Edit {
         self.tags_changed = true;
     }
 
+    /// Sets a top-level `.content` key (sizeInBytes at the store).
+    pub fn set(&mut self, k: &str, v: Value) {
+        self.c.insert(k.into(), v);
+    }
+
     /// The `.content` writer FUN_1406ce210 for format 2 (page-edits.md 1.2).
     pub fn bytes(&self) -> Vec<u8> {
         let mut c = self.c.clone();
