@@ -26,8 +26,23 @@ impl Kind {
     }
 }
 
+/// Document.FileType, from `.content` fileType ("notebook", "pdf", "epub"; else Undefined).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileType {
+    #[default]
+    Undefined,
+    Notebook,
+    Pdf,
+    Ebook,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
+    pub file_type: FileType,
+    /// `.content` pageCount (inferred key; the getter vfunc +0x60 was not traced).
+    pub page_count: i64,
+    /// `.metadata` lastOpenedPage.
+    pub last_opened_page: i64,
     pub id: String,
     pub name: String,
     pub kind: Kind,
@@ -48,6 +63,9 @@ pub fn parse_metadata(id: &str, text: &[u8]) -> Option<Entry> {
     let v: Value = serde_json::from_slice(text).ok()?;
     v.as_object()?;
     Some(Entry {
+        file_type: FileType::Undefined,
+        page_count: 0,
+        last_opened_page: v["lastOpenedPage"].as_i64().unwrap_or(0),
         id: id.to_owned(),
         name: v["visibleName"].as_str().unwrap_or_default().to_owned(),
         kind: Kind::parse(v["type"].as_str().unwrap_or_default()),
@@ -71,16 +89,184 @@ pub fn load(dir: &Path) -> Vec<Entry> {
             continue;
         }
         match std::fs::read(f.path()).ok().and_then(|b| parse_metadata(id, &b)) {
-            Some(e) => out.push(e),
+            Some(mut e) => {
+                if let Some(c) = std::fs::read(dir.join(format!("{id}.content"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+                    e.file_type = match c["fileType"].as_str() {
+                        Some("notebook") => FileType::Notebook,
+                        Some("pdf") => FileType::Pdf,
+                        Some("epub") => FileType::Ebook,
+                        _ => FileType::Undefined,
+                    };
+                    e.page_count = c["pageCount"].as_i64().unwrap_or(0);
+                }
+                out.push(e)
+            }
             None => log::warn!("cannot read {name}"),
         }
     }
     out
 }
 
+/// LibraryView.Filter bits (library.md 2.3).
+pub mod filter {
+    pub const NATIVE: u32 = 1;
+    pub const COLLECTIONS: u32 = 2;
+    pub const PDFS: u32 = 4;
+    pub const EBOOKS: u32 = 8;
+    pub const PINNED: u32 = 16;
+    pub const TAGS: u32 = 128;
+    pub const DOCUMENTS: u32 = 13;
+}
+
+pub const TRASH_ID: &str = "trash";
+
+/// The filter (FUN_140bbccc0) for one entry; tags are not synced into Entry yet, so the Tags
+/// bit admits nothing.
+fn admits(e: &Entry, f: u32) -> bool {
+    use filter::*;
+    let ty = match e.kind {
+        Kind::Collection => f & COLLECTIONS != 0,
+        Kind::Document => match e.file_type {
+            FileType::Notebook => f & NATIVE != 0,
+            FileType::Pdf => f & PDFS != 0,
+            FileType::Ebook => f & EBOOKS != 0,
+            FileType::Undefined => false,
+        },
+        _ => false,
+    };
+    ty && (f & PINNED == 0 || e.pinned) && f & TAGS == 0
+}
+
+/// QCollator numeric compare of lower-cased names, approximated: digit runs compare by value.
+pub fn name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, _) => return std::cmp::Ordering::Less,
+            (_, None) => return std::cmp::Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut s = String::new();
+                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
+                        s.push(c);
+                        it.next();
+                    }
+                    s
+                };
+                let (n, m) = (take(&mut x), take(&mut y));
+                let (n, m) = (n.trim_start_matches('0'), m.trim_start_matches('0'));
+                let o = n.len().cmp(&m.len()).then_with(|| n.cmp(m));
+                if o.is_ne() {
+                    return o;
+                }
+            }
+            (Some(c), Some(d)) => {
+                if c != d {
+                    return c.cmp(&d);
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
+/// Sort (FUN_140bbe050) with SortOrder LastModifiedDate (HomeSortOrder's default): collections
+/// first, by name; documents newest first. Stable, as library.md 2.8 asks of rmclient.
+fn sort(v: &mut [&Entry]) {
+    v.sort_by(|a, b| {
+        let (ac, bc) = (a.kind == Kind::Collection, b.kind == Kind::Collection);
+        bc.cmp(&ac).then_with(|| {
+            if a.kind != Kind::Document || b.kind != Kind::Document {
+                name_cmp(&a.name, &b.name)
+            } else {
+                b.last_modified.cmp(&a.last_modified)
+            }
+        })
+    });
+}
+
+fn descendants<'a>(all: &'a [Entry], dir: &str, out: &mut Vec<&'a Entry>) {
+    for e in all.iter().filter(|e| e.parent == dir) {
+        out.push(e);
+        if e.kind == Kind::Collection {
+            descendants(all, &e.id, out);
+        }
+    }
+}
+
+/// LibraryNavigator::updateEntries (FUN_140bbe500): the current directory's children, or with
+/// ignoreParent everything under it, filtered and sorted. Trash is reached only as its own
+/// directory (open question 7 in library.md; inferred: "trash" is not a child of root).
+pub fn view<'a>(all: &'a [Entry], dir: &str, f: u32, ignore_parent: bool) -> Vec<&'a Entry> {
+    let mut v = Vec::new();
+    if ignore_parent {
+        descendants(all, dir, &mut v);
+    } else {
+        v.extend(all.iter().filter(|e| e.parent == dir));
+    }
+    v.retain(|e| admits(e, f));
+    sort(&mut v);
+    v
+}
+
+/// Whether a directory id still exists ("" root and trash always do).
+pub fn dir_exists(all: &[Entry], dir: &str) -> bool {
+    dir.is_empty() || dir == TRASH_ID || all.iter().any(|e| e.id == dir && e.kind == Kind::Collection)
+}
+
+/// Document subtext (FUN_140668ef0 / progressText FUN_140664b50), without the password and
+/// transfer cases; folder text from ContentEntriesBase.qml:58.
+pub fn subtext(all: &[Entry], e: &Entry) -> String {
+    match e.kind {
+        Kind::Collection => match all.iter().filter(|c| c.parent == e.id).count() {
+            1 => "1 item".into(),
+            n => format!("{n} items"),
+        },
+        _ if e.file_type == FileType::Ebook => {
+            if e.page_count < 2 {
+                "0% read".into()
+            } else {
+                format!("{}% read", ((e.last_opened_page as f64 / e.page_count as f64) * 100.0).round())
+            }
+        }
+        _ => format!("Page {} of {}", e.last_opened_page.max(0) + 1, e.page_count),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ent(id: &str, name: &str, kind: Kind, ft: FileType, parent: &str, lm: i64, pinned: bool) -> Entry {
+        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, pinned }
+    }
+
+    #[test]
+    fn navigator_view() {
+        use filter::*;
+        let all = vec![
+            ent("f10", "Folder 10", Kind::Collection, FileType::Undefined, "", 0, false),
+            ent("f2", "folder 2", Kind::Collection, FileType::Undefined, "", 0, true),
+            ent("n", "Note", Kind::Document, FileType::Notebook, "", 5, false),
+            ent("p", "Paper", Kind::Document, FileType::Pdf, "", 9, true),
+            ent("q", "Inner", Kind::Document, FileType::Pdf, "f2", 1, false),
+            ent("t", "Gone", Kind::Document, FileType::Notebook, TRASH_ID, 1, false),
+            ent("u", "Odd", Kind::Document, FileType::Undefined, "", 1, false),
+        ];
+        let ids = |v: Vec<&Entry>| v.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(",");
+        assert_eq!(ids(view(&all, "", DOCUMENTS, false)), "p,n", "newest first; folders are the other model's");
+        assert_eq!(ids(view(&all, "", COLLECTIONS, false)), "f2,f10", "numeric names");
+        assert_eq!(ids(view(&all, "", PDFS, true)), "p,q", "PDFs everywhere under root");
+        assert_eq!(ids(view(&all, "", PINNED | DOCUMENTS, true)), "p");
+        assert_eq!(ids(view(&all, "", PINNED | COLLECTIONS, true)), "f2");
+        assert_eq!(ids(view(&all, TRASH_ID, DOCUMENTS, false)), "t");
+        assert!(dir_exists(&all, "f2") && !dir_exists(&all, "n") && !dir_exists(&all, "gone"));
+        assert_eq!(subtext(&all, &all[1]), "1 item");
+        assert_eq!(subtext(&all, &all[2]), "Page 1 of 3");
+    }
 
     #[test]
     fn metadata_keys() {

@@ -84,6 +84,7 @@ pub struct App {
     recovery: recovery::Recovery,
     /// The synced library folder and its entries (reloaded after each sync run).
     library_dir: Option<std::path::PathBuf>,
+    frames: u32,
     pub entries: Vec<crate::library::Entry>,
     dialog: Option<Dialog>,
     /// UserInfo: filled from the user token once that is read.
@@ -122,6 +123,7 @@ impl App {
             settings: sheets::Settings::default(),
             recovery: recovery::Recovery::default(),
             library_dir: None,
+            frames: 0,
             entries: Vec::new(),
             dialog: None,
             email: String::new(),
@@ -444,12 +446,13 @@ impl App {
             }
             settings_out = settings.ui(ui, &values, paper, hwc)
         };
-        let outs = self.library.ui(ui, c, if open { Some(&mut draw) } else { None });
+        let outs = self.library.ui(ui, c, &self.entries, if open { Some(&mut draw) } else { None });
         for o in outs {
             match o {
                 library::Out::Action(a) => self.run(&ctx, a),
                 library::Out::OpenSettings => self.settings.show(),
                 library::Out::TopLevel => self.settings.hide(),
+                library::Out::Open => log::info!("open document: the viewer is not built yet"),
             }
         }
         for o in settings_out {
@@ -608,6 +611,34 @@ impl App {
     }
 }
 
+/// Dev hook: with RMCLIENT_SCREENSHOT=<file.png> the app saves its own main window after a
+/// few frames and quits (for checking the UI without capturing anything else on screen).
+fn self_screenshot(ctx: &egui::Context, frames: &mut u32) {
+    let Some(path) = std::env::var_os("RMCLIENT_SCREENSHOT") else { return };
+    *frames += 1;
+    if *frames == 30 {
+        let c = ctx.clone();
+        let cb = egui::ScreenshotCallback::new(move |img: std::sync::Arc<egui::ColorImage>| {
+            let save = || -> anyhow::Result<()> {
+                let f = std::io::BufWriter::new(std::fs::File::create(&path)?);
+                let mut enc = png::Encoder::new(f, img.resolution()[0] as u32, img.resolution()[1] as u32);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.write_header()?.write_image_data(img.as_raw())?;
+                Ok(())
+            };
+            match save() {
+                Ok(()) => log::info!("screenshot saved to {}", std::path::Path::new(&path).display()),
+                Err(e) => log::error!("screenshot: {e:#}"),
+            }
+            c.send_viewport_cmd(ViewportCommand::Close);
+            c.request_repaint();
+        });
+        ctx.send_viewport_cmd(ViewportCommand::Screenshot(cb));
+    }
+    ctx.request_repaint();
+}
+
 impl eframe::App for App {
     /// Runs before every pass and also while the main window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -632,6 +663,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self_screenshot(&ctx, &mut self.frames);
         ctx.input(|i| {
             if let Some(r) = i.viewport().inner_rect {
                 self.main_size = r.size();

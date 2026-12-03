@@ -1,10 +1,12 @@
 //! The library screen (desktop Navigator: qml/client/Sidebar.qml, desktop/navigator/*.qml;
-//! docs/app/main.md section 9, library.md). Skeleton: sidebar, navigation bar, breadcrumbs and
-//! the empty view; the entries grid arrives with sync (stage 2).
+//! docs/app/main.md section 9, library.md): sidebar, navigation bar, breadcrumbs, the folder
+//! rows and document grid of the synced library, and the empty view. Thumbnails come with the
+//! document viewer (stage 3); tiles show a blank cover until then.
 
 use eframe::egui::{self, Color32, FontId, RichText, Sense, Vec2};
 
 use super::actions::{self, A, Ctx, Filter};
+use crate::library::{self as lib, Entry, filter as fb};
 use super::{DARK, LIGHT};
 
 /// Library.trashId (library.md: the literal "trash").
@@ -87,7 +89,18 @@ pub enum Out {
     OpenSettings,
     /// setTopLevel: hide the settings panel and the document.
     TopLevel,
+    /// Double-click on a document: openEntry (the viewer is stage 3).
+    Open,
 }
+
+/// Tile sizes (library.md 3.2).
+const GRID_ITEM: f32 = 180.0;
+const BOTTOM: f32 = 48.0;
+const FOLDER_H: f32 = 56.0;
+const FOLDER_W: f32 = 163.0;
+const GRAY3: Color32 = Color32::from_rgb(0xe0, 0xda, 0xcc);
+const GRAY4: Color32 = Color32::from_rgb(0xec, 0xe6, 0xda);
+const GRAY1: Color32 = Color32::from_rgb(0x37, 0x32, 0x2f);
 
 impl Library {
     pub fn in_trash(&self) -> bool {
@@ -134,6 +147,41 @@ impl Library {
         }
     }
 
+    /// _entryModel's filter bits and ignoreParent (main.md 2.5; Sidebar.qml:128-129).
+    fn entry_filter(&self) -> (u32, bool) {
+        let f = match self.filter {
+            Filter::Documents => fb::DOCUMENTS,
+            Filter::NativeDocuments => fb::NATIVE,
+            Filter::Pdfs => fb::PDFS,
+            Filter::Ebooks => fb::EBOOKS,
+            Filter::Favorites => fb::PINNED | fb::DOCUMENTS,
+            Filter::Tags => fb::TAGS | fb::DOCUMENTS,
+        };
+        (f, self.filter != Filter::Documents)
+    }
+
+    /// _collectionModel: Collections (plus Pinned) for Documents and Pinned filters, else none.
+    fn collection_filter(&self) -> u32 {
+        let (f, _) = self.entry_filter();
+        if f == fb::DOCUMENTS || f & fb::PINNED != 0 { fb::COLLECTIONS | (f & fb::PINNED) } else { 0 }
+    }
+
+    /// The folders and files the grid shows.
+    pub fn view<'a>(&self, all: &'a [Entry]) -> (Vec<&'a Entry>, Vec<&'a Entry>) {
+        let (f, ignore) = self.entry_filter();
+        let c = self.collection_filter();
+        let folders = if c == 0 { Vec::new() } else { lib::view(all, &self.dir, c, ignore) };
+        (folders, lib::view(all, &self.dir, f, ignore))
+    }
+
+    /// LibraryNavigator::navigateTo for a collection: into the folder, path extended.
+    fn enter(&mut self, e: &Entry) {
+        self.selection.clear();
+        self.filter = Filter::Documents;
+        self.dir = e.id.clone();
+        self.path.push((e.id.clone(), e.name.clone()));
+    }
+
     /// Values.emptyViewTitle / emptyViewDescription; shown only for filters other than
     /// Documents and Tags (EmptyViewPlaceholderItem.qml:13-16).
     fn empty_view(&self) -> Option<(&'static str, &'static str)> {
@@ -156,7 +204,13 @@ impl Library {
 
     /// `settings` draws the settings panel over the content area (GeneralSettings is anchored
     /// to the sidebar's right edge, main.qml:464-470) when it is open.
-    pub fn ui(&mut self, ui: &mut egui::Ui, c: &Ctx, settings: Option<&mut dyn FnMut(&mut egui::Ui)>) -> Vec<Out> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, c: &Ctx, entries: &[Entry], settings: Option<&mut dyn FnMut(&mut egui::Ui)>) -> Vec<Out> {
+        // updateEntries step 2: the current folder went away (deleted or moved by sync).
+        if !lib::dir_exists(entries, &self.dir) {
+            log::warn!("Current directory deleted, moving to toplevel");
+            self.dir.clear();
+            self.path.clear();
+        }
         let settings_open = settings.is_some();
         let mut out = Vec::new();
         let font = FontId::proportional(16.0);
@@ -254,7 +308,10 @@ impl Library {
                     }
                 }
             });
-            if let Some((title, desc)) = self.empty_view() {
+            let (folders, files) = self.view(entries);
+            if !folders.is_empty() || !files.is_empty() {
+                self.grid(ui, entries, &folders, &files, &mut out);
+            } else if let Some((title, desc)) = self.empty_view() {
                 let r = ui.available_rect_before_wrap();
                 let w = (r.width() - 2.0 * 112.0).max(100.0);
                 let inner = egui::Rect::from_center_size(r.center(), Vec2::new(w, 160.0));
@@ -269,6 +326,132 @@ impl Library {
         });
         out
     }
+}
+
+impl Library {
+    /// GridViewHeader folder rows over the EntryGridView files (library.md 3, 4).
+    fn grid(&mut self, ui: &mut egui::Ui, all: &[Entry], folders: &[&Entry], files: &[&Entry], out: &mut Vec<Out>) {
+        let margin = 21.0;
+        let avail = ui.available_width() - 2.0 * margin - 1.0;
+        let columns = ((avail / GRID_ITEM).round() - self.grid_zoom).clamp(2.0, 16.0);
+        let tile_w = (avail / columns).floor();
+        let tile_h = (tile_w * 1872.0 / 1404.0 + BOTTOM).round();
+        let (fcols, fw) = if 123.0 < tile_w && tile_w < 326.0 {
+            (columns, tile_w)
+        } else {
+            let n = ((ui.available_width() - 32.0) / FOLDER_W).floor().max(1.0);
+            (n, (avail / n).floor())
+        };
+        let ctrl = ui.input(|i| i.modifiers.command);
+        let mut clicked: Option<(String, bool)> = None;
+        let mut enter: Option<Entry> = None;
+        let selection = self.selection.clone();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let left = ui.cursor().left() + margin;
+            let mut row = |ui: &mut egui::Ui, items: &[&Entry], cols: f32, w: f32, h: f32, folder: bool| {
+                for chunk in items.chunks(cols as usize) {
+                    let top = ui.cursor().top();
+                    for (i, e) in chunk.iter().enumerate() {
+                        let rect = egui::Rect::from_min_size(egui::pos2(left + i as f32 * w, top), Vec2::new(w, h));
+                        let resp = ui.interact(rect, ui.scope_id().with(&e.id), Sense::click());
+                        let selected = selection.contains(&e.id);
+                        if folder {
+                            folder_tile(ui, rect.shrink(8.0), e, selected, resp.hovered(), all);
+                        } else {
+                            document_tile(ui, rect.shrink(8.0), e, selected, resp.hovered(), all);
+                        }
+                        if resp.double_clicked() {
+                            if folder {
+                                enter = Some((*e).clone());
+                            } else {
+                                out.push(Out::Open);
+                            }
+                        } else if resp.clicked() {
+                            clicked = Some((e.id.clone(), ctrl));
+                        }
+                    }
+                    ui.allocate_space(Vec2::new(ui.available_width(), h));
+                }
+            };
+            row(ui, folders, fcols, fw, FOLDER_H, true);
+            if !folders.is_empty() {
+                ui.add_space(20.0);
+            }
+            row(ui, files, columns, tile_w, tile_h, false);
+        });
+        if let Some(e) = enter {
+            self.enter(&e);
+        } else if let Some((id, ctrl)) = clicked {
+            self.click(id, ctrl);
+        }
+    }
+
+    /// selectEntry / Ctrl toggle (library.md 4.1).
+    fn click(&mut self, id: String, ctrl: bool) {
+        if ctrl {
+            if let Some(i) = self.selection.iter().position(|s| *s == id) {
+                self.selection.remove(i);
+            } else {
+                self.selection.push(id);
+            }
+        } else if self.selection.len() == 1 && self.selection[0] == id {
+            self.selection.clear();
+        } else {
+            self.selection = vec![id];
+        }
+    }
+}
+
+fn folder_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry]) {
+    let fill = if selected { DARK } else if hovered { GRAY3 } else { GRAY4 };
+    let p = ui.painter();
+    p.rect_filled(r, 2.0, fill);
+    let text = if selected { LIGHT } else { GRAY1 };
+    // folder_inverted when it has children and is not selected (4.2); drawn as filled/outline.
+    let full = all.iter().any(|c| c.parent == e.id) && !selected;
+    let icon = egui::Rect::from_center_size(egui::pos2(r.left() + 11.0 + 8.0, r.center().y), Vec2::new(16.0, 12.0));
+    if full {
+        p.rect_filled(icon, 1.0, text);
+    } else {
+        p.rect_stroke(icon, 1.0, egui::Stroke::new(1.5, text), egui::StrokeKind::Inside);
+    }
+    let name = elide(ui, &e.name, FontId::proportional(14.0), r.width() - 11.0 * 2.0 - 24.0);
+    p.text(egui::pos2(r.left() + 11.0 + 24.0, r.center().y), egui::Align2::LEFT_CENTER, name, FontId::proportional(14.0), text);
+    if e.pinned {
+        p.text(egui::pos2(r.right() - 11.0, r.center().y), egui::Align2::RIGHT_CENTER, "\u{2605}", FontId::proportional(14.0), text);
+    }
+}
+
+fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry]) {
+    let p = ui.painter();
+    let cover = egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.bottom() - BOTTOM));
+    if hovered {
+        p.rect_filled(cover.translate(Vec2::new(0.0, 2.0)), 2.0, Color32::from_black_alpha(0x33));
+    }
+    p.rect_filled(cover, 2.0, Color32::WHITE);
+    let edge = if selected { egui::Stroke::new(3.0, DARK) } else { egui::Stroke::new(1.0, GRAY3) };
+    p.rect_stroke(cover, 2.0, edge, egui::StrokeKind::Inside);
+    let name = elide(ui, &e.name, FontId::proportional(16.0), r.width() - if e.pinned { 20.0 } else { 0.0 });
+    p.text(egui::pos2(r.left(), cover.bottom() + 6.0), egui::Align2::LEFT_TOP, name, FontId::proportional(16.0), DARK);
+    if e.pinned {
+        p.text(egui::pos2(r.right(), cover.bottom() + 6.0), egui::Align2::RIGHT_TOP, "\u{2605}", FontId::proportional(16.0), DARK);
+    }
+    let sub = elide(ui, &lib::subtext(all, e), FontId::proportional(14.0), r.width());
+    p.text(egui::pos2(r.left(), cover.bottom() + 28.0), egui::Align2::LEFT_TOP, sub, FontId::proportional(14.0), GRAY1);
+}
+
+/// Elides at the end (the app elides names in the middle; looks only).
+fn elide(ui: &egui::Ui, s: &str, font: FontId, width: f32) -> String {
+    let fits = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.into(), font.clone(), DARK).size().x) <= width;
+    if fits(s) {
+        return s.into();
+    }
+    let mut t: String = s.into();
+    while !t.is_empty() && !fits(&format!("{t}\u{2026}")) {
+        t.pop();
+    }
+    format!("{t}\u{2026}")
 }
 
 /// SidebarItem: idle none, hover, pressed, selected fills (ark.md 4.13). Returns clicked.
@@ -324,5 +507,35 @@ mod tests {
         l.set_top_level(Filter::Documents, TRASH_ID);
         assert_eq!(l.empty_view().unwrap().0, "Clear out the clutter");
         assert_eq!(l.location_name(), "Trash");
+    }
+
+    #[test]
+    fn models_per_filter() {
+        use crate::library::{FileType, Kind};
+        let e = |id: &str, kind, ft, parent: &str, pinned| Entry {
+            id: id.into(), name: id.into(), kind, file_type: ft, parent: parent.into(), pinned,
+            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0,
+        };
+        let all = vec![
+            e("dir", Kind::Collection, FileType::Undefined, "", true),
+            e("pdf", Kind::Document, FileType::Pdf, "dir", true),
+            e("nb", Kind::Document, FileType::Notebook, "", false),
+            e("old", Kind::Document, FileType::Notebook, TRASH_ID, false),
+        ];
+        let ids = |(f, d): (Vec<&Entry>, Vec<&Entry>)| (f.iter().map(|e| e.id.clone()).collect::<Vec<_>>(), d.iter().map(|e| e.id.clone()).collect::<Vec<_>>());
+        let mut l = Library::default();
+        assert_eq!(ids(l.view(&all)), (vec!["dir".into()], vec!["nb".into()]));
+        l.enter(&all[0]);
+        assert_eq!((l.dir.as_str(), l.path.len()), ("dir", 1));
+        assert_eq!(ids(l.view(&all)), (vec![], vec!["pdf".into()]));
+        l.set_top_level(Filter::Pdfs, "");
+        assert_eq!(ids(l.view(&all)), (vec![], vec!["pdf".into()]), "no folders, PDFs from every folder");
+        l.set_top_level(Filter::Favorites, "");
+        assert_eq!(ids(l.view(&all)), (vec!["dir".into()], vec!["pdf".into()]));
+        l.set_top_level(Filter::Documents, TRASH_ID);
+        assert_eq!(ids(l.view(&all)), (vec![], vec!["old".into()]));
+        l.click("old".into(), false);
+        l.click("old".into(), false);
+        assert!(l.selection.is_empty(), "a second click on the only selected tile deselects");
     }
 }
