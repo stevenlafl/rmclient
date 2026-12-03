@@ -856,6 +856,51 @@ pub mod edit {
         write_json(&dir.join(format!("{id}.metadata")), &meta)
     }
 
+    /// setPageTags(id, pages, tags, keepTags) (FUN_1404e2750): setEntryTags' merge for each of
+    /// the given pages (0-based, among the visible pages), on `.content` pageTags
+    /// (`{"name", "timestamp", "pageId"}`). Bumping lastModified as setEntryTags does is
+    /// inferred.
+    pub fn set_page_tags(dir: &Path, id: &str, pages: &[usize], tags: &[String], keep: &[String]) -> Result<()> {
+        let mut meta = read_meta(dir, id).with_context(|| format!("entry {id} does not exist"))?;
+        let cp = dir.join(format!("{id}.content"));
+        let mut c = match std::fs::read(&cp).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        let now: i64 = now_ms().parse()?;
+        let cv = Value::Object(c.clone());
+        let ids = super::page_ids(&cv);
+        let mut all = super::content_page_tags(&cv);
+        for &pg in pages {
+            let Some(pid) = ids.get(pg) else { continue };
+            let old: Vec<(String, String, i64)> = all.iter().filter(|t| &t.0 == pid).cloned().collect();
+            all.retain(|t| &t.0 != pid);
+            let mut new: Vec<(String, String, i64)> = old.into_iter().filter(|t| tags.contains(&t.1) || keep.contains(&t.1)).collect();
+            for t in tags {
+                if !new.iter().any(|x| &x.1 == t) {
+                    new.push((pid.clone(), t.clone(), now));
+                }
+            }
+            all.extend(new);
+        }
+        log::info!("setPageTags: {tags:?} to {id}'s all {pages:?} pages. Keep tags {keep:?}");
+        c.insert(
+            "pageTags".into(),
+            Value::Array(all.into_iter().map(|(pid, n, ts)| json!({"name": n, "pageId": pid, "timestamp": ts})).collect()),
+        );
+        write_json(&cp, &c)?;
+        meta.insert("lastModified".into(), Value::String(now.to_string()));
+        write_json(&dir.join(format!("{id}.metadata")), &meta)
+    }
+
+    /// setLastOpenedPage(docId, page) (FUN_1404e23f0): `.metadata` lastOpenedPage. Whether it
+    /// also bumps lastModified was not traced; it does not here.
+    pub fn set_last_opened_page(dir: &Path, id: &str, page: usize) -> Result<()> {
+        let mut meta = read_meta(dir, id).with_context(|| format!("entry {id} does not exist"))?;
+        meta.insert("lastOpenedPage".into(), Value::from(page as i64));
+        write_json(&dir.join(format!("{id}.metadata")), &meta)
+    }
+
     /// deleteEntries (FUN_1404df200): only entries in the trash ("Tried to delete an entry not
     /// located under trash {}"), folders with everything under them. Each gets `<id>.tombstone`
     /// (deleteEntry FUN_1404ce1b0; the content, the entry id, is inferred) and loses its
@@ -920,6 +965,29 @@ mod tests {
 
     fn ent(id: &str, name: &str, kind: Kind, ft: FileType, parent: &str, lm: i64, pinned: bool) -> Entry {
         Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new() }
+    }
+
+    #[test]
+    fn page_tags_merge_per_page() {
+        let dir = std::env::temp_dir().join(format!("rmclient-pagetags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "11111111-1111-4111-8111-111111111111";
+        std::fs::write(dir.join(format!("{id}.metadata")), r#"{"visibleName":"D","type":"DocumentType","parent":"","lastModified":"1"}"#).unwrap();
+        std::fs::write(
+            dir.join(format!("{id}.content")),
+            r#"{"pages":["a","b"],"pageTags":[{"name":"Old","pageId":"a","timestamp":1},{"name":"Keep","pageId":"a","timestamp":2},{"name":"X","pageId":"b","timestamp":3}]}"#,
+        )
+        .unwrap();
+        edit::set_page_tags(&dir, id, &[0], &["New".into()], &["Keep".into()]).unwrap();
+        let c: Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.content"))).unwrap()).unwrap();
+        let mut got: Vec<(String, String)> = content_page_tags(&c).into_iter().map(|(p, n, _)| (p, n)).collect();
+        got.sort();
+        let want: Vec<(String, String)> = [("a", "Keep"), ("a", "New"), ("b", "X")].iter().map(|(p, n)| (p.to_string(), n.to_string())).collect();
+        assert_eq!(got, want, "Old dropped, Keep kept, New added, page b untouched");
+        edit::set_last_opened_page(&dir, id, 1).unwrap();
+        let m: Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.metadata"))).unwrap()).unwrap();
+        assert_eq!(m["lastOpenedPage"], 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

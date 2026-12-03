@@ -61,6 +61,8 @@ pub struct Library {
     tags_tab: usize,
     tags_selected: Vec<String>,
     tags_expanded: bool,
+    /// pageTagSelection: the selected tagged pages (document id, page).
+    pub page_selection: Vec<(String, usize)>,
     /// ContentSearch's field (displayText) and whether it takes focus next frame.
     search_text: String,
     search_focus: bool,
@@ -99,6 +101,7 @@ impl Default for Library {
             tags_tab: 0,
             tags_selected: Vec::new(),
             tags_expanded: false,
+            page_selection: Vec::new(),
             search_text: String::new(),
             search_focus: false,
             grid_zoom: 1.0,
@@ -167,6 +170,8 @@ pub enum Out {
     SortOrder(lib::SortOrder),
     /// A drop (DropManager): moveEntries(ids, target), or moveEntriesToTrash for "trash".
     Move(Vec<String>, String),
+    /// A tagged page double-clicked: setLastOpenedPage(doc, page), then open the document.
+    OpenPage(String, usize),
 }
 
 /// The zoom rule of library.md 3.2: no change once the columns sit at 2 (zooming in) or 16
@@ -311,6 +316,7 @@ impl Library {
             self.tags_selected.clear();
             self.tags_expanded = false;
         }
+        self.page_selection.clear();
     }
 
     /// Values.getLocationName: crumb 0's text.
@@ -578,6 +584,23 @@ impl Library {
                     }
                 });
             });
+            }
+            // pageActionBar: over the header when only pages are selected: Cancel, then the
+            // action row (Tag is the only action TagsView enables).
+            if self.filter == Filter::Tags && self.selection.is_empty() && !self.page_selection.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.set_height(HEADER_HEIGHT);
+                    ui.add_space(16.0);
+                    if ui.button("Cancel").clicked() {
+                        self.page_selection.clear();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(16.0);
+                        if actions::props(A::Tag, c).enabled && ui.button("Tag").clicked() {
+                            out.push(Out::Action(A::Tag));
+                        }
+                    });
+                });
             }
             ui.add_space(10.0);
             if self.filter == Filter::Tags {
@@ -895,6 +918,7 @@ impl Library {
                 if ui.selectable_label(self.tags_tab == i, RichText::new(t).size(16.0).color(DARK)).clicked() && self.tags_tab != i {
                     self.tags_tab = i;
                     self.selection.clear();
+                    self.page_selection.clear();
                 }
             }
         });
@@ -959,7 +983,10 @@ impl Library {
         let fcols = ((ui.available_width() - 32.0) / FOLDER_W).floor().max(1.0);
         let fw = (avail / fcols).floor();
         let selection = self.selection.clone();
+        let page_sel = self.page_selection.clone();
         let mut clicked: Option<String> = None;
+        let mut toggled: Option<String> = None;
+        let mut page_toggled: Option<(String, usize)> = None;
         let mut open: Option<Entry> = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -990,17 +1017,26 @@ impl Library {
                         Item::Doc(e) => {
                             let resp = ui.interact(rect, ui.scope_id().with(&e.id), Sense::click());
                             document_tile(ui, r, e, selection.contains(&e.id), resp.hovered(), all, false);
+                            // TagsViewSelectionBehavior: a click toggles, a double click opens.
                             if resp.double_clicked() {
                                 open = Some((*e).clone());
                             } else if resp.clicked() {
-                                clicked = Some(e.id.clone());
+                                toggled = Some(e.id.clone());
                             }
                         }
                         Item::Page(p) => {
+                            let resp = ui.interact(rect, ui.scope_id().with((&p.doc, p.page)), Sense::click());
+                            if resp.double_clicked() {
+                                out.push(Out::OpenPage(p.doc.clone(), p.page));
+                            } else if resp.clicked() {
+                                page_toggled = Some((p.doc.clone(), p.page));
+                            }
+                            let picked = page_sel.contains(&(p.doc.clone(), p.page));
                             let p_ = ui.painter();
                             let cover = egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.bottom() - BOTTOM));
                             p_.rect_filled(cover, 2.0, Color32::WHITE);
-                            p_.rect_stroke(cover, 2.0, egui::Stroke::new(1.0, GRAY3), egui::StrokeKind::Inside);
+                            let edge = if picked { egui::Stroke::new(3.0, DARK) } else { egui::Stroke::new(1.0, GRAY3) };
+                            p_.rect_stroke(cover, 2.0, edge, egui::StrokeKind::Inside);
                             let doc = all.iter().find(|e| e.id == p.doc);
                             let total = doc.map_or(0, |d| d.page_ids.len());
                             let name = doc.map_or("", |d| d.name.as_str());
@@ -1021,7 +1057,30 @@ impl Library {
             }
         } else if let Some(id) = clicked {
             self.click(id, ui.input(|i| i.modifiers.command));
+        } else if let Some(id) = toggled {
+            if let Some(i) = self.selection.iter().position(|s| *s == id) {
+                self.selection.remove(i);
+            } else {
+                self.selection.push(id);
+            }
+        } else if let Some(pg) = page_toggled {
+            if let Some(i) = self.page_selection.iter().position(|s| *s == pg) {
+                self.page_selection.remove(i);
+            } else {
+                self.page_selection.push(pg);
+            }
         }
+        // Keys.onEscapePressed: clear both selections.
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && ui.ctx().memory(|m| m.focused().is_none()) {
+            self.selection.clear();
+            self.page_selection.clear();
+        }
+    }
+
+    /// TagsView's tagPopup.onAccepted ends with tagFilter.reset().
+    pub fn reset_tag_filter(&mut self) {
+        self.tags_selected.clear();
+        self.tags_expanded = false;
     }
 
     /// SyncNotification.onSyncStatusChanged: a start stops the complete message and starts the

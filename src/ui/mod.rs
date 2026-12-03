@@ -383,6 +383,7 @@ impl App {
                 ..Default::default()
             },
             moving_pages: false,
+            tag_pages_selected: !self.library.page_selection.is_empty(),
         }
     }
 
@@ -452,13 +453,20 @@ impl App {
                 });
             }
             A::Tag => {
-                let per_entry: Vec<Vec<String>> = self
+                let mut per_entry: Vec<Vec<String>> = self
                     .library
                     .selection
                     .iter()
                     .filter_map(|id| self.entries.iter().find(|e| &e.id == id))
                     .map(|e| e.tags.iter().map(|t| t.0.clone()).collect())
                     .collect();
+                // TagsView.tagAction: each selected page's tags count like an entry's.
+                let pages = crate::library::tagged_pages(&self.entries);
+                for sel in &self.library.page_selection {
+                    if let Some(p) = pages.iter().find(|p| (&p.doc, p.page) == (&sel.0, sel.1)) {
+                        per_entry.push(p.tags.clone());
+                    }
+                }
                 self.tag_popup = sheets::TagPopup::show(&crate::library::tag_labels(&self.entries), &per_entry);
                 self.dialog = Some(Dialog::Tags);
             }
@@ -733,6 +741,10 @@ impl App {
                 library::Out::OpenSettings => self.settings.show(),
                 library::Out::TopLevel => self.settings.hide(),
                 library::Out::Open => log::info!("open document: the viewer is not built yet"),
+                library::Out::OpenPage(doc, page) => {
+                    self.edit("setLastOpenedPage", |d, _| crate::library::edit::set_last_opened_page(d, &doc, page));
+                    log::info!("open document: the viewer is not built yet");
+                }
                 library::Out::Move(ids, target) => {
                     if target == crate::library::TRASH_ID {
                         self.edit("moveEntriesToTrash", |d, _| crate::library::edit::trash(d, &ids));
@@ -816,13 +828,30 @@ impl App {
                     // popup points to, and that cancels it (onVisibleChanged -> cancel()).
                     Some(false) => {
                         self.library.selection.clear();
+                        self.library.page_selection.clear();
                         true
                     }
                     Some(true) => {
                         if self.tag_popup.modified {
                             let ids = std::mem::take(&mut self.library.selection);
+                            let pages = std::mem::take(&mut self.library.page_selection);
                             let (tags, keep) = (self.tag_popup.selected.clone(), self.tag_popup.partial.clone());
+                            if self.library.filter == actions::Filter::Tags {
+                                self.library.reset_tag_filter();
+                            }
+                            // TagUtils.setTagOnSelections: one setPageTags per document with
+                            // its selected pages, then setEntryTags per selected entry.
+                            let mut by_doc: Vec<(String, Vec<usize>)> = Vec::new();
+                            for (doc, pg) in pages {
+                                match by_doc.iter_mut().find(|(d, _)| *d == doc) {
+                                    Some((_, v)) => v.push(pg),
+                                    None => by_doc.push((doc, vec![pg])),
+                                }
+                            }
                             self.edit("setEntryTags", |d, _| {
+                                for (doc, pgs) in &by_doc {
+                                    crate::library::edit::set_page_tags(d, doc, pgs, &tags, &keep)?;
+                                }
                                 for id in &ids {
                                     crate::library::edit::set_entry_tags(d, id, &tags, &keep)?;
                                 }

@@ -44,6 +44,8 @@ pub struct Ctx {
     pub sel: Sel,
     /// movePageSelection.isMoving
     pub moving_pages: bool,
+    /// TagsView is the action handler: its pageTagSelection is not null.
+    pub tag_pages_selected: bool,
 }
 
 /// NavigatorSelection's members the conditions use (library.md).
@@ -235,6 +237,21 @@ const fn p(text: &'static str, visible: bool, enabled: bool) -> Props {
 
 pub fn props(a: A, c: &Ctx) -> Props {
     use A::*;
+    // TagsView.handleAction (main.md 9.10) answers these while the Tags view shows.
+    if c.filter == Some(Filter::Tags) {
+        match a {
+            Tag => return p("Tag", true, c.sel.size > 0 || c.tag_pages_selected),
+            Export | Duplicate | SelectAll | Cut | Copy | Move | Paste | Delete | OpenWindow | Bookmark | Rename => {
+                return Props { enabled: false, ..props_default(a, c) };
+            }
+            _ => {}
+        }
+    }
+    props_default(a, c)
+}
+
+fn props_default(a: A, c: &Ctx) -> Props {
+    use A::*;
     match a {
         Tag => p("Tag", true, c.can_tag()),
         OpenWindow => p("Open in a new window", true, c.can_open()),
@@ -411,6 +428,19 @@ pub fn match_shortcut(input: &eframe::egui::InputState, c: &Ctx) -> Option<A> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tags_view_handles_its_actions() {
+        use super::*;
+        let mut c = Ctx { active: true, logged_in: true, filter: Some(Filter::Tags), ..Ctx::default() };
+        assert!(!props(A::Tag, &c).enabled);
+        c.tag_pages_selected = true;
+        assert!(props(A::Tag, &c).enabled, "pages alone enable Tag");
+        c.sel.size = 1;
+        for a in [A::Export, A::Copy, A::Cut, A::Paste, A::Delete, A::Bookmark, A::Rename, A::SelectAll] {
+            assert!(!props(a, &c).enabled, "{a:?} is off in the Tags view");
+        }
+    }
     use super::*;
 
     fn library() -> Ctx {
