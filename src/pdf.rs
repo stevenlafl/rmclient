@@ -16,16 +16,18 @@ pub fn library_candidates() -> Vec<PathBuf> {
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         v.push(Pdfium::pdfium_platform_library_name_at_path(&dir));
     }
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "x64",
-        "aarch64" => "arm64",
-        "x86" => "x86",
-        a => a,
-    };
-    // scripts/fetch-pdfium.sh unpacks the library to lib/ (Linux, macOS) or bin/ (Windows).
-    let sub = if cfg!(windows) { "bin" } else { "lib" };
-    let vendor = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("vendor/pdfium/{}-{arch}/{sub}", std::env::consts::OS));
-    v.push(Pdfium::pdfium_platform_library_name_at_path(&vendor));
+    // A checkout's own builds also look where scripts/fetch-pdfium.sh unpacks it: lib/ on
+    // Linux and macOS, bin/ on Windows. Release builds do not, so they carry no build path.
+    if cfg!(debug_assertions) {
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            a => a,
+        };
+        let sub = if cfg!(windows) { "bin" } else { "lib" };
+        let vendor = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("vendor/pdfium/{}-{arch}/{sub}", std::env::consts::OS));
+        v.push(Pdfium::pdfium_platform_library_name_at_path(&vendor));
+    }
     v
 }
 
@@ -96,10 +98,8 @@ mod tests {
 
     #[test]
     fn renders_a_page_with_the_apps_pdfium() {
-        if pdfium().is_err() {
-            eprintln!("skipped: run scripts/fetch-pdfium.sh");
-            return;
-        }
+        // No skip: without the library this fails, saying to run scripts/fetch-pdfium.sh.
+        pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
         let pdf = square_pdf();
         assert_eq!(page_sizes(&pdf).unwrap(), vec![(100.0, 200.0)]);
         let r = render_page(&pdf, 0, 100).unwrap();
