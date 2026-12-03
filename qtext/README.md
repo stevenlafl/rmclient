@@ -27,4 +27,12 @@ data/ comes from Qt's generated tables:
 
 ## Tests
 `cargo test` runs the unit tests plus Unicode 17's LineBreakTest.txt and GraphemeBreakTest.txt,
-the same files and options Qt's tst_qtextboundaryfinder uses. Qt passes every case; so does this.
+the same files and options Qt's tst_qtextboundaryfinder uses (default algorithm only). Qt passes
+every case; so does this.
+
+scripts/compare-breaks.sh checks against the app itself: it runs the same strings (every case of
+both files plus some prose) through the Wine oracle, the app's own Qt with the options text
+layout uses (0x39), and diffs the attribute bytes and script runs. Last run (2026-12-03): 20,110
+strings, script runs equal in all, attributes different in 614, every one of them a string
+containing a script Qt tailors (the passes not ported yet). The script exits nonzero if any
+other string differs.
