@@ -285,6 +285,12 @@ impl Library {
     /// onGridZoomFactorChanged (EntryGridView.qml:42-62): a change that would push the columns
     /// past 2 or 16 is put back; otherwise it is kept, the view scrolls to the top and the
     /// value is saved as GridViewZoomFactor. Returns whether it was kept.
+    /// The grid width the zoom limit checks, for a grid the library does not draw (the page
+    /// overview shares gridZoomFactor).
+    pub fn set_grid_avail(&mut self, avail: f32) {
+        self.grid_avail = avail;
+    }
+
     pub fn set_zoom(&mut self, z: f32) -> bool {
         if !zoom_allowed(self.grid_avail, self.grid_zoom, z) {
             return false;

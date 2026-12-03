@@ -56,6 +56,8 @@ pub struct Ctx {
     pub moving_pages: bool,
     /// TagsView is the action handler: its pageTagSelection is not null.
     pub tag_pages_selected: bool,
+    /// PageOverview is visible and so the action handler (main.md 11.1).
+    pub page_overview: bool,
 }
 
 /// NavigatorSelection's members the conditions use (library.md).
@@ -247,6 +249,20 @@ const fn p(text: &'static str, visible: bool, enabled: bool) -> Props {
 
 pub fn props(a: A, c: &Ctx) -> Props {
     use A::*;
+    // PageOverview.handleAction (main.md 11.1). pageActionsEnabled: visible, no delete
+    // confirmation (not built) and Screen Share off. The page edits (Add page, Duplicate, Cut,
+    // Copy, Paste, Delete, Tag, Convert) are not built and stay disabled.
+    if c.page_overview {
+        let on = !c.screen_share_on;
+        match a {
+            Export | SelectAll | ZoomIn | ZoomOut | ZoomReset => return Props { enabled: on, ..props_default(a, c) },
+            CreateNew => return p("Add page", true, false),
+            Duplicate | Cut | Copy | Paste | Delete | Tag | ConvertPageToText | OpenWindow => {
+                return Props { enabled: false, ..props_default(a, c) };
+            }
+            _ => {}
+        }
+    }
     // TagsView.handleAction (main.md 9.10) answers these while the Tags view shows.
     if c.filter == Some(Filter::Tags) {
         match a {
@@ -443,6 +459,23 @@ pub fn match_shortcut(input: &eframe::egui::InputState, c: &Ctx) -> Option<A> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn page_overview_handles_its_actions() {
+        use super::*;
+        let doc = Some(DocCtx { scale_factor: 1.0, note_page: true });
+        let mut c = Ctx { active: true, logged_in: true, can_edit_documents: true, document_visible: true, page_overview: true, doc, ..Ctx::default() };
+        for a in [A::Export, A::SelectAll, A::ZoomIn, A::ZoomOut, A::ZoomReset] {
+            assert!(props(a, &c).enabled, "{a:?} is on in the overview");
+        }
+        // Not the document's fit actions, and the unbuilt page edits stay off.
+        for a in [A::Duplicate, A::Cut, A::Copy, A::Paste, A::Delete, A::Tag, A::CreateNew] {
+            assert!(!props(a, &c).enabled, "{a:?} is off until the page edits are built");
+        }
+        assert_eq!(props(A::CreateNew, &c).text, "Add page");
+        c.screen_share_on = true;
+        assert!(!props(A::Export, &c).enabled, "pageActionsEnabled needs Screen Share off");
+    }
 
     #[test]
     fn tags_view_handles_its_actions() {

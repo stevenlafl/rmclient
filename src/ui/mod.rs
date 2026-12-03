@@ -12,6 +12,7 @@ mod document;
 mod library;
 mod login;
 mod menu;
+mod overview;
 mod recovery;
 mod screenshare;
 mod sheets;
@@ -193,7 +194,8 @@ pub struct App {
     document: Option<document::DocumentView>,
     /// Dev hook RMCLIENT_OPEN_DOCUMENT=<id>: opens that document once it is in the library;
     /// `export:<id>` selects it and opens the Export dialog instead; `select:<id>` only selects
-    /// its tile; `view-export:<id>` opens it and then Export (page mode).
+    /// its tile; `view-export:<id>` opens it and then Export (page mode); `overview:<id>` opens
+    /// it and its page overview with page 1 selected.
     auto_open: Option<String>,
 }
 
@@ -882,8 +884,10 @@ impl App {
         );
         Ctx {
             active: !blocking && !wizard_visible && !self.settings.open() && !screen_share_on && !self.recovery.visible,
-            // The document view is the only viewer in this build.
-            viewing: self.document.is_some(),
+            // The document view is the only viewer in this build; not while its page overview
+            // shows (main.qml:111).
+            viewing: self.document.as_ref().is_some_and(|d| d.overview.is_none()),
+            page_overview: self.document.as_ref().is_some_and(|d| d.overview.is_some()),
             screen_share_on,
             search_view_visible: self.library.search_visible,
             document_visible: self.document.is_some(),
@@ -924,6 +928,21 @@ impl App {
         }
         match a {
             A::FullScreen => self.toggle_active_fullscreen(ctx),
+            // PageOverview.handleAction: the grid zoom, select all (main.md 11.1).
+            A::ZoomIn | A::ZoomOut | A::ZoomReset | A::SelectAll if c.page_overview => {
+                let z = self.library.grid_zoom;
+                match a {
+                    A::ZoomIn => _ = self.library.set_zoom(z + 1.0),
+                    A::ZoomOut => _ = self.library.set_zoom(z - 1.0),
+                    A::ZoomReset => _ = self.library.set_zoom(1.0),
+                    _ => {
+                        if let Some(d) = self.document.as_mut() {
+                            let n = d.doc.pages.len();
+                            d.overview.as_mut().unwrap().select_all(n);
+                        }
+                    }
+                }
+            }
             A::ZoomIn if self.document.is_some() => self.document.as_mut().unwrap().zoom_in(),
             A::ZoomOut if self.document.is_some() => self.document.as_mut().unwrap().zoom_out(),
             A::ZoomReset if self.document.is_some() => self.document.as_mut().unwrap().set_zoom(1.0),
@@ -1076,28 +1095,13 @@ impl App {
                 // While viewing, DocumentView's onExportFiles opens page mode on the current
                 // page (main.qml's handler is off then); else open(selection, []). None selected
                 // warns and stays closed.
+                // In the page overview its exportAction opens it on the selected pages.
                 let (docs, pages): (Vec<String>, Vec<usize>) = match &self.document {
+                    Some(d) if d.overview.is_some() => (vec![d.id.clone()], d.overview.as_ref().unwrap().selection.clone()),
                     Some(d) => (vec![d.id.clone()], vec![d.current]),
                     None => (self.library.selection.iter().filter(|id| self.entries.iter().any(|e| &e.id == *id && e.kind == crate::library::Kind::Document)).cloned().collect(), Vec::new()),
                 };
-                self.export_pages = pages;
-                if docs.is_empty() {
-                    log::warn!("No document selected for export.");
-                } else {
-                    // open(): every locked document gets a password dialog while no password is
-                    // set; each one created is shown over the last.
-                    self.export_pw = if self.export_password.is_empty() {
-                        docs.iter()
-                            .filter_map(|id| self.entries.iter().find(|e| &e.id == id && e.locked_by_password))
-                            .map(|e| PasswordDialog { id: e.id.clone(), page: None, name: e.name.clone(), text: String::new(), show: false, invalid: false, fresh: true })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    self.export_ids = docs;
-                    self.export_dialog = (crate::export::Format::Pdf, true);
-                    self.dialog = Some(Dialog::Export);
-                }
+                self.export_open(docs, pages);
             }
             // closeAction in the main window: hide an open document; nothing else on Windows.
             A::Close => {}
@@ -1228,13 +1232,20 @@ impl App {
         let hook = self.auto_open.clone();
         if let Some(h) = hook {
             let (mode, id) = match h.split_once(':') {
-                Some((m @ ("export" | "select" | "view-export"), i)) => (m, i.to_owned()),
+                Some((m @ ("export" | "select" | "view-export" | "overview"), i)) => (m, i.to_owned()),
                 _ => ("open", h.clone()),
             };
             if self.entries.iter().any(|e| e.id == id) {
                 self.auto_open = None;
                 if mode == "select" {
                     self.library.selection = vec![id];
+                } else if mode == "overview" {
+                    self.open_document(&ctx, &id, None);
+                    if let Some(d) = self.document.as_mut() {
+                        let mut o = overview::PageOverview::open(d.current);
+                        o.selection = vec![1.min(d.doc.pages.len().saturating_sub(1))];
+                        d.overview = Some(o);
+                    }
                 } else if mode == "view-export" {
                     self.open_document(&ctx, &id, None);
                     self.run(&ctx, A::Export);
@@ -1425,6 +1436,9 @@ impl App {
         let now = ui.input(|i| i.time);
         let can_edit = self.client_edit;
         let Some(doc) = self.document.as_mut() else { return };
+        if doc.overview.is_some() {
+            return self.overview_screen(ui, now, can_edit);
+        }
         let outs = doc.ui(ui, now, can_edit);
         // onInvalidPassword: the document locks itself and the flag is stored.
         if std::mem::take(&mut doc.invalid_password) {
@@ -1448,6 +1462,62 @@ impl App {
                     return;
                 }
                 document::Out::NotBuilt(what) => log::info!("document view: {what} is not built yet"),
+                document::Out::Overview => doc.overview = Some(overview::PageOverview::open(doc.current)),
+            }
+        }
+    }
+
+    /// ExportDialog.open(ids, pages) (dialogs.md 3.3): pages empty for whole documents. None
+    /// selected warns and stays closed.
+    fn export_open(&mut self, docs: Vec<String>, pages: Vec<usize>) {
+        self.export_pages = pages;
+        if docs.is_empty() {
+            log::warn!("No document selected for export.");
+        } else {
+            // open(): every locked document gets a password dialog while no password is
+            // set; each one created is shown over the last.
+            self.export_pw = if self.export_password.is_empty() {
+                docs.iter()
+                    .filter_map(|id| self.entries.iter().find(|e| &e.id == id && e.locked_by_password))
+                    .map(|e| PasswordDialog { id: e.id.clone(), page: None, name: e.name.clone(), text: String::new(), show: false, invalid: false, fresh: true })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.export_ids = docs;
+            self.export_dialog = (crate::export::Format::Pdf, true);
+            self.dialog = Some(Dialog::Export);
+        }
+    }
+
+    /// PageOverview over the document (main.md 11).
+    fn overview_screen(&mut self, ui: &mut egui::Ui, now: f64, can_edit: bool) {
+        let Some(doc) = self.document.as_mut() else { return };
+        let entry = self.entries.iter().find(|e| e.id == doc.id);
+        let portrait = !crate::export::is_landscape(&doc.doc.dir, &doc.id);
+        let count = doc.doc.pages.len();
+        let zoom = self.library.grid_zoom;
+        let Some(ov) = doc.overview.as_mut() else { return };
+        let outs = ov.ui(ui, &doc.name, count, portrait, entry, self.library.covers.get_mut(), zoom, can_edit);
+        self.library.set_grid_avail(ov.avail);
+        for o in outs {
+            let Some(doc) = self.document.as_mut() else { return };
+            match o {
+                // hide(); onClosed clears the page selection.
+                overview::Out::Close => doc.overview = None,
+                // openPage: the document's current page, then hide; onDeactivated goes there.
+                overview::Out::Open(n) => {
+                    doc.overview = None;
+                    doc.go_to_page(n, now);
+                }
+                overview::Out::Export(pages) => {
+                    let id = doc.id.clone();
+                    self.export_open(vec![id], pages);
+                }
+                overview::Out::Zoom(steps) => {
+                    self.library.set_zoom(self.library.grid_zoom + steps);
+                }
+                overview::Out::NotBuilt(what) => log::info!("page overview: {what} is not built yet"),
             }
         }
     }

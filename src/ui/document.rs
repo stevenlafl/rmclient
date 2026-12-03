@@ -23,6 +23,8 @@ pub enum Out {
     Close,
     /// A header button whose feature is not built.
     NotBuilt(&'static str),
+    /// The Page overview button: openPageOverview() (main.md 10.1).
+    Overview,
 }
 
 pub struct DocumentView {
@@ -45,6 +47,8 @@ pub struct DocumentView {
     tex: Option<(TextureHandle, (usize, u64, [i64; 4]))>,
     label_until: f64,
     viewport: Rect,
+    /// The PageOverview sheet while it is visible.
+    pub overview: Option<super::overview::PageOverview>,
 }
 
 impl DocumentView {
@@ -69,6 +73,7 @@ impl DocumentView {
             tex: None,
             label_until: now + PAGE_LABEL_MS,
             viewport: Rect::NOTHING,
+            overview: None,
         };
         // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
         // then not a page and setLastOpenedPage clamps on close.
@@ -260,7 +265,7 @@ impl DocumentView {
             }
             ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), Color32::BLACK);
             if resp.clicked() {
-                out.push(Out::NotBuilt(tip));
+                out.push(if tip == "Page overview" { Out::Overview } else { Out::NotBuilt(tip) });
             }
         }
     }
