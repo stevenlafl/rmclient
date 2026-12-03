@@ -120,6 +120,8 @@ pub struct App {
     naming_text: String,
     naming_fresh: bool,
     tag_popup: sheets::TagPopup,
+    /// Files picked in FileImportDialog, delivered from its thread.
+    picked: Arc<Mutex<Option<Vec<std::path::PathBuf>>>>,
 }
 
 impl App {
@@ -166,12 +168,31 @@ impl App {
             naming_text: String::new(),
             naming_fresh: false,
             tag_popup: sheets::TagPopup::default(),
+            picked: Arc::default(),
         }
     }
 
     pub fn with_sync_kick(mut self, k: SyncKick) -> Self {
         self.sync_kick = Some(k);
         self
+    }
+
+    fn import(&mut self, files: Vec<std::path::PathBuf>) {
+        let parent = self.library.dir.clone();
+        let mut failed = Vec::new();
+        self.edit("importFromUrls", |d, _| {
+            for r in crate::library::edit::import_files(d, &files, &parent) {
+                if let Err(e) = r {
+                    failed.push(format!("{e:#}"));
+                }
+            }
+            Ok(())
+        });
+        if let Some(e) = failed.first() {
+            // Not the app's message: its import failure notification was not traced.
+            self.toast = Some((e.clone(), 0.0));
+            self.toast_pending = true;
+        }
     }
 
     pub fn with_writable(mut self, w: bool) -> Self {
@@ -339,6 +360,24 @@ impl App {
             A::About => self.dialog = Some(Dialog::About),
             A::WhatsNew => self.dialog = Some(Dialog::WhatsNew),
             // onTag: Library.tagLabels(), the tags of every selected entry, show().
+            // FileImportDialog (desktop/FileImportDialog.qml:8-9): the portal's file picker, then
+            // importFromUrls(urls, current folder).
+            A::ImportFiles => {
+                let (slot, ctx) = (self.picked.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                    let files = rt.block_on(
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Select files to import")
+                            .add_filter("Document files", &["pdf", "epub", "rmdoc"])
+                            .pick_files(),
+                    );
+                    if let Some(files) = files {
+                        *slot.lock().unwrap() = Some(files.into_iter().map(|f| f.path().to_owned()).collect());
+                        ctx.request_repaint();
+                    }
+                });
+            }
             A::Tag => {
                 let per_entry: Vec<Vec<String>> = self
                     .library
@@ -871,6 +910,20 @@ impl eframe::App for App {
     /// Runs before every pass and also while the main window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut any = false;
+        let picked = self.picked.lock().unwrap().take();
+        if let Some(files) = picked {
+            self.import(files);
+        }
+        // DropManager.handleDropped for an external drop on the grid: importFromUrls into the
+        // current folder, only when every file is supported (supportedFormat).
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if !dropped.is_empty() && self.logged_in && !self.library.in_trash() {
+            if dropped.iter().all(|p| crate::library::edit::is_supported_format(p)) {
+                self.import(dropped);
+            } else {
+                log::info!("drop refused: unsupported file in {dropped:?}");
+            }
+        }
         while let Ok(e) = self.events.try_recv() {
             self.event(ctx, e);
             any = true;
@@ -1110,6 +1163,34 @@ mod tests {
         app.run(&ctx, A::Restore);
         assert_eq!(app.entries.iter().find(|e| e.id == a).unwrap().parent, "trash");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// importFromUrls from the picker or a drop: an .rmdoc lands in the current folder, a PDF
+    /// says it is not built yet, an unsupported file is skipped.
+    #[test]
+    fn import_files_into_the_current_folder() {
+        use crate::library::edit;
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let base = std::env::temp_dir().join(format!("rmclient-import-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("library");
+        let f = edit::create_collection(&dir, "", "In").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.library.navigate_to(&f);
+        let bundle = base.join("Doc.rmdoc");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&bundle).unwrap());
+        z.start_file("22222222-2222-4222-8222-222222222222.metadata", zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut z, br#"{"visibleName":"From bundle"}"#).unwrap();
+        z.finish().unwrap();
+        std::fs::write(base.join("a.pdf"), b"%PDF").unwrap();
+        std::fs::write(base.join("a.txt"), b"x").unwrap();
+        app.import(vec![bundle, base.join("a.txt"), base.join("a.pdf")]);
+        let e = app.entries.iter().find(|e| e.name == "From bundle").expect("imported");
+        assert_eq!(e.parent, f);
+        assert_eq!(app.entries.len(), 2, "the .txt and the PDF add nothing");
+        assert!(app.toast.as_ref().unwrap().0.contains("not built"));
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// RecoveryPopup ignores Escape, so the Recovery page under it must stay.

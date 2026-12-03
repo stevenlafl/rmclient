@@ -464,6 +464,33 @@ pub mod edit {
         Ok(id)
     }
 
+    /// isSupportedFormat (FUN_1404a11c0): the file name's suffix, lower-cased, is pdf, epub or
+    /// rmdoc.
+    pub fn is_supported_format(p: &Path) -> bool {
+        p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["pdf", "epub", "rmdoc"].contains(&e.to_lowercase().as_str()))
+    }
+
+    /// importFromUrls (FUN_1404a0b30): each unsupported file logs "unsupported file type: {}"
+    /// and is skipped; each supported one is imported into `parent`. PDF and EPUB import (a
+    /// new Document with generated cPages, the page count and title from the renderer) is not
+    /// built. Returns one result per supported file.
+    pub fn import_files(dir: &Path, files: &[std::path::PathBuf], parent: &str) -> Vec<Result<String>> {
+        let mut out = Vec::new();
+        for f in files {
+            if !is_supported_format(f) {
+                log::warn!("unsupported file type: {}", f.display());
+                continue;
+            }
+            let rmdoc = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmdoc"));
+            out.push(if rmdoc {
+                import_rmdoc(dir, f, parent).inspect_err(|e| log::warn!("Something went wrong when importing {}: {e:#}", f.display()))
+            } else {
+                Err(anyhow::anyhow!("PDF and EPUB import are not built yet: {}", f.display()))
+            });
+        }
+        out
+    }
+
     /// cloneEntry(docId, collectionId) (FUN_1404dc640, Document::clone FUN_14065a590): a new
     /// document with a new id, named `tr("%1 copy")` through uniqueVisibleName, in `target`.
     /// The app builds the new Document from the source's .content (so page ids are kept) and
@@ -475,15 +502,26 @@ pub mod edit {
     pub fn clone(dir: &Path, all: &[super::Entry], id: &str, target: &str) -> Result<String> {
         let src = all.iter().find(|e| e.id == id).with_context(|| format!("Invalid source document {id}"))?;
         ensure!(src.kind == super::Kind::Document, "Invalid source document {id}");
-        let new = uuid::Uuid::new_v4().to_string();
         let name = super::unique_visible_name(all, &format!("{} copy", src.name));
-        for f in std::fs::read_dir(dir)?.flatten() {
+        let new = clone_document(dir, id, dir, &name, &src.parent)?;
+        if src.parent != target {
+            move_entry(dir, &new, target)?;
+        }
+        log::info!("Cloning {id:?} to {new:?}");
+        Ok(new)
+    }
+
+    /// Document::clone's file side: a new id, every file of `id` in `from` copied into `to`
+    /// under it, and the new Document's own metadata (see `clone`).
+    fn clone_document(from: &Path, id: &str, to: &Path, name: &str, parent: &str) -> Result<String> {
+        let new = uuid::Uuid::new_v4().to_string();
+        for f in std::fs::read_dir(from)?.flatten() {
             let n = f.file_name().to_string_lossy().into_owned();
             let Some(rest) = n.strip_prefix(id) else { continue };
             if !(rest.starts_with('.') || rest.is_empty()) || [".metadata", ".tombstone", ".remote", ".local"].iter().any(|x| rest.ends_with(x)) {
                 continue;
             }
-            copy_tree(&f.path(), &dir.join(format!("{new}{rest}")))?;
+            copy_tree(&f.path(), &to.join(format!("{new}{rest}")))?;
         }
         let now = now_ms();
         let m = json!({
@@ -492,19 +530,52 @@ pub mod edit {
             "lastOpened": "0",
             "lastOpenedPage": 0,
             "new": false,
-            "parent": src.parent,
+            "parent": parent,
             "pinned": false,
             "source": "",
             "type": "DocumentType",
             "visibleName": name,
         });
         let Value::Object(m) = m else { unreachable!() };
-        write_json(&dir.join(format!("{new}.metadata")), &m)?;
-        if src.parent != target {
-            move_entry(dir, &new, target)?;
-        }
-        log::info!("Cloning {id:?} to {new:?}");
+        write_json(&to.join(format!("{new}.metadata")), &m)?;
         Ok(new)
+    }
+
+    /// importBundle (documentimporter.cpp FUN_14049fbf0) for an `.rmdoc`: a zip whose first
+    /// `<uuid>.metadata` entry names the document ("bundle is empty", "bundle doesn't contain an
+    /// rM Document.."); it is unpacked into an import folder, loaded, and cloned under its own
+    /// visibleName (no " copy", no uniqueVisibleName), then the import folder is removed.
+    /// Putting it in `parent` is inferred: where the bundle path sets the parent was not traced.
+    pub fn import_rmdoc(dir: &Path, bundle: &Path, parent: &str) -> Result<String> {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(bundle)?).with_context(|| format!("Incorrect archive file {bundle:?}"))?;
+        ensure!(!zip.is_empty(), "bundle is empty");
+        let id = (0..zip.len())
+            .filter_map(|i| zip.name_for_index(i).map(str::to_owned))
+            .find_map(|n| n.strip_suffix(".metadata").filter(|s| uuid::Uuid::parse_str(s).is_ok()).map(str::to_owned))
+            .context("bundle doesn't contain an rM Document..")?;
+        let work = dir.with_file_name(format!("imports-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&work).with_context(|| format!("Failed to create directory {work:?}"))?;
+        let res = (|| {
+            for i in 0..zip.len() {
+                let mut f = zip.by_index(i)?;
+                // Only the document's own files, and never outside the import folder.
+                let Some(rel) = f.enclosed_name() else { continue };
+                if !rel.to_string_lossy().starts_with(&id) || f.is_dir() {
+                    continue;
+                }
+                let out = work.join(rel);
+                std::fs::create_dir_all(out.parent().unwrap())?;
+                std::io::copy(&mut f, &mut std::fs::File::create(&out)?).context("Failed to unpack")?;
+            }
+            let meta = read_meta(&work, &id).context("Failed to load import")?;
+            let name = meta.get("visibleName").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let parent = if parent.is_empty() || dir.join(format!("{parent}.metadata")).is_file() { parent } else { "" };
+            clone_document(&work, &id, dir, &name, parent)
+        })();
+        if let Err(e) = std::fs::remove_dir_all(&work) {
+            log::warn!("Failed to remove import directory {work:?}: {e}");
+        }
+        res
     }
 
     fn copy_tree(from: &Path, to: &Path) -> Result<()> {
@@ -727,6 +798,26 @@ mod tests {
         assert!(dir.join(format!("{c1}.content")).exists() && !dir.join(format!("{c1}.tombstone")).exists());
         assert!(!std::fs::read_to_string(dir.join(format!("{c1}.metadata"))).unwrap().contains("tags"));
         assert!(edit::clone(&dir, &all, &odd, "").is_err(), "folders cannot be copied");
+
+        // .rmdoc import: the bundle's document under a new id, its own name, in the target.
+        let bundle = dir.with_file_name("t.rmdoc");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&bundle).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            let bid = "11111111-1111-4111-8111-111111111111";
+            for (n, b) in [(format!("{bid}.content"), &b"{}"[..]), (format!("{bid}.metadata"), br#"{"visibleName":"Bundled","parent":"elsewhere"}"#), (format!("{bid}/p.rm"), b"rm"), ("../evil".into(), b"x")] {
+                z.start_file(n, o).unwrap();
+                std::io::Write::write_all(&mut z, b).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let im = edit::import_rmdoc(&dir, &bundle, &odd).unwrap();
+        let e = load(&dir).into_iter().find(|e| e.id == im).unwrap();
+        assert_eq!((e.name.as_str(), e.parent.as_str()), ("Bundled", odd.as_str()));
+        assert_eq!(std::fs::read(dir.join(format!("{im}/p.rm"))).unwrap(), b"rm");
+        assert!(!dir.with_file_name("evil").exists());
+        assert!(std::fs::read_dir(dir.parent().unwrap()).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().starts_with("imports-")));
+        std::fs::remove_file(&bundle).unwrap();
 
         // Tags: added with a timestamp, kept by keepTags, dropped otherwise.
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
