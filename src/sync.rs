@@ -341,8 +341,8 @@ pub struct FileRec {
 /// An entry (document or folder) as a tree records it.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
-    /// The entry schema's hash; empty when the record no longer matches a schema on the server
-    /// (it holds a file in conflict), so the schema is fetched again.
+    /// The entry schema's hash; empty when the record matches no schema on the server, so the
+    /// schema is fetched again.
     pub hash: String,
     /// The schema version the entry was read or written with.
     pub version: u32,
@@ -1046,6 +1046,10 @@ impl Syncer {
                         log::info!(" - resolve: remove locally: {n}");
                         remove_file(&self.library, n)?;
                         cache.remove(n);
+                        // handleResolution case 4 only marks ForLocalRemove: no final hash, so
+                        // the entry's next schema leaves the file out. The server holds it until
+                        // then (a resource with no page can still be on the server).
+                        *server_slot = sf.cloned();
                     }
                     Res::RemoveOnServer => {
                         log::info!(" - resolve: remove on server: {n}");
@@ -1128,9 +1132,6 @@ impl Syncer {
             if !server_files.is_empty() {
                 let mut e = s.cloned().unwrap_or_default();
                 e.files = server_files;
-                if s.is_none() {
-                    e.hash = String::new();
-                }
                 kept_entries.push((id.clone(), e));
             }
             if final_files.is_empty() {

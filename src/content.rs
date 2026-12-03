@@ -9,7 +9,8 @@ use std::path::Path;
 /// What the resolver decided (SyncConflict::Choice, applied by processSyncConflict).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Resolution {
-    /// Choice 0: neither side's page list matches the page files on disk. Nothing changes.
+    /// Choice 0: no resolution (for .content, neither side's page list matches the page files
+    /// on disk). Sync leaves the server's copy as `<file>.remote` and uploads ours next run.
     Unresolved,
     /// Choice 1: keep our file.
     Ours,

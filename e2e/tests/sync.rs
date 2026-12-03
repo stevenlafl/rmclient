@@ -468,6 +468,24 @@ async fn local_edits_upload() {
     assert_eq!(read(&m.library, &format!("{doc}.content")), read(&lib, &format!("{doc}.content")));
     docs.get_mut(doc).unwrap()[0].1 = read(&lib, &format!("{doc}.content"));
 
+    // Resources: one under page p1 comes down; one with no page (no zz.rm) is removed locally,
+    // so the entry's schema goes up without it and the server drops it (handleResolution case 4
+    // leaves no final hash). The next run is clean.
+    let (owned, orphan) = (format!("{doc}/p1/img.png"), format!("{doc}/zz/img.png"));
+    docs.get_mut(doc).unwrap().push((owned.clone(), b"image".to_vec()));
+    docs.get_mut(doc).unwrap().push((orphan.clone(), b"stray".to_vec()));
+    w.publish(&docs).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_fetched, o.files_uploaded, o.entries_uploaded), (1, 0, 1), "{o:?}");
+    assert_eq!(read(&lib, &owned), b"image");
+    assert!(!lib.join(&orphan).exists());
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_fetched, o.files_uploaded, o.entries_uploaded), (0, 0, 0), "{o:?}");
+    m.run(&user).await.unwrap();
+    assert_eq!(read(&m.library, &owned), b"image");
+    assert!(!m.library.join(&orphan).exists());
+    docs.get_mut(doc).unwrap().retain(|(n, _)| *n != orphan);
+
     // An emptied library (tree kept) is not a delete: no tombstones, so it all comes back and
     // the root does not move.
     let before = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json::<Vec<[String; 5]>>().await.unwrap().len();
