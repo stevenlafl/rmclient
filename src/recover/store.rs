@@ -56,13 +56,17 @@ pub fn listing(dir: &Path) -> String {
     s
 }
 
-/// `artifacts --clear`: delete everything in the artifacts folder, keeping the folder.
-pub fn clear(dir: &Path) -> Result<()> {
+/// `artifacts --clear`: delete everything in the artifacts folder, keeping the folder; returns
+/// how many top-level entries went (the exe's `Removed {} things.`, seen under Wine:
+/// docs/traces/captures/rm_recover-artifacts-clear.txt).
+pub fn clear(dir: &Path) -> std::io::Result<usize> {
+    let mut n = 0;
     for e in std::fs::read_dir(dir)? {
         let p = e?.path();
         if p.is_dir() { std::fs::remove_dir_all(&p)? } else { std::fs::remove_file(&p)? }
+        n += 1;
     }
-    Ok(())
+    Ok(n)
 }
 
 fn client() -> Result<reqwest::Client> {

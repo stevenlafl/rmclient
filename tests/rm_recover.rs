@@ -236,10 +236,12 @@ fn discovery_refuses_what_is_not_one_device_in_boot_rom_mode() {
     put(&r.tmp.join("reMarkable/data/leftover.bin"), b"12345");
     let (_, out) = r.run(&["artifacts"], "");
     assert!(out.contains("Artifacts dir: ") && out.contains("F leftover.bin 5 bytes\n"), "{out}");
-    // --clear prints the folder and removes it, with no listing.
+    // --clear prints the folder and how many entries it removed, keeping the folder, with no
+    // listing (the uuu-scripts folder and leftover.bin here; --uuu kept uuu out of it).
     let (ok, out) = r.run(&["artifacts", "--clear"], "");
-    assert!(ok && out.starts_with("Artifacts dir: ") && out.lines().count() == 1, "{out}");
-    assert!(!r.tmp.join("reMarkable/data").exists());
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(ok && lines.len() == 2 && lines[0].starts_with("Artifacts dir: ") && lines[1] == "Removed 2 things.", "{out}");
+    assert_eq!(std::fs::read_dir(r.tmp.join("reMarkable/data")).unwrap().count(), 0);
     let (_, out) = r.run(&["check-version"], "");
     assert!(out.contains("Latest release: \tVersion { major: 1, minor: 14, patch: 2 }\n\t\tthis version has changes based on a version older than the latest release"), "{out}");
     let _ = std::fs::remove_dir_all(&r.root);

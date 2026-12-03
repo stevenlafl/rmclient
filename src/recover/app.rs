@@ -24,10 +24,11 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
         Command::Artifacts { clear } => {
             let dir = store::artifacts_dir().map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
             if *clear {
-                // FUN_14015ee40: the folder's name, then the folder removed (remove_dir_all,
-                // inferred from the decompile); no listing.
+                // FUN_14015ee40: the folder's name, then its entries removed and counted; the
+                // folder stays and no listing is printed (captured under Wine).
                 trace::print(&format!("Artifacts dir: {}\n", dir.display()));
-                std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
+                let n = store::clear(&dir).map_err(Error::Io)?;
+                trace::print(&format!("Removed {n} things.\n"));
             } else {
                 trace::print(&store::listing(&dir));
             }
