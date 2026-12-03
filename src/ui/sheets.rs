@@ -348,6 +348,8 @@ pub struct TagPopup {
     pub modified: bool,
     pub create_mode: bool,
     pub input: String,
+    /// showAllDialog: every visible tag over the whole window ("View all").
+    pub show_all: bool,
 }
 
 /// maxTagsInPopup.
@@ -424,6 +426,10 @@ impl TagPopup {
 /// hides the Tag button and so cancels the popup), None while open.
 pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<bool> {
     let r = ui.max_rect();
+    if p.show_all {
+        all_tags(ui, p, r);
+        return None;
+    }
     let outside = ui.interact(r, ui.scope_id().with("tag-outside"), Sense::click());
     let card = egui::Rect::from_center_size(r.center(), Vec2::new(350.0, if p.create_mode { 180.0 } else { 320.0 }));
     ui.painter().rect_filled(card, 4.0, LIGHT);
@@ -456,7 +462,7 @@ pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<
                 }
             });
         } else {
-            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+            let flow = egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let shown: Vec<String> = p.visible_tags.iter().take(MAX_TAGS_IN_POPUP).cloned().collect();
                     for t in shown {
@@ -474,6 +480,12 @@ pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<
                     }
                 });
             });
+            // viewAllVisible: the Flow is taller than its box (here the 200 px scroll area), or
+            // the list was cut at maxTagsInPopup.
+            let overflow = flow.content_size.y > flow.inner_rect.height() + 0.5 || p.visible_tags.len() > MAX_TAGS_IN_POPUP;
+            if overflow && ui.button("View all \u{203a}").clicked() {
+                p.show_all = true;
+            }
             ui.add_space(15.0);
             if ui.button("+ New tag").clicked() {
                 p.create_mode = true;
@@ -482,6 +494,43 @@ pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<
         }
     });
     res
+}
+
+/// showAllDialog (TagSelectionPopup.qml:241-310): a light page over the window with a dark
+/// header bar (Close on the left, "Your tags" centred) and every visible tag in two columns,
+/// filled top to bottom; a click toggles the tag. Close returns to the popup.
+fn all_tags(ui: &mut egui::Ui, p: &mut TagPopup, r: egui::Rect) {
+    // Swallow clicks so nothing behind the page gets them.
+    ui.interact(r, ui.scope_id().with("all-tags"), Sense::click());
+    ui.painter().rect_filled(r, 0.0, LIGHT);
+    let head = egui::Rect::from_min_size(r.min, Vec2::new(r.width(), 64.0));
+    ui.painter().rect_filled(head, 0.0, DARK);
+    ui.painter().text(head.center(), egui::Align2::CENTER_CENTER, "Your tags", egui::FontId::proportional(18.0), LIGHT);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(head.min + Vec2::new(16.0, 16.0), Vec2::new(120.0, 32.0))), |ui| {
+        if ui.add(egui::Button::new(RichText::new("Close").color(LIGHT)).frame(false)).clicked() {
+            p.show_all = false;
+        }
+    });
+    let body = egui::Rect::from_min_max(egui::pos2(r.left() + 24.0, head.bottom() + 24.0), r.max - Vec2::new(24.0, 24.0));
+    let cell_h = 35.0;
+    let rows = ((body.height() / cell_h).floor() as usize).max(1);
+    let cell_w = body.width() / 2.0;
+    let tags = p.visible_tags.clone();
+    for (i, t) in tags.iter().enumerate() {
+        // FlowTopToBottom in a non-interactive view: what does not fit is not shown.
+        let (col, row) = (i / rows, i % rows);
+        if col > 1 {
+            break;
+        }
+        let cell = egui::Rect::from_min_size(body.min + Vec2::new(col as f32 * cell_w, row as f32 * cell_h), Vec2::new(cell_w, cell_h));
+        let sel = p.selected.contains(t) || p.partial.contains(t);
+        let mark = if p.selected.contains(t) { "\u{2713} " } else if p.partial.contains(t) { "\u{2012} " } else { "" };
+        ui.scope_builder(egui::UiBuilder::new().max_rect(cell), |ui| {
+            if ui.add(egui::Button::new(format!("{mark}{t}")).selected(sel)).clicked() {
+                p.toggle(t);
+            }
+        });
+    }
 }
 
 /// NamingDialog (dialogs.md 3.5): title, `Name`, the field, and a `Create` button. Returns
