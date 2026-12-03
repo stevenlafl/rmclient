@@ -64,7 +64,7 @@ struct Clip {
 }
 
 /// Where library edits ask the sync task for a run (main.rs fills it per login).
-pub type SyncKick = Arc<Mutex<Option<UnboundedSender<()>>>>;
+pub type SyncKick = Arc<Mutex<Option<UnboundedSender<crate::sync::Request>>>>;
 
 pub struct App {
     cmds: UnboundedSender<Cmd>,
@@ -255,9 +255,15 @@ impl App {
         if let Err(e) = f(&dir, &self.entries) {
             log::warn!("{what}: {e:#}");
         }
-        self.entries = crate::library::load(&dir);
-        if let Some(tx) = self.sync_kick.as_ref().and_then(|k| k.lock().unwrap().clone()) {
-            tx.send(()).ok();
+        let before = std::mem::replace(&mut self.entries, crate::library::load(&dir));
+        // An entry sync for the entries the edit changed, added or removed (requestEntrySync
+        // FUN_140137620; that the app asks one per library edit is inferred, see ISSUES.md).
+        let mut ids: Vec<String> = self.entries.iter().filter(|e| !before.contains(e)).map(|e| e.id.clone()).collect();
+        ids.extend(before.iter().filter(|b| !self.entries.iter().any(|e| e.id == b.id)).map(|b| b.id.clone()));
+        if let Some(tx) = self.sync_kick.as_ref().and_then(|k| k.lock().unwrap().clone())
+            && !ids.is_empty()
+        {
+            tx.send(crate::sync::Request { logout: false, entries: ids }).ok();
         }
     }
 
@@ -1108,7 +1114,7 @@ mod tests {
         app.library.selection = vec![a.clone()];
         app.run(&ctx, A::Bookmark);
         assert!(app.entries.iter().any(|e| e.id == a && e.pinned));
-        assert!(krx.try_recv().is_ok(), "an edit asks for a sync run");
+        assert_eq!(krx.try_recv().unwrap().entries, vec![a.clone()], "an edit asks for an entry sync");
 
         // Cut B, paste into A: B moves; pasting again would clone, so nothing moves.
         app.library.selection = vec![b.clone()];

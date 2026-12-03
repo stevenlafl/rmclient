@@ -657,6 +657,33 @@ pub struct Outcome {
     pub writes_skipped: bool,
     /// Schemas whose text does not hash to the hash they were fetched by (logged, not fatal).
     pub hash_mismatches: Vec<String>,
+    /// The entries whose resolved conflict asked for that run (requestEntrySync's ids).
+    pub again_entries: Vec<String>,
+}
+
+/// A sync request, as the app's DocumentSyncInterfaceHelper builds one (requestEntrySync
+/// FUN_140137620): no entry ids for a full sync, or the ids of the entries that changed, which
+/// gather while no full sync is pending (+0xb8). A logout request sets `logout` (request+0x30).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Request {
+    pub logout: bool,
+    pub entries: Vec<String>,
+}
+
+impl Request {
+    /// Folds a later request into a pending one: a full sync absorbs entry ids.
+    pub fn merge(&mut self, other: Request) {
+        self.logout |= other.logout;
+        if self.entries.is_empty() || other.entries.is_empty() {
+            self.entries.clear();
+        } else {
+            for id in other.entries {
+                if !self.entries.contains(&id) {
+                    self.entries.push(id);
+                }
+            }
+        }
+    }
 }
 
 /// Files whose conflicts have a resolver that can do other than take the server's copy (XoApp
@@ -852,13 +879,15 @@ impl Syncer {
 
     /// RequestMissingHashes (state 4; request-missing-hashes.cpp FUN_1401f77f0): hashes the
     /// server says it lacks. GET /sync/v3/missing when the root reply had hasMissingHashes
-    /// (DownloadMissingHashesJob FUN_1402b0460), and on a logout run POST /sync/v3/check-files
-    /// for every server entry with reason Logout ("Logout request - checking {} entries"). Per
+    /// (DownloadMissingHashesJob FUN_1402b0460), and POST /sync/v3/check-files: on a logout run
+    /// for every server entry with reason Logout ("Logout request - checking {} entries"),
+    /// otherwise for the request's entry ids with reason Archive (enum 2 in the table at
+    /// 0x141018b88: Other, Logout, Archive). Per
     /// entry (addCheckMissingHashJobsForEntry FUN_1401f7ed0, FUN_1401fa740) `files` is the
     /// entry schema's server hash, then each of its files' server hashes, in jobs of at most
     /// 500 (FUN_1402af670: a job holding 500 is sent and a new one started); `filename` is the
     /// entry id. Both replies need x-goog-hash.
-    async fn missing_hashes(&mut self, server: &ServerTree, logout: bool) -> Result<BTreeSet<String>> {
+    async fn missing_hashes(&mut self, server: &ServerTree, req: &Request) -> Result<BTreeSet<String>> {
         let mut missing = BTreeSet::new();
         if server.has_missing {
             let r = self.t.send(Method::GET, "/sync/v3/missing", None, &[], None).await?;
@@ -869,13 +898,21 @@ impl Syncer {
             let v: Value = serde_json::from_slice(&r.body)?;
             missing.extend(v["hashes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_ascii_lowercase));
         }
-        if logout {
+        let (ids, reason) = if req.logout {
             log::info!("Logout request - checking {} entries", server.order.len());
-            for id in &server.order {
-                let e = &server.entries[id];
+            (server.order.clone(), "Logout")
+        } else {
+            (req.entries.clone(), "Archive")
+        };
+        {
+            for id in &ids {
+                let Some(e) = server.entries.get(id) else {
+                    log::info!("Entry {id} not in server - nothing to check");
+                    continue;
+                };
                 let hashes: Vec<&str> = std::iter::once(e.hash.as_str()).chain(e.files.iter().map(|f| f.hash.as_str())).filter(|h| !h.is_empty()).collect();
                 for files in hashes.chunks(500) {
-                    let body = crate::content::qt_json(&serde_json::json!({"files": files, "filename": id, "reason": "Logout"}));
+                    let body = crate::content::qt_json(&serde_json::json!({"files": files, "filename": id, "reason": reason}));
                     let ct = [("content-type", "application/json".to_owned())];
                     let r = self.t.send(Method::POST, "/sync/v3/check-files", None, &ct, Some(body)).await?;
                     if !r.ok() {
@@ -933,16 +970,15 @@ impl Syncer {
     /// One run. Retries from the start when another device moved the root first (412,
     /// "Root Hash Upload failed, requesting resync").
     pub async fn run(&mut self, user: &str) -> Result<Outcome> {
-        self.run_with(user, false).await
+        self.run_with(user, &Request::default()).await
     }
 
-    /// A run for a request with the logout flag set (request+0x30): the app's last sync before
-    /// logout clears the library, which first asks check-files which of the account's files the
-    /// cloud lacks.
-    pub async fn run_with(&mut self, user: &str, logout: bool) -> Result<Outcome> {
+    /// A run for a request: entry ids or the logout flag change only which check-files go out
+    /// (missing_hashes). The app syncs only the requested entries; rmclient runs in full.
+    pub async fn run_with(&mut self, user: &str, req: &Request) -> Result<Outcome> {
         let mut tries = 0;
         loop {
-            match self.run_once(user, logout).await {
+            match self.run_once(user, req).await {
                 Err(e) if tries < 3 && e.downcast_ref::<SyncError>() == Some(&SyncError::RootHashGenerationMismatch) => {
                     log::info!("Root Hash Upload failed, requesting resync");
                     tries += 1;
@@ -956,7 +992,7 @@ impl Syncer {
         }
     }
 
-    async fn run_once(&mut self, user: &str, logout: bool) -> Result<Outcome> {
+    async fn run_once(&mut self, user: &str, req: &Request) -> Result<Outcome> {
         let (mut prev, had_tree) = Tree::load(&self.tree_file, user);
         if !had_tree {
             // cleanupFilesystem: a library with no tree for this user is someone else's.
@@ -965,7 +1001,7 @@ impl Syncer {
         std::fs::create_dir_all(&self.library)?;
         let mut out = Outcome::default();
         let server = self.server_tree(&prev, &mut out).await?;
-        let missing = self.missing_hashes(&server, logout).await?;
+        let missing = self.missing_hashes(&server, req).await?;
         let client_version = server.schema.max(3);
 
         // Every entry the server, the previous tree or the library knows, in root index order,
@@ -1186,6 +1222,7 @@ impl Syncer {
                             content::Resolution::Ours => {
                                 log::info!("Resolved choice=1 for {n}");
                                 out.sync_again = true;
+                                out.again_entries.push(id.clone());
                                 *final_slot = Some(f.clone());
                                 *server_slot = Some(f);
                             }
@@ -1194,6 +1231,7 @@ impl Syncer {
                                 write_atomic(&self.library.join(n), &m)?;
                                 cache.remove(n);
                                 out.sync_again = true;
+                                out.again_entries.push(id.clone());
                                 *final_slot = Some(f.clone());
                                 *server_slot = Some(f);
                             }
@@ -1415,7 +1453,9 @@ pub enum Status {
 /// The app's sync driver, download side: a full sync at start (login and startup request one),
 /// another on each kick (SyncComplete), a kick during a run queued once ("Delay request while
 /// syncing", then "Sync again: pending request").
-pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::UnboundedReceiver<()>, status: impl Fn(Status) + Send) {
+pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::UnboundedReceiver<Request>, status: impl Fn(Status) + Send) {
+    // Startup and login request a full sync.
+    let mut req = Request::default();
     loop {
         status(Status::Syncing);
         let r = async {
@@ -1423,10 +1463,13 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
             let user = api.user.as_ref().map(crate::api::UserToken::user_id).unwrap_or_default();
             ensure!(!user.is_empty(), "No user id set, aborting sync execute");
             let mut d = Syncer { t: Transport::new(api.clone())?, library: dir.join("library"), tree_file: dir.join("tree.json") };
-            d.run(&user).await
+            d.run_with(&user, &req).await
         }
         .await;
-        let again = matches!(&r, Ok(o) if o.sync_again);
+        let again = match &r {
+            Ok(o) if o.sync_again => Some(Request { logout: false, entries: o.again_entries.clone() }),
+            _ => None,
+        };
         match r {
             Ok(o) => {
                 log::info!(
@@ -1440,16 +1483,17 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
                 status(Status::Failed(format!("{e:#}")));
             }
         }
-        // A resolved conflict asks for another run at once (onEntryUpdate, FUN_140137620; the
-        // app syncs only that entry, rmclient runs in full). Otherwise wait for the next
-        // request; any that came in during the run count as one.
-        if again {
+        // A resolved conflict asks for an entry sync at once (onEntryUpdate, FUN_140137620).
+        // Otherwise wait for the next request; those that came in during the run fold into one.
+        if let Some(a) = again {
+            req = a;
             continue;
         }
-        if kicks.recv().await.is_none() {
-            return;
+        let Some(next) = kicks.recv().await else { return };
+        req = next;
+        while let Ok(more) = kicks.try_recv() {
+            req.merge(more);
         }
-        while kicks.try_recv().is_ok() {}
     }
 }
 
@@ -1737,6 +1781,18 @@ mod tests {
         assert!(!seen[0].0.contains("rm-parent-hash"), "{}", seen[0].0);
         assert!(seen[2].0.contains("\r\ncontent-type: application/json\r\n"), "{}", seen[2].0);
         assert_eq!(seen[2].1, format!("{{\n    \"broadcast\": true,\n    \"generation\": 1,\n    \"hash\": \"{}\"\n}}\n", h("r")));
+    }
+
+    #[test]
+    fn requests_merge_like_request_entry_sync() {
+        let ids = |v: &[&str]| Request { logout: false, entries: v.iter().map(|s| s.to_string()).collect() };
+        let mut r = ids(&["a"]);
+        r.merge(ids(&["b", "a"]));
+        assert_eq!(r, ids(&["a", "b"]));
+        r.merge(Request::default());
+        assert_eq!(r, Request::default(), "a full sync absorbs the ids");
+        r.merge(ids(&["c"]));
+        assert_eq!(r, Request::default(), "and stays full");
     }
 
     #[test]

@@ -242,7 +242,7 @@ async fn sync_complete_triggers_a_sync() {
     })
     .await;
     assert!(e.is_ok(), "SyncComplete reached the engine");
-    ktx.send(()).unwrap();
+    ktx.send(rmclient::sync::Request::default()).unwrap();
     let o = next_done(&mut srx).await;
     assert_eq!(o.entries_fetched, 1);
     let entries = rmclient::library::load(&dir.join("library"));
@@ -614,10 +614,18 @@ async fn lost_blobs_are_uploaded_again() {
     c.post(base.join("/bench/v1/sync/drop").unwrap()).json(&json!({"hash": sha(&content), "announce": false})).send().await.unwrap();
     let o = d.run(&user).await.unwrap();
     assert_eq!(o.files_uploaded, 0, "{o:?}");
-    let o = d.run_with(&user, true).await.unwrap();
+    let o = d.run_with(&user, &rmclient::sync::Request { logout: true, entries: vec![] }).await.unwrap();
     assert_eq!((o.files_uploaded, o.entries_uploaded), (1, 1), "{o:?}");
     assert_eq!(recovered().await, vec![sha(&page), sha(&content)]);
     let log: Vec<[String; 5]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
     assert_eq!(log.iter().filter(|l| l[1] == "/sync/v3/check-files").count(), 1, "one entry, one job");
+
+    // An entry sync (requestEntrySync's ids) checks just those entries, reason Archive.
+    let meta_body = read(&d.library, &format!("{doc}.metadata"));
+    c.post(base.join("/bench/v1/sync/drop").unwrap()).json(&json!({"hash": sha(&meta_body), "announce": false})).send().await.unwrap();
+    let other = "55555555-5555-4555-8555-555555555555";
+    let o = d.run_with(&user, &rmclient::sync::Request { logout: false, entries: vec![other.into(), doc.into()] }).await.unwrap();
+    assert_eq!((o.files_uploaded, o.entries_uploaded), (1, 1), "{o:?}");
+    assert_eq!(recovered().await.last(), Some(&sha(&meta_body)));
     std::fs::remove_dir_all(&dir).ok();
 }

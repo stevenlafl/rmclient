@@ -262,7 +262,7 @@ impl Auth {
             let user = self.api.user.as_ref().map(crate::api::UserToken::user_id).unwrap_or_default();
             anyhow::ensure!(!user.is_empty(), "No user id set, aborting sync execute");
             let mut d = crate::sync::Syncer { t: crate::sync::Transport::new(self.api.clone())?, library: dir.join("library"), tree_file: dir.join("tree.json") };
-            d.run_with(&user, true).await
+            d.run_with(&user, &crate::sync::Request { logout: true, entries: Vec::new() }).await
         }
         .await;
         if let Err(e) = r {
