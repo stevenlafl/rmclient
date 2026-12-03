@@ -4,6 +4,10 @@
 //! see LICENSES/.
 
 pub mod breaks;
+pub mod document;
+pub mod fontdb;
+pub mod format;
+pub mod layout;
 pub mod font;
 pub mod fixed;
 pub mod itemize;

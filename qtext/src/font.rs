@@ -71,6 +71,9 @@ pub struct Engine {
     pub face: Arc<Face>,
     pub pixel_size: f64,
     pub mode: Mode,
+    /// DWRITE_FONT_SIMULATIONS_BOLD, which Qt asks for when the weight is DemiBold or more and
+    /// the face is lighter (qwindowsdirectwritefontdatabase.cpp:341-352).
+    pub bold_simulation: bool,
     ascent: Fixed,
     descent: Fixed,
     leading: Fixed,
@@ -78,7 +81,11 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(face: Arc<Face>, pixel_size: f64, mode: Mode) -> Engine {
-        let mut e = Engine { face, pixel_size, mode, ascent: Fixed::ZERO, descent: Fixed::ZERO, leading: Fixed::ZERO };
+        Engine::with_simulation(face, pixel_size, mode, false)
+    }
+
+    pub fn with_simulation(face: Arc<Face>, pixel_size: f64, mode: Mode, bold_simulation: bool) -> Engine {
+        let mut e = Engine { face, pixel_size, mode, bold_simulation, ascent: Fixed::ZERO, descent: Fixed::ZERO, leading: Fixed::ZERO };
         e.initialize_height_metrics();
         e
     }
@@ -145,18 +152,46 @@ impl Engine {
         f.cmap().ok().and_then(|c| c.map_codepoint(ucs4)).map_or(0, |g| g.to_u32())
     }
 
-    fn design_advance(&self, glyph: u32) -> u16 {
+    fn hmtx_advance(&self, glyph: u32) -> u16 {
         let f = self.face.font_ref();
         f.hmtx().ok().and_then(|h| h.advance(GlyphId::new(glyph))).unwrap_or(0)
     }
 
+    /// The design advance DirectWrite reports. Bold simulation widens every glyph that has
+    /// contours and an advance by (upem + 49) / 50 (Wine dlls/dwrite/freetype.c:229-233 and
+    /// font.c:1280 fontface_get_horz_metric_adjustment; the oracle's widths agree).
+    fn design_advance(&self, glyph: u32) -> u16 {
+        let adv = self.hmtx_advance(glyph);
+        if self.bold_simulation && adv != 0 && self.has_contours(glyph) {
+            adv + (self.face.upem + 49) / 50
+        } else {
+            adv
+        }
+    }
+
+    fn has_contours(&self, glyph: u32) -> bool {
+        let f = self.face.font_ref();
+        let (Ok(glyf), Ok(loca)) = (f.glyf(), f.loca(None)) else { return false };
+        matches!(loca.get_glyf(GlyphId::new(glyph), &glyf), Ok(Some(_)))
+    }
+
     /// recalcAdvances for one glyph, without DesignMetrics (the document never sets it).
     pub fn advance(&self, glyph: u32) -> Fixed {
-        let du = self.design_advance(glyph) as f64;
         match self.mode {
-            Mode::B => self.design_to_logical(du),
-            // GetGdiCompatibleGlyphMetrics: APPROX, see the file header.
-            Mode::A => Fixed::from_int((du * self.pixel_size / self.face.upem as f64).round() as i32),
+            Mode::B => self.design_to_logical(self.design_advance(glyph) as f64),
+            Mode::A => {
+                // GetGdiCompatibleGlyphMetrics (Wine dlls/dwrite/font.c:1318-1322): the GDI pixel
+                // advance back in design units, plus the bold adjustment, rounded with
+                // round_metric in float. The pixel advance is FreeType's hinted advance; APPROX:
+                // the design advance rounded to whole pixels (see the file header).
+                let upem = self.face.upem;
+                let size = self.pixel_size as f32;
+                let gdi = (self.hmtx_advance(glyph) as f64 * self.pixel_size / upem as f64).round() as i32;
+                let contours = self.has_contours(glyph);
+                let adj = if self.bold_simulation && contours { ((upem as u32 + 49) / 50) as f32 } else { 0.0 };
+                let design = ((gdi * upem as i32) as f32 / size + adj + 0.5).floor() as i32;
+                self.design_to_logical(design as f64)
+            }
         }
     }
 
@@ -171,7 +206,8 @@ impl Engine {
     /// getGlyphBearings' right bearing: boundingBox(glyph) from GetDesignGlyphMetrics, so the
     /// right side bearing (advance - xMax) in design units, through DESIGN_TO_LOGICAL.
     pub fn right_bearing(&self, glyph: u32) -> f64 {
-        let adv = self.design_advance(glyph) as f64;
+        // rightSideBearing is taken before the bold adjustment (freetype.c:221).
+        let adv = self.hmtx_advance(glyph) as f64;
         match self.x_max(glyph) {
             Some(x) => self.design_to_logical(adv - x as f64).to_real(),
             None => self.design_to_logical(adv).to_real(),

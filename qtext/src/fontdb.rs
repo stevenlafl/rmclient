@@ -1,0 +1,197 @@
+// QFont resolution for a char format (QTextFormatPrivate::recalcFont and resolveFont,
+// qtextformat.cpp:288-400) and font matching over the application fonts the app registers, down
+// to a font engine (QFontDatabasePrivate::findFont, QWindowsDirectWriteFontDatabase::fontEngine).
+// SPDX-License-Identifier: LGPL-3.0-only
+//
+// Matching covers what the app's EPUB documents reach: application fonts only, family by name,
+// then italic, then nearest weight (qfontdatabase.cpp match_style/bestFoundry). A family nobody
+// registered would come from Windows' system fonts: Unsupported.
+//
+// Variable fonts (docs/epub-port.md section 7): Qt passes each application font file through
+// IDWriteFontSetBuilder1 (qwindowsfontdatabasebase.cpp:836-866), which on Windows lists a variable
+// font's named instances as separate faces (inferred; Microsoft's page does not say). Wine lists
+// one face per file ("Found 1 variations in font file" in the oracle's Qt log), so under Wine
+// weight 700 gets the 400 face with DWrite's bold simulation. Platform::Wine reproduces that;
+// Platform::Windows registers the named instances.
+
+use crate::document::Document;
+use crate::font::{Engine, Face, Mode};
+use crate::format::{prop, Format, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// The QFont properties layout depends on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontSpec {
+    pub families: Vec<String>,
+    /// QFont pixel size; -1 when the size is in points.
+    pub pixel_size: i32,
+    pub point_size: f64,
+    pub weight: i32,
+    pub italic: bool,
+    /// QFont::Capitalization (0 MixedCase).
+    pub capitalization: i32,
+    pub letter_spacing: Option<(i32, f64)>,
+    pub word_spacing: f64,
+}
+
+impl FontSpec {
+    /// The app's document font: EB Garamond, 38 px, weight 400 (FUN_14070de10).
+    pub fn app_document_font() -> FontSpec {
+        FontSpec {
+            families: vec!["EB Garamond".into()],
+            pixel_size: 38,
+            point_size: -1.0,
+            weight: 400,
+            italic: false,
+            capitalization: 0,
+            letter_spacing: None,
+            word_spacing: 0.0,
+        }
+    }
+
+    /// The pixel size the engine is built at. Points convert at Windows' 96 dpi
+    /// (qt_pixelSize, qfont.cpp).
+    pub fn engine_pixel_size(&self) -> f64 {
+        if self.pixel_size > 0 { self.pixel_size as f64 } else { self.point_size * 96.0 / 72.0 }
+    }
+}
+
+/// recalcFont then resolveFont(defaultFont): what format.font() gives the layout.
+pub fn resolve_font(f: &Format, default: &FontSpec) -> FontSpec {
+    let mut s = default.clone();
+    for (id, v) in &f.props {
+        match (*id, v) {
+            (prop::FONT_FAMILIES, Value::StrList(l)) => s.families = l.clone(),
+            (prop::FONT_FAMILIES, Value::Str(x)) => s.families = vec![x.clone()],
+            (prop::FONT_POINT_SIZE, Value::Num(p)) => {
+                s.point_size = *p;
+                s.pixel_size = -1;
+            }
+            (prop::FONT_PIXEL_SIZE, Value::Num(p)) => {
+                s.pixel_size = *p as i32;
+                s.point_size = -1.0;
+            }
+            (prop::FONT_WEIGHT, Value::Num(w)) if *w >= 0.0 => s.weight = *w as i32,
+            (prop::FONT_ITALIC, Value::Bool(b)) => s.italic = *b,
+            (prop::FONT_CAPITALIZATION, Value::Num(c)) => s.capitalization = *c as i32,
+            (prop::FONT_WORD_SPACING, Value::Num(w)) => s.word_spacing = *w,
+            _ => {}
+        }
+    }
+    if f.has(prop::FONT_LETTER_SPACING) || f.has(prop::FONT_LETTER_SPACING_TYPE) {
+        let t = if f.has(prop::FONT_LETTER_SPACING_TYPE) { f.int(prop::FONT_LETTER_SPACING_TYPE) } else { 0 };
+        s.letter_spacing = Some((t, f.double(prop::FONT_LETTER_SPACING)));
+    }
+    if f.has(prop::FONT_SIZE_ADJUSTMENT) {
+        const SCALE: [f64; 7] = [0.7, 0.8, 1.0, 1.2, 1.5, 2.0, 2.4];
+        let i = (f.int(prop::FONT_SIZE_ADJUSTMENT) + 3 - 1).clamp(0, 6) as usize;
+        if default.pixel_size > 0 && default.point_size <= 0.0 {
+            s.pixel_size = (SCALE[i] * default.pixel_size as f64).round() as i32;
+            s.point_size = -1.0;
+        } else {
+            s.point_size = SCALE[i] * default.point_size;
+            s.pixel_size = -1;
+        }
+    }
+    s
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Platform {
+    /// One face per file, bold by simulation (what the Wine oracle runs).
+    #[default]
+    Wine,
+    /// Named instances of variable fonts as faces (inferred Windows behaviour). Not built yet.
+    Windows,
+}
+
+struct Registered {
+    family: String,
+    weight: i32,
+    italic: bool,
+    face: Arc<Face>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unsupported {
+    /// No registered family matches; Qt would look in the system fonts.
+    Family(Vec<String>),
+    Platform,
+    /// Qt would scale the font engine: letter or word spacing, capitalization.
+    Spacing,
+}
+
+pub struct FontDb {
+    pub mode: Mode,
+    pub platform: Platform,
+    faces: Vec<Registered>,
+    engines: Vec<Engine>,
+    cache: HashMap<(usize, u64, bool), usize>,
+}
+
+impl FontDb {
+    pub fn new(mode: Mode, platform: Platform) -> FontDb {
+        FontDb { mode, platform, faces: vec![], engines: vec![], cache: HashMap::new() }
+    }
+
+    /// QFontDatabase::addApplicationFont for one face: family, weight and style from the file's
+    /// OS/2 and name tables as DWrite reports them.
+    pub fn add(&mut self, family: &str, weight: i32, italic: bool, data: Vec<u8>) -> Result<(), read_fonts::ReadError> {
+        self.faces.push(Registered { family: family.into(), weight, italic, face: Arc::new(Face::new(data)?) });
+        Ok(())
+    }
+
+    /// The app's EPUB fonts from a qrc dir: EB Garamond Regular and Italic.
+    pub fn app_fonts(qrc: &std::path::Path, mode: Mode, platform: Platform) -> std::io::Result<FontDb> {
+        let mut db = FontDb::new(mode, platform);
+        let err = |e: read_fonts::ReadError| std::io::Error::other(format!("{e:?}"));
+        db.add("EB Garamond", 400, true, std::fs::read(qrc.join("fonts/EBGaramond-Italic-VariableFont_wght.ttf"))?).map_err(err)?;
+        db.add("EB Garamond", 400, false, std::fs::read(qrc.join("fonts/EBGaramond-VariableFont_wght.ttf"))?).map_err(err)?;
+        Ok(db)
+    }
+
+    /// The engine index for a font: the first family that matches, then the closest style.
+    pub fn engine_for(&mut self, spec: &FontSpec) -> Result<usize, Unsupported> {
+        if self.platform != Platform::Wine {
+            return Err(Unsupported::Platform);
+        }
+        if spec.capitalization != 0 || spec.letter_spacing.is_some() || spec.word_spacing != 0.0 {
+            return Err(Unsupported::Spacing);
+        }
+        let family = spec
+            .families
+            .iter()
+            .find(|f| self.faces.iter().any(|r| r.family.eq_ignore_ascii_case(f)))
+            .ok_or_else(|| Unsupported::Family(spec.families.clone()))?;
+        let best = self
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.family.eq_ignore_ascii_case(family))
+            .min_by_key(|(_, r)| ((r.italic != spec.italic) as i32, (r.weight - spec.weight).abs()))
+            .map(|(i, _)| i)
+            .expect("family matched");
+        let r = &self.faces[best];
+        // DemiBold = 600 (qwindowsdirectwritefontdatabase.cpp:342-347).
+        let bold_sim = spec.weight >= 600 && r.weight < 600;
+        let px = spec.engine_pixel_size();
+        let key = (best, px.to_bits(), bold_sim);
+        if let Some(&e) = self.cache.get(&key) {
+            return Ok(e);
+        }
+        self.engines.push(Engine::with_simulation(r.face.clone(), px, self.mode, bold_sim));
+        self.cache.insert(key, self.engines.len() - 1);
+        Ok(self.engines.len() - 1)
+    }
+
+    pub fn engine(&self, i: usize) -> &Engine {
+        &self.engines[i]
+    }
+
+    /// The document's block char format font, resolved.
+    pub fn block_font(&mut self, doc: &Document, char_format: &Format) -> Result<usize, Unsupported> {
+        let spec = resolve_font(char_format, &doc.default_font);
+        self.engine_for(&spec)
+    }
+}

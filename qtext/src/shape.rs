@@ -172,7 +172,7 @@ pub fn shape_text(s: &[u16], si: &ScriptItem, len: usize, engine: &Engine, font_
     let width = advances.iter().zip(&dont_print).fold(Fixed::ZERO, |w, (a, d)| if *d { w } else { w + *a });
     Ok(Item {
         position: start,
-        kind: ItemKind::Text,
+        kind: if si.flags == Flags::LineOrParagraphSeparator { ItemKind::LineOrParagraphSeparator } else { ItemKind::Text },
         font: font_index,
         ascent: engine.ascent(),
         descent: engine.descent(),

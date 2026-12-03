@@ -196,16 +196,22 @@ impl Lbh {
         if self.right_bearing == RIGHT_BEARING_NOT_CALCULATED { Fixed::ZERO } else { self.right_bearing.abs() }
     }
 
+    /// logClusters[currentPosition - 1]. Qt's logClusters spans the whole string and each item's
+    /// entries are relative to that item's glyphs, so at an item's first position this reads the
+    /// previous item's entry, which currentGlyph then indexes into the current item's glyphs.
+    fn previous_log_cluster(&self, items: &[Item]) -> usize {
+        let p = self.pos - 1;
+        let k = items.partition_point(|it| it.position <= p) - 1;
+        items[k].log_clusters[p - items[k].position] as usize
+    }
+
     fn current_glyph(&self, items: &[Item]) -> u32 {
-        let it = &items[self.item];
-        it.glyphs[it.log_clusters[self.pos - 1 - it.position] as usize]
+        items[self.item].glyphs[self.previous_log_cluster(items)]
     }
 
     fn save_current_glyph(&mut self, items: &[Item]) {
         self.previous_glyph = 0;
-        let it = &items[self.item];
-        // logClusters[currentPosition - 1] < glyphs.numGlyphs: the previous unit is in this item.
-        if self.pos > 0 && self.pos - 1 >= it.position && (it.log_clusters[self.pos - 1 - it.position] as usize) < it.glyphs.len() {
+        if self.pos > 0 && self.previous_log_cluster(items) < items[self.item].glyphs.len() {
             self.previous_glyph = self.current_glyph(items);
             self.previous_glyph_font = self.font.unwrap_or(0);
         }
