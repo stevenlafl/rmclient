@@ -4,7 +4,8 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|library [out.png]
+# library opens nothing and shows the two tiles with their covers.
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -73,7 +74,7 @@ out+=b"trailer<</Root 1 0 R/Size %d>>\nstartxref\n%d\n%%%%EOF\n" % (len(objs)+1,
 open(sys.argv[1],"wb").write(out)
 PY
 prof b sync >/dev/null
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = library ] && ID=
 kwin_wayland --virtual --socket wayland-rmdoc --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
 KP=$!
 trap 'kill $BP $KP 2>/dev/null; sleep 0.5; rm -rf "${W:?}"' EXIT

@@ -57,6 +57,9 @@ pub struct Entry {
     /// Document +0x240: `.content` sizeInBytes (a decimal string, toLongLong), else the files'
     /// sizes on disk (FUN_1406651d0, `disk_size`).
     pub size_bytes: i64,
+    /// `.content` coverPageNumber, read with toInt(-1) (FUN_1406cda70): below 0 the cover is
+    /// the last opened page (ContentEntriesBase.qml:43-49).
+    pub cover_page_number: i64,
     pub pinned: bool,
     /// `.content` tags: name and timestamp (ms), as Tag's fromJson (FUN_14087b800) reads them.
     pub tags: Vec<(String, i64)>,
@@ -83,6 +86,11 @@ fn disk_size(dir: &Path, id: &str) -> i64 {
     n
 }
 
+/// QJsonValue::toInt(-1): a number that is a whole int, else -1.
+fn qt_to_int_or_minus1(v: &Value) -> i64 {
+    v.as_f64().filter(|f| f.fract() == 0.0 && *f >= i32::MIN as f64 && *f <= i32::MAX as f64).map_or(-1, |f| f as i64)
+}
+
 /// QString::toLongLong of the value's string form: anything else is 0.
 fn ms(v: &Value) -> i64 {
     v.as_str().and_then(|s| s.parse().ok()).unwrap_or(0)
@@ -106,7 +114,7 @@ pub fn parse_metadata(id: &str, text: &[u8]) -> Option<Entry> {
         pinned: v["pinned"].as_bool().unwrap_or(false),
         tags: Vec::new(),
         page_tags: Vec::new(),
-        page_ids: Vec::new(),
+        page_ids: Vec::new(), cover_page_number: -1,
     })
 }
 
@@ -301,6 +309,7 @@ pub fn load(dir: &Path) -> Vec<Entry> {
                 e.tags = content_tags(&c);
                 e.page_tags = content_page_tags(&c);
                 e.page_ids = page_ids(&c);
+                e.cover_page_number = c.get("coverPageNumber").map_or(-1, qt_to_int_or_minus1);
                 out.push(e)
             }
             None => log::warn!("cannot read {name}"),
@@ -1036,7 +1045,7 @@ mod tests {
     use super::*;
 
     fn ent(id: &str, name: &str, kind: Kind, ft: FileType, parent: &str, lm: i64, pinned: bool) -> Entry {
-        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new() }
+        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1 }
     }
 
     #[test]

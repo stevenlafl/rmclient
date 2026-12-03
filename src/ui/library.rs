@@ -81,6 +81,9 @@ pub struct Library {
     pub rename_id: Option<String>,
     rename_text: String,
     rename_focus: bool,
+    /// Tile thumbnails (PageThumbnail); a RefCell so the tile loops, which borrow the rest of
+    /// the navigator, can load and queue them.
+    pub covers: std::cell::RefCell<super::covers::Covers>,
 }
 
 impl Default for Library {
@@ -117,6 +120,7 @@ impl Default for Library {
             rename_id: None,
             rename_text: String::new(),
             rename_focus: false,
+            covers: Default::default(),
         }
     }
 }
@@ -769,7 +773,8 @@ impl Library {
                             folder_tile(ui, r, e, selected, resp.hovered(), all, editing);
                             egui::Rect::from_min_size(egui::pos2(r.left() + 35.0, r.center().y - 12.0), Vec2::new(r.width() - 46.0, 24.0))
                         } else {
-                            document_tile(ui, r, e, selected, resp.hovered(), all, editing);
+                            let cover = self.covers.borrow_mut().page(ui.ctx(), e, super::covers::Covers::cover_page(e));
+                            document_tile(ui, r, e, selected, resp.hovered(), all, editing, cover.as_ref());
                             egui::Rect::from_min_size(egui::pos2(r.left(), r.bottom() - BOTTOM + 4.0), Vec2::new(r.width(), 24.0))
                         };
                         if editing {
@@ -1034,7 +1039,8 @@ impl Library {
                     match it {
                         Item::Doc(e) => {
                             let resp = ui.interact(rect, ui.scope_id().with(&e.id), Sense::click());
-                            document_tile(ui, r, e, selection.contains(&e.id), resp.hovered(), all, false);
+                            let cover = self.covers.borrow_mut().page(ui.ctx(), e, super::covers::Covers::cover_page(e));
+                            document_tile(ui, r, e, selection.contains(&e.id), resp.hovered(), all, false, cover.as_ref());
                             // TagsViewSelectionBehavior: a click toggles, a double click opens.
                             if resp.double_clicked() {
                                 open = Some((*e).clone());
@@ -1058,9 +1064,14 @@ impl Library {
                             let p_ = ui.painter();
                             let cover = egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.bottom() - BOTTOM));
                             p_.rect_filled(cover, 2.0, Color32::WHITE);
+                            let doc = all.iter().find(|e| e.id == p.doc);
+                            if let (Some(d), Some(pg)) = (doc, index)
+                                && let Some(t) = self.covers.borrow_mut().page(ui.ctx(), d, pg)
+                            {
+                                super::covers::paint(ui, cover, &t);
+                            }
                             let edge = if picked { egui::Stroke::new(3.0, DARK) } else { egui::Stroke::new(1.0, GRAY3) };
                             p_.rect_stroke(cover, 2.0, edge, egui::StrokeKind::Inside);
-                            let doc = all.iter().find(|e| e.id == p.doc);
                             let total = doc.map_or(0, |d| d.page_ids.len());
                             let name = doc.map_or("", |d| d.name.as_str());
                             p_.text(egui::pos2(r.left(), cover.bottom() + 6.0), egui::Align2::LEFT_TOP, format!("Page {} of {}", p.page + 1, total), egui::FontId::proportional(14.0), DARK);
@@ -1501,13 +1512,17 @@ fn thumbnail_tags(ui: &egui::Ui, cover: egui::Rect, tags: &[(String, i64)]) {
     }
 }
 
-fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool) {
+#[allow(clippy::too_many_arguments)]
+fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool, cover_tex: Option<&egui::TextureHandle>) {
     let p = ui.painter();
     let cover = egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.bottom() - BOTTOM));
     if hovered {
         p.rect_filled(cover.translate(Vec2::new(0.0, 2.0)), 2.0, Color32::from_black_alpha(0x33));
     }
     p.rect_filled(cover, 2.0, Color32::WHITE);
+    if let Some(t) = cover_tex {
+        super::covers::paint(ui, cover, t);
+    }
     let edge = if selected { egui::Stroke::new(3.0, DARK) } else { egui::Stroke::new(1.0, GRAY3) };
     p.rect_stroke(cover, 2.0, edge, egui::StrokeKind::Inside);
     thumbnail_tags(ui, cover, &e.tags);
@@ -1571,7 +1586,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let e = |id: &str, name: &str, kind, parent: &str| Entry {
             id: id.into(), name: name.into(), kind, file_type: FileType::Notebook, parent: parent.into(), pinned: false,
-            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(),
+            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1,
         };
         let all = vec![
             e("d", "Drafts", Kind::Collection, ""),
@@ -1717,7 +1732,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let e = |id: &str, kind, ft, parent: &str, pinned| Entry {
             id: id.into(), name: id.into(), kind, file_type: ft, parent: parent.into(), pinned,
-            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(),
+            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1,
         };
         let all = vec![
             e("dir", Kind::Collection, FileType::Undefined, "", true),
@@ -1748,7 +1763,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let dir = |id: &str, parent: &str, pinned| Entry {
             id: id.into(), name: id.to_uppercase(), kind: Kind::Collection, file_type: FileType::Undefined,
-            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(),
+            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1,
         };
         let mut all = vec![dir("a", "", false), dir("b", "a", true), dir("t", TRASH_ID, false)];
         let mut l = Library::default();

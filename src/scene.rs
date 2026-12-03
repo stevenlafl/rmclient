@@ -141,6 +141,71 @@ pub struct Page {
     pub pdf: Option<crate::pdf::OpenPage>,
 }
 
+/// A document's files, opened once: its pages in order and, for a PDF, the file's bytes.
+pub struct Doc {
+    pub dir: std::path::PathBuf,
+    pub id: String,
+    pub pages: Vec<(String, Option<i64>)>,
+    pub is_pdf: bool,
+    pub pdf: Option<std::sync::Arc<Vec<u8>>>,
+}
+
+impl Doc {
+    pub fn open(dir: &std::path::Path, id: &str) -> Doc {
+        let content = std::fs::read(dir.join(format!("{id}.content"))).unwrap_or_default();
+        let pagedata = std::fs::read_to_string(dir.join(format!("{id}.pagedata"))).unwrap_or_default();
+        let pages = crate::content::pages(&content, &pagedata);
+        let read_type = serde_json::from_slice::<serde_json::Value>(&content)
+            .ok()
+            .and_then(|v| v["fileType"].as_str().map(String::from))
+            .unwrap_or_default();
+        let is_pdf = crate::library::file_type(dir, id, &read_type) == crate::library::FileType::Pdf;
+        let pdf = if is_pdf { std::fs::read(dir.join(format!("{id}.pdf"))).ok().map(std::sync::Arc::new) } else { None };
+        Doc { dir: dir.into(), id: id.into(), pages, is_pdf, pdf }
+    }
+
+    /// The source PDF page behind page `i`, if any. An unset redir on a PDF page is read as
+    /// the page's own index (inferred; ISSUES.md).
+    pub fn source_index(&self, i: usize) -> Option<usize> {
+        if !self.is_pdf {
+            return None;
+        }
+        match self.pages.get(i)?.1 {
+            Some(r) if r >= 0 => Some(r as usize),
+            Some(_) => None,
+            None => Some(i),
+        }
+    }
+
+    /// Loads page `i`. A page with no .rm yet is empty; a .rm the reader refuses, or a PDF
+    /// page that fails to load, gives the error text (Page::StatusCode LoadError,
+    /// docs/traces/document-open.md section 5) with whatever did load.
+    pub fn page(&self, i: usize) -> (Page, Option<String>) {
+        let mut err = None;
+        let scene = self.pages.get(i).and_then(|(pid, _)| {
+            let bytes = std::fs::read(self.dir.join(&self.id).join(format!("{pid}.rm"))).ok()?;
+            match crate::lines::File::read(&bytes) {
+                Ok(f) => Some(Scene::from_file(&f)),
+                Err(e) => {
+                    err = Some(format!("{e:#}"));
+                    None
+                }
+            }
+        });
+        let pdf = match (self.source_index(i), &self.pdf) {
+            (Some(n), Some(b)) => match crate::pdf::OpenPage::open(b.clone(), n, None) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    err = Some(format!("{e:#}"));
+                    None
+                }
+            },
+            _ => None,
+        };
+        (Page { scene, pdf }, err)
+    }
+}
+
 impl Page {
     /// primaryContentRect: the PDF page's rect, else the note rect QRectF(-pw/2, 0, pw, ph).
     /// (The landscape note rect FUN_1408a8df0 gives applies to the scene bounds, main.md 10.2.)

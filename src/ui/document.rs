@@ -6,8 +6,7 @@
 use crate::ink::{Canvas, Xform};
 use crate::scene;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 
 const TOP_PADDING: f32 = 10.0;
 const BOTTOM_PADDING: f32 = 100.0;
@@ -29,14 +28,10 @@ pub enum Out {
 pub struct DocumentView {
     pub id: String,
     pub name: String,
-    dir: PathBuf,
-    /// Page id and redir register, in display order (content::pages).
-    pages: Vec<(String, Option<i64>)>,
+    doc: scene::Doc,
     pub current: usize,
     /// lastOpenedPage when the document was opened, to tell whether close changes it.
     pub opened_page: usize,
-    is_pdf: bool,
-    pdf: Option<Arc<Vec<u8>>>,
     /// scaleFactor (setZoom), 1 on open.
     pub scale_factor: f64,
     /// The scene point at the viewport's centre.
@@ -53,24 +48,12 @@ impl DocumentView {
     /// open(document) (DocumentView.qml:83-91, DocumentViewport open): goToPage(lastOpenedPage),
     /// scaleFactor 1, centre the focal point.
     pub fn open(dir: &Path, id: &str, name: &str, last_opened_page: i64, now: f64) -> DocumentView {
-        let content = std::fs::read(dir.join(format!("{id}.content"))).unwrap_or_default();
-        let pagedata = std::fs::read_to_string(dir.join(format!("{id}.pagedata"))).unwrap_or_default();
-        let pages = crate::content::pages(&content, &pagedata);
-        let read_type = serde_json::from_slice::<serde_json::Value>(&content)
-            .ok()
-            .and_then(|v| v["fileType"].as_str().map(String::from))
-            .unwrap_or_default();
-        let is_pdf = crate::library::file_type(dir, id, &read_type) == crate::library::FileType::Pdf;
-        let pdf = if is_pdf { std::fs::read(dir.join(format!("{id}.pdf"))).ok().map(Arc::new) } else { None };
         let mut v = DocumentView {
             id: id.into(),
             name: name.into(),
-            dir: dir.into(),
-            pages,
+            doc: scene::Doc::open(dir, id),
             current: 0,
             opened_page: 0,
-            is_pdf,
-            pdf,
             scale_factor: 1.0,
             center: (0.0, 0.0),
             centred: false,
@@ -83,30 +66,18 @@ impl DocumentView {
         // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
         // then not a page and setLastOpenedPage clamps on close.
         let n = last_opened_page.max(0) as usize;
-        v.current = n.min(v.pages.len().saturating_sub(1));
+        v.current = n.min(v.doc.pages.len().saturating_sub(1));
         v.opened_page = n;
         v
     }
 
     /// isNotepage: no source page behind the current page.
     pub fn note_page(&self) -> bool {
-        self.source_index(self.current).is_none()
-    }
-
-    fn source_index(&self, i: usize) -> Option<usize> {
-        if !self.is_pdf {
-            return None;
-        }
-        // An unset redir on a PDF page is read as its own index (inferred; ISSUES).
-        match self.pages.get(i)?.1 {
-            Some(r) if r >= 0 => Some(r as usize),
-            Some(_) => None,
-            None => Some(i),
-        }
+        self.doc.source_index(self.current).is_none()
     }
 
     pub fn go_to_page(&mut self, n: usize, now: f64) {
-        if n >= self.pages.len() || n == self.current {
+        if n >= self.doc.pages.len() || n == self.current {
             return;
         }
         // goToPageId builds a fresh scene view; the scale factor and centre stay.
@@ -117,32 +88,9 @@ impl DocumentView {
 
     fn page(&mut self) -> Option<&scene::Page> {
         if self.loaded.as_ref().is_none_or(|(i, _)| *i != self.current) {
-            self.load_error = None;
-            let pid = self.pages.get(self.current).map(|p| p.0.clone());
-            let scene = pid.and_then(|pid| {
-                let path = self.dir.join(&self.id).join(format!("{pid}.rm"));
-                // A page with no .rm yet is an empty page.
-                let bytes = std::fs::read(&path).ok()?;
-                match crate::lines::File::read(&bytes) {
-                    Ok(f) => Some(scene::Scene::from_file(&f)),
-                    Err(e) => {
-                        // Page::StatusCode LoadError with the reader's text (document-open.md 5).
-                        self.load_error = Some(format!("{e:#}"));
-                        None
-                    }
-                }
-            });
-            let pdf = match (self.source_index(self.current), &self.pdf) {
-                (Some(i), Some(b)) => match crate::pdf::OpenPage::open(b.clone(), i, None) {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        self.load_error = Some(format!("{e:#}"));
-                        None
-                    }
-                },
-                _ => None,
-            };
-            self.loaded = Some((self.current, scene::Page { scene, pdf }));
+            let (page, err) = self.doc.page(self.current);
+            self.load_error = err;
+            self.loaded = Some((self.current, page));
             self.tex = None;
         }
         self.loaded.as_ref().map(|(_, p)| p)
@@ -389,7 +337,7 @@ impl DocumentView {
     /// to `Page %1 of %2` for 3000 ms after open and every page change.
     fn page_label(&mut self, ui: &mut egui::Ui, view: Rect, now: f64) {
         let wide = now < self.label_until;
-        let text = format!("Page {} of {}", self.current + 1, self.pages.len());
+        let text = format!("Page {} of {}", self.current + 1, self.doc.pages.len());
         let tw = if wide { 110.0 } else { 0.0 };
         let r = Rect::from_min_size(Pos2::new(view.min.x + 24.0, view.max.y - 24.0 - 44.0), Vec2::new(84.0 + tw, 44.0));
         let p = ui.painter();
@@ -399,7 +347,7 @@ impl DocumentView {
         if wide {
             p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), Color32::BLACK);
         }
-        for (b, glyph, enabled, step) in [(prev, "\u{2039}", self.current > 0, -1i64), (next, "\u{203a}", self.current + 1 < self.pages.len(), 1)] {
+        for (b, glyph, enabled, step) in [(prev, "\u{2039}", self.current > 0, -1i64), (next, "\u{203a}", self.current + 1 < self.doc.pages.len(), 1)] {
             let resp = ui.interact(b, ui.scope_id().with(("doc-page", step)), Sense::click());
             if enabled && resp.hovered() {
                 ui.painter().rect_filled(b, 4.0, GRAY3);

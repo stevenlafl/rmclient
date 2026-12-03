@@ -7,6 +7,7 @@
 //! Share's viewer is a window of its own.
 
 pub mod actions;
+mod covers;
 mod document;
 mod library;
 mod login;
@@ -649,6 +650,7 @@ impl App {
     /// Where sync writes the library; its entries load now and after each run.
     pub fn with_library(mut self, dir: std::path::PathBuf) -> Self {
         self.entries = crate::library::load(&dir);
+        self.library.covers.get_mut().set_dir(Some(dir.clone()));
         self.library_dir = Some(dir);
         self
     }
@@ -851,6 +853,8 @@ impl App {
                     let (id, page) = (doc.id.clone(), doc.current);
                     self.document = None;
                     self.quiet_edit("setLastOpenedPage", |d| crate::library::edit::set_last_opened_page(d, &id, page));
+                    // requestDeferredCompleted: the page's thumbnail is drawn again.
+                    self.library.covers.get_mut().refresh(ui.ctx(), &id, page);
                     self.library.selection.clear();
                     return;
                 }
