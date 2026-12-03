@@ -88,7 +88,7 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   writeStartElement and writeAttributes. src/xml/codec.rs has Qt's own UTF-8, UTF-16, UTF-32
   and Latin-1 decoders. A declared encoding Qt would hand to ICU (windows-1252, iso-8859-2 and
   every other name that is not one of those) and "Locale" return Unsupported: the app's ICU is
-  the one in Windows, which Wine does not have. Not ported: auto-formatting, addData, the
+  the one in Windows, which the oracle's Wine lacks. Not ported: auto-formatting, addData, the
   QString and QByteArray reader constructors, readElementText.
 - examples/xml_copy.rs: the oracle's xml mode on src/xml, for compare-xml.sh.
 - examples/layout_para.rs: lays out one plain paragraph and prints its lines as JSON.

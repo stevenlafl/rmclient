@@ -7,9 +7,9 @@
 // Names that are not one of Qt's own encodings go to ICU in the app's Qt (QT_USE_ICU_CODECS,
 // qstringconverter.cpp:17-33). Qt6Core.dll imports icuuc.dll, and the icuuc.dll the app ships
 // (36 KiB) only forwards to icu.dll, the ICU in Windows 10 and 11, so which names it accepts and
-// how it maps bytes depends on the user's Windows build. Wine has no working icu.dll (its
-// ucnv_open is unimplemented), so the oracle cannot check any of it either. Every such name is
-// Lookup::Unsupported, as is "Locale" (the system code page).
+// how it maps bytes depends on the user's Windows build. The oracle's Wine has no working
+// icu.dll (its ucnv_open is unimplemented), so the oracle cannot check any of it either. Every
+// such name is Lookup::Unsupported, as is "Locale" (the system code page).
 
 /// QStringConverter::Flag
 pub mod flag {
