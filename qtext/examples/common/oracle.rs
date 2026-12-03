@@ -85,6 +85,13 @@ pub fn diff_layout(j: &J, l: &DocumentLayout) -> bool {
                 println!("block {i}: qt at ({qx}, {qy}), port at ({}, {})", p.x, p.y);
             }
         }
+        let qw = (q["minimumWidth"].as_f64(), q["maximumWidth"].as_f64());
+        if qw.0.is_some() && qw != (Some(p.min_width), Some(p.max_width)) {
+            bad += 1;
+            if bad <= 8 {
+                println!("block {i}: qt min/max width {qw:?}, port ({}, {})", p.min_width, p.max_width);
+            }
+        }
         let ql = q["lines"].as_array().unwrap();
         if ql.len() != p.lines.len() {
             bad += 1;

@@ -49,6 +49,9 @@ pub struct BlockLayout {
     pub x: f64,
     pub y: f64,
     pub lines: Vec<Line>,
+    /// QTextLayout::minimumWidth and maximumWidth after the last layout of the block.
+    pub min_width: f64,
+    pub max_width: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -533,5 +536,5 @@ fn layout_block(
         }
     }
     ls.y = ls.y.max(bottom);
-    Ok(BlockLayout { x: pos.0, y: pos.1, lines })
+    Ok(BlockLayout { x: pos.0, y: pos.1, lines, min_width: e.min_width.to_real(), max_width: e.max_width.to_real() })
 }
