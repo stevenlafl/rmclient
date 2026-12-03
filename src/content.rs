@@ -1,0 +1,806 @@
+//! The `.content` conflict merge, as the desktop app does it (docs/app/content-merge.md:
+//! crdtconflictresolver.cpp, pagemap.cpp, entrytag_merge.cpp in 3.29.0.1804).
+
+use serde_json::{Map, Value};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+/// What the resolver decided (SyncConflict::Choice, applied by processSyncConflict).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Resolution {
+    /// Choice 0: neither side's page list matches the page files on disk. Nothing changes.
+    Unresolved,
+    /// A side is formatVersion 1 (or has none): the app converts it to 2 first
+    /// (FUN_140100cf0), which is not built.
+    NeedsConversion,
+    /// Choice 1: keep our file.
+    Ours,
+    /// Choice 2: take their file.
+    Theirs,
+    /// Choice 3: the merged file, written over ours.
+    Merged(Vec<u8>),
+}
+
+/// The choice the conflict carries before the resolver runs. Sync sets Theirs
+/// (onEntryUpdate FUN_140135fe0 at 1401362b6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    Ours,
+    Theirs,
+}
+
+/// resolveContent (FUN_140101db0). `folder` is the document's page folder, `<library>/<id>`.
+pub fn resolve(ours: &[u8], theirs: &[u8], folder: &Path, preset: Preset) -> Resolution {
+    let fallback = match preset {
+        Preset::Ours => Resolution::Ours,
+        Preset::Theirs => Resolution::Theirs,
+    };
+    let (Some(o), Some(t)) = (object(ours), object(theirs)) else { return fallback };
+    if o.is_empty() || t.is_empty() {
+        return fallback;
+    }
+    for side in [&o, &t] {
+        match side.get("formatVersion").and_then(Value::as_i64) {
+            Some(2) => {}
+            // Which versions FUN_140100cf0 accepts was not traced; 1 is the pages-list format.
+            Some(1) | None => return Resolution::NeedsConversion,
+            Some(_) => return fallback,
+        }
+    }
+    // matchContentsAgainstFS (FUN_140101a70), skipped for pdf and epub (FUN_140101c60).
+    let pdf_epub = |m: &Map<String, Value>| matches!(m.get("fileType").and_then(Value::as_str), Some("pdf" | "epub"));
+    if !pdf_epub(&o) && !pdf_epub(&t) {
+        match (matches_filesystem(&o, folder), matches_filesystem(&t, folder)) {
+            (false, true) => return Resolution::Theirs,
+            (true, false) => return Resolution::Ours,
+            (false, false) => {
+                log::warn!("Neither pagemap matches the files in {}", folder.display());
+                return Resolution::Unresolved;
+            }
+            (true, true) => {}
+        }
+    }
+    let mut pm = PageMap::new();
+    pm.load(o.get("cPages"));
+    pm.load(t.get("cPages"));
+    let mut out = match preset {
+        Preset::Ours => o.clone(),
+        Preset::Theirs => t.clone(),
+    };
+    out.insert("cPages".into(), pm.to_json());
+    if o.contains_key("tags") || t.contains_key("tags") {
+        let m = merged_tags(read_tags(o.get("tags"), false), read_tags(t.get("tags"), false), false);
+        out.insert("tags".into(), tags_json(&m));
+    }
+    if o.contains_key("pageTags") || t.contains_key("pageTags") {
+        let m = merged_page_tags(read_tags(o.get("pageTags"), true), read_tags(t.get("pageTags"), true));
+        out.insert("pageTags".into(), tags_json(&m));
+    }
+    Resolution::Merged(qt_json(&Value::Object(out)))
+}
+
+fn object(b: &[u8]) -> Option<Map<String, Value>> {
+    match serde_json::from_slice::<Value>(b) {
+        Ok(Value::Object(m)) => Some(m),
+        // QJsonDocument::object() of anything else is an empty object.
+        _ => Some(Map::new()),
+    }
+}
+
+/// contentMatchesFilesystem (FUN_140101000): every page that is not deleted has its `.rm`.
+/// A missing document folder counts as a match.
+fn matches_filesystem(c: &Map<String, Value>, folder: &Path) -> bool {
+    if !folder.is_dir() {
+        log::warn!("{} does not exist, not matching pages against it", folder.display());
+        return true;
+    }
+    let mut pm = PageMap::new();
+    pm.load(c.get("cPages"));
+    for id in pm.live() {
+        if !folder.join(format!("{id}.rm")).exists() {
+            log::info!("content references page {id} which does not exist in {}", folder.display());
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// CRDT values
+
+/// A CRDT ID: author index << 48 | counter. JSON form "<author>:<counter>" (FUN_1403ee750).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Id {
+    author: u16,
+    counter: u64,
+}
+
+impl Id {
+    fn parse(s: &str) -> Id {
+        let mut it = s.splitn(2, ':');
+        let a = it.next().and_then(|a| a.parse().ok());
+        let c = it.next().and_then(|c| c.parse::<u64>().ok());
+        match (a, c) {
+            (Some(author), Some(counter)) => Id { author, counter: counter & 0xffff_ffff_ffff },
+            _ => Id::default(),
+        }
+    }
+    fn text(&self) -> String {
+        format!("{}:{}", self.author, self.counter)
+    }
+}
+
+/// A last-writer-wins register: `{"timestamp": "<id>", "value": <value>}`.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Reg<T> {
+    ts: Id,
+    value: T,
+}
+
+const ZERO: [u8; 16] = [0; 16];
+
+/// The twenty authors the app assumes for a file with no `uuids` (FUN_140a96db0), indexes 1-20.
+const DEFAULT_AUTHORS: [&str; 20] = [
+    "03d838ed-7925-4b6a-bf45-6ba222c966bd",
+    "0b5566fc-d546-4486-ab8f-305380c6e362",
+    "237c507b-4dda-4ed1-9b3d-8a67edff7017",
+    "4d63ac2b-b8e5-4911-8f3d-2d2b4e18171c",
+    "5292d52a-85f6-4540-92a7-9b5f9d66d224",
+    "6890290d-0038-47e8-8f93-5569e8e15d1d",
+    "6d4e69c1-c82c-4d12-8897-5f94999f3593",
+    "6dff705b-bb8d-4dd7-ae35-d8c2cd374b8a",
+    "72ca7f9d-832c-4854-8b5b-1291bbcd2724",
+    "7542aed1-05af-4e31-94c1-c4a96a9b9769",
+    "7b9dd5a6-4d20-44ba-8a69-2b2af1494830",
+    "7ef62d4c-cc20-4afe-b95d-019fcc1b8145",
+    "7f1a2b65-fcf7-4fd6-b34c-33c3bbf4bfc9",
+    "a4c7ad7d-5d71-4d0c-a07c-6256ac3fe108",
+    "b42dd15e-e3c6-4b32-9ef7-a1faf4c47604",
+    "c8c26b6b-749f-4721-b6ef-ac8cf5bc5a8c",
+    "c9af840f-39b2-48ea-b2e2-d7c02b66575f",
+    "d263f57c-e137-4acc-a5eb-409a2dac9a83",
+    "e4a45ee1-9300-4e2c-bea8-02f1236580c8",
+    "e6027f0d-bc3a-4306-b2f7-47d6a0087bb5",
+];
+
+/// The 16 bytes in string order (sscanf "%02x" x16, FUN_140a96a20).
+fn parse_uuid(s: &str) -> Option<[u8; 16]> {
+    let h: String = s.chars().filter(|c| *c != '-').collect();
+    if h.len() != 32 || s.len() != 36 {
+        return None;
+    }
+    let mut u = [0u8; 16];
+    for (i, b) in u.iter_mut().enumerate() {
+        *b = u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(u)
+}
+
+fn uuid_text(u: &[u8; 16]) -> String {
+    let h = hex::encode(u);
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// The author table: an MSVC std::unordered_map keyed by UUID (FNV-1a over the 16 bytes), whose
+/// list order is the order `uuids` is written in (FUN_140a976f0). A new node goes before the
+/// first node of its bucket, or last if the bucket is empty (FUN_140a94d00); a rehash regroups
+/// the list by bucket in order of first appearance (FUN_140531e50).
+#[derive(Debug, Clone)]
+struct Authors {
+    list: Vec<([u8; 16], u16)>,
+    buckets: usize,
+    last: u16,
+}
+
+fn fnv1a(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+impl Authors {
+    fn new() -> Authors {
+        Authors { list: Vec::new(), buckets: 8, last: 0 }
+    }
+
+    fn bucket(&self, u: &[u8; 16]) -> u64 {
+        fnv1a(u) & (self.buckets as u64 - 1)
+    }
+
+    fn index(&self, u: &[u8; 16]) -> Option<u16> {
+        self.list.iter().find(|e| e.0 == *u).map(|e| e.1)
+    }
+
+    fn uuid(&self, i: u16) -> [u8; 16] {
+        if i == 0 {
+            return ZERO;
+        }
+        self.list.iter().find(|e| e.1 == i).map_or(ZERO, |e| e.0)
+    }
+
+    fn insert(&mut self, u: [u8; 16], i: u16) {
+        let n = self.list.len() + 1;
+        if n as f32 / self.buckets as f32 > 1.0 {
+            let want = n.max(8);
+            let mut nb = self.buckets;
+            if nb < want {
+                nb = if nb <= 0x1ff && nb * 8 >= want { nb * 8 } else { want };
+            }
+            self.buckets = nb.next_power_of_two();
+            let mut groups: Vec<(u64, Vec<([u8; 16], u16)>)> = Vec::new();
+            for e in std::mem::take(&mut self.list) {
+                let b = self.bucket(&e.0);
+                match groups.iter_mut().find(|g| g.0 == b) {
+                    Some(g) => g.1.push(e),
+                    None => groups.push((b, vec![e])),
+                }
+            }
+            self.list = groups.into_iter().flat_map(|g| g.1).collect();
+        }
+        let b = self.bucket(&u);
+        match self.list.iter().position(|e| self.bucket(&e.0) == b) {
+            Some(p) => self.list.insert(p, (u, i)),
+            None => self.list.push((u, i)),
+        }
+    }
+
+    /// Merge a file's table into this one (FUN_140a973a0) and return the index map. The file's
+    /// indexes are walked in ascending order: the zero UUID maps to 0, a known UUID to our index,
+    /// a new one to our last index plus one.
+    fn merge(&mut self, theirs: &BTreeMap<u16, [u8; 16]>) -> HashMap<u16, u16> {
+        let mut map = HashMap::new();
+        for (i, u) in theirs {
+            let ours = if *u == ZERO {
+                0
+            } else if let Some(o) = self.index(u) {
+                o
+            } else {
+                self.last = self.last.wrapping_add(1);
+                self.insert(*u, self.last);
+                self.last
+            };
+            map.insert(*i, ours);
+        }
+        map
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// PageMap
+
+#[derive(Debug, Clone, Default)]
+struct Page {
+    idx: Reg<String>,
+    deleted: Reg<bool>,
+    redir: Reg<i64>,
+    template: Reg<String>,
+    vscroll: Reg<f64>,
+    scroll_time: Reg<String>,
+    modifed: i64,
+    extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone)]
+struct PageMap {
+    authors: Authors,
+    pages: BTreeMap<String, Page>,
+    original: Reg<i64>,
+    last_opened: Reg<String>,
+    extra: Map<String, Value>,
+}
+
+fn utf16_cmp(a: &str, b: &str) -> Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+fn as_int(v: &Value) -> i64 {
+    v.as_i64().or_else(|| v.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)).unwrap_or(0)
+}
+
+impl PageMap {
+    fn new() -> PageMap {
+        // FUN_1400ff340: `original` starts at -1.
+        PageMap {
+            authors: Authors::new(),
+            pages: BTreeMap::new(),
+            original: Reg { ts: Id::default(), value: -1 },
+            last_opened: Reg::default(),
+            extra: Map::new(),
+        }
+    }
+
+    /// FUN_140a985b0: the incoming value replaces the stored one unless its counter is lower,
+    /// or the counters are equal and the stored author's UUID sorts lower.
+    fn wins(&self, stored: Id, incoming: Id) -> bool {
+        if incoming.counter != stored.counter {
+            return incoming.counter > stored.counter;
+        }
+        self.authors.uuid(stored.author) >= self.authors.uuid(incoming.author)
+    }
+
+    fn set<T>(&self, stored: &mut Reg<T>, incoming: Option<Reg<T>>) {
+        if let Some(r) = incoming {
+            if self.wins(stored.ts, r.ts) {
+                *stored = r;
+            }
+        }
+    }
+
+    /// PageMap::loadJson (FUN_140872fb0): loading a second file is the merge.
+    fn load(&mut self, c: Option<&Value>) {
+        let Some(c) = c.and_then(Value::as_object) else { return };
+        let mut table = BTreeMap::new();
+        for e in c.get("uuids").and_then(Value::as_array).into_iter().flatten() {
+            let u = e.get("first").and_then(Value::as_str).and_then(parse_uuid);
+            let i = e.get("second").and_then(Value::as_u64);
+            if let (Some(u), Some(i)) = (u, i) {
+                table.insert(i as u16, u);
+            }
+        }
+        if table.is_empty() {
+            for (n, s) in DEFAULT_AUTHORS.iter().enumerate() {
+                table.insert(n as u16 + 1, parse_uuid(s).unwrap());
+            }
+        }
+        let remap = self.authors.merge(&table);
+        let reg = |v: &Value| -> Option<(Id, Value)> {
+            let o = v.as_object()?;
+            let mut ts = Id::parse(o.get("timestamp").and_then(Value::as_str).unwrap_or(""));
+            ts.author = remap.get(&ts.author).copied().unwrap_or(0);
+            Some((ts, o.get("value").cloned().unwrap_or(Value::Null)))
+        };
+        let string = |v: &Value| reg(v).map(|(ts, v)| Reg { ts, value: v.as_str().unwrap_or("").to_string() });
+        let int = |v: &Value| reg(v).map(|(ts, v)| Reg { ts, value: as_int(&v) });
+        for (k, v) in c {
+            match k.as_str() {
+                "uuids" => {}
+                "pages" => {
+                    for p in v.as_array().into_iter().flatten() {
+                        let Some(p) = p.as_object() else { continue };
+                        let Some(id) = p.get("id").and_then(Value::as_str) else {
+                            log::warn!("Couldn't find id in json object");
+                            continue;
+                        };
+                        let mut page = self.pages.remove(id).unwrap_or_default();
+                        for (pk, pv) in p {
+                            match pk.as_str() {
+                                "id" => {}
+                                "idx" => {
+                                    let r = string(pv).map(|mut r| {
+                                        r.value = repair_idx(id, r.value);
+                                        r
+                                    });
+                                    self.set(&mut page.idx, r);
+                                }
+                                "deleted" => {
+                                    let r = reg(pv).map(|(ts, v)| Reg { ts, value: v.as_bool().unwrap_or_else(|| as_int(&v) != 0) });
+                                    self.set(&mut page.deleted, r);
+                                }
+                                "redir" => self.set(&mut page.redir, int(pv)),
+                                "template" => self.set(&mut page.template, string(pv)),
+                                "verticalScroll" => {
+                                    let r = reg(pv).map(|(ts, v)| Reg { ts, value: v.as_f64().unwrap_or(0.0) });
+                                    self.set(&mut page.vscroll, r);
+                                }
+                                "scrollTime" => self.set(&mut page.scroll_time, string(pv)),
+                                "modifed" => {
+                                    let m = pv.as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                                    page.modifed = page.modifed.max(m);
+                                }
+                                _ => {
+                                    log::info!("Unknown page json key={pk}");
+                                    page.extra.insert(pk.clone(), pv.clone());
+                                }
+                            }
+                        }
+                        self.pages.insert(id.to_string(), page);
+                    }
+                }
+                "original" => {
+                    let r = int(v);
+                    let mut o = std::mem::take(&mut self.original);
+                    self.set(&mut o, r);
+                    self.original = o;
+                }
+                "lastOpened" => {
+                    let r = string(v);
+                    let mut o = std::mem::take(&mut self.last_opened);
+                    self.set(&mut o, r);
+                    self.last_opened = o;
+                }
+                "deleted" => log::info!("depricated json key={k}"),
+                _ => {
+                    log::info!("Unknown json key={k}");
+                    self.extra.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+
+    /// The pages that are not deleted, in order (comparator FUN_14052ef90): by idx, then by the
+    /// UUID of the idx timestamp's author, then by page id.
+    fn live(&self) -> Vec<&str> {
+        let mut v: Vec<(&String, &Page)> = self.pages.iter().filter(|(_, p)| !p.deleted.value).collect();
+        v.sort_by(|a, b| {
+            a.1.idx
+                .value
+                .as_bytes()
+                .cmp(b.1.idx.value.as_bytes())
+                .then_with(|| self.authors.uuid(a.1.idx.ts.author).cmp(&self.authors.uuid(b.1.idx.ts.author)))
+                .then_with(|| utf16_cmp(a.0, b.0))
+        });
+        v.into_iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    /// FUN_140877e60.
+    fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        let uuids: Vec<Value> = self
+            .authors
+            .list
+            .iter()
+            .map(|(u, i)| serde_json::json!({"first": uuid_text(u), "second": *i}))
+            .collect();
+        m.insert("uuids".into(), Value::Array(uuids));
+        let mut ids: Vec<&str> = self.live();
+        let mut gone: Vec<&str> = self.pages.iter().filter(|(_, p)| p.deleted.value).map(|(id, _)| id.as_str()).collect();
+        gone.sort_by(|a, b| utf16_cmp(a, b));
+        ids.extend(gone);
+        let pages: Vec<Value> = ids.iter().map(|id| page_json(id, &self.pages[*id])).collect();
+        m.insert("pages".into(), Value::Array(pages));
+        m.insert("original".into(), reg_json(self.original.ts, self.original.value.into()));
+        m.insert("lastOpened".into(), reg_json(self.last_opened.ts, self.last_opened.value.clone().into()));
+        for (k, v) in &self.extra {
+            m.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        Value::Object(m)
+    }
+}
+
+/// FUN_140a9a110 and FUN_140a99820: idx is lowercase a to z; anything else keeps only those
+/// letters, or becomes "a".
+fn repair_idx(page: &str, idx: String) -> String {
+    if idx.bytes().all(|b| b.is_ascii_lowercase()) {
+        return idx;
+    }
+    let fixed: String = idx.chars().filter(|c| c.is_ascii_lowercase()).collect();
+    let fixed = if fixed.is_empty() { "a".to_string() } else { fixed };
+    log::warn!("Page {page} has invalid index {idx} - changed to: {fixed}");
+    fixed
+}
+
+fn reg_json(ts: Id, value: Value) -> Value {
+    serde_json::json!({"timestamp": ts.text(), "value": value})
+}
+
+/// FUN_140877a70: id and idx always; other registers only once written (non-zero counter).
+fn page_json(id: &str, p: &Page) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), id.into());
+    m.insert("idx".into(), reg_json(p.idx.ts, p.idx.value.clone().into()));
+    if p.deleted.ts.counter != 0 {
+        m.insert("deleted".into(), reg_json(p.deleted.ts, (p.deleted.value as i64).into()));
+    }
+    if p.redir.ts.counter != 0 {
+        m.insert("redir".into(), reg_json(p.redir.ts, p.redir.value.into()));
+    }
+    if p.template.ts.counter != 0 {
+        m.insert("template".into(), reg_json(p.template.ts, p.template.value.clone().into()));
+    }
+    if p.vscroll.ts.counter != 0 {
+        m.insert("verticalScroll".into(), reg_json(p.vscroll.ts, float(p.vscroll.value)));
+    }
+    if p.scroll_time.ts.counter != 0 {
+        m.insert("scrollTime".into(), reg_json(p.scroll_time.ts, p.scroll_time.value.clone().into()));
+    }
+    if p.modifed > 0 {
+        m.insert("modifed".into(), p.modifed.to_string().into());
+    }
+    for (k, v) in &p.extra {
+        m.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    Value::Object(m)
+}
+
+/// A JSON double, kept a double even when it is whole (QJsonValue(double)).
+fn float(f: f64) -> Value {
+    serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tags (entrytag_merge.cpp)
+
+#[derive(Debug, Clone, PartialEq)]
+struct Tag {
+    name: String,
+    ts: u64,
+    page: String,
+}
+
+fn read_tags(v: Option<&Value>, page: bool) -> Vec<Tag> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|t| Tag {
+            name: t.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+            ts: t.get("timestamp").map_or(0, |v| v.as_u64().unwrap_or_else(|| v.as_f64().unwrap_or(0.0) as u64)),
+            page: if page { t.get("pageId").and_then(Value::as_str).unwrap_or("").to_string() } else { String::new() },
+        })
+        .collect()
+}
+
+/// FUN_14087b9c0, FUN_140880c10: timestamp is written as a double.
+fn tags_json(tags: &[Tag]) -> Value {
+    let v = tags
+        .iter()
+        .map(|t| {
+            let mut m = Map::new();
+            m.insert("name".into(), t.name.clone().into());
+            m.insert("timestamp".into(), float(t.ts as f64));
+            if !t.page.is_empty() {
+                m.insert("pageId".into(), t.page.clone().into());
+            }
+            Value::Object(m)
+        })
+        .collect();
+    Value::Array(v)
+}
+
+/// Newest first: timestamp descending, then name descending.
+fn sort_tags(v: &mut [Tag]) {
+    v.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| utf16_cmp(&b.name, &a.name)));
+}
+
+fn same_tags(a: &[Tag], b: &[Tag], page: bool) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.ts == y.ts && x.name == y.name && (!page || x.page == y.page))
+}
+
+/// mergedTags (FUN_140859820 for entry tags, FUN_14085a670 for one page's tags). `a` is ours.
+fn merged_tags(mut a: Vec<Tag>, mut b: Vec<Tag>, page: bool) -> Vec<Tag> {
+    if b.is_empty() {
+        return a;
+    }
+    if a.is_empty() {
+        return b;
+    }
+    sort_tags(&mut a);
+    sort_tags(&mut b);
+    if same_tags(&a, &b, page) {
+        return a;
+    }
+    let mut res = Vec::new();
+    let mut common: Option<Tag> = None;
+    // Where in b the last tag was taken from; the trim below starts there.
+    let mut last = b.len();
+    for (xi, x) in a.iter().enumerate() {
+        let mut j = 0;
+        let mut found = None;
+        while j < b.len() {
+            if x.ts == b[j].ts && common.is_none() {
+                // FUN_140856ff0: a tag both sides hold with this timestamp.
+                common = a[xi..]
+                    .iter()
+                    .take_while(|t| t.ts == x.ts)
+                    .find(|t| b[j..].iter().take_while(|u| u.ts == x.ts).any(|u| u.name == t.name))
+                    .cloned();
+            }
+            if b[j].name == x.name {
+                found = Some(j);
+                break;
+            }
+            if x.ts < b[j].ts && common.is_none() {
+                res.push(b.remove(j));
+                last = j;
+            } else {
+                j += 1;
+            }
+        }
+        match found {
+            Some(j) => {
+                let y = b.remove(j);
+                res.push(if x.ts < y.ts { y } else { x.clone() });
+                last = j;
+            }
+            None if common.is_none() => res.push(x.clone()),
+            None => {}
+        }
+    }
+    if let Some(c) = &common {
+        if !b.is_empty() {
+            let mut i = last.min(b.len());
+            while i > 0 && b[i - 1].ts <= c.ts {
+                i -= 1;
+            }
+            b.truncate(i);
+        }
+    }
+    res.extend(b);
+    sort_tags(&mut res);
+    res
+}
+
+/// mergedPageTags (FUN_14085f100): per page id, one side's list or the merge of both.
+fn merged_page_tags(a: Vec<Tag>, b: Vec<Tag>) -> Vec<Tag> {
+    if b.is_empty() {
+        return a;
+    }
+    if a.is_empty() {
+        return b;
+    }
+    if same_tags(&a, &b, true) {
+        return a;
+    }
+    let group = |v: Vec<Tag>| {
+        let mut m: BTreeMap<Vec<u16>, Vec<Tag>> = BTreeMap::new();
+        for t in v {
+            if t.page.is_empty() {
+                log::warn!("missing page id for page tag (discard): {}", t.name);
+                continue;
+            }
+            m.entry(t.page.encode_utf16().collect()).or_default().push(t);
+        }
+        m
+    };
+    let (mut ga, mut gb) = (group(a), group(b));
+    let keys: BTreeSet<Vec<u16>> = ga.keys().chain(gb.keys()).cloned().collect();
+    let mut out = Vec::new();
+    for k in keys {
+        match (ga.remove(&k), gb.remove(&k)) {
+            (Some(x), Some(y)) => out.extend(merged_tags(x, y, true)),
+            (Some(x), None) | (None, Some(x)) => out.extend(x),
+            (None, None) => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// QJsonDocument::toJson(Indented)
+
+/// The bytes QJsonDocument::toJson(QJsonDocument::Indented) gives for this value: keys sorted
+/// (QJsonObject keeps them in UTF-16 order), four-space indent, a newline after the top level.
+pub fn qt_json(v: &Value) -> Vec<u8> {
+    let mut s = String::new();
+    match v {
+        Value::Object(_) | Value::Array(_) => {
+            value(v, &mut s, 0);
+            s.push('\n');
+        }
+        _ => value(v, &mut s, 0),
+    }
+    s.into_bytes()
+}
+
+fn value(v: &Value, s: &mut String, indent: usize) {
+    match v {
+        Value::Null => s.push_str("null"),
+        Value::Bool(b) => s.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                s.push_str(&i.to_string());
+            } else if let (Some(u), true) = (n.as_u64(), n.is_u64()) {
+                // Past i64 the Qt parser keeps a double.
+                s.push_str(&qt_double(u as f64));
+            } else {
+                s.push_str(&qt_double(n.as_f64().unwrap_or(0.0)));
+            }
+        }
+        Value::String(t) => {
+            s.push('"');
+            escape(t, s);
+            s.push('"');
+        }
+        Value::Array(a) => {
+            s.push_str("[\n");
+            let pad = " ".repeat(4 * (indent + 1));
+            for (i, e) in a.iter().enumerate() {
+                s.push_str(&pad);
+                value(e, s, indent + 1);
+                s.push_str(if i + 1 == a.len() { "\n" } else { ",\n" });
+            }
+            s.push_str(&" ".repeat(4 * indent));
+            s.push(']');
+        }
+        Value::Object(m) => {
+            s.push_str("{\n");
+            let pad = " ".repeat(4 * (indent + 1));
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort_by(|a, b| utf16_cmp(a, b));
+            for (i, k) in keys.iter().enumerate() {
+                s.push_str(&pad);
+                s.push('"');
+                escape(k, s);
+                s.push_str("\": ");
+                value(&m[*k], s, indent + 1);
+                s.push_str(if i + 1 == keys.len() { "\n" } else { ",\n" });
+            }
+            s.push_str(&" ".repeat(4 * indent));
+            s.push('}');
+        }
+    }
+}
+
+fn escape(t: &str, s: &mut String) {
+    for c in t.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            '\u{8}' => s.push_str("\\b"),
+            '\u{c}' => s.push_str("\\f"),
+            '\n' => s.push_str("\\n"),
+            '\r' => s.push_str("\\r"),
+            '\t' => s.push_str("\\t"),
+            c if (c as u32) < 0x20 => s.push_str(&format!("\\u{:04x}", c as u32)),
+            c => s.push(c),
+        }
+    }
+}
+
+/// A double as QJsonDocument::toJson writes it: the shortest round-trip digits, in decimal form
+/// for a whole value below 2^63 ('f'), else in whichever of decimal and exponent form is shorter
+/// ('g'), exponent padded to two digits. Checked against PyQt6 (scripts/qt-json-oracle.py,
+/// tests/data/qtjson/doubles.tsv).
+pub fn qt_double(d: f64) -> String {
+    if !d.is_finite() {
+        return "null".into();
+    }
+    if d == 0.0 {
+        return "0".into();
+    }
+    let whole = d.fract() == 0.0 && d.abs() < 9_223_372_036_854_775_808.0;
+    let e = format!("{:e}", d.abs());
+    let (mant, exp) = e.split_once('e').unwrap();
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let exp: i64 = exp.parse().unwrap();
+    let n = digits.len() as i64;
+    let digits = even_tie(d.abs(), digits, exp);
+    let decpt = exp + 1;
+    let dec = if decpt <= 0 {
+        format!("0.{}{digits}", "0".repeat((-decpt) as usize))
+    } else if decpt >= n {
+        format!("{digits}{}", "0".repeat((decpt - n) as usize))
+    } else {
+        format!("{}.{}", &digits[..decpt as usize], &digits[decpt as usize..])
+    };
+    let dot = if n > 1 { "." } else { "" };
+    let sci = format!("{}{dot}{}e{}{:02}", &digits[..1], &digits[1..], if exp < 0 { '-' } else { '+' }, exp.abs());
+    // The shorter form, decimal on a tie (QLocaleData::doubleToString's length test).
+    let body = if whole || dec.len() <= sci.len() { dec } else { sci };
+    let mut out = String::new();
+    if d < 0.0 {
+        out.push('-');
+    }
+    out.push_str(&body);
+    out
+}
+
+/// When the double sits exactly halfway between two shortest candidates, Qt takes the one whose
+/// last digit is even (612980825720966.25 gives ...966.2); Rust's shortest form rounds up. The
+/// exact decimal expansion ({:.1100e} is exact) shows the tie.
+fn even_tie(d: f64, digits: String, exp: i64) -> String {
+    let n = digits.len();
+    let last = digits.as_bytes()[n - 1] - b'0';
+    if last % 2 == 0 {
+        return digits;
+    }
+    let ex = format!("{:.1100e}", d);
+    let (m, e) = ex.split_once('e').unwrap();
+    if e.parse::<i64>().unwrap() != exp {
+        return digits;
+    }
+    let all: String = m.chars().filter(|c| *c != '.').collect();
+    let (head, rest) = all.split_at(n);
+    if !(rest.starts_with('5') && rest[1..].bytes().all(|b| b == b'0')) {
+        return digits;
+    }
+    if head == digits {
+        // Rust rounded down to an odd digit; the other candidate is one up.
+        let mut b = digits.into_bytes();
+        b[n - 1] += 1;
+        String::from_utf8(b).unwrap()
+    } else {
+        head.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests;

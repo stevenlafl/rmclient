@@ -1,0 +1,36 @@
+{
+    "b": true,
+    "cPages": {
+        "pages": [
+            {
+                "id": "a",
+                "idx": {
+                    "timestamp": "1:2",
+                    "value": "ba"
+                }
+            }
+        ],
+        "uuids": [
+            {
+                "first": "x",
+                "second": 1
+            }
+        ]
+    },
+    "empty": {
+    },
+    "fileType": "notebook",
+    "formatVersion": 2,
+    "list": [
+    ],
+    "margins": 125,
+    "n": null,
+    "neg": -3,
+    "tags": [
+        {
+            "name": "ü \"q\" \\ \t\n\u0001 /",
+            "timestamp": 1700000000000
+        }
+    ],
+    "zoomScale": 1.5
+}
