@@ -4,6 +4,7 @@
 //! see LICENSES/.
 
 pub mod breaks;
+pub mod css;
 pub mod document;
 pub mod fontdb;
 pub mod format;
