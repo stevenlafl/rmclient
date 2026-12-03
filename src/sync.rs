@@ -638,10 +638,14 @@ pub struct Outcome {
     pub entries_removed: usize,
     pub entries_uploaded: usize,
     pub files_uploaded: usize,
-    /// Files changed on both sides. A .content is resolved as the app does (content.rs), any
-    /// other file but a .rm takes the server's copy, and a .rm (or a .content the merge leaves
-    /// unresolved) stays as it is locally and is not uploaded.
+    /// Files changed on both sides. Any file but a .rm or .content takes the server's copy; those
+    /// two run the app's resolvers (content.rs, pageconflict.rs). Whatever the choice, this run
+    /// records the server's copy and uploads nothing for the file (sync.md, Resolution).
     pub conflicts: Vec<String>,
+    /// A conflict resolved to Ours or a merge: the local file now differs from the server's,
+    /// and the app asks for another sync at once (onEntryUpdate calls FUN_140137620), which
+    /// uploads it.
+    pub sync_again: bool,
     /// Local changes that wait because cloud writes are off.
     pub writes_skipped: bool,
     /// Schemas whose text does not hash to the hash they were fetched by (logged, not fatal).
@@ -843,33 +847,8 @@ impl Syncer {
         Ok(Some((h, m.len())))
     }
 
-    /// An entry's local files, as findFilesInEntry (FUN_1402d3510) gathers them: `<id>.<ext>`
-    /// beside the entry and everything under `<id>/`, sorted by name.
     fn entry_files(&self, id: &str) -> Vec<String> {
-        // findFilesInEntry (local-tree-builder.cpp FUN_1402d3510): the suffix table at
-        // 0x14101bbb0 without .local and .epubindex, then the directories `<id>`,
-        // `<id>.textconversion`, `<id>.highlights` (the table at 0x141013620 without
-        // .thumbnails).
-        const FILES: [&str; 7] = [".content", ".pagedata", ".metadata", ".pdf", ".epub", ".crdt", ".template"];
-        const DIRS: [&str; 3] = ["", ".textconversion", ".highlights"];
-        let mut v: Vec<String> = FILES.iter().map(|s| format!("{id}{s}")).filter(|n| self.library.join(n).is_file()).collect();
-        let mut stack: Vec<String> = DIRS.iter().map(|s| format!("{id}{s}")).filter(|n| self.library.join(n).is_dir()).collect();
-        while let Some(rel) = stack.pop() {
-            for f in std::fs::read_dir(self.library.join(&rel)).into_iter().flatten().flatten() {
-                let Some(n) = f.file_name().to_str().map(str::to_owned) else { continue };
-                if n.starts_with(".rmclient-") || n.ends_with(".tombstone") {
-                    continue;
-                }
-                let child = format!("{rel}/{n}");
-                match f.file_type() {
-                    Ok(t) if t.is_dir() => stack.push(child),
-                    Ok(t) if t.is_file() => v.push(child),
-                    _ => {}
-                }
-            }
-        }
-        v.sort();
-        v
+        entry_files(&self.library, id)
     }
 
     /// Entries that exist only locally: `<uuid>.metadata` files the trees do not know.
@@ -987,9 +966,6 @@ impl Syncer {
             // uploaded).
             let mut final_slots: Vec<Option<FileRec>> = vec![None; res.len()];
             let mut server_slots: Vec<Option<FileRec>> = vec![None; res.len()];
-            let mut conflict = false;
-            // Files left in conflict, which keep their previous record in the tree.
-            let mut unmerged: Vec<String> = Vec::new();
             // A .content conflict is resolved after the entry's other files, so the page check
             // sees this run's .rm downloads (inferred: the app's order was not traced).
             let content_conflict = |i: &usize| res[*i].1 == Res::Conflict && res[*i].0.ends_with(".content");
@@ -1064,46 +1040,44 @@ impl Syncer {
                         } else {
                             pageconflict::resolve(&ours, &theirs, content::Preset::Theirs)
                         };
-                        let resolution = Some((r, theirs));
-                        match resolution {
-                            Some((content::Resolution::Theirs, theirs)) => {
+                        match r {
+                            content::Resolution::Theirs => {
                                 log::info!("Resolved choice=2 for {n}");
                                 write_atomic(&self.library.join(n), &theirs)?;
                                 cache.remove(n);
                                 *final_slot = Some(f.clone());
                                 *server_slot = Some(f);
                             }
-                            Some((content::Resolution::Ours, _)) => {
+                            // Choices 1 and 3: the node's final hash is the server's here too, so
+                            // this run uploads nothing for the file; the tree records the
+                            // server's hash, and the run the app asks for next uploads ours.
+                            content::Resolution::Ours => {
                                 log::info!("Resolved choice=1 for {n}");
-                                let l = lf.clone().unwrap();
-                                uploads.push(l.clone());
-                                *final_slot = Some(l);
+                                out.sync_again = true;
+                                *final_slot = Some(f.clone());
                                 *server_slot = Some(f);
                             }
-                            Some((content::Resolution::Merged(m), _)) => {
+                            content::Resolution::Merged(m) => {
                                 log::info!("Resolved choice=3 for {n}");
                                 write_atomic(&self.library.join(n), &m)?;
                                 cache.remove(n);
-                                let l = FileRec { name: n.clone(), hash: hex::encode(Sha256::digest(&m)), size: m.len() as u64, hints: f.hints };
-                                uploads.push(l.clone());
-                                *final_slot = Some(l);
+                                out.sync_again = true;
+                                *final_slot = Some(f.clone());
                                 *server_slot = Some(f);
                             }
                             other => {
                                 // Choice 0, "Got a resolved conflict without a resolution":
-                                // usual for .rm, whose migration IDs are mostly both 1:1. We
-                                // leave the local file alone, upload nothing for it and keep
-                                // the previous hash, so the conflict shows again next run.
-                                if let Some((r, _)) = other {
-                                    log::warn!(" - {n} not resolved: {r:?}");
-                                }
-                                conflict = true;
-                                unmerged.push(n.clone());
-                                // With no previous record the file is left out of the tree, so
-                                // the next run sees (server, local, none) and a conflict again
-                                // rather than an upload over the server's copy.
-                                *final_slot = Some(f);
-                                *server_slot = pf.cloned();
+                                // usual for .rm, whose migration IDs are mostly both 1:1.
+                                // processSyncConflict leaves the downloaded copy as
+                                // `<file>.remote` and the local file as it is. The node's final
+                                // hash is the server's (handleResolution) and the saved tree
+                                // records final (FUN_1401ad9a0 writes the node's +0x00 hash),
+                                // so the next run sees only a local change and uploads ours.
+                                // entry_files never takes the .remote copy (.rm and .json only).
+                                log::warn!(" - {n} not resolved: {other:?}");
+                                write_atomic(&self.library.join(format!("{n}.remote")), &theirs)?;
+                                *final_slot = Some(f.clone());
+                                *server_slot = Some(f);
                             }
                         }
                     }
@@ -1119,7 +1093,7 @@ impl Syncer {
             if !server_files.is_empty() {
                 let mut e = s.cloned().unwrap_or_default();
                 e.files = server_files;
-                if conflict || s.is_none() {
+                if s.is_none() {
                     e.hash = String::new();
                 }
                 kept_entries.push((id.clone(), e));
@@ -1131,7 +1105,7 @@ impl Syncer {
                 continue;
             }
             let unchanged = s.is_some_and(|s| s.files == final_files);
-            let mut e = if unchanged {
+            let e = if unchanged {
                 s.cloned().unwrap()
             } else {
                 let version = client_version.max(read_version);
@@ -1140,20 +1114,6 @@ impl Syncer {
                 Entry { hash, version, hints, files: final_files }
             };
             final_entries.push((id.clone(), e.clone()));
-            if conflict {
-                // Record the previous hash for the unmerged files, or none (see above).
-                e.files = e
-                    .files
-                    .into_iter()
-                    .filter_map(|f| {
-                        if !unmerged.contains(&f.name) {
-                            return Some(f);
-                        }
-                        p.and_then(|p| p.get(&f.name)).cloned()
-                    })
-                    .collect();
-                e.hash = String::new();
-            }
             tree_entries.push((id.clone(), e));
         }
 
@@ -1315,6 +1275,7 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
             d.run(&user).await
         }
         .await;
+        let again = matches!(&r, Ok(o) if o.sync_again);
         match r {
             Ok(o) => {
                 log::info!(
@@ -1328,12 +1289,60 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
                 status(Status::Failed(format!("{e:#}")));
             }
         }
-        // Wait for the next request; any that came in during the run count as one.
+        // A resolved conflict asks for another run at once (onEntryUpdate, FUN_140137620; the
+        // app syncs only that entry, rmclient runs in full). Otherwise wait for the next
+        // request; any that came in during the run count as one.
+        if again {
+            continue;
+        }
         if kicks.recv().await.is_none() {
             return;
         }
         while kicks.try_recv().is_ok() {}
     }
+}
+
+
+/// An entry's local files, as findFilesInEntry (FUN_1402d3510) gathers them, sorted by
+/// name: `<id>.<ext>` beside the entry, the `.rm` and `.json` files in its folders, and each
+/// page's resources.
+fn entry_files(library: &Path, id: &str) -> Vec<String> {
+    // findFilesInEntry (local-tree-builder.cpp FUN_1402d3510): the suffix table at
+    // 0x14101bbb0 without .local and .epubindex, then the directories `<id>`,
+    // `<id>.textconversion`, `<id>.highlights` (the table at 0x141013620 without
+    // .thumbnails), listed through FileSystem::hasAnyFileExtension with {".rm", ".json"}
+    // (0x14101bc40). For a `.rm`, findResourcesForPage (FUN_1402d19b0) adds the files in
+    // resourceDirectoryPath, `<id>/<page id>` (entry-files.cpp, "{}/{}"). The listings'
+    // depth and that resource listing's filter were not traced: rmclient reads one level
+    // and leaves out its own temp files and tombstones.
+    const FILES: [&str; 7] = [".content", ".pagedata", ".metadata", ".pdf", ".epub", ".crdt", ".template"];
+    const DIRS: [&str; 3] = ["", ".textconversion", ".highlights"];
+    let files_in = |rel: &str| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(library.join(rel))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|f| f.file_name().to_str().map(str::to_owned))
+            .filter(|n| !n.starts_with(".rmclient-") && !n.ends_with(".tombstone"))
+            .collect();
+        v.sort();
+        v
+    };
+    let mut v: Vec<String> = FILES.iter().map(|s| format!("{id}{s}")).filter(|n| library.join(n).is_file()).collect();
+    for d in DIRS {
+        let rel = format!("{id}{d}");
+        for n in files_in(&rel).into_iter().filter(|n| n.ends_with(".rm") || n.ends_with(".json")) {
+            if let Some(page) = n.strip_suffix(".rm") {
+                let res = format!("{id}/{page}");
+                v.extend(files_in(&res).into_iter().map(|r| format!("{res}/{r}")));
+            }
+            v.push(format!("{rel}/{n}"));
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
 }
 
 #[cfg(test)]
@@ -1416,6 +1425,27 @@ mod tests {
         assert!(!Tree::load(&f, "u1").1);
         assert!(Tree::default().save(&f).is_err(), "no user id");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn entry_files_take_pages_json_and_resources() {
+        let lib = std::env::temp_dir().join(format!("rmclient-entry-{}", std::process::id()));
+        let id = "e";
+        for f in [
+            "e.metadata", "e.content", "e.local", "e.epubindex", "e.other",
+            "e/p.rm", "e/p.rm.remote", "e/p.rm.tombstone", "e/q.json", "e/notes.txt",
+            "e/p/img.png", "e/x/stray.png", "e/p/deeper/a.png",
+            "e.highlights/p.json", "e.highlights/p.json.remote", "e.textconversion/p.json",
+            "e.thumbnails/p.png",
+        ] {
+            std::fs::create_dir_all(lib.join(f).parent().unwrap()).unwrap();
+            std::fs::write(lib.join(f), b"x").unwrap();
+        }
+        assert_eq!(
+            entry_files(&lib, id),
+            ["e.content", "e.highlights/p.json", "e.metadata", "e.textconversion/p.json", "e/p.rm", "e/p/img.png", "e/q.json"]
+        );
+        std::fs::remove_dir_all(&lib).ok();
     }
 
     #[test]

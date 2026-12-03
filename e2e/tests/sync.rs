@@ -371,36 +371,68 @@ async fn local_edits_upload() {
 
     // A page both sides added with different content (no previous record): the app compares
     // the pages' migration IDs (src/pageconflict.rs). Both at 1:1, as pages usually are, gives
-    // no resolution, so it stays a conflict with ours kept.
+    // no resolution: ours stays, the server's copy is left beside it as p3.rm.remote, and the
+    // tree records the server's hash, so the next run sees only a local change and uploads
+    // ours. The .remote copy never goes up (findFilesInEntry takes .rm and .json only).
     let fixture = |name: &str| std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data/rm").join(name)).unwrap();
     let (desktop_p3, tablet_p3) = (fixture("Lines_v2.rm"), fixture("Lines_v2_updated.rm"));
-    std::fs::write(lib.join(format!("{doc}/p3.rm")), &desktop_p3).unwrap();
-    docs.get_mut(doc).unwrap().push((format!("{doc}/p3.rm"), tablet_p3.clone()));
-    w.publish(&docs).await;
-    for _ in 0..2 {
-        let o = a.run(&user).await.unwrap();
-        assert_eq!((o.conflicts.clone(), o.files_uploaded), (vec![format!("{doc}/p3.rm")], 0), "{o:?}");
-        assert_eq!(read(&lib, &format!("{doc}/p3.rm")), desktop_p3);
-    }
-    // The tablet's copy with a newer migration ID wins: it replaces ours, nothing goes up, and
-    // the next run is clean.
-    let mut newer = rmclient::lines::File::read(&tablet_p3).unwrap();
-    for b in &mut newer.blocks {
-        if let rmclient::lines::BlockBody::Conversion(c) = &mut b.body {
-            c.id = Some(rmclient::lines::Id { author: 1, counter: 2 });
+    let with_id = |page: &[u8], counter: u64| {
+        let mut f = rmclient::lines::File::read(page).unwrap();
+        for b in &mut f.blocks {
+            if let rmclient::lines::BlockBody::Conversion(c) = &mut b.body {
+                c.id = Some(rmclient::lines::Id { author: 1, counter });
+            }
         }
-    }
-    let newer = newer.write();
+        f.write()
+    };
+    let p3 = format!("{doc}/p3.rm");
+    std::fs::write(lib.join(&p3), &desktop_p3).unwrap();
+    docs.get_mut(doc).unwrap().push((p3.clone(), tablet_p3.clone()));
+    w.publish(&docs).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.conflicts.clone(), o.files_uploaded, o.sync_again), (vec![p3.clone()], 0, false), "{o:?}");
+    assert_eq!(read(&lib, &p3), desktop_p3);
+    assert_eq!(read(&lib, &format!("{p3}.remote")), tablet_p3);
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.conflicts.clone(), o.files_uploaded), (vec![], 1), "{o:?}");
+    let o = a.run(&user).await.unwrap();
+    assert!(o.conflicts.is_empty() && o.files_uploaded == 0, "{o:?}");
+    let mut d = syncer("d");
+    d.run(&user).await.unwrap();
+    assert_eq!(read(&d.library, &p3), desktop_p3);
+    assert!(!d.library.join(format!("{p3}.remote")).exists());
+
+    // The tablet's copy with a newer migration ID wins over ours at 1:1: it replaces ours,
+    // nothing goes up, and the next run is clean.
+    let newer = with_id(&tablet_p3, 2);
+    std::fs::write(lib.join(&p3), &tablet_p3).unwrap();
     docs.get_mut(doc).unwrap().last_mut().unwrap().1 = newer.clone();
     w.publish(&docs).await;
     let o = a.run(&user).await.unwrap();
-    assert_eq!((o.conflicts.clone(), o.files_uploaded), (vec![format!("{doc}/p3.rm")], 0), "{o:?}");
-    assert_eq!(read(&lib, &format!("{doc}/p3.rm")), newer);
+    assert_eq!((o.conflicts.clone(), o.files_uploaded), (vec![p3.clone()], 0), "{o:?}");
+    assert_eq!(read(&lib, &p3), newer);
     assert!(a.run(&user).await.unwrap().conflicts.is_empty());
 
+    // Ours with the newer migration ID wins: the run records the server's copy and asks for
+    // another, which uploads ours; then it is clean, and another desktop reads our bytes.
+    let ours = with_id(&desktop_p3, 3);
+    std::fs::write(lib.join(&p3), &ours).unwrap();
+    docs.get_mut(doc).unwrap().last_mut().unwrap().1 = tablet_p3.clone();
+    w.publish(&docs).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.conflicts.clone(), o.files_uploaded, o.sync_again), (vec![p3.clone()], 0, true), "{o:?}");
+    assert_eq!(read(&lib, &p3), ours);
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.conflicts.clone(), o.files_uploaded, o.sync_again), (vec![], 1, false), "{o:?}");
+    let o = a.run(&user).await.unwrap();
+    assert!(o.conflicts.is_empty() && o.files_uploaded == 0, "{o:?}");
+    d.run(&user).await.unwrap();
+    assert_eq!(read(&d.library, &p3), ours);
+    docs.get_mut(doc).unwrap().last_mut().unwrap().1 = ours;
+
     // A .content changed on both sides is merged as the app merges it (content.rs): the tablet
-    // sets a page's template while the desktop moves the page. The merged file keeps both, goes
-    // up, and the next run is clean.
+    // sets a page's template while the desktop moves the page. The merged file keeps both and
+    // goes up in the run asked for next; then it is clean.
     let content = |template: (&str, &str), idx: (&str, &str)| {
         serde_json::to_vec(&serde_json::json!({
             "formatVersion": 2,
@@ -422,10 +454,12 @@ async fn local_edits_upload() {
     w.publish(&docs).await;
     std::fs::write(lib.join(format!("{doc}.content")), content(("1:3", "Blank"), ("2:11", "bc"))).unwrap();
     let o = a.run(&user).await.unwrap();
-    assert_eq!((o.conflicts.clone(), o.files_uploaded), (vec![format!("{doc}.content")], 1), "{o:?}");
+    assert_eq!((o.conflicts.clone(), o.files_uploaded, o.sync_again), (vec![format!("{doc}.content")], 0, true), "{o:?}");
     let merged: serde_json::Value = serde_json::from_slice(&read(&lib, &format!("{doc}.content"))).unwrap();
     let p1 = merged["cPages"]["pages"].as_array().unwrap().iter().find(|p| p["id"] == "p1").unwrap().clone();
     assert_eq!((p1["template"]["value"].as_str(), p1["idx"]["value"].as_str()), (Some("Grid"), Some("bc")), "{merged}");
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.conflicts.clone(), o.files_uploaded), (vec![], 1), "{o:?}");
     let o = a.run(&user).await.unwrap();
     assert!(o.conflicts.is_empty() && o.files_uploaded == 0, "{o:?}");
     let mut m = syncer("m");

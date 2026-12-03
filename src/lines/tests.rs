@@ -94,7 +94,9 @@ fn dump(f: &File) -> Vec<Value> {
         v.push(match &b.body {
             BlockBody::Authors(a) => {
                 let m: serde_json::Map<_, _> =
-                    a.entries.iter().map(|e| (e.index.to_string(), json!(e.uuid().to_string()))).collect();
+                    // rmscene reads the bytes little-endian (uuid.UUID(bytes_le=...)); the file holds
+                    // them in string order (Author::uuid), so compare in rmscene's form.
+                    a.entries.iter().map(|e| (e.index.to_string(), json!(uuid::Uuid::from_bytes_le(e.uuid).to_string()))).collect();
                 json!({"kind": "authors", "authors": m})
             }
             BlockBody::Conversion(c) => {

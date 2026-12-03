@@ -476,7 +476,8 @@ pub struct Authors {
 pub struct Author {
     /// The entry's sub-block tag (the writer uses 0x0c; the reader checks only the type).
     pub tag: u64,
-    /// Raw QUuid bytes: the first three fields little-endian.
+    /// The UUID's 16 bytes in string (RFC 4122) order, as FUN_1409e9340 copies them: every
+    /// fixture's authors read as version 5 this way. rmscene reads them little-endian.
     pub uuid: [u8; 16],
     pub index: u16,
     pub extra: Vec<u8>,
@@ -484,7 +485,7 @@ pub struct Author {
 
 impl Author {
     pub fn uuid(&self) -> uuid::Uuid {
-        uuid::Uuid::from_bytes_le(self.uuid)
+        uuid::Uuid::from_bytes(self.uuid)
     }
 }
 
