@@ -1340,8 +1340,58 @@ fn folder_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered:
         let name = elide(ui, &e.name, FontId::proportional(14.0), r.width() - 11.0 * 2.0 - 24.0);
         p.text(egui::pos2(r.left() + 11.0 + 24.0, r.center().y), egui::Align2::LEFT_CENTER, name, FontId::proportional(14.0), text);
     }
-    if e.pinned {
-        p.text(egui::pos2(r.right() - 11.0, r.center().y), egui::Align2::RIGHT_CENTER, "\u{2605}", FontId::proportional(14.0), text);
+    let mut right = r.right() - 11.0;
+    if e.pinned && !editing {
+        p.text(egui::pos2(right, r.center().y), egui::Align2::RIGHT_CENTER, "\u{2605}", FontId::proportional(14.0), text);
+        right -= 16.0 + 11.0;
+    }
+    // tagIcon (ContentEntriesGridItem.qml:199-209): left of the star, when the folder has tags.
+    if !e.tags.is_empty() && !editing {
+        tag_icon(p, egui::pos2(right - 7.0, r.center().y), text);
+    }
+}
+
+/// A small tag shape standing in for the tag / tag_inverted icons.
+fn tag_icon(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let pts = vec![
+        c + Vec2::new(-7.0, -5.0),
+        c + Vec2::new(3.0, -5.0),
+        c + Vec2::new(7.0, 0.0),
+        c + Vec2::new(3.0, 5.0),
+        c + Vec2::new(-7.0, 5.0),
+    ];
+    p.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+}
+
+/// ThumbnailTags.qml with Values.scale 0.5: up to 3 pills (only on tiles wider than 100 px)
+/// stacked up from the cover's bottom-left, 27 px high and 4 px apart with 10 px margins, and
+/// a "+N" pill at the bottom right for the rest.
+fn thumbnail_tags(ui: &egui::Ui, cover: egui::Rect, tags: &[(String, i64)]) {
+    let max = if cover.width() > 100.0 { 3 } else { 0 };
+    let shown = &tags[..tags.len().min(max)];
+    let hidden = tags.len() - shown.len();
+    let p = ui.painter();
+    let h = 27.0;
+    let font = FontId::proportional(13.0);
+    let hidden_w = h * 1.3;
+    let mut bottom = cover.bottom() - 10.0;
+    // The Grid flows top to bottom and is anchored at the bottom: the first tag is the top one.
+    for (i, (t, _)) in shown.iter().enumerate().rev() {
+        let mut maxw = cover.width() - 20.0 + 5.0;
+        if hidden > 0 && i == 2 {
+            maxw -= hidden_w;
+        }
+        let text = elide(ui, t, font.clone(), maxw - 20.0);
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), GRAY1).size().x);
+        let pill = egui::Rect::from_min_size(egui::pos2(cover.left() + 10.0, bottom - h), Vec2::new((tw + 20.0).min(maxw), h));
+        p.rect_filled(pill, h / 2.0, GRAY4);
+        p.text(pill.center(), egui::Align2::CENTER_CENTER, text, font.clone(), GRAY1);
+        bottom -= h + 4.0;
+    }
+    if hidden > 0 {
+        let pill = egui::Rect::from_min_size(egui::pos2(cover.right() - 10.0 - hidden_w, cover.bottom() - 10.0 - h), Vec2::new(hidden_w, h));
+        p.rect_filled(pill, h / 2.0, GRAY4);
+        p.text(pill.center(), egui::Align2::CENTER_CENTER, format!("+{hidden}"), font, GRAY1);
     }
 }
 
@@ -1354,6 +1404,7 @@ fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovere
     p.rect_filled(cover, 2.0, Color32::WHITE);
     let edge = if selected { egui::Stroke::new(3.0, DARK) } else { egui::Stroke::new(1.0, GRAY3) };
     p.rect_stroke(cover, 2.0, edge, egui::StrokeKind::Inside);
+    thumbnail_tags(ui, cover, &e.tags);
     if !editing {
         let name = elide(ui, &e.name, FontId::proportional(16.0), r.width() - if e.pinned { 20.0 } else { 0.0 });
         p.text(egui::pos2(r.left(), cover.bottom() + 6.0), egui::Align2::LEFT_TOP, name, FontId::proportional(16.0), DARK);
