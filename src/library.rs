@@ -26,7 +26,7 @@ impl Kind {
     }
 }
 
-/// Document.FileType, from `.content` fileType ("notebook", "pdf", "epub"; else Undefined).
+/// Document.FileType, from `.content` fileType (see `file_type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FileType {
     #[default]
@@ -39,7 +39,7 @@ pub enum FileType {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub file_type: FileType,
-    /// `.content` pageCount (inferred key; the getter vfunc +0x60 was not traced).
+    /// Document +0x24c (getter FUN_140663080), from `.content` (see `page_count`).
     pub page_count: i64,
     /// `.metadata` lastOpenedPage.
     pub last_opened_page: i64,
@@ -76,6 +76,51 @@ pub fn parse_metadata(id: &str, text: &[u8]) -> Option<Entry> {
     })
 }
 
+/// Document::setContentMetadata (document.cpp, FUN_1406669f0): an empty fileType is filled
+/// from the files present, `<id>.pdf` then `<id>.epub`, else notebook (the two paths checked are
+/// inferred from which name each branch picks); then FUN_14065ef70 matches "notebook", "pdf",
+/// "epub" exactly, and anything else logs "Read fileType is undefined, falling back to Notebook
+/// for" and is a Notebook. A document with no `.content` is treated the same (inferred).
+pub fn file_type(dir: &Path, id: &str, read: &str) -> FileType {
+    let name = if read.is_empty() {
+        if dir.join(format!("{id}.pdf")).exists() {
+            "pdf"
+        } else if dir.join(format!("{id}.epub")).exists() {
+            "epub"
+        } else {
+            "notebook"
+        }
+    } else {
+        read
+    };
+    match name {
+        "notebook" => FileType::Notebook,
+        "pdf" => FileType::Pdf,
+        "epub" => FileType::Ebook,
+        _ => {
+            log::warn!("Read fileType is undefined, falling back to Notebook for {id}");
+            FileType::Notebook
+        }
+    }
+}
+
+/// setContentMetadata's page count: a pageCount key below 1 logs "Invalid pageCount entry" and
+/// gives max(1, pages); with no key, the pages. The page list counted (FUN_14087b230) is taken
+/// as `cPages.pages` (format 2), else `pages` (inferred: which list it reads was not traced).
+pub fn page_count(c: &Value) -> i64 {
+    let pages = c["cPages"]["pages"].as_array().or_else(|| c["pages"].as_array()).map_or(0, |a| a.len() as i64);
+    match c.get("pageCount") {
+        None => pages,
+        Some(v) => match v.as_i64() {
+            Some(n) if n >= 1 => n,
+            _ => {
+                log::debug!("Invalid pageCount entry");
+                pages.max(1)
+            }
+        },
+    }
+}
+
 /// Every entry in the library folder; unreadable or malformed metadata is skipped with a log
 /// line.
 pub fn load(dir: &Path) -> Vec<Entry> {
@@ -90,15 +135,12 @@ pub fn load(dir: &Path) -> Vec<Entry> {
         }
         match std::fs::read(f.path()).ok().and_then(|b| parse_metadata(id, &b)) {
             Some(mut e) => {
-                if let Some(c) = std::fs::read(dir.join(format!("{id}.content"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
-                    e.file_type = match c["fileType"].as_str() {
-                        Some("notebook") => FileType::Notebook,
-                        Some("pdf") => FileType::Pdf,
-                        Some("epub") => FileType::Ebook,
-                        _ => FileType::Undefined,
-                    };
-                    e.page_count = c["pageCount"].as_i64().unwrap_or(0);
+                let c = std::fs::read(dir.join(format!("{id}.content"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+                let c = c.unwrap_or_default();
+                if e.kind == Kind::Document {
+                    e.file_type = file_type(dir, id, c["fileType"].as_str().unwrap_or_default());
                 }
+                e.page_count = page_count(&c);
                 out.push(e)
             }
             None => log::warn!("cannot read {name}"),
@@ -280,5 +322,21 @@ mod tests {
         let e = parse_metadata("x", br#"{"type":"DOC","lastModified":1700000000000}"#).unwrap();
         assert_eq!((e.kind, e.last_modified), (Kind::Document, 0));
         assert!(parse_metadata("x", b"[1]").is_none());
+        let dir = std::env::temp_dir().join(format!("rmclient-ft-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(file_type(&dir, "a", "PDF"), FileType::Notebook, "exact match only");
+        assert_eq!(file_type(&dir, "a", ""), FileType::Notebook);
+        std::fs::write(dir.join("a.epub"), b"").unwrap();
+        assert_eq!(file_type(&dir, "a", ""), FileType::Ebook);
+        std::fs::write(dir.join("a.pdf"), b"").unwrap();
+        assert_eq!(file_type(&dir, "a", ""), FileType::Pdf, "pdf is checked first");
+        assert_eq!(file_type(&dir, "a", "epub"), FileType::Ebook);
+        std::fs::remove_dir_all(&dir).ok();
+        let pc = |v: &str| page_count(&serde_json::from_str(v).unwrap());
+        assert_eq!(pc(r#"{"pageCount":0,"pages":null}"#), 1, "rmapi's fresh PDF");
+        assert_eq!(pc(r#"{"pageCount":7}"#), 7);
+        assert_eq!(pc(r#"{"pageCount":0,"cPages":{"pages":[1,2,3]}}"#), 3);
+        assert_eq!(pc(r#"{"pages":["a","b"]}"#), 2);
+        assert_eq!(pc("{}"), 0);
     }
 }
