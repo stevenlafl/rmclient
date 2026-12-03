@@ -112,6 +112,13 @@ fn rig(tag: &str) -> Rig {
     Rig { bucket: serve(b, root.join("agents.log")), root, sysfs, tmp, uuu, log }
 }
 
+/// The rig's directory goes when the rig does, on a failed assert too.
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 impl Rig {
     fn run(&self, args: &[&str], fail_on: &str) -> (bool, String) {
         let (ok, out, _) = self.run_full(args, fail_on);
@@ -191,7 +198,6 @@ fn restore_runs_the_tatsu_family_sequence_and_waits_for_restart() {
     let agents = std::fs::read_to_string(r.root.join("agents.log")).unwrap();
     let ua = "rm_recover/1.14.1-runneradmin (Windows x86_64)";
     assert!(agents.lines().count() == 3 && agents.lines().all(|l| l == ua), "{agents}");
-    let _ = std::fs::remove_dir_all(&r.root);
 }
 
 /// A tablet that never comes back in Linux mode: ten polls, then DeviceNotRestarted carrying the
@@ -206,7 +212,6 @@ fn restore_without_a_restart_is_device_not_restarted() {
     assert!(!ok && err == "Error: Flash(DeviceNotRestarted(\"restore\"))\n", "{err}\n{out}");
     assert_eq!(r.calls().len(), 7);
     assert!(out.ends_with(&format!("{}.\n", ".".repeat(55))), "{out}");
-    let _ = std::fs::remove_dir_all(&r.root);
 }
 
 #[test]
@@ -224,7 +229,6 @@ fn reset_downloads_the_disk_image_and_a_failed_step_stops_the_run() {
     assert!(out.contains(&format!("bmap-download, Ok({bmap:?})\n")), "{out}");
     assert!(json_lines(&out).iter().any(|e| e["level"] == "ERROR"));
     assert!(!out.contains("Device has restarted"));
-    let _ = std::fs::remove_dir_all(&r.root);
 }
 
 /// The exe prints the block map's download result and drops it (0x1402f6585 to 0x1402f6654):
@@ -248,7 +252,6 @@ fn a_failed_block_map_is_printed_and_dropped() {
     let calls = r.calls();
     assert_eq!(calls.len(), 4, "{calls:?}");
     assert!(calls[3].contains("-bmap -b") && calls[3].contains(".wic.zst/* -raw2sparse"));
-    let _ = std::fs::remove_dir_all(&r.root);
 }
 
 #[test]
@@ -302,7 +305,6 @@ fn discovery_refuses_what_is_not_one_device_in_boot_rom_mode() {
     assert_eq!(std::fs::read_dir(r.tmp.join("reMarkable/data")).unwrap().count(), 0);
     let (_, out) = r.run(&["check-version"], "");
     assert!(out.contains("Latest release: \tVersion { major: 1, minor: 14, patch: 2 }\n\t\tthis version has changes based on a version older than the latest release"), "{out}");
-    let _ = std::fs::remove_dir_all(&r.root);
 }
 
 /// rmclient's Recovery page (src/recovery.rs) driving this binary, through a wrapper that sets
@@ -343,7 +345,6 @@ async fn the_recovery_page_reads_this_tool() {
     assert_eq!(s.discover_result, Outcome::Ok);
     assert_eq!((s.recovery_result, s.progress, s.last_task.as_str()), (Outcome::Ok, 100.0, "FBReset"));
     assert_eq!(r.calls().len(), 7);
-    let _ = std::fs::remove_dir_all(&r.root);
 }
 
 /// No --uuu: the exe fetches host/<its own major.minor.patch>/<triple>-public/bin/uuu, and a
@@ -375,7 +376,6 @@ fn uuu_comes_from_the_exes_own_version() {
     put(&b, &std::fs::read(&r.uuu).unwrap());
     let (_, out) = r.run(&["--delay", "0", "restore"], "");
     assert!(!r.calls().is_empty(), "the fetched uuu ran: {out}");
-    let _ = std::fs::remove_dir_all(&r.root);
 }
 
 /// Each failing step of the download builds the exe's variant (docs/app/recovery-flash.md
@@ -420,7 +420,6 @@ fn download_failures_print_the_exes_variant() {
     let (ok, out, err) = r.run_full(&args, "");
     assert!(ok, "{err}\n{out}");
     assert_eq!(std::fs::metadata(&target).unwrap().len(), 0);
-    let _ = std::fs::remove_dir_all(&r.root);
 }
 
 /// check-version's GET failing: Download carrying FUN_1402fe110's Anyhow, the error's Display.
@@ -431,7 +430,6 @@ fn check_version_without_an_answer_is_download_anyhow() {
     let (ok, _, err) = r.run_full(&["check-version"], "");
     assert!(!ok);
     assert_eq!(err, format!("Error: Download(Anyhow(\"error sending request for url ({}/host/release-latest)\"))\n", r.bucket));
-    let _ = std::fs::remove_dir_all(&r.root);
 }
 
 /// No writable artifacts folder: the scripts step's FUN_140349e30 gives Destination, logged as
@@ -449,7 +447,6 @@ fn no_writable_artifacts_folder_is_download_destination() {
     assert!(ev.iter().any(|e| e["level"] == "INFO" && e["fields"]["message"] == "No uuu in path error Dowload module error"), "{out}");
     let (ok, _, err) = r.run_full(&["artifacts"], "");
     assert!(!ok && err == want, "{err}");
-    let _ = std::fs::remove_dir_all(&r.root);
 }
 
 /// The exe unwraps the uuu-scripts folder and each script write (download.rs:157 and 179), so
@@ -470,7 +467,6 @@ fn an_unwritable_scripts_folder_panics() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(101), "{err}");
     assert!(err.contains("called `Result::unwrap()` on an `Err` value: Os { code: 17, kind: AlreadyExists"), "{err}");
-    let _ = std::fs::remove_dir_all(&r.root);
 }
 
 /// A check-version answer that is not a version: ErrorParsingMarker carrying it (0x1403082ff).
@@ -480,5 +476,4 @@ fn check_version_garbage_is_error_parsing_marker() {
     put(&r.root.join("bucket/host/release-latest"), b"not a version\n");
     let (ok, _, err) = r.run_full(&["check-version"], "");
     assert!(!ok && err == "Error: Download(ErrorParsingMarker(\"not a version\"))\n", "{err}");
-    let _ = std::fs::remove_dir_all(&r.root);
 }
