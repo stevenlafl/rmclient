@@ -1040,6 +1040,14 @@ impl Syncer {
                         } else {
                             pageconflict::resolve(&ours, &theirs, content::Preset::Theirs)
                         };
+                        // Choices 1, 2 and 3 leave no `.remote` (processSyncConflict moves or
+                        // removes it), so drop one an earlier choice 0 left.
+                        if !matches!(r, content::Resolution::Unresolved) {
+                            match std::fs::remove_file(self.library.join(format!("{n}.remote"))) {
+                                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                                _ => {}
+                            }
+                        }
                         match r {
                             content::Resolution::Theirs => {
                                 log::info!("Resolved choice=2 for {n}");
@@ -1070,9 +1078,10 @@ impl Syncer {
                                 // usual for .rm, whose migration IDs are mostly both 1:1.
                                 // processSyncConflict leaves the downloaded copy as
                                 // `<file>.remote` and the local file as it is. The node's final
-                                // hash is the server's (handleResolution) and the saved tree
-                                // records final (FUN_1401ad9a0 writes the node's +0x00 hash),
-                                // so the next run sees only a local change and uploads ours.
+                                // hash is the server's (handleResolution), the saved tree records
+                                // final (FUN_1401ad9a0), and the loader drops the Conflict mark
+                                // (SerializationLoadMask 0x82c0, FUN_1401a9e40), so the next run
+                                // sees only a local change and uploads ours.
                                 // entry_files never takes the .remote copy (.rm and .json only).
                                 log::warn!(" - {n} not resolved: {other:?}");
                                 write_atomic(&self.library.join(format!("{n}.remote")), &theirs)?;

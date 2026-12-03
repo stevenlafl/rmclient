@@ -57,7 +57,7 @@ async fn pair(cloud: Cloud, code: &str) -> Result<()> {
     Ok(())
 }
 
-/// One sync run over store::data_dir (library/ and tree.json).
+/// One sync over store::data_dir (library/ and tree.json), plus the run a resolved conflict asks for.
 async fn sync_once(cloud: Cloud) -> Result<()> {
     let p = store::load(&cloud)?;
     if p.device_token.is_none() {
@@ -71,20 +71,27 @@ async fn sync_once(cloud: Cloud) -> Result<()> {
         library: dir.join("library"),
         tree_file: dir.join("tree.json"),
     };
-    let o = d.run(&user).await?;
-    println!(
-        "generation {} root {} entries fetched {} files fetched {} removed {} entries uploaded {} files uploaded {} conflicts {:?} writes skipped {} schema hash mismatches {:?}",
-        o.generation,
-        o.root.as_deref().unwrap_or("-"),
-        o.entries_fetched,
-        o.files_fetched,
-        o.entries_removed,
-        o.entries_uploaded,
-        o.files_uploaded,
-        o.conflicts,
-        o.writes_skipped,
-        o.hash_mismatches
-    );
+    // A resolved conflict asks for another run at once, as in sync::service.
+    loop {
+        let o = d.run(&user).await?;
+        println!(
+            "generation {} root {} entries fetched {} files fetched {} removed {} entries uploaded {} files uploaded {} conflicts {:?} writes skipped {} schema hash mismatches {:?} sync again {}",
+            o.generation,
+            o.root.as_deref().unwrap_or("-"),
+            o.entries_fetched,
+            o.files_fetched,
+            o.entries_removed,
+            o.entries_uploaded,
+            o.files_uploaded,
+            o.conflicts,
+            o.writes_skipped,
+            o.hash_mismatches,
+            o.sync_again
+        );
+        if !o.sync_again {
+            break;
+        }
+    }
     println!("library: {}", d.library.display());
     Ok(())
 }

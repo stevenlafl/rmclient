@@ -402,8 +402,8 @@ async fn local_edits_upload() {
     assert_eq!(read(&d.library, &p3), desktop_p3);
     assert!(!d.library.join(format!("{p3}.remote")).exists());
 
-    // The tablet's copy with a newer migration ID wins over ours at 1:1: it replaces ours,
-    // nothing goes up, and the next run is clean.
+    // The tablet's copy with a newer migration ID wins over ours at 1:1: it replaces ours, the
+    // earlier .remote goes, nothing goes up, and the next run is clean.
     let newer = with_id(&tablet_p3, 2);
     std::fs::write(lib.join(&p3), &tablet_p3).unwrap();
     docs.get_mut(doc).unwrap().last_mut().unwrap().1 = newer.clone();
@@ -411,6 +411,7 @@ async fn local_edits_upload() {
     let o = a.run(&user).await.unwrap();
     assert_eq!((o.conflicts.clone(), o.files_uploaded), (vec![p3.clone()], 0), "{o:?}");
     assert_eq!(read(&lib, &p3), newer);
+    assert!(!lib.join(format!("{p3}.remote")).exists(), "a resolved conflict leaves no .remote");
     assert!(a.run(&user).await.unwrap().conflicts.is_empty());
 
     // Ours with the newer migration ID wins: the run records the server's copy and asks for
