@@ -70,6 +70,14 @@ impl UserToken {
         (get("Name"), get("Email"))
     }
 
+    /// UserInfo.createdAt: `auth0-profile.CreatedAt` (ISO 8601, UTC), ms since the epoch
+    /// (docs/traces/inactive.md section 2; the desktop source is inferred from the tablet's).
+    pub fn created_at_ms(&self) -> Option<i64> {
+        let claims = self.raw.split('.').nth(1).and_then(|p| B64.decode(p.trim_end_matches('=')).ok());
+        let v: Value = claims.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        parse_iso_utc(v["auth0-profile"]["CreatedAt"].as_str()?)
+    }
+
     /// FeatureToggles.clientEdit (FUN_14036f0f0): the `scopes` claim, split on spaces with
     /// empty parts skipped, holds `docedit` (case-sensitive). It gates the editing UI.
     pub fn client_edit(&self) -> bool {
@@ -679,5 +687,36 @@ mod tests {
         assert_eq!(n.event, "ScreenshareMessage");
         assert_eq!(n.source.as_deref(), Some("T"));
         assert_eq!(n.data["type"], "request-offer");
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.fff]Z` to ms since the epoch (UTC only, as the token carries it).
+pub fn parse_iso_utc(s: &str) -> Option<i64> {
+    let s = s.strip_suffix('Z')?;
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.split('-').map(|x| x.parse::<i64>());
+    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+    let mut t = hms.split(':').map(|x| x.parse::<i64>());
+    let (h, mi, sec) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
+    let ms = if frac.is_empty() { 0 } else { format!("{:0<3}", &frac[..frac.len().min(3)]).parse::<i64>().ok()? };
+    // Days from civil (proleptic Gregorian).
+    let (yy, mm) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * mm + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 24 + h) * 60 + mi) * 60_000 + sec * 1000 + ms)
+}
+
+#[cfg(test)]
+mod iso_tests {
+    #[test]
+    fn parses_created_at() {
+        assert_eq!(super::parse_iso_utc("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(super::parse_iso_utc("2026-01-01T00:00:00Z"), Some(1_767_225_600_000));
+        assert_eq!(super::parse_iso_utc("2000-02-29T12:34:56.789Z"), Some(951_827_696_789));
+        assert_eq!(super::parse_iso_utc("2026-01-01"), None);
     }
 }

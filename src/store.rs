@@ -90,6 +90,11 @@ pub struct Settings {
     /// runs on desktop reads it (docs/traces/dialogs-shell.md row 1).
     #[serde(rename = "Auth/automaticMigrate", default, skip_serializing_if = "Option::is_none")]
     pub auth_automatic_migrate: Option<bool>,
+    /// Settings.showInactiveWarning, key "ShowInactiveWarning" (getter FUN_14038b180, setter
+    /// FUN_14038b200): whether "Cloud limit reached" shows (dialogs.md 3.10). Default true
+    /// (inferred: the getter's default was not read).
+    #[serde(rename = "ShowInactiveWarning", default, skip_serializing_if = "Option::is_none")]
+    pub show_inactive_warning: Option<bool>,
 }
 
 /// The sizes the paperSize getter accepts, in its order (table 0x14102b900): reMarkable 1 and
@@ -109,7 +114,7 @@ fn one() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { home_sort_order: 0, grid_zoom: 1.0, paper_size: None, auth_automatic_migrate: None }
+        Settings { home_sort_order: 0, grid_zoom: 1.0, paper_size: None, auth_automatic_migrate: None, show_inactive_warning: None }
     }
 }
 

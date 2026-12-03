@@ -26,6 +26,10 @@ const HEADER_HEIGHT: f32 = 64.0;
 
 /// Navigator state: entryModel's filter and folder, the selection, search.
 pub struct Library {
+    /// Entries with status ExcludedFromSync (crate::inactive), set by the app each frame.
+    pub excluded: std::collections::HashSet<String>,
+    /// The sidebar's width this frame (sheets anchored to sidebar.right use it).
+    pub sidebar_width: f32,
     pub filter: Filter,
     /// entryModel.currentDirectoryId; rootDirectoryId is the same except inside folders.
     pub dir: String,
@@ -89,6 +93,8 @@ pub struct Library {
 impl Default for Library {
     fn default() -> Self {
         Self {
+            excluded: Default::default(),
+            sidebar_width: 0.0,
             filter: Filter::Documents,
             dir: String::new(),
             path: Vec::new(),
@@ -482,6 +488,7 @@ impl Library {
             .map(|s| ui.fonts_mut(|f| f.layout_no_wrap(s.label().into(), font.clone(), DARK).size().x))
             .fold(0.0, f32::max);
         let width = (24.0 + 24.0 + 8.0 + widest + 48.0).ceil();
+        self.sidebar_width = width;
 
         egui::Panel::left("sidebar")
             .exact_size(width)
@@ -774,7 +781,7 @@ impl Library {
                             egui::Rect::from_min_size(egui::pos2(r.left() + 35.0, r.center().y - 12.0), Vec2::new(r.width() - 46.0, 24.0))
                         } else {
                             let cover = self.covers.borrow_mut().page(ui.ctx(), e, super::covers::Covers::cover_page(e));
-                            document_tile(ui, r, e, selected, resp.hovered(), all, editing, cover.as_ref());
+                            document_tile(ui, r, e, selected, resp.hovered(), all, editing, cover.as_ref(), self.excluded.contains(&e.id));
                             egui::Rect::from_min_size(egui::pos2(r.left(), r.bottom() - BOTTOM + 4.0), Vec2::new(r.width(), 24.0))
                         };
                         if editing {
@@ -1040,7 +1047,7 @@ impl Library {
                         Item::Doc(e) => {
                             let resp = ui.interact(rect, ui.scope_id().with(&e.id), Sense::click());
                             let cover = self.covers.borrow_mut().page(ui.ctx(), e, super::covers::Covers::cover_page(e));
-                            document_tile(ui, r, e, selection.contains(&e.id), resp.hovered(), all, false, cover.as_ref());
+                            document_tile(ui, r, e, selection.contains(&e.id), resp.hovered(), all, false, cover.as_ref(), self.excluded.contains(&e.id));
                             // TagsViewSelectionBehavior: a click toggles, a double click opens.
                             if resp.double_clicked() {
                                 open = Some((*e).clone());
@@ -1513,7 +1520,8 @@ fn thumbnail_tags(ui: &egui::Ui, cover: egui::Rect, tags: &[(String, i64)]) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool, cover_tex: Option<&egui::TextureHandle>) {
+#[allow(clippy::too_many_arguments)]
+fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool, cover_tex: Option<&egui::TextureHandle>, inactive: bool) {
     let p = ui.painter();
     let cover = egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.bottom() - BOTTOM));
     if hovered {
@@ -1522,6 +1530,9 @@ fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovere
     p.rect_filled(cover, 2.0, Color32::WHITE);
     if let Some(t) = cover_tex {
         super::covers::paint(ui, cover, t);
+    }
+    if inactive {
+        inactive_warning(ui, cover);
     }
     let edge = if selected { egui::Stroke::new(3.0, DARK) } else { egui::Stroke::new(1.0, GRAY3) };
     p.rect_stroke(cover, 2.0, edge, egui::StrokeKind::Inside);
@@ -1535,6 +1546,25 @@ fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovere
     }
     let sub = elide(ui, &lib::subtext(all, e), FontId::proportional(14.0), r.width());
     p.text(egui::pos2(r.left(), cover.bottom() + 28.0), egui::Align2::LEFT_TOP, sub, FontId::proportional(14.0), GRAY1);
+}
+
+/// InactiveWarning on a tile (ContentEntriesGridItem.qml:302-315, document.md 5.4): a white
+/// band inactiveWarningHeight (40) high along the cover's bottom, 4 narrower, with `Not
+/// syncing` in gray1 left of a cloud icon 20 from the right, 14 apart. The app's
+/// cloud_not_synced icon is drawn as a struck-through cloud outline (looks only).
+fn inactive_warning(ui: &egui::Ui, cover: egui::Rect) {
+    let p = ui.painter();
+    let band = egui::Rect::from_min_max(egui::pos2(cover.left() + 2.0, cover.bottom() - 40.0), egui::pos2(cover.right(), cover.bottom()));
+    p.rect_filled(band, 0.0, Color32::WHITE);
+    let icon = egui::pos2(band.right() - 20.0 - 8.0, band.center().y - 4.0 + 1.0);
+    // A cloud outline (three bumps on a flat base) with a slash through it.
+    let st = egui::Stroke::new(1.3, GRAY1);
+    p.circle_stroke(icon + Vec2::new(-3.5, 1.0), 3.5, st);
+    p.circle_stroke(icon + Vec2::new(1.0, -1.5), 4.5, st);
+    p.circle_stroke(icon + Vec2::new(5.0, 1.5), 3.0, st);
+    p.line_segment([icon + Vec2::new(-7.0, 4.5), icon + Vec2::new(8.0, 4.5)], st);
+    p.line_segment([icon + Vec2::new(-7.0, 7.0), icon + Vec2::new(8.0, -7.0)], egui::Stroke::new(1.5, GRAY1));
+    p.text(egui::pos2(icon.x - 8.0 - 14.0, band.center().y), egui::Align2::RIGHT_CENTER, "Not syncing", FontId::proportional(13.0), GRAY1);
 }
 
 /// Elides at the end (the app elides names in the middle; looks only).

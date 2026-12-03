@@ -76,6 +76,8 @@ pub enum Event {
     LibraryChanged,
     /// DocumentSync's status for SyncNotification and LibraryHelpers (main.rs's router).
     Sync(SyncState),
+    /// A finished run's inactive entries (FinishedAction -> onExcludedFromSyncEntriesChanged).
+    InactiveEntries(Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

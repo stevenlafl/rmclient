@@ -4,10 +4,11 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
-# whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh).
+# whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
+# the library under a `sync:fox` token, where documents untouched for 50 days show "Not syncing".
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -20,7 +21,8 @@ cp -u "$C/vendor/pdfium/linux-x64/lib/libpdfium.so" "$C/target/release/"
 # A free port (fixed ones collide with whatever else runs on this machine).
 PORT=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 URL=http://127.0.0.1:$PORT
-"$BENCH" 127.0.0.1:$PORT >"$W/bench.log" 2>&1 &
+SCOPES=; [ "$WHICH" = limited ] && SCOPES=sync:fox
+RMBENCH_SCOPES=${SCOPES:-sync:tortoise docedit} "$BENCH" 127.0.0.1:$PORT >"$W/bench.log" 2>&1 &
 BP=$!
 trap 'kill $BP 2>/dev/null; rm -rf "${W:?}"' EXIT
 for i in $(seq 50); do curl -sf -o /dev/null -X POST "$URL/bench/v1/otc" && break; sleep 0.1; done
@@ -86,7 +88,7 @@ content notebook s1 >"$LIB/$ANC.content"
 mkdir -p "$LIB/$ANC"
 cp "$C/tests/data/rm/Normal_A_stroke_2_layers_v3.3.2.rm" "$LIB/$ANC/s1.rm"
 prof b sync >/dev/null
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=
 kwin_wayland --virtual --socket wayland-rmdoc --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
 KP=$!
 trap 'kill $BP $KP 2>/dev/null; sleep 0.5; rm -rf "${W:?}"' EXIT

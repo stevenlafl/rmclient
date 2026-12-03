@@ -110,6 +110,13 @@ pub struct App {
     email: String,
     /// UserInfo.id (auth0-profile.UserID), for the page error overlay's diagnostics.
     user_id: String,
+    /// The excluded-from-sync badge (crate::inactive).
+    inactivity: crate::inactive::Inactivity,
+    /// selectedInactiveDelayTimer: when it fires (UI clock).
+    inactive_timer: Option<f64>,
+    /// SelectedInactiveWarning shown, and its checkbox.
+    inactive_sheet: Option<bool>,
+    last_selection: Vec<String>,
     name: String,
     client_edit: bool,
     /// egui's input time at the last frame, for timers started outside a frame's input.
@@ -199,6 +206,10 @@ impl App {
             dialog: None,
             email: String::new(),
             user_id: String::new(),
+            inactivity: Default::default(),
+            inactive_timer: None,
+            inactive_sheet: None,
+            last_selection: Vec::new(),
             name: String::new(),
             client_edit: false,
             ui_time: 0.0,
@@ -296,6 +307,8 @@ impl App {
             log::warn!("{what}: {e:#}");
         }
         let before = std::mem::replace(&mut self.entries, crate::library::load(&dir));
+        // entryTimestampModified: updateInactivity for the entries the edit touched.
+        self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
         self.library_notifications(&before);
         // An entry sync for the entries the edit changed, added or removed (requestEntrySync
         // FUN_140137620; that the app asks one per library edit is inferred, see ISSUES.md).
@@ -305,6 +318,100 @@ impl App {
             && !ids.is_empty()
         {
             tx.send(crate::sync::Request { logout: false, entries: ids }).ok();
+        }
+    }
+
+    /// A full sync request (setProtocolFlag leaving Limited, FUN_140137ec0 "full sync
+    /// requested").
+    fn request_full_sync(&self) {
+        log::info!("full sync requested");
+        if let Some(tx) = self.sync_kick.as_ref().and_then(|k| k.lock().unwrap().clone()) {
+            tx.send(crate::sync::Request::default()).ok();
+        }
+    }
+
+    /// ContentEntriesBase.qml:455-503: a tile turning selected with status ExcludedFromSync
+    /// starts selectedInactiveDelayTimer (PlatformHelpers.doubleClickInterval, so a double
+    /// click that opens the document shows nothing); when it fires with a selection, Navigator
+    /// shows SelectedInactiveWarning if Settings.showInactiveWarning (dialogs.md 3.10).
+    fn selected_inactive(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|i| i.time);
+        let sel = self.library.selection.clone();
+        let newly = sel.iter().any(|id| !self.last_selection.contains(id) && self.library.excluded.contains(id));
+        self.last_selection = sel;
+        if newly && self.inactive_timer.is_none() {
+            // Qt's doubleClickInterval on Windows is the system's, 500 ms by default.
+            self.inactive_timer = Some(now + 0.5);
+        }
+        if let Some(t) = self.inactive_timer {
+            if now >= t {
+                self.inactive_timer = None;
+                if !self.library.selection.is_empty() && crate::store::load_settings().show_inactive_warning.unwrap_or(true) {
+                    self.inactive_sheet = Some(false);
+                }
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(t - now));
+            }
+        }
+        let Some(mut dont_show) = self.inactive_sheet else { return };
+        let full = ui.max_rect();
+        let r = egui::Rect::from_min_max(egui::pos2(full.left() + self.library.sidebar_width, full.bottom() - 365.0), full.max);
+        let mut close = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+            ui.painter().rect_filled(r, 0.0, DARK);
+            let light = LIGHT;
+            let icon = egui::pos2(r.left() + 95.0, r.top() + 23.0);
+            ui.painter().circle_stroke(icon + Vec2::splat(16.0), 14.0, egui::Stroke::new(2.0, light));
+            ui.painter().text(icon + Vec2::splat(16.0), egui::Align2::CENTER_CENTER, "i", egui::FontId::proportional(18.0), light);
+            let x = icon.x + 32.0 + 32.5;
+            let mut y = r.top() + 23.0;
+            ui.painter().text(egui::pos2(x, y), egui::Align2::LEFT_TOP, "Cloud limit reached", egui::FontId::proportional(20.0), light);
+            y += 24.0 + 23.0;
+            let text = "Without Connect, documents stop syncing after 50 days of inactivity. \nReactivate cloud storage and sync documents across all devices by subscribing at my.remarkable.com";
+            let g = ui.painter().layout(text.into(), egui::FontId::proportional(15.0), light, 409.0);
+            ui.painter().galley(egui::pos2(x, y), g, light);
+            y += 84.0 + 36.0;
+            let cb = egui::Rect::from_min_size(egui::pos2(x, y), Vec2::new(409.0, 24.0));
+            let resp = ui.interact(cb, ui.scope_id().with("inactive-dont-show"), egui::Sense::click());
+            if resp.clicked() {
+                dont_show = !dont_show;
+            }
+            let bx = egui::Rect::from_min_size(cb.min, Vec2::splat(20.0));
+            ui.painter().rect_stroke(bx, 2.0, egui::Stroke::new(1.5, light), egui::StrokeKind::Inside);
+            if dont_show {
+                ui.painter().rect_filled(bx.shrink(4.0), 1.0, light);
+            }
+            ui.painter().text(egui::pos2(bx.right() + 10.0, bx.center().y), egui::Align2::LEFT_CENTER, "Don't show this message again", egui::FontId::proportional(15.0), light);
+            y += 24.0 + 33.0;
+            let bw = 213.0;
+            let left = r.center().x - bw - 7.5;
+            for (i, label) in ["Confirm", "Cancel"].into_iter().enumerate() {
+                let b = egui::Rect::from_min_size(egui::pos2(left + i as f32 * (bw + 15.0), y), Vec2::new(bw, 48.0));
+                let resp = ui.interact(b, ui.scope_id().with(("inactive-btn", i)), egui::Sense::click());
+                // Confirm is the plain (light on dark) button, Cancel the inverted one.
+                let (fill, fg) = if i == 1 { (light, DARK) } else { (DARK, light) };
+                ui.painter().rect_filled(b, 4.0, fill);
+                ui.painter().rect_stroke(b, 4.0, egui::Stroke::new(1.0, light), egui::StrokeKind::Inside);
+                ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(16.0), fg);
+                if resp.clicked() {
+                    close = Some(i);
+                }
+            }
+        });
+        self.inactive_sheet = Some(dont_show);
+        if let Some(i) = close {
+            if dont_show {
+                let mut st = crate::store::load_settings();
+                st.show_inactive_warning = Some(false);
+                if let Err(e) = crate::store::save_settings(&st) {
+                    log::warn!("saving settings: {e:#}");
+                }
+            }
+            self.inactive_sheet = None;
+            if i == 1 {
+                // viewSubscriptionClicked: DocumentSelection.clear().
+                self.library.selection.clear();
+            }
         }
     }
 
@@ -384,6 +491,11 @@ impl App {
                 if let Ok(t) = crate::api::UserToken::parse(&raw) {
                     (self.name, self.email) = t.profile();
                     self.user_id = t.user_id();
+                    // requestProtocol(flag, accountCreatedAt) on each new user token.
+                    let now = ctx.input(|i| i.time);
+                    if self.inactivity.set_protocol(t.protocol_flag(), t.created_at_ms(), &self.entries, now, crate::sync_report::now_ms()) {
+                        self.request_full_sync();
+                    }
                     // parseScopes on every new user token (featuretoggles.cpp).
                     self.client_edit = t.client_edit();
                 }
@@ -394,6 +506,10 @@ impl App {
                 self.email.clear();
                 self.name.clear();
                 self.user_id.clear();
+                let now = ctx.input(|i| i.time);
+                if self.inactivity.set_protocol(crate::api::ProtocolFlag::None, None, &self.entries, now, crate::sync_report::now_ms()) {
+                    self.request_full_sync();
+                }
                 // Clearing the user token empties the scopes, so clientEdit goes false.
                 self.client_edit = false;
                 self.wizard.signed_out();
@@ -666,10 +782,13 @@ impl App {
                 if let Some(d) = &self.library_dir {
                     self.entries = crate::library::load(d);
                     log::info!("library: {} entries", self.entries.len());
+                    // insertExistingEntry emits entryTimestampModified for each loaded entry.
+                    self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
                 }
             }
             // main.rs routes it to the sync task; nothing for the UI.
             Event::SyncComplete => {}
+            Event::InactiveEntries(ids) => self.inactivity.finished(&ids),
             Event::Sync(s) => {
                 let now = ctx.input(|i| i.time);
                 self.library.sync_status(s, now);
@@ -898,7 +1017,9 @@ impl App {
         // while one is up. Ctx.active stays as main.qml computes it for the actions.
         let mut grid = c.clone();
         grid.active &= self.dialog.is_none();
+        self.library.excluded = self.entries.iter().filter(|e| self.inactivity.is_excluded(&e.id)).map(|e| e.id.clone()).collect();
         let outs = self.library.ui(ui, &grid, &self.entries, if open { Some(&mut draw) } else { None });
+        self.selected_inactive(ui);
         if self.paper != paper_before {
             // The paperSize setter writes "PaperSize" when the value changes.
             let mut st = crate::store::load_settings();
@@ -1227,6 +1348,11 @@ impl eframe::App for App {
         let mut any = false;
         // SparkleWindows' init at start: automatic checks every 3600 s.
         self.updater.start(ctx);
+        // The helper's SYNC_REFRESH_INACTIVE_MS timer (Limited mode only).
+        let now = ctx.input(|i| i.time);
+        if let Some(wait) = self.inactivity.tick(&self.entries, now, crate::sync_report::now_ms()) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.max(1.0)));
+        }
         let folder = self.export_folder.lock().unwrap().take();
         if let Some(folder) = folder {
             self.export_bundles(&folder);
