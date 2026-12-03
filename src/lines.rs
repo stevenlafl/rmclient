@@ -1,0 +1,1463 @@
+//! .rm page files: the lines format, version 6 (docs/app/lines-format.md).
+//!
+//! Reads a page into a model that keeps everything it was given (block order, versions, the
+//! extra header bytes, and any bytes past the fields this reader knows, at every level), so
+//! `File::write` gives back the same bytes. Every field is optional because the app's reader
+//! treats a field whose index does not match as absent.
+
+use anyhow::{Context, Result, bail, ensure};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+pub const MAGIC: &[u8; 32] = b"reMarkable .lines file, version=";
+
+/// Field value types: the low 4 bits of a field tag (FUN_1409052a0).
+const T1: u8 = 0x1;
+const T4: u8 = 0x4;
+const T8: u8 = 0x8;
+const TSUB: u8 = 0xc;
+const TID: u8 = 0xf;
+
+/// A CRDT ID: the author index (into the file's Uuid2Index table) and a counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+pub struct Id {
+    pub author: u16,
+    pub counter: u64,
+}
+
+impl std::fmt::Display for Id {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.author, self.counter)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading and writing primitives.
+
+/// A reader over `b[p..end]`. Leftover bytes kept at any level are logged as (offset, length).
+pub struct Rd<'a> {
+    b: &'a [u8],
+    p: usize,
+    end: usize,
+    log: Rc<RefCell<Vec<(usize, usize)>>>,
+}
+
+impl<'a> Rd<'a> {
+    fn new(b: &'a [u8], p: usize, end: usize, log: Rc<RefCell<Vec<(usize, usize)>>>) -> Self {
+        Self { b, p, end, log }
+    }
+
+    fn at_end(&self) -> bool {
+        self.p >= self.end
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        ensure!(
+            self.end - self.p >= n,
+            "need {n} bytes at {}, have {}",
+            self.p,
+            self.end - self.p
+        );
+        let s = &self.b[self.p..self.p + n];
+        self.p += n;
+        Ok(s)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into()?))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into()?))
+    }
+    fn f32(&mut self) -> Result<f32> {
+        Ok(f32::from_le_bytes(self.take(4)?.try_into()?))
+    }
+    fn f64(&mut self) -> Result<f64> {
+        Ok(f64::from_le_bytes(self.take(8)?.try_into()?))
+    }
+
+    /// 7 bits per byte, low first (FUN_14090e050).
+    fn varint(&mut self) -> Result<u64> {
+        let (mut v, mut shift) = (0u64, 0u32);
+        loop {
+            let b = self.u8()?;
+            ensure!(shift < 64, "varint too long at {}", self.p);
+            v |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+            shift += 7;
+        }
+    }
+
+    /// FUN_14090bcd0: author index, then counter.
+    fn id(&mut self) -> Result<Id> {
+        let author = self.varint()?;
+        ensure!(
+            author <= u64::from(u16::MAX),
+            "author index {author} too large at {}",
+            self.p
+        );
+        Ok(Id {
+            author: author as u16,
+            counter: self.varint()?,
+        })
+    }
+
+    /// Whether field `idx` of type `ty` comes next; on another index, rewinds (absent).
+    fn field(&mut self, idx: u8, ty: u8) -> Result<bool> {
+        if self.at_end() {
+            return Ok(false);
+        }
+        let start = self.p;
+        let tag = self.varint()?;
+        if tag >> 4 != u64::from(idx) {
+            self.p = start;
+            return Ok(false);
+        }
+        ensure!(
+            tag & 0xf == u64::from(ty),
+            "field {idx} at {start}: type {:#x}, expected {ty:#x}",
+            tag & 0xf
+        );
+        Ok(true)
+    }
+
+    /// The body of a sub-block that starts here (after its tag): u32 length, then the bytes.
+    fn sub_body(&mut self) -> Result<Rd<'a>> {
+        let len = self.u32()? as usize;
+        ensure!(
+            self.end - self.p >= len,
+            "sub-block of {len} at {} overruns",
+            self.p
+        );
+        let r = Rd::new(self.b, self.p, self.p + len, self.log.clone());
+        self.p += len;
+        Ok(r)
+    }
+
+    fn sub(&mut self, idx: u8) -> Result<Option<Rd<'a>>> {
+        if self.field(idx, TSUB)? {
+            Ok(Some(self.sub_body()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Bytes left after the known fields, kept and written back (FUN_140931660).
+    fn rest(&mut self) -> Vec<u8> {
+        let v = self.b[self.p..self.end].to_vec();
+        if !v.is_empty() {
+            self.log.borrow_mut().push((self.p, v.len()));
+        }
+        self.p = self.end;
+        v
+    }
+}
+
+#[derive(Default)]
+pub struct Wr {
+    pub v: Vec<u8>,
+}
+
+impl Wr {
+    fn u8(&mut self, x: u8) {
+        self.v.push(x);
+    }
+    fn u16(&mut self, x: u16) {
+        self.v.extend_from_slice(&x.to_le_bytes());
+    }
+    fn u32(&mut self, x: u32) {
+        self.v.extend_from_slice(&x.to_le_bytes());
+    }
+    fn f32(&mut self, x: f32) {
+        self.v.extend_from_slice(&x.to_le_bytes());
+    }
+    fn f64(&mut self, x: f64) {
+        self.v.extend_from_slice(&x.to_le_bytes());
+    }
+    fn varint(&mut self, mut x: u64) {
+        loop {
+            let b = (x & 0x7f) as u8;
+            x >>= 7;
+            if x == 0 {
+                self.v.push(b);
+                return;
+            }
+            self.v.push(b | 0x80);
+        }
+    }
+    fn id(&mut self, i: Id) {
+        self.varint(u64::from(i.author));
+        self.varint(i.counter);
+    }
+    fn tag(&mut self, idx: u8, ty: u8) {
+        self.varint(u64::from(idx) << 4 | u64::from(ty));
+    }
+    /// A sub-block body: u32 length, then what `f` writes.
+    fn sub_body(&mut self, f: impl FnOnce(&mut Wr)) {
+        let at = self.v.len();
+        self.u32(0);
+        f(self);
+        let len = (self.v.len() - at - 4) as u32;
+        self.v[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    }
+    fn sub(&mut self, idx: u8, f: impl FnOnce(&mut Wr)) {
+        self.tag(idx, TSUB);
+        self.sub_body(f);
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.v.extend_from_slice(b);
+    }
+}
+
+/// A value that can sit in a tagged field.
+pub trait Field: Sized {
+    fn read(r: &mut Rd, idx: u8) -> Result<Option<Self>>;
+    fn write(&self, w: &mut Wr, idx: u8);
+}
+
+macro_rules! scalar_field {
+    ($t:ty, $ty:expr, $rd:ident) => {
+        impl Field for $t {
+            fn read(r: &mut Rd, idx: u8) -> Result<Option<Self>> {
+                if r.field(idx, $ty)? {
+                    Ok(Some(r.$rd()?))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn write(&self, w: &mut Wr, idx: u8) {
+                w.tag(idx, $ty);
+                w.$rd(*self);
+            }
+        }
+    };
+}
+scalar_field!(u8, T1, u8);
+scalar_field!(u32, T4, u32);
+scalar_field!(f32, T4, f32);
+scalar_field!(f64, T8, f64);
+scalar_field!(Id, TID, id);
+
+fn wr_opt<T: Field>(w: &mut Wr, idx: u8, v: &Option<T>) {
+    if let Some(v) = v {
+        v.write(w, idx);
+    }
+}
+
+/// The inside of a sub-block field.
+pub trait Body: Sized {
+    fn read_body(r: &mut Rd) -> Result<Self>;
+    fn write_body(&self, w: &mut Wr);
+}
+
+/// A sub-block field holding `T`, with any bytes after it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sub<T> {
+    pub v: T,
+    pub extra: Vec<u8>,
+}
+
+impl<T: Body> Field for Sub<T> {
+    fn read(r: &mut Rd, idx: u8) -> Result<Option<Self>> {
+        let Some(mut s) = r.sub(idx)? else {
+            return Ok(None);
+        };
+        let v = T::read_body(&mut s)?;
+        Ok(Some(Sub { v, extra: s.rest() }))
+    }
+    fn write(&self, w: &mut Wr, idx: u8) {
+        w.sub(idx, |w| {
+            self.v.write_body(w);
+            w.bytes(&self.extra);
+        });
+    }
+}
+
+/// String (FUN_1409150e0): varint byte length, u8 encoding (1 = UTF-8), the bytes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Str {
+    pub encoding: u8,
+    pub bytes: Vec<u8>,
+}
+
+impl Str {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+}
+
+impl Body for Str {
+    fn read_body(r: &mut Rd) -> Result<Self> {
+        let len = r.varint()? as usize;
+        let encoding = r.u8()?;
+        Ok(Str {
+            encoding,
+            bytes: r.take(len)?.to_vec(),
+        })
+    }
+    fn write_body(&self, w: &mut Wr) {
+        w.varint(self.bytes.len() as u64);
+        w.u8(self.encoding);
+        w.bytes(&self.bytes);
+    }
+}
+
+impl<const N: usize> Body for [f64; N] {
+    fn read_body(r: &mut Rd) -> Result<Self> {
+        let mut a = [0.0; N];
+        for x in &mut a {
+            *x = r.f64()?;
+        }
+        Ok(a)
+    }
+    fn write_body(&self, w: &mut Wr) {
+        for x in self {
+            w.f64(*x);
+        }
+    }
+}
+
+impl<const N: usize> Body for [u32; N] {
+    fn read_body(r: &mut Rd) -> Result<Self> {
+        let mut a = [0; N];
+        for x in &mut a {
+            *x = r.u32()?;
+        }
+        Ok(a)
+    }
+    fn write_body(&self, w: &mut Wr) {
+        for x in self {
+            w.u32(*x);
+        }
+    }
+}
+
+/// A varint inside a sub-block (FUN_1409f28c0's value).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VarU(pub u64);
+
+impl Body for VarU {
+    fn read_body(r: &mut Rd) -> Result<Self> {
+        Ok(VarU(r.varint()?))
+    }
+    fn write_body(&self, w: &mut Wr) {
+        w.varint(self.0);
+    }
+}
+
+/// Last writer wins: a sub-block with field 1 the timestamp and field 2 the value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lww<T> {
+    pub timestamp: Option<Id>,
+    pub value: Option<T>,
+    pub extra: Vec<u8>,
+}
+
+impl<T: Field> Body for Lww<T> {
+    fn read_body(r: &mut Rd) -> Result<Self> {
+        Ok(Lww {
+            timestamp: Id::read(r, 1)?,
+            value: T::read(r, 2)?,
+            extra: r.rest(),
+        })
+    }
+    fn write_body(&self, w: &mut Wr) {
+        wr_opt(w, 1, &self.timestamp);
+        wr_opt(w, 2, &self.value);
+        w.bytes(&self.extra);
+    }
+}
+
+impl<T: Field> Field for Lww<T> {
+    fn read(r: &mut Rd, idx: u8) -> Result<Option<Self>> {
+        let Some(mut s) = r.sub(idx)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::read_body(&mut s)?))
+    }
+    fn write(&self, w: &mut Wr, idx: u8) {
+        w.sub(idx, |w| self.write_body(w));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Blocks.
+
+pub mod tag {
+    pub const CONVERSION: u8 = 0x00;
+    pub const SCENE_TREE_MOVE: u8 = 0x01;
+    pub const SCENE_TREE_NODE: u8 = 0x02;
+    pub const GLYPH_ITEM: u8 = 0x03;
+    pub const GROUP_ITEM: u8 = 0x04;
+    pub const LINE_ITEM: u8 = 0x05;
+    pub const TEXT_ITEM: u8 = 0x06;
+    pub const ROOT_TEXT: u8 = 0x07;
+    pub const TOMBSTONE_ITEM: u8 = 0x08;
+    pub const UUID2INDEX: u8 = 0x09;
+    pub const PAGE_STATS: u8 = 0x0a;
+    pub const ARRAY: u8 = 0x0b;
+    pub const MIGRATION_INFO: u8 = 0x0c;
+    pub const SCENE_INFO: u8 = 0x0d;
+    pub const SCENE_IMAGES_TABLE: u8 = 0x0e;
+    pub const IMAGE_ITEM: u8 = 0x0f;
+}
+
+/// The app's names for the tags (table at 0x14121c520).
+pub fn tag_name(t: u8) -> Option<&'static str> {
+    const N: [&str; 16] = [
+        "Conversion",
+        "SceneTreeMove",
+        "SceneTreeNode",
+        "CrdtGlyphItem",
+        "CrdtGroupItem",
+        "CrdtLineItem",
+        "CrdtTextItem",
+        "RootText",
+        "CrdtTombstoneItem",
+        "Uuid2Index",
+        "PageStats",
+        "Array",
+        "MigrationInfo",
+        "SceneInfo",
+        "SceneImagesTable",
+        "CrdtImageItem",
+    ];
+    N.get(t as usize).copied()
+}
+
+/// The version check value per tag (FUN_140a079c0).
+pub fn supported_version(t: u8) -> u8 {
+    match t {
+        0x00 | 0x0b | 0x0c => 0,
+        0x02 | 0x05 | 0x06 | 0x07 | 0x0f => 2,
+        0x0e => 3,
+        0x01..=0x0f => 1,
+        _ => 0,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub tag: u8,
+    pub version: u8,
+    pub min_version: u8,
+    /// Bytes between the 8-byte header and the payload (header byte 4 is their count).
+    pub extra_header: Vec<u8>,
+    pub body: BlockBody,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BlockBody {
+    Authors(Authors),
+    Conversion(Conversion),
+    PageStats(PageStats),
+    SceneInfo(SceneInfo),
+    TreeMove(TreeMove),
+    TreeNode(TreeNode),
+    Item(Item),
+    RootText(RootText),
+    /// Kept as read: tags this build does not read, or blocks too new to read.
+    Raw(Vec<u8>),
+}
+
+/// Uuid2Index (FUN_1409e9340): the author table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Authors {
+    pub entries: Vec<Author>,
+    pub extra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Author {
+    /// The entry's sub-block tag (the writer uses 0x0c; the reader checks only the type).
+    pub tag: u64,
+    /// Raw QUuid bytes: the first three fields little-endian.
+    pub uuid: [u8; 16],
+    pub index: u16,
+    pub extra: Vec<u8>,
+}
+
+impl Author {
+    pub fn uuid(&self) -> uuid::Uuid {
+        uuid::Uuid::from_bytes_le(self.uuid)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conversion {
+    pub id: Option<Id>,
+    pub is_device: Option<u8>,
+    pub field3: Option<u8>,
+    pub extra: Vec<u8>,
+}
+
+/// loads, merges, textChars, textLines, keyboardCount.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageStats {
+    pub fields: [Option<u32>; 5],
+    pub extra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneInfo {
+    pub current_layer: Option<Lww<Id>>,
+    pub background_visible: Option<Lww<u8>>,
+    pub root_document_visible: Option<Lww<u8>>,
+    pub paper_size: Option<Sub<[u32; 2]>>,
+    pub extended_content_rect: Option<Lww<Sub<[f64; 4]>>>,
+    pub paper_size_f: Option<Sub<[f64; 2]>>,
+    pub lww_paper_size_f: Option<Lww<Sub<[f64; 2]>>>,
+    pub preferred_layout: Option<Lww<Sub<VarU>>>,
+    pub extra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeMove {
+    pub tree_id: Option<Id>,
+    pub node_id: Option<Id>,
+    pub is_update: Option<u8>,
+    pub parent: Option<MoveParent>,
+    pub extra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoveParent {
+    pub id: Option<Id>,
+    pub extra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeNode {
+    pub id: Option<Id>,
+    pub label: Option<Lww<Sub<Str>>>,
+    pub visible: Option<Lww<u8>>,
+    /// The old anchor form (fields 4 to 6).
+    pub anchor_old: Option<Id>,
+    pub anchor_type_old: Option<u8>,
+    pub anchor_threshold_old: Option<u32>,
+    pub anchor_id: Option<Lww<Id>>,
+    pub anchor_type: Option<Lww<u8>>,
+    pub anchor_threshold: Option<Lww<f32>>,
+    pub anchor_origin_x: Option<Lww<f32>>,
+    pub extra: Vec<u8>,
+}
+
+/// A CRDT sequence item (envelope FUN_1409f0830).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub parent: Option<Id>,
+    pub id: Option<Id>,
+    pub left: Option<Id>,
+    pub right: Option<Id>,
+    pub deleted_length: Option<u32>,
+    pub value: Option<Sub<ItemValue>>,
+    pub extra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ItemValue {
+    Glyph(Glyph),
+    Group(Group),
+    Line(Line),
+    /// Image (kind 7) and any other kind: kept as read.
+    Raw {
+        kind: u8,
+        bytes: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    pub tool: Option<u32>,
+    pub color: Option<u32>,
+    pub thickness_scale: Option<f64>,
+    pub starting_length: Option<f32>,
+    pub points: Option<Sub<Points>>,
+    pub field6: Option<Id>,
+    pub move_id: Option<Id>,
+    pub argb: Option<u32>,
+    pub field9: Option<Id>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Points {
+    /// Block version 1: x, y, speed, direction, width, pressure as f32.
+    V1(Vec<[f32; 6]>),
+    V2(Vec<Point>),
+}
+
+/// The version 2 point (14 bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+    pub speed: u16,
+    pub width: u16,
+    pub direction: u8,
+    pub pressure: u8,
+}
+
+/// The app's cap on points per line (FUN_140a20dd0, `< 0x7531`).
+pub const MAX_POINTS: usize = 30000;
+
+impl Points {
+    /// Points as the app holds them: version 1 converted to version 2 on read (speed and
+    /// width times 4, direction times 255 / 2π, pressure times 255, rounded).
+    pub fn v2(&self) -> Vec<Point> {
+        match self {
+            Points::V2(p) => p.clone(),
+            Points::V1(p) => p
+                .iter()
+                .map(|&[x, y, speed, dir, width, pressure]| Point {
+                    x,
+                    y,
+                    speed: (speed * 4.0).round() as u16,
+                    width: (width * 4.0).round() as u16,
+                    direction: (dir * 255.0 / std::f32::consts::TAU).round() as u8,
+                    pressure: (pressure * 255.0).round() as u8,
+                })
+                .collect(),
+        }
+    }
+
+    fn read(r: &mut Rd, v1: bool) -> Result<Self> {
+        let len = r.end - r.p;
+        let size = if v1 { 24 } else { 14 };
+        ensure!(
+            len.is_multiple_of(size),
+            "Lines Length ({len}) does not match point size ({size})"
+        );
+        let n = len / size;
+        ensure!(
+            n <= MAX_POINTS,
+            "Number of points ({n}) exceeds maximum ({MAX_POINTS})"
+        );
+        if v1 {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut p = [0f32; 6];
+                for x in &mut p {
+                    *x = r.f32()?;
+                }
+                v.push(p);
+            }
+            Ok(Points::V1(v))
+        } else {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(Point {
+                    x: r.f32()?,
+                    y: r.f32()?,
+                    speed: r.u16()?,
+                    width: r.u16()?,
+                    direction: r.u8()?,
+                    pressure: r.u8()?,
+                });
+            }
+            Ok(Points::V2(v))
+        }
+    }
+
+    fn write(&self, w: &mut Wr) {
+        match self {
+            Points::V1(v) => {
+                for p in v {
+                    for x in p {
+                        w.f32(*x);
+                    }
+                }
+            }
+            Points::V2(v) => {
+                for p in v {
+                    w.f32(p.x);
+                    w.f32(p.y);
+                    w.u16(p.speed);
+                    w.u16(p.width);
+                    w.u8(p.direction);
+                    w.u8(p.pressure);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    pub node_id: Option<Id>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Glyph {
+    pub start: Option<u32>,
+    pub length: Option<u32>,
+    pub color: Option<u32>,
+    pub text: Option<Sub<Str>>,
+    pub rects: Option<Sub<Rects>>,
+    pub field7: Option<Id>,
+    pub field8: Option<Id>,
+    pub field9: Option<u8>,
+    pub argb: Option<u32>,
+}
+
+/// QRectF list: varint count, four f64 each (FUN_140a173e0).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rects(pub Vec<[f64; 4]>);
+
+impl Body for Rects {
+    fn read_body(r: &mut Rd) -> Result<Self> {
+        let n = r.varint()? as usize;
+        ensure!(n * 32 <= r.end - r.p, "{n} rectangles overrun at {}", r.p);
+        (0..n)
+            .map(|_| <[f64; 4]>::read_body(r))
+            .collect::<Result<_>>()
+            .map(Rects)
+    }
+    fn write_body(&self, w: &mut Wr) {
+        w.varint(self.0.len() as u64);
+        for q in &self.0 {
+            q.write_body(w);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RootText {
+    pub id: Option<Id>,
+    pub text: Option<Text>,
+    pub pos: Option<Sub<[f64; 2]>>,
+    pub width: Option<f32>,
+    pub field5: Option<Field5>,
+    pub extra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field5 {
+    pub value: Option<Lww<f32>>,
+    pub extra: Vec<u8>,
+}
+
+/// RootText field 2 (FUN_140917ea0): the text items and the formats.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Text {
+    pub items: Option<TextItems>,
+    pub formats: Option<Formats>,
+    pub extra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextItems {
+    pub items: Vec<TextItem>,
+    /// After the entries, inside the sub-block at index 1.
+    pub inner_extra: Vec<u8>,
+    pub extra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextItem {
+    pub tag: u64,
+    pub id: Option<Id>,
+    pub left: Option<Id>,
+    pub right: Option<Id>,
+    pub deleted_length: Option<u32>,
+    pub value: Option<TextValue>,
+    pub extra: Vec<u8>,
+}
+
+/// FUN_140917c70: a string, then an optional u32 (a format code, rmscene).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextValue {
+    pub text: Str,
+    pub format: Option<u32>,
+    pub extra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Formats {
+    pub entries: Vec<FormatEntry>,
+    pub inner_extra: Vec<u8>,
+    pub extra: Vec<u8>,
+}
+
+/// A character id, then an LWW's fields 1 and 2 without a sub-block of its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormatEntry {
+    pub char_id: Id,
+    pub timestamp: Option<Id>,
+    pub format: Option<Format>,
+}
+
+/// FUN_140917460: 1 u8 (older paragraph style), 2 u8, 3 u32.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Format {
+    pub style: Option<u8>,
+    pub field2: Option<u8>,
+    pub field3: Option<u32>,
+    pub extra: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Block readers and writers.
+
+impl Authors {
+    fn read(r: &mut Rd) -> Result<Self> {
+        let n = r.varint()?;
+        let mut entries = Vec::new();
+        for _ in 0..n {
+            let tag = r.varint()?;
+            ensure!(tag & 0xf == u64::from(TSUB), "author entry tag {tag:#x}");
+            let mut s = r.sub_body()?;
+            let len = s.varint()?;
+            ensure!(len == 16, "Expected 16 bytes for UUID, got {len}");
+            let uuid = s.take(16)?.try_into()?;
+            let index = s.u16()?;
+            entries.push(Author {
+                tag,
+                uuid,
+                index,
+                extra: s.rest(),
+            });
+        }
+        Ok(Authors {
+            entries,
+            extra: r.rest(),
+        })
+    }
+    fn write(&self, w: &mut Wr) {
+        w.varint(self.entries.len() as u64);
+        for e in &self.entries {
+            w.varint(e.tag);
+            w.sub_body(|w| {
+                w.varint(16);
+                w.bytes(&e.uuid);
+                w.u16(e.index);
+                w.bytes(&e.extra);
+            });
+        }
+        w.bytes(&self.extra);
+    }
+}
+
+impl Conversion {
+    fn read(r: &mut Rd) -> Result<Self> {
+        Ok(Conversion {
+            id: Id::read(r, 1)?,
+            is_device: u8::read(r, 2)?,
+            field3: u8::read(r, 3)?,
+            extra: r.rest(),
+        })
+    }
+    fn write(&self, w: &mut Wr) {
+        wr_opt(w, 1, &self.id);
+        wr_opt(w, 2, &self.is_device);
+        wr_opt(w, 3, &self.field3);
+        w.bytes(&self.extra);
+    }
+}
+
+impl PageStats {
+    fn read(r: &mut Rd) -> Result<Self> {
+        let mut fields = [None; 5];
+        for (i, f) in fields.iter_mut().enumerate() {
+            *f = u32::read(r, i as u8 + 1)?;
+        }
+        Ok(PageStats {
+            fields,
+            extra: r.rest(),
+        })
+    }
+    fn write(&self, w: &mut Wr) {
+        for (i, f) in self.fields.iter().enumerate() {
+            wr_opt(w, i as u8 + 1, f);
+        }
+        w.bytes(&self.extra);
+    }
+}
+
+impl SceneInfo {
+    fn read(r: &mut Rd) -> Result<Self> {
+        Ok(SceneInfo {
+            current_layer: Field::read(r, 1)?,
+            background_visible: Field::read(r, 2)?,
+            root_document_visible: Field::read(r, 3)?,
+            paper_size: Field::read(r, 5)?,
+            extended_content_rect: Field::read(r, 6)?,
+            paper_size_f: Field::read(r, 7)?,
+            lww_paper_size_f: Field::read(r, 8)?,
+            preferred_layout: Field::read(r, 9)?,
+            extra: r.rest(),
+        })
+    }
+    fn write(&self, w: &mut Wr) {
+        wr_opt(w, 1, &self.current_layer);
+        wr_opt(w, 2, &self.background_visible);
+        wr_opt(w, 3, &self.root_document_visible);
+        wr_opt(w, 5, &self.paper_size);
+        wr_opt(w, 6, &self.extended_content_rect);
+        wr_opt(w, 7, &self.paper_size_f);
+        wr_opt(w, 8, &self.lww_paper_size_f);
+        wr_opt(w, 9, &self.preferred_layout);
+        w.bytes(&self.extra);
+    }
+}
+
+impl TreeMove {
+    fn read(r: &mut Rd) -> Result<Self> {
+        let tree_id = Id::read(r, 1)?;
+        let node_id = Id::read(r, 2)?;
+        let is_update = u8::read(r, 3)?;
+        let parent = match r.sub(4)? {
+            Some(mut s) => Some(MoveParent {
+                id: Id::read(&mut s, 1)?,
+                extra: s.rest(),
+            }),
+            None => None,
+        };
+        Ok(TreeMove {
+            tree_id,
+            node_id,
+            is_update,
+            parent,
+            extra: r.rest(),
+        })
+    }
+    fn write(&self, w: &mut Wr) {
+        wr_opt(w, 1, &self.tree_id);
+        wr_opt(w, 2, &self.node_id);
+        wr_opt(w, 3, &self.is_update);
+        if let Some(p) = &self.parent {
+            w.sub(4, |w| {
+                wr_opt(w, 1, &p.id);
+                w.bytes(&p.extra);
+            });
+        }
+        w.bytes(&self.extra);
+    }
+}
+
+impl TreeNode {
+    fn read(r: &mut Rd) -> Result<Self> {
+        Ok(TreeNode {
+            id: Field::read(r, 1)?,
+            label: Field::read(r, 2)?,
+            visible: Field::read(r, 3)?,
+            anchor_old: Field::read(r, 4)?,
+            anchor_type_old: Field::read(r, 5)?,
+            anchor_threshold_old: Field::read(r, 6)?,
+            anchor_id: Field::read(r, 7)?,
+            anchor_type: Field::read(r, 8)?,
+            anchor_threshold: Field::read(r, 9)?,
+            anchor_origin_x: Field::read(r, 10)?,
+            extra: r.rest(),
+        })
+    }
+    fn write(&self, w: &mut Wr) {
+        wr_opt(w, 1, &self.id);
+        wr_opt(w, 2, &self.label);
+        wr_opt(w, 3, &self.visible);
+        wr_opt(w, 4, &self.anchor_old);
+        wr_opt(w, 5, &self.anchor_type_old);
+        wr_opt(w, 6, &self.anchor_threshold_old);
+        wr_opt(w, 7, &self.anchor_id);
+        wr_opt(w, 8, &self.anchor_type);
+        wr_opt(w, 9, &self.anchor_threshold);
+        wr_opt(w, 10, &self.anchor_origin_x);
+        w.bytes(&self.extra);
+    }
+}
+
+/// Reads the item value's sub-block; `v1` when the block's version is 1 (24-byte points).
+fn read_item_value(s: &mut Rd, v1: bool) -> Result<ItemValue> {
+    let kind = s.u8()?;
+    Ok(match kind {
+        1 => ItemValue::Glyph(Glyph {
+            start: Field::read(s, 2)?,
+            length: Field::read(s, 3)?,
+            color: Field::read(s, 4)?,
+            text: Field::read(s, 5)?,
+            rects: Field::read(s, 6)?,
+            field7: Field::read(s, 7)?,
+            field8: Field::read(s, 8)?,
+            field9: Field::read(s, 9)?,
+            argb: Field::read(s, 10)?,
+        }),
+        2 => ItemValue::Group(Group {
+            node_id: Field::read(s, 2)?,
+        }),
+        3 => {
+            let tool = Field::read(s, 1)?;
+            let color = Field::read(s, 2)?;
+            let thickness_scale = Field::read(s, 3)?;
+            let starting_length = Field::read(s, 4)?;
+            let points = match s.sub(5)? {
+                Some(mut p) => {
+                    let v = Points::read(&mut p, v1)?;
+                    Some(Sub { v, extra: p.rest() })
+                }
+                None => None,
+            };
+            ItemValue::Line(Line {
+                tool,
+                color,
+                thickness_scale,
+                starting_length,
+                points,
+                field6: Field::read(s, 6)?,
+                move_id: Field::read(s, 7)?,
+                argb: Field::read(s, 8)?,
+                field9: Field::read(s, 9)?,
+            })
+        }
+        _ => ItemValue::Raw {
+            kind,
+            bytes: s.take(s.end - s.p)?.to_vec(),
+        },
+    })
+}
+
+fn write_item_value(v: &ItemValue, w: &mut Wr) {
+    match v {
+        ItemValue::Glyph(g) => {
+            w.u8(1);
+            wr_opt(w, 2, &g.start);
+            wr_opt(w, 3, &g.length);
+            wr_opt(w, 4, &g.color);
+            wr_opt(w, 5, &g.text);
+            wr_opt(w, 6, &g.rects);
+            wr_opt(w, 7, &g.field7);
+            wr_opt(w, 8, &g.field8);
+            wr_opt(w, 9, &g.field9);
+            wr_opt(w, 10, &g.argb);
+        }
+        ItemValue::Group(g) => {
+            w.u8(2);
+            wr_opt(w, 2, &g.node_id);
+        }
+        ItemValue::Line(l) => {
+            w.u8(3);
+            wr_opt(w, 1, &l.tool);
+            wr_opt(w, 2, &l.color);
+            wr_opt(w, 3, &l.thickness_scale);
+            wr_opt(w, 4, &l.starting_length);
+            if let Some(p) = &l.points {
+                w.sub(5, |w| {
+                    p.v.write(w);
+                    w.bytes(&p.extra);
+                });
+            }
+            wr_opt(w, 6, &l.field6);
+            wr_opt(w, 7, &l.move_id);
+            wr_opt(w, 8, &l.argb);
+            wr_opt(w, 9, &l.field9);
+        }
+        ItemValue::Raw { kind, bytes } => {
+            w.u8(*kind);
+            w.bytes(bytes);
+        }
+    }
+}
+
+impl Item {
+    fn read(r: &mut Rd, v1: bool) -> Result<Self> {
+        let parent = Id::read(r, 1)?;
+        let id = Id::read(r, 2)?;
+        let left = Id::read(r, 3)?;
+        let right = Id::read(r, 4)?;
+        let deleted_length = u32::read(r, 5)?;
+        let value = match r.sub(6)? {
+            Some(mut s) => {
+                let v = read_item_value(&mut s, v1)?;
+                Some(Sub { v, extra: s.rest() })
+            }
+            None => None,
+        };
+        Ok(Item {
+            parent,
+            id,
+            left,
+            right,
+            deleted_length,
+            value,
+            extra: r.rest(),
+        })
+    }
+    fn write(&self, w: &mut Wr) {
+        wr_opt(w, 1, &self.parent);
+        wr_opt(w, 2, &self.id);
+        wr_opt(w, 3, &self.left);
+        wr_opt(w, 4, &self.right);
+        wr_opt(w, 5, &self.deleted_length);
+        if let Some(v) = &self.value {
+            w.sub(6, |w| {
+                write_item_value(&v.v, w);
+                w.bytes(&v.extra);
+            });
+        }
+        w.bytes(&self.extra);
+    }
+}
+
+impl RootText {
+    fn read(r: &mut Rd) -> Result<Self> {
+        let id = Id::read(r, 1)?;
+        let text = match r.sub(2)? {
+            Some(mut s) => Some(Text::read(&mut s)?),
+            None => None,
+        };
+        let pos = Field::read(r, 3)?;
+        let width = f32::read(r, 4)?;
+        let field5 = match r.sub(5)? {
+            Some(mut s) => Some(Field5 {
+                value: Field::read(&mut s, 1)?,
+                extra: s.rest(),
+            }),
+            None => None,
+        };
+        Ok(RootText {
+            id,
+            text,
+            pos,
+            width,
+            field5,
+            extra: r.rest(),
+        })
+    }
+    fn write(&self, w: &mut Wr) {
+        wr_opt(w, 1, &self.id);
+        if let Some(t) = &self.text {
+            w.sub(2, |w| t.write(w));
+        }
+        wr_opt(w, 3, &self.pos);
+        wr_opt(w, 4, &self.width);
+        if let Some(f) = &self.field5 {
+            w.sub(5, |w| {
+                wr_opt(w, 1, &f.value);
+                w.bytes(&f.extra);
+            });
+        }
+        w.bytes(&self.extra);
+    }
+}
+
+impl Text {
+    fn read(r: &mut Rd) -> Result<Self> {
+        // Items and formats each sit in a sub-block at index 1 inside their own field
+        // (FUN_1409164b0, FUN_1409168b0).
+        let items = match r.sub(1)? {
+            Some(mut s) => {
+                let mut items = Vec::new();
+                let mut inner_extra = Vec::new();
+                if let Some(mut l) = s.sub(1)? {
+                    let n = l.varint()?;
+                    for _ in 0..n {
+                        let tag = l.varint()?;
+                        ensure!(tag & 0xf == u64::from(TSUB), "text item tag {tag:#x}");
+                        let mut e = l.sub_body()?;
+                        let id = Id::read(&mut e, 2)?;
+                        let left = Id::read(&mut e, 3)?;
+                        let right = Id::read(&mut e, 4)?;
+                        let deleted_length = u32::read(&mut e, 5)?;
+                        let value = match e.sub(6)? {
+                            Some(mut v) => {
+                                let text = Str::read_body(&mut v)?;
+                                Some(TextValue {
+                                    text,
+                                    format: u32::read(&mut v, 2)?,
+                                    extra: v.rest(),
+                                })
+                            }
+                            None => None,
+                        };
+                        items.push(TextItem {
+                            tag,
+                            id,
+                            left,
+                            right,
+                            deleted_length,
+                            value,
+                            extra: e.rest(),
+                        });
+                    }
+                    inner_extra = l.rest();
+                }
+                Some(TextItems {
+                    items,
+                    inner_extra,
+                    extra: s.rest(),
+                })
+            }
+            None => None,
+        };
+        let formats = match r.sub(2)? {
+            Some(mut s) => {
+                let mut entries = Vec::new();
+                let mut inner_extra = Vec::new();
+                if let Some(mut e) = s.sub(1)? {
+                    let n = e.varint()?;
+                    for _ in 0..n {
+                        let char_id = e.id()?;
+                        let timestamp = Id::read(&mut e, 1)?;
+                        let format = match e.sub(2)? {
+                            Some(mut f) => Some(Format {
+                                style: u8::read(&mut f, 1)?,
+                                field2: u8::read(&mut f, 2)?,
+                                field3: u32::read(&mut f, 3)?,
+                                extra: f.rest(),
+                            }),
+                            None => None,
+                        };
+                        entries.push(FormatEntry {
+                            char_id,
+                            timestamp,
+                            format,
+                        });
+                    }
+                    inner_extra = e.rest();
+                }
+                Some(Formats {
+                    entries,
+                    inner_extra,
+                    extra: s.rest(),
+                })
+            }
+            None => None,
+        };
+        Ok(Text {
+            items,
+            formats,
+            extra: r.rest(),
+        })
+    }
+
+    fn write(&self, w: &mut Wr) {
+        if let Some(t) = &self.items {
+            w.sub(1, |w| {
+                w.sub(1, |w| {
+                    w.varint(t.items.len() as u64);
+                    for i in &t.items {
+                        w.varint(i.tag);
+                        w.sub_body(|w| {
+                            wr_opt(w, 2, &i.id);
+                            wr_opt(w, 3, &i.left);
+                            wr_opt(w, 4, &i.right);
+                            wr_opt(w, 5, &i.deleted_length);
+                            if let Some(v) = &i.value {
+                                w.sub(6, |w| {
+                                    v.text.write_body(w);
+                                    wr_opt(w, 2, &v.format);
+                                    w.bytes(&v.extra);
+                                });
+                            }
+                            w.bytes(&i.extra);
+                        });
+                    }
+                    w.bytes(&t.inner_extra);
+                });
+                w.bytes(&t.extra);
+            });
+        }
+        if let Some(f) = &self.formats {
+            w.sub(2, |w| {
+                w.sub(1, |w| {
+                    w.varint(f.entries.len() as u64);
+                    for e in &f.entries {
+                        w.id(e.char_id);
+                        wr_opt(w, 1, &e.timestamp);
+                        if let Some(fm) = &e.format {
+                            w.sub(2, |w| {
+                                wr_opt(w, 1, &fm.style);
+                                wr_opt(w, 2, &fm.field2);
+                                wr_opt(w, 3, &fm.field3);
+                                w.bytes(&fm.extra);
+                            });
+                        }
+                    }
+                    w.bytes(&f.inner_extra);
+                });
+                w.bytes(&f.extra);
+            });
+        }
+        w.bytes(&self.extra);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The file.
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct File {
+    /// The 11 characters after "version=", as read ("6" and spaces).
+    pub version_field: [u8; 11],
+    pub blocks: Vec<Block>,
+    /// (offset, length) of every run of bytes past the known fields, at any level. Empty when
+    /// this reader understood the whole file.
+    pub leftovers: Vec<(usize, usize)>,
+}
+
+impl File {
+    pub fn version(&self) -> Option<u32> {
+        std::str::from_utf8(&self.version_field)
+            .ok()?
+            .trim_end_matches(' ')
+            .parse()
+            .ok()
+    }
+
+    pub fn read(b: &[u8]) -> Result<File> {
+        ensure!(b.len() >= 43 && &b[..32] == MAGIC, "not a lines file");
+        let version_field: [u8; 11] = b[32..43].try_into()?;
+        let digits = version_field
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        ensure!(digits > 0, "no version number");
+        ensure!(
+            version_field[digits..].iter().all(|&c| c == b' '),
+            "Expected white space padding to complete the version number to 11 characters"
+        );
+        let file = File {
+            version_field,
+            blocks: Vec::new(),
+            leftovers: Vec::new(),
+        };
+        ensure!(
+            file.version() == Some(6),
+            "lines file version {:?} (only 6 is read)",
+            file.version()
+        );
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut p = 43;
+        let mut blocks = Vec::new();
+        while p < b.len() {
+            ensure!(b.len() - p >= 8, "Unable to read header at {p}");
+            let len = u32::from_le_bytes(b[p..p + 4].try_into()?) as usize;
+            let (ext, min_version, version, tag) =
+                (b[p + 4] as usize, b[p + 5], b[p + 6], b[p + 7]);
+            let start = p + 8 + ext;
+            ensure!(start <= b.len(), "Unable to read extra header at {p}");
+            let extra_header = b[p + 8..start].to_vec();
+            if b.len() - start < len {
+                // FUN_140a02fb0: a cut payload ends the file quietly only when minVersion is 0.
+                ensure!(
+                    min_version == 0,
+                    "Unable to read payload for block with tag {tag} at position {p}"
+                );
+                break;
+            }
+            let end = start + len;
+            let body = Self::body(b, start, end, blocks.len(), tag, version, min_version, &log)
+                .with_context(|| format!("block {} (tag {tag:#x}) at {p}", blocks.len()))?;
+            blocks.push(Block {
+                tag,
+                version,
+                min_version,
+                extra_header,
+                body,
+            });
+            p = end;
+        }
+        let leftovers = log.borrow().clone();
+        Ok(File {
+            blocks,
+            leftovers,
+            ..file
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn body(
+        b: &[u8],
+        start: usize,
+        end: usize,
+        at: usize,
+        tag: u8,
+        version: u8,
+        min: u8,
+        log: &Rc<RefCell<Vec<(usize, usize)>>>,
+    ) -> Result<BlockBody> {
+        let raw = || BlockBody::Raw(b[start..end].to_vec());
+        let mut r = Rd::new(b, start, end, log.clone());
+        // parseMandatoryHeader: the first block as the author table, the second as Conversion.
+        match (at, tag) {
+            (0, tag::UUID2INDEX) => return Ok(BlockBody::Authors(Authors::read(&mut r)?)),
+            (1, tag::CONVERSION) => return Ok(BlockBody::Conversion(Conversion::read(&mut r)?)),
+            _ => {}
+        }
+        let s = supported_version(tag);
+        if s < version && (s == 0 || s < min) {
+            if min != 0 {
+                bail!(
+                    "Lines file is created with a higher version than supported ({s} < {min}) for tag {tag}"
+                );
+            }
+            return Ok(raw());
+        }
+        Ok(match tag {
+            tag::SCENE_TREE_MOVE => BlockBody::TreeMove(TreeMove::read(&mut r)?),
+            tag::SCENE_TREE_NODE => BlockBody::TreeNode(TreeNode::read(&mut r)?),
+            tag::GLYPH_ITEM
+            | tag::GROUP_ITEM
+            | tag::LINE_ITEM
+            | tag::TOMBSTONE_ITEM
+            | tag::IMAGE_ITEM => BlockBody::Item(Item::read(&mut r, version == 1)?),
+            tag::ROOT_TEXT => BlockBody::RootText(RootText::read(&mut r)?),
+            tag::PAGE_STATS => BlockBody::PageStats(PageStats::read(&mut r)?),
+            tag::SCENE_INFO => BlockBody::SceneInfo(SceneInfo::read(&mut r)?),
+            _ => raw(),
+        })
+    }
+
+    pub fn write(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4096);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&self.version_field);
+        for bl in &self.blocks {
+            let mut w = Wr::default();
+            match &bl.body {
+                BlockBody::Authors(x) => x.write(&mut w),
+                BlockBody::Conversion(x) => x.write(&mut w),
+                BlockBody::PageStats(x) => x.write(&mut w),
+                BlockBody::SceneInfo(x) => x.write(&mut w),
+                BlockBody::TreeMove(x) => x.write(&mut w),
+                BlockBody::TreeNode(x) => x.write(&mut w),
+                BlockBody::Item(x) => x.write(&mut w),
+                BlockBody::RootText(x) => x.write(&mut w),
+                BlockBody::Raw(x) => w.bytes(x),
+            }
+            out.extend_from_slice(&(w.v.len() as u32).to_le_bytes());
+            out.extend_from_slice(&[
+                bl.extra_header.len() as u8,
+                bl.min_version,
+                bl.version,
+                bl.tag,
+            ]);
+            out.extend_from_slice(&bl.extra_header);
+            out.extend_from_slice(&w.v);
+        }
+        out
+    }
+
+    pub fn authors(&self) -> impl Iterator<Item = &Author> {
+        self.blocks
+            .iter()
+            .filter_map(|b| match &b.body {
+                BlockBody::Authors(a) => Some(a.entries.iter()),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    pub fn items(&self) -> impl Iterator<Item = (&Block, &Item)> {
+        self.blocks.iter().filter_map(|b| match &b.body {
+            BlockBody::Item(i) => Some((b, i)),
+            _ => None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

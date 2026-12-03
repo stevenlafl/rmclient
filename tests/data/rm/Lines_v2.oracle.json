@@ -1,0 +1,434 @@
+[
+ {
+  "kind": "authors",
+  "authors": {
+   "1": "495ba59f-c943-2b5c-b455-3682f6948906"
+  }
+ },
+ {
+  "kind": "conversion",
+  "id": "1:1",
+  "is_device": true
+ },
+ {
+  "kind": "pagestats",
+  "stats": [
+   1,
+   0,
+   0,
+   0,
+   0
+  ]
+ },
+ {
+  "kind": "treemove",
+  "tree": "0:11",
+  "node": "0:0",
+  "is_update": true,
+  "parent": "0:1"
+ },
+ {
+  "kind": "treenode",
+  "id": "0:1",
+  "label": [
+   "0:0",
+   ""
+  ],
+  "visible": [
+   "0:0",
+   true
+  ],
+  "anchor_id": null,
+  "anchor_type": null,
+  "anchor_threshold": null,
+  "anchor_origin_x": null
+ },
+ {
+  "kind": "treenode",
+  "id": "0:11",
+  "label": [
+   "0:12",
+   "Layer 1"
+  ],
+  "visible": [
+   "0:0",
+   true
+  ],
+  "anchor_id": null,
+  "anchor_type": null,
+  "anchor_threshold": null,
+  "anchor_origin_x": null
+ },
+ {
+  "kind": "item",
+  "tag": 4,
+  "parent": "0:1",
+  "id": "0:13",
+  "left": "0:0",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "group": "0:11"
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 5,
+  "parent": "0:11",
+  "id": "1:14",
+  "left": "0:0",
+  "right": "0:0",
+  "deleted": 1,
+  "value": null
+ },
+ {
+  "kind": "item",
+  "tag": 5,
+  "parent": "0:11",
+  "id": "1:15",
+  "left": "1:14",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "line": {
+    "tool": 15,
+    "color": 0,
+    "thickness": 1.0,
+    "start": 0.0,
+    "n": 2,
+    "first": [
+     -529.4979858398438,
+     91.42596435546875,
+     3,
+     0,
+     8,
+     0
+    ],
+    "last": [
+     -529.7064819335938,
+     91.41647338867188,
+     0,
+     0,
+     8,
+     0
+    ],
+    "move_id": null
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 5,
+  "parent": "0:11",
+  "id": "1:16",
+  "left": "1:15",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "line": {
+    "tool": 15,
+    "color": 0,
+    "thickness": 1.0,
+    "start": 0.0,
+    "n": 43,
+    "first": [
+     -530.0439453125,
+     90.886474609375,
+     1,
+     223,
+     8,
+     0
+    ],
+    "last": [
+     -454.1254577636719,
+     89.10704040527344,
+     0,
+     0,
+     8,
+     0
+    ],
+    "move_id": null
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 5,
+  "parent": "0:11",
+  "id": "1:17",
+  "left": "1:16",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "line": {
+    "tool": 15,
+    "color": 0,
+    "thickness": 1.0,
+    "start": 0.0,
+    "n": 46,
+    "first": [
+     -404.1723937988281,
+     86.60468292236328,
+     10,
+     0,
+     8,
+     0
+    ],
+    "last": [
+     -326.76605224609375,
+     86.64432525634766,
+     0,
+     0,
+     8,
+     25
+    ],
+    "move_id": null
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 5,
+  "parent": "0:11",
+  "id": "1:18",
+  "left": "1:17",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "line": {
+    "tool": 15,
+    "color": 0,
+    "thickness": 1.0,
+    "start": 0.0,
+    "n": 42,
+    "first": [
+     -273.38641357421875,
+     87.31892395019531,
+     6,
+     128,
+     8,
+     0
+    ],
+    "last": [
+     -195.03717041015625,
+     88.4293441772461,
+     0,
+     0,
+     8,
+     72
+    ],
+    "move_id": null
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 5,
+  "parent": "0:11",
+  "id": "1:19",
+  "left": "1:18",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "line": {
+    "tool": 15,
+    "color": 0,
+    "thickness": 2.0,
+    "start": 0.0,
+    "n": 52,
+    "first": [
+     -529.4948120117188,
+     127.76419067382812,
+     6,
+     128,
+     12,
+     0
+    ],
+    "last": [
+     -454.2421875,
+     128.41473388671875,
+     0,
+     0,
+     12,
+     0
+    ],
+    "move_id": null
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 5,
+  "parent": "0:11",
+  "id": "1:20",
+  "left": "1:19",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "line": {
+    "tool": 15,
+    "color": 0,
+    "thickness": 2.0,
+    "start": 0.0,
+    "n": 64,
+    "first": [
+     -405.3248596191406,
+     128.2989959716797,
+     7,
+     223,
+     12,
+     0
+    ],
+    "last": [
+     -329.013671875,
+     127.70443725585938,
+     0,
+     0,
+     12,
+     2
+    ],
+    "move_id": null
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 5,
+  "parent": "0:11",
+  "id": "1:21",
+  "left": "1:20",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "line": {
+    "tool": 15,
+    "color": 0,
+    "thickness": 2.0,
+    "start": 0.0,
+    "n": 61,
+    "first": [
+     -275.86968994140625,
+     127.58561706542969,
+     8,
+     128,
+     12,
+     0
+    ],
+    "last": [
+     -189.57708740234375,
+     129.055419921875,
+     0,
+     0,
+     12,
+     63
+    ],
+    "move_id": null
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 5,
+  "parent": "0:11",
+  "id": "1:22",
+  "left": "1:21",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "line": {
+    "tool": 15,
+    "color": 0,
+    "thickness": 3.0,
+    "start": 0.0,
+    "n": 42,
+    "first": [
+     -532.2235107421875,
+     170.9772491455078,
+     3,
+     128,
+     18,
+     0
+    ],
+    "last": [
+     -457.0638427734375,
+     170.1808319091797,
+     0,
+     0,
+     18,
+     0
+    ],
+    "move_id": null
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 5,
+  "parent": "0:11",
+  "id": "1:23",
+  "left": "1:22",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "line": {
+    "tool": 15,
+    "color": 0,
+    "thickness": 3.0,
+    "start": 0.0,
+    "n": 54,
+    "first": [
+     -405.9254455566406,
+     169.1916046142578,
+     6,
+     0,
+     18,
+     0
+    ],
+    "last": [
+     -323.1588134765625,
+     165.158447265625,
+     0,
+     0,
+     18,
+     0
+    ],
+    "move_id": null
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 5,
+  "parent": "0:11",
+  "id": "1:24",
+  "left": "1:23",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "line": {
+    "tool": 15,
+    "color": 0,
+    "thickness": 3.0,
+    "start": 0.0,
+    "n": 63,
+    "first": [
+     -271.8529052734375,
+     168.75326538085938,
+     5,
+     64,
+     18,
+     0
+    ],
+    "last": [
+     -178.77679443359375,
+     164.56387329101562,
+     0,
+     0,
+     18,
+     36
+    ],
+    "move_id": null
+   }
+  }
+ }
+]

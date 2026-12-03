@@ -1,0 +1,180 @@
+[
+ {
+  "kind": "authors",
+  "authors": {
+   "1": "495ba59f-c943-2b5c-b455-3682f6948906"
+  }
+ },
+ {
+  "kind": "conversion",
+  "id": "1:1",
+  "is_device": true
+ },
+ {
+  "kind": "pagestats",
+  "stats": [
+   1,
+   0,
+   0,
+   0,
+   0
+  ]
+ },
+ {
+  "kind": "treemove",
+  "tree": "0:11",
+  "node": "0:0",
+  "is_update": true,
+  "parent": "0:1"
+ },
+ {
+  "kind": "treenode",
+  "id": "0:1",
+  "label": [
+   "0:0",
+   ""
+  ],
+  "visible": [
+   "0:0",
+   true
+  ],
+  "anchor_id": null,
+  "anchor_type": null,
+  "anchor_threshold": null,
+  "anchor_origin_x": null
+ },
+ {
+  "kind": "treenode",
+  "id": "0:11",
+  "label": [
+   "0:12",
+   "Layer 1"
+  ],
+  "visible": [
+   "0:0",
+   true
+  ],
+  "anchor_id": null,
+  "anchor_type": null,
+  "anchor_threshold": null,
+  "anchor_origin_x": null
+ },
+ {
+  "kind": "item",
+  "tag": 4,
+  "parent": "0:1",
+  "id": "0:13",
+  "left": "0:0",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "group": "0:11"
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 3,
+  "parent": "0:11",
+  "id": "1:14",
+  "left": "0:0",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "glyph": {
+    "start": 821,
+    "length": 36,
+    "color": 3,
+    "text": "The reMarkable uses electronic paper",
+    "rects": [
+     [
+      -810.1125828475945,
+      663.8742596766097,
+      669.9534087714892,
+      56.30432956921868
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 3,
+  "parent": "0:11",
+  "id": "1:15",
+  "left": "1:14",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "glyph": {
+    "start": 1420,
+    "length": 54,
+    "color": 3,
+    "text": "ReMarkable uses its own operating system, named Codex.",
+    "rects": [
+     [
+      -808.5735976469389,
+      1631.9161320143612,
+      1023.5176091575668,
+      56.30432956921868
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 3,
+  "parent": "0:11",
+  "id": "1:16",
+  "left": "1:15",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "glyph": {
+    "start": 1476,
+    "length": 58,
+    "color": 3,
+    "text": "Codex is based on Linux and optimized for electronic paper",
+    "rects": [
+     [
+      -808.9489569576128,
+      1676.9598265860695,
+      1024.599861093815,
+      56.30432956921868
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 3,
+  "parent": "0:11",
+  "id": "1:17",
+  "left": "1:16",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "glyph": {
+    "start": 1536,
+    "length": 23,
+    "color": 3,
+    "text": "display technology.[13]",
+    "rects": [
+     [
+      -809.061564750815,
+      1724.1146737357485,
+      333.5427440226558,
+      56.30432956921868
+     ],
+     [
+      -485.51105154941456,
+      1730.4364894378523,
+      58.22011730763188,
+      33.42225280328421
+     ]
+    ]
+   }
+  }
+ }
+]

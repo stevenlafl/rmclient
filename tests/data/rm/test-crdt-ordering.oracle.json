@@ -1,0 +1,139 @@
+[
+ {
+  "kind": "authors",
+  "authors": {
+   "2": "495ba59f-c943-2b5c-b455-3682f6948906",
+   "1": "40e2c0ec-9d88-325c-99de-c49ef61cf4b3"
+  }
+ },
+ {
+  "kind": "conversion",
+  "id": "1:1",
+  "is_device": false
+ },
+ {
+  "kind": "pagestats",
+  "stats": [
+   3,
+   1,
+   6,
+   1,
+   0
+  ]
+ },
+ {
+  "kind": "sceneinfo",
+  "current_layer": [
+   "0:0",
+   "0:0"
+  ],
+  "background_visible": [
+   "0:0",
+   true
+  ],
+  "root_document_visible": [
+   "0:0",
+   true
+  ],
+  "paper_size": [
+   1404,
+   1872
+  ]
+ },
+ {
+  "kind": "treemove",
+  "tree": "0:11",
+  "node": "0:0",
+  "is_update": true,
+  "parent": "0:1"
+ },
+ {
+  "kind": "roottext",
+  "id": "0:0",
+  "pos": [
+   -576.0,
+   234.0
+  ],
+  "width": 1152.0,
+  "items": [
+   [
+    "1:16",
+    "0:0",
+    "0:0",
+    0,
+    "A"
+   ],
+   [
+    "2:18",
+    "1:16",
+    "1:17",
+    0,
+    "12"
+   ],
+   [
+    "1:18",
+    "1:16",
+    "1:17",
+    0,
+    "_"
+   ],
+   [
+    "1:17",
+    "1:16",
+    "0:0",
+    0,
+    "Z"
+   ]
+  ],
+  "styles": {
+   "0:0": [
+    "1:15",
+    2
+   ]
+  }
+ },
+ {
+  "kind": "treenode",
+  "id": "0:1",
+  "label": [
+   "0:0",
+   ""
+  ],
+  "visible": [
+   "0:0",
+   true
+  ],
+  "anchor_id": null,
+  "anchor_type": null,
+  "anchor_threshold": null,
+  "anchor_origin_x": null
+ },
+ {
+  "kind": "treenode",
+  "id": "0:11",
+  "label": [
+   "0:12",
+   "Layer 1"
+  ],
+  "visible": [
+   "0:0",
+   true
+  ],
+  "anchor_id": null,
+  "anchor_type": null,
+  "anchor_threshold": null,
+  "anchor_origin_x": null
+ },
+ {
+  "kind": "item",
+  "tag": 4,
+  "parent": "0:1",
+  "id": "0:13",
+  "left": "0:0",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "group": "0:11"
+  }
+ }
+]

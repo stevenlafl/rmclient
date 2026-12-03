@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod engine;
 pub mod library;
+pub mod lines;
 pub mod recovery;
 pub mod rfb;
 pub mod store;

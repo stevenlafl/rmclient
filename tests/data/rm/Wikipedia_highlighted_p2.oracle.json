@@ -1,0 +1,140 @@
+[
+ {
+  "kind": "authors",
+  "authors": {
+   "1": "495ba59f-c943-2b5c-b455-3682f6948906"
+  }
+ },
+ {
+  "kind": "conversion",
+  "id": "1:1",
+  "is_device": true
+ },
+ {
+  "kind": "pagestats",
+  "stats": [
+   1,
+   0,
+   0,
+   0,
+   0
+  ]
+ },
+ {
+  "kind": "treemove",
+  "tree": "0:11",
+  "node": "0:0",
+  "is_update": true,
+  "parent": "0:1"
+ },
+ {
+  "kind": "treenode",
+  "id": "0:1",
+  "label": [
+   "0:0",
+   ""
+  ],
+  "visible": [
+   "0:0",
+   true
+  ],
+  "anchor_id": null,
+  "anchor_type": null,
+  "anchor_threshold": null,
+  "anchor_origin_x": null
+ },
+ {
+  "kind": "treenode",
+  "id": "0:11",
+  "label": [
+   "0:12",
+   "Layer 1"
+  ],
+  "visible": [
+   "0:0",
+   true
+  ],
+  "anchor_id": null,
+  "anchor_type": null,
+  "anchor_threshold": null,
+  "anchor_origin_x": null
+ },
+ {
+  "kind": "item",
+  "tag": 4,
+  "parent": "0:1",
+  "id": "0:13",
+  "left": "0:0",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "group": "0:11"
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 5,
+  "parent": "0:11",
+  "id": "1:14",
+  "left": "0:0",
+  "right": "0:0",
+  "deleted": 1,
+  "value": null
+ },
+ {
+  "kind": "item",
+  "tag": 3,
+  "parent": "0:11",
+  "id": "1:15",
+  "left": "1:14",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "glyph": {
+    "start": 65,
+    "length": 25,
+    "color": 4,
+    "text": "177 mm \u00d7\u00a0256 mm\u00d7\u00a06.7 mm",
+    "rects": [
+     [
+      482.0369003727408,
+      272.1585197106033,
+      287.6035992068937,
+      49.559552116465056
+     ],
+     [
+      480.7482910173146,
+      321.69854015386954,
+      151.18284776981454,
+      49.559552116465056
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "kind": "item",
+  "tag": 3,
+  "parent": "0:11",
+  "id": "1:16",
+  "left": "1:15",
+  "right": "0:0",
+  "deleted": 0,
+  "value": {
+   "glyph": {
+    "start": 1746,
+    "length": 4,
+    "color": 5,
+    "text": "also",
+    "rects": [
+     [
+      -697.6504473388252,
+      1981.2765486587377,
+      141.59390270330186,
+      84.45635003111965
+     ]
+    ]
+   }
+  }
+ }
+]
