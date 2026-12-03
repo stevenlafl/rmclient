@@ -574,3 +574,50 @@ async fn local_edits_upload() {
     assert_eq!(read(&b.library, &format!("{doc}.metadata")), tablet_name);
     std::fs::remove_dir_all(&tmp).ok();
 }
+
+/// Blobs the cloud lost are uploaded again from the library (RequestMissingHashes, sync.md):
+/// one the root reply announces through hasMissingHashes and GET /sync/v3/missing, and one only
+/// a logout run's check-files finds. Each goes up with rm-recovered-missing-hash, its entry's
+/// schema with it.
+#[tokio::test]
+async fn lost_blobs_are_uploaded_again() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-1", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-1", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("lost-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json") };
+
+    let doc = "44444444-4444-4444-8444-444444444444";
+    let (page, content) = (b"page one".to_vec(), br#"{"fileType":"notebook"}"#.to_vec());
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![(format!("{doc}.content"), content.clone()), (format!("{doc}.metadata"), meta("Notes", "DocumentType", "")), (format!("{doc}/p1.rm"), page.clone())],
+    );
+    w.publish(&docs).await;
+    assert_eq!(d.run(&user).await.unwrap().files_fetched, 3);
+
+    let c = reqwest::Client::new();
+    let recovered = || async { c.get(base.join("/bench/v1/sync/recovered").unwrap()).send().await.unwrap().json::<Vec<String>>().await.unwrap() };
+    c.post(base.join("/bench/v1/sync/drop").unwrap()).json(&json!({"hash": sha(&page)})).send().await.unwrap();
+    let o = d.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.entries_uploaded), (1, 1), "{o:?}");
+    assert_eq!(recovered().await, vec![sha(&page)]);
+    let o = d.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.entries_uploaded), (0, 0), "nothing missing now: {o:?}");
+
+    // Lost without notice: an ordinary run cannot tell, the logout run asks check-files.
+    c.post(base.join("/bench/v1/sync/drop").unwrap()).json(&json!({"hash": sha(&content), "announce": false})).send().await.unwrap();
+    let o = d.run(&user).await.unwrap();
+    assert_eq!(o.files_uploaded, 0, "{o:?}");
+    let o = d.run_with(&user, true).await.unwrap();
+    assert_eq!((o.files_uploaded, o.entries_uploaded), (1, 1), "{o:?}");
+    assert_eq!(recovered().await, vec![sha(&page), sha(&content)]);
+    let log: Vec<[String; 5]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    assert_eq!(log.iter().filter(|l| l[1] == "/sync/v3/check-files").count(), 1, "one entry, one job");
+    std::fs::remove_dir_all(&dir).ok();
+}

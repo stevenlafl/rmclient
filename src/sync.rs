@@ -6,7 +6,7 @@
 //! rules and uploaded; on the production cloud uploads wait behind RMCLIENT_CLOUD_WRITES=1
 //! (`writes_allowed`). No sync report is sent.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -710,10 +710,12 @@ struct ServerTree {
     root_hints: u32,
     order: Vec<String>,
     entries: BTreeMap<String, Entry>,
+    /// The root reply's hasMissingHashes: the run asks GET /sync/v3/missing.
+    has_missing: bool,
 }
 
 impl Syncer {
-    async fn root(&mut self) -> Result<Option<(String, i64, u32)>> {
+    async fn root(&mut self) -> Result<Option<(String, i64, u32, bool)>> {
         let r = self.t.send(Method::GET, "/sync/v4/root", Some("roothash"), &[], None).await?;
         if r.status == 404 && r.error_id().as_deref() == Some("sync/root-not-found") {
             return Ok(None);
@@ -732,7 +734,8 @@ impl Syncer {
         let generation = generation.filter(|g| *g >= 1).ok_or_else(|| anyhow!("Invalid generation value '{}' in download root hash", v["generation"]))?;
         let hash = v["hash"].as_str().filter(|h| valid_hash(h)).context("Missing hash key")?.to_ascii_lowercase();
         let schema = v["schemaVersion"].as_u64().filter(|s| (1..=4).contains(s)).unwrap_or(3) as u32;
-        Ok(Some((hash, generation, schema)))
+        let has_missing = v["hasMissingHashes"].as_bool().unwrap_or(false);
+        Ok(Some((hash, generation, schema, has_missing)))
     }
 
     async fn schema(&mut self, hash: &str, filename: &str, out: &mut Outcome) -> Result<Schema> {
@@ -809,14 +812,14 @@ impl Syncer {
     /// The server tree: from the saved tree when the root has not moved, else the root index and
     /// every entry schema whose hash changed.
     async fn server_tree(&mut self, prev: &Tree, out: &mut Outcome) -> Result<ServerTree> {
-        let Some((root, generation, schema)) = self.root().await? else {
+        let Some((root, generation, schema, has_missing)) = self.root().await? else {
             log::info!("new account: no root yet");
-            return Ok(ServerTree { generation: 0, root: None, schema: 3, root_version: 3, root_hints: 0, order: Vec::new(), entries: BTreeMap::new() });
+            return Ok(ServerTree { generation: 0, root: None, schema: 3, root_version: 3, root_hints: 0, order: Vec::new(), entries: BTreeMap::new(), has_missing: false });
         };
         out.generation = generation;
         out.root = Some(root.clone());
         if prev.root.as_deref() == Some(&root) && prev.entries.values().all(|e| !e.hash.is_empty()) {
-            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries: prev.entries.clone() });
+            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries: prev.entries.clone(), has_missing });
         }
         let index = self.schema(&root, "root.docSchema", out).await?;
         let mut t = ServerTree {
@@ -827,6 +830,7 @@ impl Syncer {
             root_hints: index.preamble.as_ref().map_or(0, |p| p.0),
             order: Vec::new(),
             entries: BTreeMap::new(),
+            has_missing,
         };
         for e in &index.children {
             uuid::Uuid::parse_str(&e.name).with_context(|| format!("root index entry {} is not a uuid", e.name))?;
@@ -844,6 +848,46 @@ impl Syncer {
             t.entries.insert(e.name.clone(), Entry { hash: e.hash.clone(), version: s.version, hints: e.hints, files });
         }
         Ok(t)
+    }
+
+    /// RequestMissingHashes (state 4; request-missing-hashes.cpp FUN_1401f77f0): hashes the
+    /// server says it lacks. GET /sync/v3/missing when the root reply had hasMissingHashes
+    /// (DownloadMissingHashesJob FUN_1402b0460), and on a logout run POST /sync/v3/check-files
+    /// for every server entry with reason Logout ("Logout request - checking {} entries"). Per
+    /// entry (addCheckMissingHashJobsForEntry FUN_1401f7ed0, FUN_1401fa740) `files` is the
+    /// entry schema's server hash, then each of its files' server hashes, in jobs of at most
+    /// 500 (FUN_1402af670: a job holding 500 is sent and a new one started); `filename` is the
+    /// entry id. Both replies need x-goog-hash.
+    async fn missing_hashes(&mut self, server: &ServerTree, logout: bool) -> Result<BTreeSet<String>> {
+        let mut missing = BTreeSet::new();
+        if server.has_missing {
+            let r = self.t.send(Method::GET, "/sync/v3/missing", None, &[], None).await?;
+            if !r.ok() {
+                return Err(r.error().into());
+            }
+            verify_goog_hash(&r.headers, &r.body)?;
+            let v: Value = serde_json::from_slice(&r.body)?;
+            missing.extend(v["hashes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_ascii_lowercase));
+        }
+        if logout {
+            log::info!("Logout request - checking {} entries", server.order.len());
+            for id in &server.order {
+                let e = &server.entries[id];
+                let hashes: Vec<&str> = std::iter::once(e.hash.as_str()).chain(e.files.iter().map(|f| f.hash.as_str())).filter(|h| !h.is_empty()).collect();
+                for files in hashes.chunks(500) {
+                    let body = crate::content::qt_json(&serde_json::json!({"files": files, "filename": id, "reason": "Logout"}));
+                    let ct = [("content-type", "application/json".to_owned())];
+                    let r = self.t.send(Method::POST, "/sync/v3/check-files", None, &ct, Some(body)).await?;
+                    if !r.ok() {
+                        return Err(r.error().into());
+                    }
+                    verify_goog_hash(&r.headers, &r.body)?;
+                    let v: Value = serde_json::from_slice(&r.body)?;
+                    missing.extend(v["missingFiles"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_ascii_lowercase));
+                }
+            }
+        }
+        Ok(missing)
     }
 
     /// The local hash of a library file, or None if it does not exist.
@@ -889,9 +933,16 @@ impl Syncer {
     /// One run. Retries from the start when another device moved the root first (412,
     /// "Root Hash Upload failed, requesting resync").
     pub async fn run(&mut self, user: &str) -> Result<Outcome> {
+        self.run_with(user, false).await
+    }
+
+    /// A run for a request with the logout flag set (request+0x30): the app's last sync before
+    /// logout clears the library, which first asks check-files which of the account's files the
+    /// cloud lacks.
+    pub async fn run_with(&mut self, user: &str, logout: bool) -> Result<Outcome> {
         let mut tries = 0;
         loop {
-            match self.run_once(user).await {
+            match self.run_once(user, logout).await {
                 Err(e) if tries < 3 && e.downcast_ref::<SyncError>() == Some(&SyncError::RootHashGenerationMismatch) => {
                     log::info!("Root Hash Upload failed, requesting resync");
                     tries += 1;
@@ -905,7 +956,7 @@ impl Syncer {
         }
     }
 
-    async fn run_once(&mut self, user: &str) -> Result<Outcome> {
+    async fn run_once(&mut self, user: &str, logout: bool) -> Result<Outcome> {
         let (mut prev, had_tree) = Tree::load(&self.tree_file, user);
         if !had_tree {
             // cleanupFilesystem: a library with no tree for this user is someone else's.
@@ -914,6 +965,7 @@ impl Syncer {
         std::fs::create_dir_all(&self.library)?;
         let mut out = Outcome::default();
         let server = self.server_tree(&prev, &mut out).await?;
+        let missing = self.missing_hashes(&server, logout).await?;
         let client_version = server.schema.max(3);
 
         // Every entry the server, the previous tree or the library knows, in root index order,
@@ -932,9 +984,10 @@ impl Syncer {
         // (removeTombstones FUN_140283ea0, "Removing tombstone for {}").
         let mut tombstones: Vec<String> = Vec::new();
         let mut kept_entries: Vec<(String, Entry)> = Vec::new();
-        // Each upload with the rm-parent-hash it carries.
-        let mut uploads: Vec<(FileRec, Option<String>)> = Vec::new();
-        let mut schema_uploads: Vec<(String, String, String)> = Vec::new();
+        // Each upload with the rm-parent-hash it carries and whether it recovers a hash the
+        // server lacks (rm-recovered-missing-hash).
+        let mut uploads: Vec<(FileRec, Option<String>, bool)> = Vec::new();
+        let mut schema_uploads: Vec<(String, String, String, bool)> = Vec::new();
         for id in &ids {
             let s = server.entries.get(id);
             let p = prev.entries.get(id);
@@ -964,7 +1017,16 @@ impl Syncer {
                 }
             }
             let entry_tomb = self.library.join(tombstone_name(id)).is_file();
-            let parent = parent_hash(&self.library, id, s);
+            // MissingUpstream (0x800): the server nodes whose hash the cloud says it lacks
+            // (FUN_1401f9370, " - found missing hash in server entry {}"). An entry with the mark
+            // on itself or a file sends no rm-parent-hash (FUN_1401e9b30).
+            let entry_missing = s.is_some_and(|e| missing.contains(&e.hash));
+            let any_missing = entry_missing || s.is_some_and(|e| e.files.iter().any(|f| missing.contains(&f.hash)));
+            if entry_missing {
+                log::info!(" - found missing hash in server entry {id}.docSchema");
+            }
+            let parent = if any_missing { None } else { parent_hash(&self.library, id, s) };
+            let mut recover = entry_missing;
             let local_entry = local.contains_key(&format!("{id}.metadata"));
             // Each file's page: the last .rm before it in name order. The app takes the last .rm
             // before it in the node's child order; its local scan and the schemas it writes put
@@ -1027,13 +1089,24 @@ impl Syncer {
                 match r {
                     Res::Gone => {}
                     Res::Either => {
+                        // A missing server hash whose local copy is the same file is marked
+                        // ForUpload, with its entry (FUN_14025c640, FUN_140262f00), and goes up
+                        // again with rm-recovered-missing-hash.
+                        if let (Some(f), Some(l)) = (sf, &lf)
+                            && missing.contains(&f.hash)
+                            && l.hash == f.hash
+                        {
+                            log::info!(" - found missing hash in server entry {n}");
+                            uploads.push((l.clone(), None, true));
+                            recover = true;
+                        }
                         *final_slot = sf.cloned();
                         *server_slot = sf.cloned();
                     }
                     Res::Upload => {
                         let f = lf.clone().unwrap();
                         log::info!(" - resolve: upload needed: {n}");
-                        uploads.push((f.clone(), parent.clone()));
+                        uploads.push((f.clone(), parent.clone(), sf.is_some_and(|f| missing.contains(&f.hash))));
                         *final_slot = Some(f);
                         *server_slot = sf.cloned();
                     }
@@ -1169,13 +1242,13 @@ impl Syncer {
             if migrate {
                 log::info!("Entry={id} local version {client_version} != server version {}. Force upload", s.map_or(0, |s| s.version));
             }
-            let unchanged = !migrate && s.is_some_and(|s| s.files == final_files);
+            let unchanged = !migrate && !recover && s.is_some_and(|s| s.files == final_files);
             let e = if unchanged {
                 s.cloned().unwrap()
             } else {
                 let version = client_version.max(read_version);
                 let (text, hash) = node(version, id, hints, file_children(&final_files));
-                schema_uploads.push((format!("{id}.docSchema"), hash.clone(), text));
+                schema_uploads.push((format!("{id}.docSchema"), hash.clone(), text, entry_missing));
                 Entry { hash, version, hints, files: final_files }
             };
             final_entries.push((id.clone(), e.clone()));
@@ -1211,20 +1284,20 @@ impl Syncer {
                 // Blobs, then entry schemas, then the root index, then the root (sync.md, the
                 // order a server can rely on). Entries with a conflict carry the server's hash
                 // for the file, so their schema is the server's own and needs no upload.
-                for (f, parent) in &uploads {
+                for (f, parent, recovered) in &uploads {
                     let body = std::fs::read(self.library.join(&f.name))?;
                     // Edited since it was hashed: start over rather than send new bytes under
                     // the old hash.
                     ensure!(hex::encode(Sha256::digest(&body)) == f.hash, ChangedDuringSync(f.name.clone()));
-                    self.put_file(&f.hash, &f.name, body, parent.as_deref()).await?;
+                    self.put_file(&f.hash, &f.name, body, parent.as_deref(), *recovered).await?;
                 }
-                for (name, hash, text) in &schema_uploads {
-                    self.put_file(hash, name, text.clone().into_bytes(), None).await?;
+                for (name, hash, text, recovered) in &schema_uploads {
+                    self.put_file(hash, name, text.clone().into_bytes(), None, *recovered).await?;
                 }
                 let root_version = client_version.max(server.root_version);
                 let root_lines: Vec<Child> = lines.iter().map(|c| Child { hints: if root_version >= 4 { c.hints } else { 0x8000_0000 }, ..c.clone() }).collect();
                 let (text, root_hash) = node(root_version, ".", server.root_hints, root_lines);
-                self.put_file(&root_hash, "root.docSchema", text.into_bytes(), None).await?;
+                self.put_file(&root_hash, "root.docSchema", text.into_bytes(), None, false).await?;
                 let generation = self.put_root(&root_hash, server.generation).await?;
                 log::info!(" - uploaded new root hash {root_hash}, got generation {generation}");
                 for t in &tombstones {
@@ -1257,11 +1330,14 @@ impl Syncer {
     /// `text/plain; charset=UTF-8` (FUN_1403048e0), a blob's file body
     /// `application/octet-stream` (FUN_140304aa0). A blob may carry rm-parent-hash (see
     /// parent_hash); the job adds it after rm-filename (FUN_1402e4180).
-    async fn put_file(&mut self, hash: &str, name: &str, body: Vec<u8>, parent: Option<&str>) -> Result<()> {
+    async fn put_file(&mut self, hash: &str, name: &str, body: Vec<u8>, parent: Option<&str>, recovered: bool) -> Result<()> {
         let ct = if name.ends_with(".docSchema") { "text/plain; charset=UTF-8" } else { "application/octet-stream" };
         let mut extra = vec![("x-goog-hash", goog_hash(&body)), ("content-type", ct.to_owned())];
         if let Some(p) = parent {
             extra.push(("rm-parent-hash", p.to_owned()));
+        }
+        if recovered {
+            extra.push(("rm-recovered-missing-hash", "true".to_owned()));
         }
         let r = self.t.send(Method::PUT, &format!("/sync/v3/files/{hash}"), Some(name), &extra, Some(body)).await?;
         if !r.ok() {
@@ -1650,8 +1726,8 @@ mod tests {
         let dir = std::env::temp_dir();
         let mut d = Syncer { t: Transport::new(api).unwrap(), library: dir.clone(), tree_file: dir.join("unused.json") };
         rt.block_on(async {
-            d.put_file(&h("s"), "x.docSchema", b"3\n".to_vec(), None).await.unwrap();
-            d.put_file(&h("b"), "x/p.rm", b"bytes".to_vec(), Some(&h("e"))).await.unwrap();
+            d.put_file(&h("s"), "x.docSchema", b"3\n".to_vec(), None, false).await.unwrap();
+            d.put_file(&h("b"), "x/p.rm", b"bytes".to_vec(), Some(&h("e")), false).await.unwrap();
             assert_eq!(d.put_root(&h("r"), 1).await.unwrap(), 2);
         });
         let seen = server.join().unwrap();
