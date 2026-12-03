@@ -216,10 +216,9 @@ pub fn read_notebook(b: &[u8]) -> Result<Notebook> {
 /// as the notebook reader calls it: scale 1.0, both flags set, angle offset 0.0
 /// (0x140bc6fa6). It turns raw pen samples into version 2 points.
 ///
-/// Every static the builder reads from .data (0x14121d6b0 to 0x14121d6c0) is zero in the file
-/// and has no writer in this build, so on the desktop the speed term is always 0 and
-/// Calligraphy's own width term is 0. libm here and the UCRT the app links may differ by an ulp
-/// in powf, atan2f and friends, which can move a rounded byte by one.
+/// The statics the builder reads from .data (0x14121d6b0 to 0x14121d6c0) keep their file
+/// values, 1.0, 1.0, 4.5, 0.25 and 1.5: their only writer (0x140b41fd0) has no caller. Checked
+/// byte for byte against the app's own builder run under Wine (tests/stroke_oracle.rs).
 pub struct Pen {
     tool: u32,
     thickness: f64,
@@ -229,11 +228,11 @@ pub struct Pen {
     pub points: Vec<Point>,
 }
 
-const SPEED_SCALE: f32 = 0.0; // 0x14121d6b0
-const CALLI_MUL: f32 = 0.0; // 0x14121d6b8
-const CALLI_ADD: f32 = 0.0; // 0x14121d6b4
-const CALLI_KEEP: f32 = 0.0; // 0x14121d6bc
-const CALLI_MIN: f32 = 0.0; // 0x14121d6c0
+const SPEED_SCALE: f32 = 1.0; // 0x14121d6b0
+const CALLI_MUL: f32 = 4.5; // 0x14121d6b8
+const CALLI_ADD: f32 = 1.0; // 0x14121d6b4
+const CALLI_KEEP: f32 = 0.25; // 0x14121d6bc
+const CALLI_MIN: f32 = 1.5; // 0x14121d6c0
 
 fn fuzzy_eq(a: f32, b: f32) -> bool {
     (a - b).abs() * 100000.0 <= a.abs().min(b.abs())
@@ -605,8 +604,9 @@ mod tests {
         };
         let s = [[0.0, 0.0, 0.5, 0.0, 0.0], [10.0, 0.0, 0.5, 0.0, 0.0], [10.0, 10.0, 0.5, 0.0, 0.0]];
         // Ballpoint: thickness 2 / 1.35, width max(2, 3p) truncated, at least 2; direction
-        // averages this segment's angle and the previous one's.
-        assert_eq!(pts(2, &s), [(0, 12, 0, 128), (0, 12, 0, 128), (0, 12, 32, 128)]);
+        // averages this segment's angle and the previous one's; speed is half the two
+        // segments' length (stored x4).
+        assert_eq!(pts(2, &s), [(0, 12, 0, 128), (20, 12, 0, 128), (40, 12, 32, 128)]);
         // Eraser: thickness times 10, times the thickness again.
         assert_eq!(pts(6, &s[..1]), [(0, 160, 0, 128)]);
         // Highlighter: 30 with the thickness factor forced to 1.
