@@ -57,7 +57,7 @@ async fn pair(cloud: Cloud, code: &str) -> Result<()> {
     Ok(())
 }
 
-/// One download-only sync into store::data_dir (library/ and tree.json).
+/// One sync run over store::data_dir (library/ and tree.json).
 async fn sync_once(cloud: Cloud) -> Result<()> {
     let p = store::load(&cloud)?;
     if p.device_token.is_none() {
@@ -66,19 +66,23 @@ async fn sync_once(cloud: Cloud) -> Result<()> {
     let mut api = Api::new(cloud.clone(), p.device_id.clone(), p.device_token.clone())?;
     let user = api.refresh_user_token().await?.user_id();
     let dir = store::data_dir(&cloud)?;
-    let mut d = rmclient::sync::Downloader {
+    let mut d = rmclient::sync::Syncer {
         t: rmclient::sync::Transport::new(api)?,
         library: dir.join("library"),
         tree_file: dir.join("tree.json"),
     };
     let o = d.run(&user).await?;
     println!(
-        "generation {} root {} entries fetched {} files fetched {} removed {} schema hash mismatches {:?}",
+        "generation {} root {} entries fetched {} files fetched {} removed {} entries uploaded {} files uploaded {} conflicts {:?} writes skipped {} schema hash mismatches {:?}",
         o.generation,
         o.root.as_deref().unwrap_or("-"),
         o.entries_fetched,
         o.files_fetched,
         o.entries_removed,
+        o.entries_uploaded,
+        o.files_uploaded,
+        o.conflicts,
+        o.writes_skipped,
         o.hash_mismatches
     );
     println!("library: {}", d.library.display());

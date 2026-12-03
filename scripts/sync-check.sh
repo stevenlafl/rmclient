@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Interop check of rmclient's download sync against a client we did not write: rmapi
+# Interop check of rmclient's sync against a client we did not write, both ways. rmapi
 # (github.com/ddvk/rmapi) makes a folder and uploads a PDF to a running rmfakecloud, then
 # `rmclient sync` mirrors the account and this checks the result: the folder and document
 # names, types and parent link as rmapi set them, and the PDF byte for byte. rmclient itself
 # rejects any reply without a valid x-goog-hash and logs schemas that do not hash to their
-# fetch hash, so a pass also covers those.
+# fetch hash, so a pass also covers those. Then rmclient renames the document and makes a new
+# folder in its library, syncs them up, and rmapi must list both.
 #
 #   client/scripts/sync-check.sh [PORT] [RMAPI_BRANCH]
 #
@@ -67,3 +68,26 @@ assert meta[docs[0]]["type"] == "DocumentType"
 assert (lib / f"{docs[0]}.pdf").read_bytes() == pdf.read_bytes(), "PDF differs"
 print(f"PASS: {folder} and its PDF mirrored ({len(meta)} entries in the account)")
 EOF
+
+# rmclient side writes: rename the document, add a folder at the top level.
+NEWDIR="FromRmclient-$(date +%s)"
+python3 -I - "$LIB" "$FOLDER" "$NEWDIR" <<'EOF'
+import json, pathlib, sys, time, uuid
+lib, folder, newdir = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+now = str(int(time.time() * 1000))
+meta = {p: json.loads(p.read_text()) for p in lib.glob("*.metadata")}
+parent = next(p.stem for p, m in meta.items() if m.get("visibleName") == folder)
+doc = next(p for p, m in meta.items() if m.get("visibleName") == "Sample" and m.get("parent") == parent)
+m = meta[doc]
+m.update(visibleName="Sample renamed", lastModified=now)
+doc.write_text(json.dumps(m))
+new = {"type": "CollectionType", "visibleName": newdir, "parent": "", "lastModified": now, "createdTime": now, "pinned": False}
+(lib / f"{uuid.uuid4()}.metadata").write_text(json.dumps(new))
+EOF
+"$HERE/target/release/rmclient" --bench "$BASE" sync | tee "$W/sync2.out"
+grep -q 'files uploaded 2 ' "$W/sync2.out" || { echo "FAIL: expected 2 files uploaded" >&2; exit 1; }
+"$W/rmapi-bin" ls / >"$W/ls-root.out"
+"$W/rmapi-bin" ls "/$FOLDER" >"$W/ls-folder.out"
+grep -q "$NEWDIR" "$W/ls-root.out" || { echo "FAIL: rmapi does not list $NEWDIR" >&2; cat "$W/ls-root.out" >&2; exit 1; }
+grep -q "Sample renamed" "$W/ls-folder.out" || { echo "FAIL: rmapi does not list the rename" >&2; cat "$W/ls-folder.out" >&2; exit 1; }
+echo "PASS: rmapi lists $NEWDIR and the renamed document"

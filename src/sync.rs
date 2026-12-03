@@ -2,9 +2,9 @@
 //! tree, fetch what changed into a local library in xochitl's layout (`<uuid>.metadata`,
 //! `<uuid>/<page>.rm`, ...), and remember the tree for the next run.
 //!
-//! Slice 1 is download only: the library is a mirror, server wins, nothing is uploaded and no
-//! sync report is sent. Uploads (and with them any request that changes the cloud) come later
-//! behind their own switch.
+//! Local changes are resolved against the server's and the previous tree's with ResolveTree's
+//! rules and uploaded; on the production cloud uploads wait behind RMCLIENT_CLOUD_WRITES=1
+//! (`writes_allowed`). No sync report is sent.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -145,6 +145,7 @@ impl Transport {
 
     pub async fn send(&mut self, method: Method, path: &str, filename: Option<&str>, extra: &[(&str, String)], body: Option<Vec<u8>>) -> Result<Reply> {
         ensure!(path.starts_with('/'), "path must start with /");
+        ensure!(method == Method::GET || writes_allowed(&self.api.cloud), "cloud writes are off (RMCLIENT_CLOUD_WRITES): refused {method} {path}");
         let token = self.api.user_token().await?;
         let mut base = self.api.gateway();
         base.set_path(path);
@@ -324,39 +325,204 @@ pub fn node_hash(s: &Schema, text: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// A file as a tree records it.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FileRec {
+    pub name: String,
+    pub hash: String,
+    pub size: u64,
+    #[serde(default)]
+    pub hints: u32,
+}
+
+/// An entry (document or folder) as a tree records it.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Entry {
+    /// The entry schema's hash; empty when the record no longer matches a schema on the server
+    /// (it holds a file in conflict), so the schema is fetched again.
+    pub hash: String,
+    /// The schema version the entry was read or written with.
+    pub version: u32,
+    #[serde(default)]
+    pub hints: u32,
+    /// The schema's children, in schema order.
+    pub files: Vec<FileRec>,
+}
+
+impl Entry {
+    fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+    fn get(&self, name: &str) -> Option<&FileRec> {
+        self.files.iter().find(|f| f.name == name)
+    }
+}
+
+pub const TREE_VERSION: u32 = 2;
+
 /// The tree kept between runs (the app's `.tree` is its own binary format; ours is JSON). It
 /// carries the user id, as the app's does, so another user's tree is never reused.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Tree {
+    #[serde(default)]
+    pub version: u32,
     pub user: String,
     pub generation: i64,
     pub root: Option<String>,
-    /// entry uuid -> its schema hash and files (name -> hash).
+    #[serde(default)]
+    pub root_version: u32,
+    /// The root index's entries, in its order.
+    #[serde(default)]
+    pub order: Vec<String>,
     pub entries: BTreeMap<String, Entry>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Entry {
-    pub hash: String,
-    pub files: BTreeMap<String, String>,
+    /// Local file hashes by name, with the size and modification time they were taken at, so
+    /// unchanged files are not hashed again.
+    #[serde(default)]
+    pub cache: BTreeMap<String, (u64, i128, String)>,
 }
 
 impl Tree {
-    pub fn load(path: &Path, user: &str) -> Tree {
+    /// The saved tree for this user, and whether there was one. A tree for another user, or from
+    /// an older rmclient, counts as none.
+    pub fn load(path: &Path, user: &str) -> (Tree, bool) {
+        let fresh = Tree { version: TREE_VERSION, user: user.into(), ..Default::default() };
         let t: Option<Tree> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
         match t {
-            Some(t) if t.user == user => t,
-            Some(t) => {
+            Some(t) if t.user == user && t.version == TREE_VERSION => (t, true),
+            Some(t) if t.user != user => {
                 log::warn!("Different user id; {} != {user}", t.user);
-                Tree { user: user.into(), ..Default::default() }
+                (fresh, false)
             }
-            None => Tree { user: user.into(), ..Default::default() },
+            Some(_) => {
+                log::info!("tree from an older rmclient, starting over");
+                (fresh, false)
+            }
+            None => (fresh, false),
         }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         ensure!(!self.user.is_empty(), "Refusing to create .tree without user id");
         write_atomic(path, &serde_json::to_vec_pretty(self)?)
+    }
+}
+
+/// ResolveTree's per-file resolution (resolve-tree-helper.cpp FUN_1402b9dc0; sync.md,
+/// Resolution), from the server, local and previous hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Res {
+    Gone = 0,
+    Upload = 1,
+    Download = 2,
+    Either = 3,
+    RemoveLocally = 4,
+    RemoveOnServer = 5,
+    Conflict = 6,
+}
+
+pub fn resolve(server: Option<&str>, local: Option<&str>, prev: Option<&str>) -> Res {
+    match (server, local, prev) {
+        (Some(s), Some(l), Some(p)) => {
+            if s == l {
+                Res::Either
+            } else if s == p {
+                Res::Upload
+            } else if l == p {
+                Res::Download
+            } else {
+                Res::Conflict
+            }
+        }
+        (Some(s), Some(l), None) => {
+            if s == l {
+                Res::Either
+            } else {
+                Res::Conflict
+            }
+        }
+        (Some(s), None, Some(p)) => {
+            if s == p {
+                Res::RemoveOnServer
+            } else {
+                Res::Download
+            }
+        }
+        (None, Some(l), Some(p)) => {
+            if l == p {
+                Res::RemoveLocally
+            } else {
+                Res::Upload
+            }
+        }
+        (Some(_), None, None) => Res::Download,
+        (None, Some(_), None) => Res::Upload,
+        (None, None, _) => Res::Gone,
+    }
+}
+
+/// overrideRemoveOfEntry (FUN_1402b8a60): an entry one side removed while the other changed it
+/// stays whole: with uploads, removals turn into uploads ("Resolver got local remove for entry
+/// {}, but not all files were removed. Uploading instead"); with downloads, into downloads
+/// ("Resolver got server remove ... Downloading instead"). A file with no local copy can only be
+/// restored by download and one with no server copy only by upload.
+fn override_remove(id: &str, res: &mut [(String, Res)]) {
+    let removes = res.iter().any(|(_, r)| matches!(r, Res::RemoveLocally | Res::RemoveOnServer));
+    let ups = res.iter().any(|(_, r)| *r == Res::Upload);
+    let downs = res.iter().any(|(_, r)| *r == Res::Download);
+    if !removes || !(ups || downs) {
+        return;
+    }
+    if ups {
+        log::info!("Resolver got local remove for entry {id}, but not all files were removed. Uploading instead");
+    } else {
+        log::info!("Resolver got server remove for entry {id}, but all files were not removed. Downloading instead");
+    }
+    for (_, r) in res.iter_mut() {
+        *r = match *r {
+            Res::RemoveLocally => Res::Upload,
+            Res::RemoveOnServer => Res::Download,
+            other => other,
+        };
+    }
+}
+
+/// Schema text for a node (v3 writer FUN_140291810, createSchemaV4 FUN_1402915b0). `id` is "."
+/// for the root index.
+pub fn schema_text(version: u32, id: &str, hints: u32, children: &[Child]) -> String {
+    let mut t = String::new();
+    if version >= 4 {
+        let total: u64 = children.iter().map(|c| c.size).sum();
+        t.push_str(&format!("4\n{hints:x}:{id}:{}:{total}\n", children.len()));
+        for c in children {
+            t.push_str(&format!("{}:{:x}:{}:{}:{}\n", c.hash, c.hints, c.name, c.subfiles, c.size));
+        }
+    } else {
+        t.push_str("3\n");
+        for c in children {
+            t.push_str(&format!("{}:80000000:{}:{}:{}\n", c.hash, c.name, c.subfiles, c.size));
+        }
+    }
+    t
+}
+
+/// Text and hash of a node with these children.
+fn node(version: u32, id: &str, hints: u32, children: Vec<Child>) -> (String, String) {
+    let text = schema_text(version, id, hints, &children);
+    let s = Schema { version: if version >= 4 { 4 } else { 3 }, preamble: None, children };
+    let hash = node_hash(&s, &text);
+    (text, hash)
+}
+
+fn file_children(files: &[FileRec]) -> Vec<Child> {
+    files.iter().map(|f| Child { hash: f.hash.clone(), hints: f.hints, name: f.name.clone(), subfiles: 0, size: f.size }).collect()
+}
+
+/// Cloud writes (uploads and root updates) on the production cloud need RMCLIENT_CLOUD_WRITES=1
+/// until Steven turns them on; the bench and rmfakecloud always allow them.
+pub fn writes_allowed(cloud: &Cloud) -> bool {
+    match cloud {
+        Cloud::Bench(_) => true,
+        _ => std::env::var("RMCLIENT_CLOUD_WRITES").as_deref() == Ok("1"),
     }
 }
 
@@ -386,17 +552,36 @@ pub struct Outcome {
     pub entries_fetched: usize,
     pub files_fetched: usize,
     pub entries_removed: usize,
+    pub entries_uploaded: usize,
+    pub files_uploaded: usize,
+    /// Files changed on both sides; left as they are locally and not uploaded.
+    pub conflicts: Vec<String>,
+    /// Local changes that wait because cloud writes are off.
+    pub writes_skipped: bool,
     /// Schemas whose text does not hash to the hash they were fetched by (logged, not fatal).
     pub hash_mismatches: Vec<String>,
 }
 
-pub struct Downloader {
+/// One sync run over a library folder (sync.md, Sync run).
+pub struct Syncer {
     pub t: Transport,
     pub library: PathBuf,
     pub tree_file: PathBuf,
 }
 
-impl Downloader {
+/// The server's tree as one run sees it.
+struct ServerTree {
+    generation: i64,
+    root: Option<String>,
+    /// The root reply's schemaVersion.
+    schema: u32,
+    root_version: u32,
+    root_hints: u32,
+    order: Vec<String>,
+    entries: BTreeMap<String, Entry>,
+}
+
+impl Syncer {
     async fn root(&mut self) -> Result<Option<(String, i64, u32)>> {
         let r = self.t.send(Method::GET, "/sync/v4/root", Some("roothash"), &[], None).await?;
         if r.status == 404 && r.error_id().as_deref() == Some("sync/root-not-found") {
@@ -490,76 +675,376 @@ impl Downloader {
         }
     }
 
-    /// One download-only run.
+    /// The server tree: from the saved tree when the root has not moved, else the root index and
+    /// every entry schema whose hash changed.
+    async fn server_tree(&mut self, prev: &Tree, out: &mut Outcome) -> Result<ServerTree> {
+        let Some((root, generation, schema)) = self.root().await? else {
+            log::info!("new account: no root yet");
+            return Ok(ServerTree { generation: 0, root: None, schema: 3, root_version: 3, root_hints: 0, order: Vec::new(), entries: BTreeMap::new() });
+        };
+        out.generation = generation;
+        out.root = Some(root.clone());
+        if prev.root.as_deref() == Some(&root) && prev.entries.values().all(|e| !e.hash.is_empty()) {
+            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries: prev.entries.clone() });
+        }
+        let index = self.schema(&root, "root.docSchema", out).await?;
+        let mut t = ServerTree {
+            generation,
+            root: Some(root),
+            schema,
+            root_version: index.version,
+            root_hints: index.preamble.as_ref().map_or(0, |p| p.0),
+            order: Vec::new(),
+            entries: BTreeMap::new(),
+        };
+        for e in &index.children {
+            uuid::Uuid::parse_str(&e.name).with_context(|| format!("root index entry {} is not a uuid", e.name))?;
+            t.order.push(e.name.clone());
+            if let Some(p) = prev.entries.get(&e.name).filter(|p| p.hash == e.hash) {
+                t.entries.insert(e.name.clone(), Entry { hints: e.hints, ..p.clone() });
+                continue;
+            }
+            let s = self.schema(&e.hash, &format!("{}.docSchema", e.name), out).await?;
+            let mut files = Vec::new();
+            for f in &s.children {
+                safe_name(&f.name)?;
+                files.push(FileRec { name: f.name.clone(), hash: f.hash.clone(), size: f.size, hints: f.hints });
+            }
+            t.entries.insert(e.name.clone(), Entry { hash: e.hash.clone(), version: s.version, hints: e.hints, files });
+        }
+        Ok(t)
+    }
+
+    /// The local hash of a library file, or None if it does not exist.
+    fn local_hash(&self, cache: &mut BTreeMap<String, (u64, i128, String)>, name: &str) -> Result<Option<(String, u64)>> {
+        safe_name(name)?;
+        let p = self.library.join(name);
+        let Ok(m) = std::fs::metadata(&p) else {
+            cache.remove(name);
+            return Ok(None);
+        };
+        if !m.is_file() {
+            return Ok(None);
+        }
+        let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i128);
+        if let Some((size, t, h)) = cache.get(name)
+            && *size == m.len()
+            && *t == mtime
+        {
+            return Ok(Some((h.clone(), *size)));
+        }
+        let h = hex::encode(Sha256::digest(std::fs::read(&p)?));
+        cache.insert(name.to_owned(), (m.len(), mtime, h.clone()));
+        Ok(Some((h, m.len())))
+    }
+
+    /// An entry's local files, as findFilesInEntry (FUN_1402d3510) gathers them: `<id>.<ext>`
+    /// beside the entry and everything under `<id>/`, sorted by name.
+    fn entry_files(&self, id: &str) -> Vec<String> {
+        let mut v = Vec::new();
+        for f in std::fs::read_dir(&self.library).into_iter().flatten().flatten() {
+            if let Some(n) = f.file_name().to_str()
+                && n.strip_prefix(id).is_some_and(|r| r.starts_with('.'))
+                && f.file_type().is_ok_and(|t| t.is_file())
+            {
+                v.push(n.to_owned());
+            }
+        }
+        let mut stack = vec![id.to_owned()];
+        while let Some(rel) = stack.pop() {
+            for f in std::fs::read_dir(self.library.join(&rel)).into_iter().flatten().flatten() {
+                let Some(n) = f.file_name().to_str().map(str::to_owned) else { continue };
+                if n.starts_with(".rmclient-") {
+                    continue;
+                }
+                let child = format!("{rel}/{n}");
+                match f.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(child),
+                    Ok(t) if t.is_file() => v.push(child),
+                    _ => {}
+                }
+            }
+        }
+        v.sort();
+        v
+    }
+
+    /// Entries that exist only locally: `<uuid>.metadata` files the trees do not know.
+    fn local_only(&self, known: &BTreeMap<&str, ()>) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(&self.library)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|f| f.file_name().to_str()?.strip_suffix(".metadata").map(str::to_owned))
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok() && !known.contains_key(id.as_str()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// One run. Retries from the start when another device moved the root first (412,
+    /// "Root Hash Upload failed, requesting resync").
     pub async fn run(&mut self, user: &str) -> Result<Outcome> {
-        let mut prev = Tree::load(&self.tree_file, user);
-        if prev.entries.is_empty() && prev.root.is_none() {
-            // The app clears a leftover library from another user or install
-            // (cleanupFilesystem): here, only when there is no tree for this user.
+        let mut tries = 0;
+        loop {
+            match self.run_once(user).await {
+                Err(e) if tries < 3 && e.downcast_ref::<SyncError>() == Some(&SyncError::RootHashGenerationMismatch) => {
+                    log::info!("Root Hash Upload failed, requesting resync");
+                    tries += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn run_once(&mut self, user: &str) -> Result<Outcome> {
+        let (mut prev, had_tree) = Tree::load(&self.tree_file, user);
+        if !had_tree {
+            // cleanupFilesystem: a library with no tree for this user is someone else's.
             clear_library(&self.library)?;
         }
         std::fs::create_dir_all(&self.library)?;
         let mut out = Outcome::default();
-        let Some((root, generation, _schema)) = self.root().await? else {
-            log::info!("new account: no root yet");
-            for (id, e) in std::mem::take(&mut prev.entries) {
-                self.remove_entry(&id, &e)?;
-                out.entries_removed += 1;
+        let server = self.server_tree(&prev, &mut out).await?;
+        let client_version = server.schema.max(3);
+
+        // Every entry the server, the previous tree or the library knows, in root index order,
+        // new local entries last (sorted by id; the app's order for new nodes was not traced).
+        let mut ids: Vec<String> = server.order.clone();
+        ids.extend(prev.order.iter().filter(|i| !server.entries.contains_key(*i)).cloned());
+        let known: BTreeMap<&str, ()> = ids.iter().map(|i| (i.as_str(), ())).collect();
+        let local_new = self.local_only(&known);
+        ids.extend(local_new);
+
+        let mut cache = std::mem::take(&mut prev.cache);
+        let mut final_entries: Vec<(String, Entry)> = Vec::new();
+        // final_entries as the tree records them after an upload (conflicts marked, see below).
+        let mut tree_entries: Vec<(String, Entry)> = Vec::new();
+        let mut kept_entries: Vec<(String, Entry)> = Vec::new();
+        let mut uploads: Vec<FileRec> = Vec::new();
+        let mut schema_uploads: Vec<(String, String, String)> = Vec::new();
+        for id in &ids {
+            let s = server.entries.get(id);
+            let p = prev.entries.get(id);
+            // Names in schema order: the server's, then the previous tree's, then files the
+            // entry has locally that neither lists.
+            let mut names: Vec<String> = Vec::new();
+            for e in [s, p].into_iter().flatten() {
+                for f in &e.files {
+                    if !names.contains(&f.name) {
+                        names.push(f.name.clone());
+                    }
+                }
             }
-            prev.root = None;
-            prev.generation = 0;
-            prev.save(&self.tree_file)?;
-            return Ok(out);
-        };
-        out.generation = generation;
-        out.root = Some(root.clone());
-        if prev.root.as_deref() == Some(&root) {
-            log::info!("root unchanged ({root}, generation {generation})");
-            prev.generation = generation;
-            prev.save(&self.tree_file)?;
-            return Ok(out);
-        }
-        let index = self.schema(&root, "root.docSchema", &mut out).await?;
-        let mut next = Tree { user: user.into(), generation, root: Some(root), entries: BTreeMap::new() };
-        for e in &index.children {
-            uuid::Uuid::parse_str(&e.name).with_context(|| format!("root index entry {} is not a uuid", e.name))?;
-            if let Some(p) = prev.entries.get(&e.name).filter(|p| p.hash == e.hash) {
-                next.entries.insert(e.name.clone(), p.clone());
+            for extra in self.entry_files(id) {
+                if !names.contains(&extra) {
+                    names.push(extra);
+                }
+            }
+            let mut local: BTreeMap<String, (String, u64)> = BTreeMap::new();
+            for n in &names {
+                if let Some(h) = self.local_hash(&mut cache, n)? {
+                    local.insert(n.clone(), h);
+                }
+            }
+            let mut res: Vec<(String, Res)> = names
+                .iter()
+                .map(|n| {
+                    let r = resolve(s.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), local.get(n).map(|l| l.0.as_str()), p.and_then(|e| e.get(n)).map(|f| f.hash.as_str()));
+                    (n.clone(), r)
+                })
+                .collect();
+            override_remove(id, &mut res);
+
+            let mut final_files = Vec::new();
+            // What the server holds after this run's downloads, for the tree when nothing is
+            // uploaded.
+            let mut server_files = Vec::new();
+            let mut conflict = false;
+            for (n, r) in &res {
+                let sf = s.and_then(|e| e.get(n));
+                let pf = p.and_then(|e| e.get(n));
+                let lf = local.get(n).map(|(h, size)| FileRec { name: n.clone(), hash: h.clone(), size: *size, hints: sf.or(pf).map_or(0, |f| f.hints) });
+                match r {
+                    Res::Gone => {}
+                    Res::Either => {
+                        final_files.push(sf.cloned().unwrap());
+                        server_files.push(sf.cloned().unwrap());
+                    }
+                    Res::Upload => {
+                        let f = lf.clone().unwrap();
+                        log::info!(" - resolve: upload needed: {n}");
+                        uploads.push(f.clone());
+                        final_files.push(f);
+                        if let Some(sf) = sf {
+                            server_files.push(sf.clone());
+                        }
+                    }
+                    Res::Download => {
+                        let f = sf.cloned().unwrap();
+                        log::info!(" - resolve: download needed: {n}");
+                        let data = self.blob(&Child { hash: f.hash.clone(), hints: f.hints, name: f.name.clone(), subfiles: 0, size: f.size }).await?;
+                        write_atomic(&self.library.join(n), &data)?;
+                        cache.remove(n);
+                        out.files_fetched += 1;
+                        final_files.push(f.clone());
+                        server_files.push(f);
+                    }
+                    Res::RemoveLocally => {
+                        log::info!(" - resolve: remove locally: {n}");
+                        remove_file(&self.library, n)?;
+                        cache.remove(n);
+                    }
+                    Res::RemoveOnServer => {
+                        log::info!(" - resolve: remove on server: {n}");
+                        server_files.push(sf.cloned().unwrap());
+                    }
+                    Res::Conflict => {
+                        // The app downloads the server's copy as a conflict file and merges it
+                        // (not traced). We leave the local file alone, upload nothing for it and
+                        // keep the previous hash, so the conflict shows again next run.
+                        log::warn!(" - resolve: conflict in file: {n}");
+                        out.conflicts.push(n.clone());
+                        conflict = true;
+                        let f = sf.cloned().unwrap();
+                        final_files.push(f.clone());
+                        server_files.push(match pf {
+                            Some(pf) => pf.clone(),
+                            None => f,
+                        });
+                    }
+                }
+            }
+            if s.is_some() && res.iter().any(|(_, r)| *r == Res::Download) {
+                out.entries_fetched += 1;
+            }
+            let read_version = s.or(p).map_or(3, |e| e.version);
+            let hints = s.or(p).map_or(0, |e| e.hints);
+            if !server_files.is_empty() {
+                let mut e = s.cloned().unwrap_or_default();
+                e.files = server_files;
+                if conflict || s.is_none() {
+                    e.hash = String::new();
+                }
+                kept_entries.push((id.clone(), e));
+            }
+            if final_files.is_empty() {
+                if s.is_some() || p.is_some() {
+                    out.entries_removed += 1;
+                }
                 continue;
             }
-            let s = self.schema(&e.hash, &format!("{}.docSchema", e.name), &mut out).await?;
-            let old = prev.entries.get(&e.name).cloned().unwrap_or_default();
-            let mut files = BTreeMap::new();
-            for f in &s.children {
-                safe_name(&f.name)?;
-                let local = self.library.join(&f.name);
-                if old.files.get(&f.name) != Some(&f.hash) || !local.exists() {
-                    let data = self.blob(f).await?;
-                    write_atomic(&local, &data)?;
-                    out.files_fetched += 1;
+            let unchanged = s.is_some_and(|s| s.files == final_files);
+            let mut e = if unchanged {
+                s.cloned().unwrap()
+            } else {
+                let version = client_version.max(read_version);
+                let (text, hash) = node(version, id, hints, file_children(&final_files));
+                schema_uploads.push((format!("{id}.docSchema"), hash.clone(), text));
+                Entry { hash, version, hints, files: final_files }
+            };
+            final_entries.push((id.clone(), e.clone()));
+            if conflict {
+                // Record the previous hash for the conflicting files (see above).
+                for f in e.files.iter_mut() {
+                    if let Some(pf) = p.and_then(|p| p.get(&f.name)).filter(|_| out.conflicts.contains(&f.name)) {
+                        *f = pf.clone();
+                    }
                 }
-                files.insert(f.name.clone(), f.hash.clone());
+                e.hash = String::new();
             }
-            for name in old.files.keys().filter(|n| !files.contains_key(*n)) {
-                remove_file(&self.library, name)?;
+            tree_entries.push((id.clone(), e));
+        }
+
+        // The root index: one line per entry, as the server had it if nothing changed.
+        let lines: Vec<Child> = final_entries
+            .iter()
+            .map(|(id, e)| Child { hash: e.hash.clone(), hints: e.hints, name: id.clone(), subfiles: e.files.len() as u64, size: e.size() })
+            .collect();
+        let server_lines: Vec<(String, String)> = server.order.iter().map(|id| (id.clone(), server.entries[id].hash.clone())).collect();
+        let final_lines: Vec<(String, String)> = lines.iter().map(|c| (c.name.clone(), c.hash.clone())).collect();
+        let root_changed = final_lines != server_lines || !schema_uploads.is_empty();
+        out.entries_uploaded = schema_uploads.len();
+        out.files_uploaded = uploads.len();
+
+        let mut next = Tree {
+            version: TREE_VERSION,
+            user: user.into(),
+            generation: server.generation,
+            root: server.root.clone(),
+            root_version: server.root_version,
+            order: kept_entries.iter().map(|(id, _)| id.clone()).collect(),
+            entries: kept_entries.into_iter().collect(),
+            cache: BTreeMap::new(),
+        };
+        if root_changed {
+            if !writes_allowed(&self.t.api.cloud) {
+                log::warn!("cloud writes are off (RMCLIENT_CLOUD_WRITES): {} files and {} entries wait for upload", uploads.len(), schema_uploads.len());
+                out.writes_skipped = true;
+            } else {
+                // Blobs, then entry schemas, then the root index, then the root (sync.md, the
+                // order a server can rely on). Entries with a conflict carry the server's hash
+                // for the file, so their schema is the server's own and needs no upload.
+                for f in &uploads {
+                    let body = std::fs::read(self.library.join(&f.name))?;
+                    self.put_file(&f.hash, &f.name, body).await?;
+                }
+                for (name, hash, text) in &schema_uploads {
+                    self.put_file(hash, name, text.clone().into_bytes()).await?;
+                }
+                let root_version = client_version.max(server.root_version);
+                let root_lines: Vec<Child> = lines.iter().map(|c| Child { hints: if root_version >= 4 { c.hints } else { 0x8000_0000 }, ..c.clone() }).collect();
+                let (text, root_hash) = node(root_version, ".", server.root_hints, root_lines);
+                self.put_file(&root_hash, "root.docSchema", text.into_bytes()).await?;
+                let generation = self.put_root(&root_hash, server.generation).await?;
+                log::info!(" - uploaded new root hash {root_hash}, got generation {generation}");
+                out.generation = generation;
+                out.root = Some(root_hash.clone());
+                next = Tree {
+                    version: TREE_VERSION,
+                    user: user.into(),
+                    generation,
+                    root: Some(root_hash),
+                    root_version,
+                    order: tree_entries.iter().map(|(id, _)| id.clone()).collect(),
+                    entries: tree_entries.into_iter().collect(),
+                    cache: BTreeMap::new(),
+                };
             }
-            next.entries.insert(e.name.clone(), Entry { hash: e.hash.clone(), files });
-            out.entries_fetched += 1;
         }
-        for (id, e) in prev.entries.iter().filter(|(id, _)| !next.entries.contains_key(*id)) {
-            self.remove_entry(id, e)?;
-            out.entries_removed += 1;
-        }
+        next.cache = cache;
         next.save(&self.tree_file)?;
         Ok(out)
     }
 
-    fn remove_entry(&self, id: &str, e: &Entry) -> Result<()> {
-        log::info!(" - resolve: remove locally: {id}");
-        for name in e.files.keys() {
-            remove_file(&self.library, name)?;
+    /// PUT /sync/v3/files/{hash} (UploadBlobJob, UploadSchemaJob): x-goog-hash over the body.
+    async fn put_file(&mut self, hash: &str, name: &str, body: Vec<u8>) -> Result<()> {
+        let r = self.t.send(Method::PUT, &format!("/sync/v3/files/{hash}"), Some(name), &[("x-goog-hash", goog_hash(&body))], Some(body)).await?;
+        if !r.ok() {
+            if String::from_utf8_lossy(&r.body).contains("invalid checksum") {
+                log::warn!("Cloud rejected upload of {name}: invalid checksum");
+            }
+            return Err(r.error().into());
         }
         Ok(())
+    }
+
+    /// PUT /sync/v3/root (UploadRootHashJob): compare-and-swap on the generation, broadcast on
+    /// the final batch (one batch here); x-goog-hash over the 64-character hash.
+    async fn put_root(&mut self, hash: &str, generation: i64) -> Result<i64> {
+        let body = serde_json::to_vec(&serde_json::json!({"hash": hash, "generation": generation, "broadcast": true}))?;
+        let extra = [("x-goog-hash", goog_hash(hash.as_bytes())), ("content-type", "application/json".to_owned())];
+        let r = self.t.send(Method::PUT, "/sync/v3/root", Some("roothash"), &extra, Some(body)).await?;
+        if !r.ok() {
+            return Err(r.error().into());
+        }
+        let v: Value = serde_json::from_slice(&r.body)?;
+        let g = match &v["generation"] {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.parse().ok(),
+            _ => None,
+        };
+        g.context("root reply without generation")
     }
 }
 
@@ -616,13 +1101,16 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
             api.user_token().await?;
             let user = api.user.as_ref().map(crate::api::UserToken::user_id).unwrap_or_default();
             ensure!(!user.is_empty(), "No user id set, aborting sync execute");
-            let mut d = Downloader { t: Transport::new(api.clone())?, library: dir.join("library"), tree_file: dir.join("tree.json") };
+            let mut d = Syncer { t: Transport::new(api.clone())?, library: dir.join("library"), tree_file: dir.join("tree.json") };
             d.run(&user).await
         }
         .await;
         match r {
             Ok(o) => {
-                log::info!("sync done: generation {}, {} entries and {} files fetched, {} removed", o.generation, o.entries_fetched, o.files_fetched, o.entries_removed);
+                log::info!(
+                    "sync done: generation {}, {} entries and {} files fetched, {} removed, {} entries and {} files uploaded",
+                    o.generation, o.entries_fetched, o.files_fetched, o.entries_removed, o.entries_uploaded, o.files_uploaded
+                );
                 status(Status::Done(o));
             }
             Err(e) => {
@@ -708,12 +1196,71 @@ mod tests {
     fn tree_is_per_user() {
         let dir = std::env::temp_dir().join(format!("rmclient-tree-{}", std::process::id()));
         let f = dir.join("tree.json");
-        let mut t = Tree { user: "u1".into(), generation: 3, root: Some(h("r")), ..Default::default() };
-        t.entries.insert("e".into(), Entry { hash: h("e"), files: BTreeMap::new() });
+        let mut t = Tree { version: TREE_VERSION, user: "u1".into(), generation: 3, root: Some(h("r")), ..Default::default() };
+        t.entries.insert("e".into(), Entry { hash: h("e"), version: 3, hints: 0, files: vec![FileRec { name: "e.metadata".into(), hash: h("m"), size: 2, hints: 0 }] });
         t.save(&f).unwrap();
-        assert_eq!(Tree::load(&f, "u1"), t);
-        assert_eq!(Tree::load(&f, "u2"), Tree { user: "u2".into(), ..Default::default() });
+        assert_eq!(Tree::load(&f, "u1"), (t.clone(), true));
+        assert_eq!(Tree::load(&f, "u2"), (Tree { version: TREE_VERSION, user: "u2".into(), ..Default::default() }, false));
+        // A tree from the download-only rmclient (no version) counts as none.
+        std::fs::write(&f, br#"{"user":"u1","generation":1,"root":null,"entries":{}}"#).unwrap();
+        assert!(!Tree::load(&f, "u1").1);
         assert!(Tree::default().save(&f).is_err(), "no user id");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resolution_table() {
+        use Res::*;
+        let (a, b, c) = (Some("a"), Some("b"), Some("c"));
+        let cases = [
+            ((a, a, b), Either),
+            ((a, b, a), Upload),
+            ((b, a, a), Download),
+            ((a, b, c), Conflict),
+            ((a, a, None), Either),
+            ((a, b, None), Conflict),
+            ((a, None, a), RemoveOnServer),
+            ((a, None, b), Download),
+            ((None, a, a), RemoveLocally),
+            ((None, a, b), Upload),
+            ((a, None, None), Download),
+            ((None, a, None), Upload),
+            ((None, None, a), Gone),
+        ];
+        for ((s, l, p), r) in cases {
+            assert_eq!(resolve(s, l, p), r, "{s:?} {l:?} {p:?}");
+        }
+    }
+
+    #[test]
+    fn removal_with_changes_keeps_the_entry() {
+        let mut r = vec![("m".to_string(), Res::Upload), ("p".to_string(), Res::RemoveLocally)];
+        override_remove("e", &mut r);
+        assert_eq!(r[1].1, Res::Upload);
+        let mut r = vec![("m".to_string(), Res::Download), ("p".to_string(), Res::RemoveOnServer)];
+        override_remove("e", &mut r);
+        assert_eq!(r[1].1, Res::Download);
+        let mut r = vec![("m".to_string(), Res::RemoveOnServer), ("p".to_string(), Res::RemoveOnServer)];
+        override_remove("e", &mut r);
+        assert_eq!(r[1].1, Res::RemoveOnServer);
+    }
+
+    #[test]
+    fn written_schemas_parse_and_hash() {
+        let kids = vec![Child { hash: h("x"), hints: 0, name: "e.metadata".into(), subfiles: 0, size: 5 }];
+        for v in [3, 4] {
+            let (text, hash) = node(v, "00000001-0000-4000-8000-000000000001", 0, kids.clone());
+            let s = parse_schema(&text).unwrap();
+            assert_eq!(s.children.len(), 1);
+            assert_eq!(node_hash(&s, &text), hash);
+        }
+    }
+
+    #[test]
+    fn production_writes_need_the_switch() {
+        // SAFETY: tests in this module do not read this variable concurrently.
+        unsafe { std::env::remove_var("RMCLIENT_CLOUD_WRITES") };
+        assert!(!writes_allowed(&Cloud::Production));
+        assert!(writes_allowed(&Cloud::Bench(url::Url::parse("http://127.0.0.1:8085").unwrap())));
     }
 }

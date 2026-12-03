@@ -1,11 +1,12 @@
-//! Download-side sync against the bench: a fake tablet writes a v3 tree the way sync.md says
-//! the clients do, then rmclient mirrors it, keeps up with changes and survives the bench's
-//! faults (bad crc, 429 with Retry-After, a redirect to another host, a short body).
+//! Sync against the bench: a fake tablet writes a v3 tree the way sync.md says the clients do,
+//! then rmclient mirrors it, keeps up with changes and survives the bench's faults (bad crc,
+//! 429 with Retry-After, a redirect to another host, a short body), and uploads local edits
+//! with ResolveTree's rules (upload, download, conflict, removal, a 412 restart).
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use rmclient::api::{Api, Cloud};
-use rmclient::sync::{Downloader, Transport, goog_hash};
+use rmclient::sync::{Syncer, Transport, goog_hash};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -38,6 +39,11 @@ impl Writer {
 
     /// Uploads every document and moves the root to the new index.
     async fn publish(&mut self, docs: &BTreeMap<String, Vec<(String, Vec<u8>)>>) -> String {
+        // Someone else (rmclient) may have moved the root since.
+        let cur = self.c.get(format!("{}/sync/v4/root", self.base)).bearer_auth(&self.token).send().await.unwrap();
+        if cur.status().is_success() {
+            self.generation = cur.json::<Value>().await.unwrap()["generation"].as_i64().unwrap();
+        }
         let mut index = String::from("3\n");
         let mut index_hashes = Vec::new();
         for (id, files) in docs {
@@ -104,7 +110,7 @@ async fn download_mirrors_the_cloud() {
 
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("sync-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
-    let mut d = Downloader { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json") };
+    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json") };
 
     // A new account: nothing to fetch.
     let o = d.run(&user).await.unwrap();
@@ -152,7 +158,7 @@ async fn download_mirrors_the_cloud() {
     fault(json!({"path": "/sync/v3/files/", "redirect": format!("http://localhost:{}", addr.port())})).await.unwrap();
     // Then the retried page comes back short and is resumed with a range request.
     fault(json!({"path": format!("/sync/v3/files/{page}"), "truncate": 2000})).await.unwrap();
-    let mut d = Downloader { t: Transport::new(desk.clone()).unwrap(), library: lib.clone(), tree_file: dir.join("tree.json") };
+    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: lib.clone(), tree_file: dir.join("tree.json") };
     let o = d.run(&user).await.unwrap();
     assert_eq!(o.generation, 2);
     assert_eq!(o.entries_removed, 1);
@@ -258,4 +264,111 @@ async fn next_done(srx: &mut tokio::sync::mpsc::UnboundedReceiver<rmclient::sync
         }
     };
     tokio::time::timeout(std::time::Duration::from_secs(20), fut).await.expect("sync run timed out")
+}
+
+/// Local edits go up and another desktop reads them back; ResolveTree's cases each once.
+#[tokio::test]
+async fn local_edits_upload() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-2", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-a", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("upload-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json") };
+    let mut a = syncer("a");
+    let lib = a.library.clone();
+
+    let doc = "11111111-1111-4111-8111-111111111111";
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![(format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()), (format!("{doc}.metadata"), meta("Notes", "DocumentType", "")), (format!("{doc}/p1.rm"), b"page one".to_vec())],
+    );
+    w.publish(&docs).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_fetched, o.files_uploaded), (3, 0));
+
+    // Upload: rename the document, add a page and a folder.
+    let renamed = meta("Renamed", "DocumentType", "");
+    std::fs::write(lib.join(format!("{doc}.metadata")), &renamed).unwrap();
+    std::fs::write(lib.join(format!("{doc}/p2.rm")), b"page two").unwrap();
+    let folder = "22222222-2222-4222-8222-222222222222";
+    let fmeta = meta("New folder", "CollectionType", "");
+    std::fs::write(lib.join(format!("{folder}.metadata")), &fmeta).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.entries_uploaded, o.generation), (3, 2, 2), "{o:?}");
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.files_fetched, o.generation), (0, 0, 2), "nothing left to do");
+
+    // Another desktop reads it all back.
+    let mut b = syncer("b");
+    let o = b.run(&user).await.unwrap();
+    assert!(o.hash_mismatches.is_empty(), "{:?}", o.hash_mismatches);
+    assert_eq!(read(&b.library, &format!("{doc}.metadata")), renamed);
+    assert_eq!(read(&b.library, &format!("{doc}/p2.rm")), b"page two");
+    assert_eq!(read(&b.library, &format!("{folder}.metadata")), fmeta);
+
+    // The root PUT's x-goog-hash is over the hash string (the bench rejects anything else), and
+    // the blobs went up before the schemas, the schemas before the root.
+    let c = reqwest::Client::new();
+    let log: Vec<[String; 5]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    let puts: Vec<&[String; 5]> = log.iter().filter(|l| l[0] == "PUT" && l[3] == a.t.sync_id).collect();
+    let pos = |n: &str| puts.iter().position(|l| l[2] == n).unwrap_or_else(|| panic!("no PUT of {n}"));
+    assert!(pos(&format!("{doc}/p2.rm")) < pos(&format!("{doc}.docSchema")));
+    assert!(pos(&format!("{doc}.docSchema")) < pos("root.docSchema"));
+    assert!(puts.iter().any(|l| l[1] == "/sync/v3/root"));
+
+    // Download: the tablet changes the page; A has not touched it.
+    let mut docs = BTreeMap::new();
+    let files = |m: Vec<u8>, p1: &[u8]| {
+        vec![
+            (format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()),
+            (format!("{doc}.metadata"), m),
+            (format!("{doc}/p1.rm"), p1.to_vec()),
+            (format!("{doc}/p2.rm"), b"page two".to_vec()),
+        ]
+    };
+    docs.insert(doc.to_owned(), files(renamed.clone(), b"page one, tablet"));
+    docs.insert(folder.to_owned(), vec![(format!("{folder}.metadata"), fmeta.clone())]);
+    w.publish(&docs).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_fetched, o.files_uploaded), (1, 0), "{o:?}");
+    assert_eq!(read(&lib, &format!("{doc}/p1.rm")), b"page one, tablet");
+
+    // Conflict: both sides rename. The local file stays, nothing is uploaded for it, and it is
+    // reported again on the next run.
+    docs.insert(doc.to_owned(), files(meta("Tablet name", "DocumentType", ""), b"page one, tablet"));
+    w.publish(&docs).await;
+    let mine = meta("Desktop name", "DocumentType", "");
+    std::fs::write(lib.join(format!("{doc}.metadata")), &mine).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.conflicts, vec![format!("{doc}.metadata")], "{o:?}");
+    assert_eq!(o.files_uploaded, 0);
+    assert_eq!(read(&lib, &format!("{doc}.metadata")), mine);
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.conflicts.len(), 1, "still in conflict");
+    // Taking the tablet's name back clears it.
+    let tablet_name = meta("Tablet name", "DocumentType", "");
+    std::fs::write(lib.join(format!("{doc}.metadata")), &tablet_name).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert!(o.conflicts.is_empty(), "{o:?}");
+    assert_eq!(o.files_uploaded, 0);
+
+    // Removal: delete the folder locally, with a 412 on the first root PUT (another device got
+    // there first); the run starts over and succeeds.
+    std::fs::remove_file(lib.join(format!("{folder}.metadata"))).unwrap();
+    c.post(base.join("/bench/v1/sync/fault").unwrap()).json(&json!({"path": "/sync/v3/root", "status": 412})).send().await.unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.entries_removed, 1, "{o:?}");
+    let log: Vec<[String; 5]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    let root_puts = log.iter().filter(|l| l[0] == "PUT" && l[1] == "/sync/v3/root").count();
+    assert!(root_puts >= 3, "first upload, the 412, the retry: {root_puts}");
+    let o = b.run(&user).await.unwrap();
+    assert!(o.entries_removed >= 1);
+    assert!(!b.library.join(format!("{folder}.metadata")).exists());
+    assert_eq!(read(&b.library, &format!("{doc}.metadata")), tablet_name);
+    std::fs::remove_dir_all(&tmp).ok();
 }
