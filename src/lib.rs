@@ -12,6 +12,7 @@ pub mod recovery;
 pub mod rfb;
 pub mod store;
 pub mod sync;
+pub mod sync_report;
 pub mod ui;
 pub mod update;
 pub mod webrtc;

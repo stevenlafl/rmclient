@@ -112,6 +112,18 @@ pub fn verify_goog_hash(headers: &reqwest::header::HeaderMap, body: &[u8]) -> Re
     Err(SyncError::Checksum)
 }
 
+/// The checksum verifier's message (sync-helpers.cpp): "No verification found" without a
+/// usable header, else a crc32c mismatch line. The mismatch wording is approximate.
+pub fn checksum_text(headers: &reqwest::header::HeaderMap, body: &[u8]) -> String {
+    let parts: Vec<String> = headers.get_all("x-goog-hash").iter().filter_map(|v| v.to_str().ok()).flat_map(|h| h.split(',').map(|p| p.trim().to_owned()).collect::<Vec<_>>()).collect();
+    let expected = parts.iter().find_map(|p| p.strip_prefix("crc32c=")).and_then(|c| STANDARD.decode(c).ok()).and_then(|b| <[u8; 4]>::try_from(b).ok());
+    match expected {
+        Some(e) => format!("crc32c checksum mismatch: actual=0x{:08x} != expected=0x{:08x} ({} byte(s))", crc32c::crc32c(body), u32::from_be_bytes(e), body.len()),
+        None if parts.iter().any(|p| p.starts_with("md5=")) => "md5 checksum mismatch".into(),
+        None => "No verification found".into(),
+    }
+}
+
 pub fn goog_hash(body: &[u8]) -> String {
     format!("crc32c={}", STANDARD.encode(crc32c::crc32c(body).to_be_bytes()))
 }
@@ -173,6 +185,24 @@ impl Transport {
             }
             return Ok(reply);
         }
+    }
+
+    /// SyncReport's POST /sync/reports/v1 (sendReports FUN_1402549a0): the bearer token and
+    /// `content-type: application/json` only; the request is not built through the sync jobs'
+    /// FUN_1401f3d70, so no rm-sync-id or rm-batch-number. Returns the status, None on a
+    /// transport error.
+    pub async fn post_report(&self, body: String) -> Option<u16> {
+        if !writes_allowed(&self.api.cloud) {
+            log::info!("sync report not sent: cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            return None;
+        }
+        let mut api = self.api.clone();
+        let token = api.user_token().await.ok()?;
+        let mut url = api.gateway();
+        url.set_path("/sync/reports/v1");
+        api.check(&url).ok()?;
+        let r = self.http.post(url).bearer_auth(token).header("content-type", "application/json").body(body).send().await;
+        r.ok().map(|r| r.status().as_u16())
     }
 
     async fn send_once(&self, method: &Method, mut url: Url, token: &str, filename: Option<&str>, extra: &[(&str, String)], body: Option<&[u8]>) -> Result<Reply> {
@@ -385,25 +415,33 @@ pub struct Tree {
     /// The cloud's deletedImmutableAction (Synchronizer settings +0x1c), kept across runs.
     #[serde(default)]
     pub deleted_immutable_action: u8,
+    /// The tree metadata's lastSyncTimestamp: ms since the epoch when the tree was saved.
+    #[serde(default)]
+    pub last_sync: i64,
 }
 
 impl Tree {
     /// The saved tree for this user, and whether there was one. A tree for another user, or from
     /// an older rmclient, counts as none.
-    pub fn load(path: &Path, user: &str) -> (Tree, bool) {
+    /// The saved tree, or a fresh one with the reason the saved one was not used (the load
+    /// error LoadPreviousTree reports).
+    pub fn load(path: &Path, user: &str) -> (Tree, Result<(), String>) {
         let fresh = Tree { version: TREE_VERSION, user: user.into(), ..Default::default() };
-        let t: Option<Tree> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let t = match std::fs::read(path) {
+            Ok(b) => serde_json::from_slice::<Tree>(&b).map_err(|e| e.to_string()),
+            Err(e) => return (fresh, Err(e.to_string())),
+        };
         match t {
-            Some(t) if t.user == user && t.version == TREE_VERSION => (t, true),
-            Some(t) if t.user != user => {
+            Ok(t) if t.user == user && t.version == TREE_VERSION => (t, Ok(())),
+            Ok(t) if t.user != user => {
                 log::warn!("Different user id; {} != {user}", t.user);
-                (fresh, false)
+                (fresh, Err(format!("Different user id; {} != {user}", t.user)))
             }
-            Some(_) => {
+            Ok(t) => {
                 log::info!("tree from an older rmclient, starting over");
-                (fresh, false)
+                (fresh, Err(format!("tree version {} != {TREE_VERSION}", t.version)))
             }
-            None => (fresh, false),
+            Err(e) => (fresh, Err(e)),
         }
     }
 
@@ -524,6 +562,23 @@ pub fn resolve_file(name: &str, page: Option<&str>, server: Option<&str>, local:
     }
 }
 
+/// The resolver's reports for a resource whose resolution was changed (adjustResourceResolution
+/// FUN_1402b7930, lines 85/95/105; checkImageDeletion FUN_1402b7780, line 64): the type and the
+/// detail, path the resource. Given the plain resolution and the adjusted one.
+pub fn resource_report(name: &str, plain: Res, adjusted: Res) -> Option<(u8, &'static str)> {
+    use crate::sync_report::error::{IMMUTABLE_FILE_DELETED, IMMUTABLE_FILE_MODIFIED};
+    if !is_resource(name) {
+        return None;
+    }
+    match (plain, adjusted) {
+        (Res::Conflict, Res::Download) => Some((IMMUTABLE_FILE_MODIFIED, "Resource modified locally and on server")),
+        (Res::Upload, Res::Download) => Some((IMMUTABLE_FILE_MODIFIED, "Resource modified locally")),
+        (Res::Download, Res::Upload) => Some((IMMUTABLE_FILE_MODIFIED, "Resource modified on server")),
+        (Res::RemoveOnServer, Res::Download) => Some((IMMUTABLE_FILE_DELETED, "Resource deleted without tombstone")),
+        _ => None,
+    }
+}
+
 /// What overrideRemoveOfEntry needs to know about one file.
 pub struct FileSides {
     pub server: bool,
@@ -542,10 +597,11 @@ pub struct FileSides {
 ///   local remove for entry {}, but not all files were removed. Uploading instead", and the
 ///   server-side mirror, "... Downloading instead".
 ///
-/// docs/traces/sync-cloud.md row 7.
-pub fn override_entry(id: &str, prev: bool, server_entry: bool, local_entry: bool, tombstone: bool, sides: &[FileSides], res: &mut [(String, Res)]) {
+/// docs/traces/sync-cloud.md row 7. Returns the file count when the entry is un-deleted, for
+/// the syncinfo:UndeleteRemovalWithoutTombstone report.
+pub fn override_entry(id: &str, prev: bool, server_entry: bool, local_entry: bool, tombstone: bool, sides: &[FileSides], res: &mut [(String, Res)]) -> Option<usize> {
     if !prev || (server_entry && local_entry) {
-        return;
+        return None;
     }
     if !tombstone && res.iter().any(|(_, r)| *r == Res::RemoveOnServer) {
         let n = sides.iter().filter(|f| f.server).count();
@@ -555,23 +611,23 @@ pub fn override_entry(id: &str, prev: bool, server_entry: bool, local_entry: boo
                 *r = Res::Download;
             }
         }
-        return;
+        return Some(n);
     }
     // FUN_1401e99c0(entry, 3): files with a final hash, i.e. kept by their resolution.
     let kept: Vec<usize> = (0..res.len()).filter(|&i| matches!(res[i].1, Res::Upload | Res::Download | Res::Either | Res::Conflict)).collect();
     if kept.is_empty() {
-        return;
+        return None;
     }
     let on_server = sides.iter().filter(|f| f.server).count();
     let on_local = sides.iter().filter(|f| f.local).count();
     if on_server > 0 && on_local > 0 {
-        return;
+        return None;
     }
     if kept.len() == 1 && res.len() > 1 && res[kept[0]].0 == format!("{id}.metadata") {
         log::info!("Only metadata of document left due to conflict: {id}, removing");
         let r = &mut res[kept[0]].1;
         *r = if *r == Res::Upload { Res::RemoveLocally } else { Res::RemoveOnServer };
-        return;
+        return None;
     }
     if on_server == 0 && on_local > 0 {
         log::info!("Resolver got local remove for entry {id}, but not all files were removed. Uploading instead");
@@ -588,6 +644,7 @@ pub fn override_entry(id: &str, prev: bool, server_entry: bool, local_entry: boo
             }
         }
     }
+    None
 }
 
 /// Schema text for a node (v3 writer FUN_140291810, createSchemaV4 FUN_1402915b0). `id` is "."
@@ -741,6 +798,8 @@ pub struct Syncer {
     pub t: Transport,
     pub library: PathBuf,
     pub tree_file: PathBuf,
+    /// The session's SyncReport; the sync service hands the same one to every run.
+    pub reports: crate::sync_report::Reporter,
 }
 
 /// The server's tree as one run sees it.
@@ -796,7 +855,15 @@ impl Syncer {
         if !r.ok() {
             return Err(r.error().into());
         }
-        verify_goog_hash(&r.headers, &r.body)?;
+        if let Err(e) = verify_goog_hash(&r.headers, &r.body) {
+            // blobFailedIntegrityCheck on a DownloadSchemaJob (build-server-tree.cpp:223).
+            self.reports.log(
+                crate::sync_report::Kind::Error(crate::sync_report::error::DOWNLOAD_VERIFICATION_FAILURE),
+                filename,
+                format!("error:ChecksumError msg:{}", checksum_text(&r.headers, &r.body)),
+            );
+            return Err(e.into());
+        }
         let text = String::from_utf8(r.body).context("schema is not UTF-8")?;
         let s = parse_schema(&text).with_context(|| format!("parsing {filename}"))?;
         let got = node_hash(&s, &text);
@@ -830,6 +897,11 @@ impl Syncer {
                 let got = data.len() as u64;
                 log::info!("Received {got}/{} bytes", c.size);
                 if !(ranges && attempts < 5 && got < c.size && last + 1024 <= got) {
+                    // The failure path (FUN_1402c4840) reports a range attempt when bytes had
+                    // arrived; the ErrorCode it names is inferred.
+                    if got > 0 {
+                        self.range_report(c, "DownloadError", attempts, got);
+                    }
                     bail!("Incomplete response with no more retries");
                 }
                 last = got;
@@ -841,6 +913,14 @@ impl Syncer {
                 data.append(&mut r.body);
             }
             if verify_goog_hash(&r.headers, &data).is_err() {
+                // DownloadBlobJob::requestSucceeded emits blobFailedIntegrityCheck(4) at each
+                // failed check (transfers-and-removal.cpp:775). Its "{:?}" is the checksum
+                // verifier's error; rmclient's own text stands in for it.
+                self.reports.log(
+                    crate::sync_report::Kind::Error(crate::sync_report::error::DOWNLOAD_VERIFICATION_FAILURE),
+                    &c.name,
+                    format!("error:ChecksumError msg:Checksum error: {:?} for {}", checksum_text(&r.headers, &data), c.name),
+                );
                 if crc_retry {
                     return Err(SyncError::Checksum.into());
                 }
@@ -851,6 +931,12 @@ impl Syncer {
             }
             let got = hex::encode(Sha256::digest(&data));
             if got != c.hash {
+                // validateHashAndClose: HashMismatchError, "expected={}, actual={}".
+                self.reports.log(
+                    crate::sync_report::Kind::Error(crate::sync_report::error::DOWNLOAD_VERIFICATION_FAILURE),
+                    &c.name,
+                    format!("error:HashMismatchError msg:expected={}, actual={got}", c.hash),
+                );
                 if mismatch.is_some() {
                     log::warn!("Failed validating hash of {}: {got}", c.name);
                     return Err(SyncError::HashMismatch.into());
@@ -858,8 +944,22 @@ impl Syncer {
                 mismatch = Some(got);
                 continue;
             }
+            // rangeRequestAttempted from requestSucceeded when the download was resumed.
+            if attempts > 0 {
+                self.range_report(c, "success", attempts, data.len() as u64);
+            }
             return Ok(data);
         }
+    }
+
+    /// RangeRequestAttempted: "result:{}, attempts:{}, downloaded:{}, total:{}" (format_as
+    /// FUN_1402c6980), path the file.
+    fn range_report(&mut self, c: &Child, result: &str, attempts: u32, downloaded: u64) {
+        self.reports.log(
+            crate::sync_report::Kind::Info(crate::sync_report::info::RANGE_REQUEST_ATTEMPTED),
+            &c.name,
+            format!("result:{result}, attempts:{attempts}, downloaded:{downloaded}, total:{}", c.size),
+        );
     }
 
     /// The server tree: from the saved tree when the root has not moved, else the root index and
@@ -1004,6 +1104,18 @@ impl Syncer {
     /// A run for a request: entry ids or the logout flag change only which check-files go out
     /// (missing_hashes). The app syncs only the requested entries; rmclient runs in full.
     pub async fn run_with(&mut self, user: &str, req: &Request) -> Result<Outcome> {
+        let r = self.run_retrying(user, req).await;
+        // Synchronizer::cleanup (FUN_1401ce620) calls sendReports after every run.
+        self.reports.info.result = status_name(&r);
+        let info = self.reports.info.clone();
+        if let Some(body) = self.reports.take_body(&info) {
+            let status = self.t.post_report(body).await;
+            self.reports.reply(status);
+        }
+        r
+    }
+
+    async fn run_retrying(&mut self, user: &str, req: &Request) -> Result<Outcome> {
         let mut tries = 0;
         loop {
             match self.run_once(user, req).await {
@@ -1025,7 +1137,25 @@ impl Syncer {
         // No helper exists for None: the app never syncs ("m_config.protocolFlag !=
         // ProtocolFlag::None").
         ensure!(flag != ProtocolFlag::None, "no sync protocol in the user token's scopes");
-        let (mut prev, had_tree) = Tree::load(&self.tree_file, user);
+        let (mut prev, loaded) = Tree::load(&self.tree_file, user);
+        let had_tree = loaded.is_ok();
+        // LoadPreviousTree (FUN_140280eb0): a failed load reports MissingTreeFile when there is
+        // no file, else UnableToLoadTree, with "{}" of the load error (rmclient's own text).
+        if let Err(e) = &loaded {
+            use crate::sync_report::{Kind, error, info};
+            let kind = if self.tree_file.exists() { Kind::Error(error::UNABLE_TO_LOAD_TREE) } else { Kind::Info(info::MISSING_TREE_FILE) };
+            self.reports.log(kind, ".tree", e.clone());
+        }
+        // ReportInfo's snapshot of the previous tree (FUN_1401c9170). loadedTreeVersion is the
+        // app's .tree format version, 8 (state-tree.cpp); rmclient's own tree stands in for it.
+        self.reports.info = crate::sync_report::ReportInfo {
+            loaded_generation: if had_tree { prev.generation } else { 0 },
+            last_sync_time: if had_tree { prev.last_sync } else { 0 },
+            loaded_tree_version: if had_tree { 8 } else { 0 },
+            schema_version: 3,
+            minimal_sync: !req.entries.is_empty(),
+            ..Default::default()
+        };
         if !had_tree {
             // cleanupFilesystem: a library with no tree for this user is someone else's.
             clear_library(&self.library)?;
@@ -1035,9 +1165,10 @@ impl Syncer {
         let server = self.server_tree(&prev, &mut out).await?;
         let missing = self.missing_hashes(&server, req).await?;
         let client_version = server.schema.max(3);
+        self.reports.info.schema_version = client_version;
 
-        // Every entry the server, the previous tree or the library knows, in root index order,
-        // new local entries last (sorted by id; the app's order for new nodes was not traced).
+        // Every entry the server, the previous tree or the library knows; the root index is
+        // sorted by id when it is written (docs/traces/sync-cloud.md rows 5 and 6).
         let mut ids: Vec<String> = server.order.clone();
         ids.extend(prev.order.iter().filter(|i| !server.entries.contains_key(*i)).cloned());
         let known: BTreeMap<&str, ()> = ids.iter().map(|i| (i.as_str(), ())).collect();
@@ -1107,7 +1238,7 @@ impl Syncer {
             let local_entry = local.contains_key(&format!("{id}.metadata"));
             // checkFileIntegrity (FUN_14025eef0): the entry's .pdf or .epub, synced before, is
             // gone locally while the entry is still there. Each value first reports
-            // syncerror:ImmutableFileDeleted (sync reports are not built).
+            // syncerror:ImmutableFileDeleted with the policy number as the detail.
             let missing_immutable = if local_entry {
                 p.into_iter().flat_map(|e| &e.files).map(|f| &f.name).find(|n| (n.ends_with(".pdf") || n.ends_with(".epub")) && !n.contains('/') && !local.contains_key(*n)).cloned()
             } else {
@@ -1115,6 +1246,7 @@ impl Syncer {
             };
             let mut force_download: Option<String> = None;
             if let Some(f) = &missing_immutable {
+                self.reports.log(crate::sync_report::Kind::Error(crate::sync_report::error::IMMUTABLE_FILE_DELETED), f, dia.to_string());
                 match dia {
                     1 | 2 => {
                         // 1 FailEntry: " - failing entry since file {} is missing", error
@@ -1164,14 +1296,22 @@ impl Syncer {
                     })
                     .collect()
             };
+            let mut resource_reports: Vec<(u8, String, &str)> = Vec::new();
             let mut res: Vec<(String, Res)> = names
                 .iter()
                 .map(|n| {
                     let tomb = self.library.join(tombstone_name(n)).is_file();
-                    let r = resolve_file(n, pages[n.as_str()], s.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), local.get(n).map(|l| l.0.as_str()), p.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), tomb, !local_entry);
+                    let (sv, lv, pv) = (s.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), local.get(n).map(|l| l.0.as_str()), p.and_then(|e| e.get(n)).map(|f| f.hash.as_str()));
+                    let r = resolve_file(n, pages[n.as_str()], sv, lv, pv, tomb, !local_entry);
+                    if let Some(rep) = resource_report(n, resolve(sv, lv, pv), r) {
+                        resource_reports.push((rep.0, n.clone(), rep.1));
+                    }
                     (n.clone(), r)
                 })
                 .collect();
+            for (kind, n, detail) in resource_reports {
+                self.reports.log(crate::sync_report::Kind::Error(kind), &n, detail);
+            }
             let sides: Vec<FileSides> = names
                 .iter()
                 .map(|n| FileSides { server: s.is_some_and(|e| e.get(n).is_some()), local: local.contains_key(n) })
@@ -1184,7 +1324,10 @@ impl Syncer {
             {
                 *r = Res::Download;
             }
-            override_entry(id, p.is_some(), s.is_some(), local_entry, entry_tomb, &sides, &mut res);
+            if let Some(n) = override_entry(id, p.is_some(), s.is_some(), local_entry, entry_tomb, &sides, &mut res) {
+                // undeleteEntryWithoutTombstone FUN_1402b8460 (resolve-tree-helper.cpp:311).
+                self.reports.log(crate::sync_report::Kind::Info(crate::sync_report::info::UNDELETE_REMOVAL_WITHOUT_TOMBSTONE), id, format!("entry has {n} files to download"));
+            }
             for (n, r) in &res {
                 if *r == Res::RemoveOnServer {
                     if n.ends_with(".metadata") && !entry_tomb {
@@ -1405,6 +1548,7 @@ impl Syncer {
             order: kept_entries.iter().map(|(id, _)| id.clone()).collect(),
             entries: kept_entries.into_iter().collect(),
             cache: BTreeMap::new(),
+            last_sync: 0,
         };
         if root_changed {
             if !writes_allowed(&self.t.api.cloud) {
@@ -1448,11 +1592,19 @@ impl Syncer {
                     order: tree_entries.iter().map(|(id, _)| id.clone()).collect(),
                     entries: tree_entries.into_iter().collect(),
                     cache: BTreeMap::new(),
+                    last_sync: 0,
                 };
             }
         }
         next.cache = cache;
-        next.save(&self.tree_file)?;
+        next.last_sync = crate::sync_report::now_ms();
+        if let Err(e) = next.save(&self.tree_file) {
+            // saveTree FUN_140284250: UnableToSaveTree with the error ("Failed to move to final
+            // location" when the rename fails; rmclient's write_atomic error text otherwise).
+            self.reports.log(crate::sync_report::Kind::Error(crate::sync_report::error::UNABLE_TO_SAVE_TREE), ".tree", format!("{e:#}"));
+            return Err(e);
+        }
+        self.reports.info.current_generation = out.generation;
         Ok(out)
     }
 
@@ -1535,6 +1687,28 @@ pub fn clear_library(library: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The run's rmsync::Status name for the report's `result` (onNetworkJobFailed FUN_140203920,
+/// ../cloud/docs/api/sync.md). Inferred where rmclient fails a run the app would fail per entry:
+/// checksum, hash and missing-file errors give LibraryError; a 412 still failing after the
+/// retries gives CommunicationError.
+pub fn status_name(r: &Result<Outcome>) -> &'static str {
+    let Err(e) = r else { return "Success" };
+    if let Some(s) = e.downcast_ref::<SyncError>() {
+        return match s {
+            SyncError::UpdateRequired(_) => "UpdateRequired",
+            SyncError::RequestNetwork(_) | SyncError::RootHashGenerationMismatch => "CommunicationError",
+            SyncError::InactiveEntry | SyncError::MissingFile | SyncError::Checksum | SyncError::HashMismatch => "LibraryError",
+        };
+    }
+    if e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some()) {
+        "NetworkError"
+    } else if e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some()) {
+        "DiskError"
+    } else {
+        "LibraryError"
+    }
+}
+
 /// What the sync task reports.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
@@ -1549,6 +1723,8 @@ pub enum Status {
 pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::UnboundedReceiver<Request>, status: impl Fn(Status) + Send) {
     // Startup and login request a full sync.
     let mut req = Request::default();
+    // The Synchronizer's SyncReport lives for the session: one reporter for every run.
+    let mut reports = crate::sync_report::Reporter::default();
     loop {
         if api.user_token().await.is_ok() && api.user.as_ref().map(crate::api::UserToken::protocol_flag) == Some(ProtocolFlag::None) {
             // requestProtocol (FUN_140120350) returns before building the helper: no runs and
@@ -1563,8 +1739,10 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
             api.user_token().await?;
             let user = api.user.as_ref().map(crate::api::UserToken::user_id).unwrap_or_default();
             ensure!(!user.is_empty(), "No user id set, aborting sync execute");
-            let mut d = Syncer { t: Transport::new(api.clone())?, library: dir.join("library"), tree_file: dir.join("tree.json") };
-            d.run_with(&user, &req).await
+            let mut d = Syncer { t: Transport::new(api.clone())?, library: dir.join("library"), tree_file: dir.join("tree.json"), reports: std::mem::take(&mut reports) };
+            let r = d.run_with(&user, &req).await;
+            reports = d.reports;
+            r
         }
         .await;
         let again = match &r {
@@ -1717,11 +1895,12 @@ mod tests {
         let mut t = Tree { version: TREE_VERSION, user: "u1".into(), generation: 3, root: Some(h("r")), ..Default::default() };
         t.entries.insert("e".into(), Entry { hash: h("e"), version: 3, hints: 0, files: vec![FileRec { name: "e.metadata".into(), hash: h("m"), size: 2, hints: 0 }] });
         t.save(&f).unwrap();
-        assert_eq!(Tree::load(&f, "u1"), (t.clone(), true));
-        assert_eq!(Tree::load(&f, "u2"), (Tree { version: TREE_VERSION, user: "u2".into(), ..Default::default() }, false));
+        assert_eq!(Tree::load(&f, "u1"), (t.clone(), Ok(())));
+        assert_eq!(Tree::load(&f, "u2").0, Tree { version: TREE_VERSION, user: "u2".into(), ..Default::default() });
+        assert!(Tree::load(&f, "u2").1.is_err());
         // A tree from the download-only rmclient (no version) counts as none.
         std::fs::write(&f, br#"{"user":"u1","generation":1,"root":null,"entries":{}}"#).unwrap();
-        assert!(!Tree::load(&f, "u1").1);
+        assert!(Tree::load(&f, "u1").1.is_err());
         assert!(Tree::default().save(&f).is_err(), "no user id");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1834,6 +2013,12 @@ mod tests {
         assert_eq!(resolve_file("x/r/i.png", Some("x/q.rm"), a, Some("b"), a, false, false), Res::Download, "changed locally comes first");
         assert_eq!(resolve_file("x/r2/i.png", Some("x/r.rm"), a, a, a, false, false), Res::Either, "a bare prefix, no slash");
         assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, a, a, false, false), Res::Either);
+        // The resolver's reports follow the adjusted resolution of a resource only.
+        let rr = |n: &str, l: Option<&str>, t: bool| resource_report(n, resolve(a, l, a), resolve_file(n, Some("x/r.rm"), a, l, a, t, false));
+        assert_eq!(rr("x/r/i.png", None, false), Some((crate::sync_report::error::IMMUTABLE_FILE_DELETED, "Resource deleted without tombstone")));
+        assert_eq!(rr("x/r/i.png", None, true), None, "a tombstone makes it a real delete");
+        assert_eq!(rr("x/r/i.png", Some("b"), false), Some((crate::sync_report::error::IMMUTABLE_FILE_MODIFIED, "Resource modified locally")));
+        assert_eq!(resource_report("x/p.rm", Res::RemoveOnServer, Res::Download), None, "pages are not resources");
     }
 
     #[test]
@@ -1884,7 +2069,7 @@ mod tests {
         let mut api = Api::new(Cloud::Bench(base), "dev".into(), None).unwrap();
         api.user = Some(crate::api::UserToken { raw: "t".into(), exp: i64::MAX / 2, tectonic: None });
         let dir = std::env::temp_dir();
-        let mut d = Syncer { t: Transport::new(api).unwrap(), library: dir.clone(), tree_file: dir.join("unused.json") };
+        let mut d = Syncer { t: Transport::new(api).unwrap(), library: dir.clone(), tree_file: dir.join("unused.json"), reports: Default::default() };
         rt.block_on(async {
             d.put_file(&h("s"), "x.docSchema", b"3\n".to_vec(), None, false).await.unwrap();
             d.put_file(&h("b"), "x/p.rm", b"bytes".to_vec(), Some(&h("e")), false).await.unwrap();

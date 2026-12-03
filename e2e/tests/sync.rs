@@ -110,7 +110,7 @@ async fn download_mirrors_the_cloud() {
 
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("sync-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
-    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json") };
+    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json"), reports: Default::default() };
 
     // A new account: nothing to fetch.
     let o = d.run(&user).await.unwrap();
@@ -158,7 +158,7 @@ async fn download_mirrors_the_cloud() {
     fault(json!({"path": "/sync/v3/files/", "redirect": format!("http://localhost:{}", addr.port())})).await.unwrap();
     // Then the retried page comes back short and is resumed with a range request.
     fault(json!({"path": format!("/sync/v3/files/{page}"), "truncate": 2000})).await.unwrap();
-    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: lib.clone(), tree_file: dir.join("tree.json") };
+    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: lib.clone(), tree_file: dir.join("tree.json"), reports: Default::default() };
     let o = d.run(&user).await.unwrap();
     assert_eq!(o.generation, 2);
     assert_eq!(o.entries_removed, 1);
@@ -277,7 +277,7 @@ async fn local_edits_upload() {
     let user = desk.user.as_ref().unwrap().user_id();
     let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("upload-{}", std::process::id()));
     std::fs::remove_dir_all(&tmp).ok();
-    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json") };
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default() };
     let mut a = syncer("a");
     let lib = a.library.clone();
 
@@ -589,7 +589,7 @@ async fn lost_blobs_are_uploaded_again() {
     let user = desk.user.as_ref().unwrap().user_id();
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("lost-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
-    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json") };
+    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json"), reports: Default::default() };
 
     let doc = "44444444-4444-4444-8444-444444444444";
     let (page, content) = (b"page one".to_vec(), br#"{"fileType":"notebook"}"#.to_vec());
@@ -647,7 +647,7 @@ async fn parent_hash_follows_the_sync_scope() {
         let user = desk.user.as_ref().unwrap().user_id();
         let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("parent-{scopes}-{}", std::process::id()));
         std::fs::remove_dir_all(&tmp).ok();
-        let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json") };
+        let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default() };
         let doc = "11111111-1111-4111-8111-111111111111";
         let mut docs = BTreeMap::new();
         docs.insert(doc.to_owned(), vec![(format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()), (format!("{doc}.metadata"), meta("Notes", "DocumentType", ""))]);
@@ -668,7 +668,7 @@ async fn parent_hash_follows_the_sync_scope() {
     let desk = paired(&base, "desk-n", "desktop-windows").await;
     let user = desk.user.as_ref().unwrap().user_id();
     let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("nosync-{}", std::process::id()));
-    let mut a = Syncer { t: Transport::new(desk).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json") };
+    let mut a = Syncer { t: Transport::new(desk).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default() };
     assert!(a.run(&user).await.is_err(), "no sync scope, no sync");
     std::fs::remove_dir_all(&tmp).ok();
 }
@@ -686,7 +686,7 @@ async fn a_missing_pdf_follows_deleted_immutable_action() {
     let user = desk.user.as_ref().unwrap().user_id();
     let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("immutable-{}", std::process::id()));
     std::fs::remove_dir_all(&tmp).ok();
-    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json") };
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default() };
     let c = reqwest::Client::new();
     let set = |a: &'static str| {
         let (c, u) = (c.clone(), base.join("/bench/v1/sync/schema").unwrap());
@@ -725,4 +725,70 @@ async fn a_missing_pdf_follows_deleted_immutable_action() {
     b.run(&user).await.unwrap();
     assert!(!b.library.join(&pdf).exists());
     assert!(b.library.join(format!("{doc}.metadata")).exists());
+}
+
+/// Sync reports (docs/app/sync-reports.md): the first run has no tree (MissingTreeFile), a
+/// deleted immutable file reports its policy, the body carries the run's ReportInfo and no sync
+/// headers, a run without messages sends nothing, and 410 stops reporting for the session.
+#[tokio::test]
+async fn sync_reports_follow_the_app() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-4", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-r", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("reports-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let c = reqwest::Client::new();
+    let reports = || {
+        let (c, u) = (c.clone(), base.join("/bench/v1/sync/reports").unwrap());
+        async move { c.get(u).send().await.unwrap().json::<Vec<serde_json::Value>>().await.unwrap() }
+    };
+    c.post(base.join("/bench/v1/sync/schema").unwrap()).json(&serde_json::json!({"deletedImmutableAction": "ReDownload"})).send().await.unwrap();
+    let doc = "44444444-4444-4444-8444-444444444444";
+    let pdf = format!("{doc}.pdf");
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![(format!("{doc}.content"), br#"{"fileType":"pdf"}"#.to_vec()), (format!("{doc}.metadata"), meta("Paper", "DocumentType", "")), (pdf.clone(), b"%PDF-1.7".to_vec())],
+    );
+    w.publish(&docs).await;
+
+    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default() };
+    a.run(&user).await.unwrap();
+    let r = reports().await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["contentType"], "application/json");
+    let b = &r[0]["body"];
+    assert_eq!(b["messages"][0]["type"], "syncinfo:MissingTreeFile");
+    assert_eq!(b["messages"][0]["path"], ".tree");
+    assert_eq!((b["result"].as_str(), b["minimalSync"].as_bool(), b["loadedGeneration"].as_i64()), (Some("Success"), Some(false), Some(0)));
+    assert!(b["currentGeneration"].as_i64().unwrap() > 0 && b["schemaVersion"] == 3);
+    let log: Vec<[String; 6]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    let post = log.iter().find(|l| l[1] == "/sync/reports/v1").unwrap();
+    assert_eq!((post[3].as_str(), post[4].as_str()), ("", ""), "no rm-sync-id or rm-batch-number");
+
+    // Nothing to report: nothing sent.
+    a.run(&user).await.unwrap();
+    assert_eq!(reports().await.len(), 1);
+
+    // A synced pdf gone locally: ImmutableFileDeleted with the policy, and the tree's details.
+    std::fs::remove_file(a.library.join(&pdf)).unwrap();
+    a.run(&user).await.unwrap();
+    let r = reports().await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    let b = &r[1]["body"];
+    assert_eq!(b["messages"][0]["type"], "syncerror:ImmutableFileDeleted");
+    assert_eq!((b["messages"][0]["path"].as_str(), b["messages"][0]["detail"].as_str()), (Some(pdf.as_str()), Some("3")));
+    assert!(b["loadedGeneration"].as_i64().unwrap() > 0 && b["lastSyncTime"].as_i64().unwrap() > 0 && b["loadedTreeVersion"] == 8, "{b}");
+
+    // 410 turns reporting off for the session: the next message is never sent.
+    c.post(base.join("/bench/v1/sync/fault").unwrap()).json(&serde_json::json!({"path": "/sync/reports/v1", "status": 410})).send().await.unwrap();
+    std::fs::remove_file(a.library.join(&pdf)).unwrap();
+    std::fs::remove_file(&a.tree_file).unwrap();
+    a.run(&user).await.unwrap();
+    std::fs::remove_file(&a.tree_file).unwrap();
+    a.run(&user).await.unwrap();
+    assert_eq!(reports().await.len(), 2, "the 410 reply is not stored, and nothing follows it");
 }

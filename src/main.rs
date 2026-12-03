@@ -70,6 +70,7 @@ async fn sync_once(cloud: Cloud) -> Result<()> {
         t: rmclient::sync::Transport::new(api)?,
         library: dir.join("library"),
         tree_file: dir.join("tree.json"),
+        reports: Default::default(),
     };
     // A resolved conflict asks for another run at once, as in sync::service.
     loop {
