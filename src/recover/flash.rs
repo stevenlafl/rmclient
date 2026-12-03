@@ -198,7 +198,7 @@ impl Flash<'_> {
     }
 
     /// Up to 55 s of dots, polling after 1, 3, 6 ... 55 s for a Linux-mode id at the same path.
-    /// Each poll is the lookup by path (0x1402f20d4, 0x1402f3309), which prints "Waiting" while
+    /// Each poll is the lookup by path (0x1402f3309), which prints "Waiting" while
     /// nothing is at the path (the interleaving with the dots is inferred).
     async fn wait_for_restart(&self, command: &str) -> Result<(), FlashError> {
         for n in 1..=10 {
