@@ -50,10 +50,15 @@ impl FontSpec {
         }
     }
 
-    /// The pixel size the engine is built at. Points convert at Windows' 96 dpi
-    /// (qt_pixelSize, qfont.cpp).
+    /// The pixel size the engine is built at. QFontDatabasePrivate::load converts points at the
+    /// logical 96 dpi, to two decimals, then rounds to a whole pixel (qfontdatabase.cpp:2838-2841).
     pub fn engine_pixel_size(&self) -> f64 {
-        if self.pixel_size > 0 { self.pixel_size as f64 } else { self.point_size * 96.0 / 72.0 }
+        if self.pixel_size > 0 {
+            self.pixel_size as f64
+        } else {
+            let px = ((self.point_size * 96.0 / 72.0) * 100.0 + 0.5).floor() / 100.0;
+            crate::css::qstring::q_round(px) as f64
+        }
     }
 }
 

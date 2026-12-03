@@ -5,9 +5,11 @@
 //
 // Two modes (docs/epub-port.md section 2.2): B, any screen above 100% (DPR != 1, PreferNoHinting:
 // design metrics in 26.6, the default); A, every screen at 100% (DPR 1, PreferFullHinting:
-// GDI-compatible whole-pixel advances, rounded height metrics). Mode A's advances are
-// APPROX: round(hmtx * px / upem), which is what Wine's DirectWrite gives; real Windows is
-// unconfirmed (section 4.5).
+// GDI-compatible whole-pixel advances, rounded height metrics). Mode A's advances are Wine's
+// DirectWrite: FreeType's hinted advance, which under the v40 interpreter's backward
+// compatibility is the advance scaled and rounded in 26.6 (ft_hinted_advance). A font whose prep
+// opts out with INSTCTRL selector 3 could move its advances by hinting; neither app font does.
+// Real Windows is unconfirmed (section 4.5).
 
 use crate::fixed::Fixed;
 use read_fonts::{FontRef, TableProvider, types::GlyphId};
@@ -99,6 +101,31 @@ fn name_string(f: &FontRef, id: u16) -> Option<String> {
 fn family_name(f: &FontRef, try_wws: bool) -> String {
     let ids: &[u16] = if try_wws { &[21, 16, 1] } else { &[16, 1] };
     ids.iter().find_map(|&id| name_string(f, id)).unwrap_or_default()
+}
+
+/// FT_DivFix: (a << 16) / b, rounded, sign applied after (FreeType ftcalc.c).
+fn ft_div_fix(a: i64, b: i64) -> i64 {
+    let s = a.signum() * b.signum();
+    let (a, b) = (a.abs(), b.abs());
+    let q = if b > 0 { ((a << 16) + (b >> 1)) / b } else { 0x7FFF_FFFF };
+    if s < 0 { -q } else { q }
+}
+
+/// FT_MulFix: (a * b) >> 16, rounded, sign applied after (FreeType ftcalc.c).
+fn ft_mul_fix(a: i64, b: i64) -> i64 {
+    let s = a.signum() * b.signum();
+    let c = (a.abs() * b.abs() + 0x8000) >> 16;
+    if s < 0 { -c } else { c }
+}
+
+/// FreeType's hinted advance in whole pixels for a TrueType glyph whose hints can't move it
+/// horizontally (the v40 interpreter in backward compatibility mode, the default): the advance
+/// scaled in 26.6 with x_scale = FT_DivFix(ppem * 64, upem) (tt_size_reset), then FT_PIX_ROUND.
+/// The 26.6 step matters: 592 units at 38 ppem are 22.496 px but 1440/64 = 22.5 in 26.6, which
+/// rounds to 23.
+fn ft_hinted_advance(advance: i64, ppem: i64, upem: i64) -> i32 {
+    let scaled = ft_mul_fix(advance, ft_div_fix(ppem * 64, upem));
+    (((scaled + 32) & !63) >> 6) as i32
 }
 
 /// A QFontEngine for one face at one pixel size.
@@ -221,11 +248,12 @@ impl Engine {
             Mode::A => {
                 // GetGdiCompatibleGlyphMetrics (Wine dlls/dwrite/font.c:1318-1322): the GDI pixel
                 // advance back in design units, plus the bold adjustment, rounded with
-                // round_metric in float. The pixel advance is FreeType's hinted advance; APPROX:
-                // the design advance rounded to whole pixels (see the file header).
+                // round_metric in float. The pixel advance is FreeType's hinted advance
+                // (dwrite/freetype.c get_glyph_advance, FT_Load_Glyph with default flags at an
+                // integer ppem from FT_Set_Pixel_Sizes).
                 let upem = self.face.upem;
                 let size = self.pixel_size as f32;
-                let gdi = (self.hmtx_advance(glyph) as f64 * self.pixel_size / upem as f64).round() as i32;
+                let gdi = ft_hinted_advance(self.hmtx_advance(glyph) as i64, self.pixel_size as i64, upem as i64);
                 let contours = self.has_contours(glyph);
                 let adj = if self.bold_simulation && contours { ((upem as u32 + 49) / 50) as f32 } else { 0.0 };
                 let design = ((gdi * upem as i32) as f32 / size + adj + 0.5).floor() as i32;
@@ -267,5 +295,17 @@ impl Engine {
     /// for DirectWrite).
     pub fn average_char_width(&self) -> Fixed {
         self.design_to_logical(self.face.x_avg_char_width as f64)
+    }
+}
+
+#[cfg(test)]
+mod ft_tests {
+    use super::ft_hinted_advance;
+
+    #[test]
+    fn hinted_advance_rounds_in_26_6() {
+        // reMarkable Sans b, d, p, q, Y at 38 px: the oracle's natural widths are 23.
+        assert_eq!(ft_hinted_advance(592, 38, 1000), 23);
+        assert_eq!(ft_hinted_advance(546, 38, 1000), 21);
     }
 }
