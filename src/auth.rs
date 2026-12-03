@@ -206,9 +206,16 @@ impl Auth {
             };
             log::info!("got new usertoken: {}...", body.chars().take(8).collect::<String>());
             if migrate {
-                // The app flips an unset user setting on (Settings::State 2 to 0); which setting
-                // is not traced (dialogs.md Open questions).
                 log::info!("Detected migration to auth v2");
+                // State 2 (unset) becomes State 0: Auth/automaticMigrate = true, stored.
+                let mut st = store::load_settings();
+                if st.auth_automatic_migrate.is_none() {
+                    st.auth_automatic_migrate = Some(true);
+                    log::info!("Setting Auth/automaticMigrate to true");
+                    if let Err(e) = store::save_settings(&st) {
+                        log::warn!("saving settings: {e:#}");
+                    }
+                }
             }
             self.refreshing = false;
             self.emit(Event::DeviceMissing(false));

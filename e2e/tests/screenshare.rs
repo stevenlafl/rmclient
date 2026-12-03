@@ -245,3 +245,36 @@ async fn a_channel_after_the_negotiation_timeout_still_goes_live() {
     let expected = tablet_task.await.unwrap().unwrap();
     assert!(c.fb.lock().unwrap().as_ref().unwrap().pixels == expected.pixels);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_user_token_deletes_the_held_room() {
+    // initBroker on authTokenChanged: the old broker sends DELETE /rooms/{id} for its room.
+    let base = bench().await;
+    let tablet = pair_on_bench(&base, "SIM-9", "remarkable").await.unwrap();
+    let mut viewer = pair_on_bench(&base, "viewer-9", "desktop-windows").await.unwrap();
+    let script = Script { width: 64, height: 96, updates: 0, rotation: 0, cursor: (1, 1), ..Default::default() };
+    tokio::spawn(run_tablet(tablet, script));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let token = viewer.refresh_user_token().await.unwrap().clone();
+    let (tx, rx) = tokio::sync::watch::channel(Some(token.clone()));
+    let (refresh, _r) = unbounded_channel();
+    let mut probe = viewer.clone();
+    let mut c = start(viewer.with_shared_token(rx, refresh));
+    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    let room = probe.join_active().await.unwrap().id;
+    assert!(probe.broadcast(&room, serde_json::json!({})).await.is_ok());
+
+    // A member's DELETE leaves the room, so its broadcasts are refused from then on.
+    tx.send_replace(Some(token));
+    let mut left = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // join_active would put the probe back in; broadcast only checks membership.
+        if probe.broadcast(&room, serde_json::json!({})).await.is_err() {
+            left = true;
+            break;
+        }
+    }
+    assert!(left, "the viewer is still a member after the token changed");
+}

@@ -142,6 +142,13 @@ async fn tick(t: &mut Option<Interval>) {
     }
 }
 
+async fn token_changed(rx: &mut Option<tokio::sync::watch::Receiver<Option<crate::api::UserToken>>>) -> Result<(), ()> {
+    match rx {
+        Some(rx) => rx.changed().await.map_err(|_| ()),
+        None => std::future::pending().await,
+    }
+}
+
 /// Run until the UI drops its command sender.
 pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, events: UnboundedSender<Event>) {
     let (ntx, mut nrx) = unbounded_channel();
@@ -167,6 +174,8 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
         last_ping: Instant::now(),
     };
 
+    let mut tokens = e.api.token_changes();
+
     // Logged in: connectedToServer, then a silent join.
     e.join(false).await;
 
@@ -180,6 +189,7 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
             Some((id, pe)) = prx.recv() => e.peer_event(id, pe).await,
             _ = tick(&mut e.negotiation_timer) => e.negotiation_tick(),
             _ = tick(&mut e.ping_timer) => e.ping_tick(),
+            Ok(()) = token_changed(&mut tokens) => e.reinit_broker().await,
         }
     }
     e.disconnect("Shutting down", 0);
@@ -219,6 +229,19 @@ impl Engine {
                 }
             }
             Cmd::Stop => self.disconnect("Canceled by app", 0),
+        }
+    }
+
+    /// initBroker (FUN_14005d780), run on every authTokenChanged and UserInfo idChanged
+    /// (FUN_14010f310, slot 0x1400686e0): it first calls the old broker's vtable +0x68
+    /// (FUN_1401165e0), which sends DELETE /screenshare/v1/rooms/{id} when the broker holds a
+    /// room id, then builds a new broker with none (docs/traces/screenshare-auth.md).
+    async fn reinit_broker(&mut self) {
+        if let Some(room) = self.room.take() {
+            log::info!("Deleting room {room}");
+            if let Err(err) = self.api.delete_room(&room).await {
+                log::warn!("delete room failed: {err:#}");
+            }
         }
     }
 
@@ -395,12 +418,14 @@ impl Engine {
                 self.peers.remove(&id);
                 self.channel_closed();
             }
-            PeerEvent::State(s)
-                if matches!(s.as_str(), "Disconnected" | "Failed" | "Closed")
-                    && self.conn.as_deref() == Some(id.as_str()) =>
-            {
+            // FUN_140637540: Disconnected (3), Failed (4, after an unheard peerConnectionFailed)
+            // and Closed (5) delete the peer, whichever it is. Its channel goes with it, and only
+            // the held channel's close reaches the client.
+            PeerEvent::State(s) if matches!(s.as_str(), "Disconnected" | "Failed" | "Closed") => {
                 self.peers.remove(&id);
-                self.channel_closed();
+                if self.conn.as_deref() == Some(id.as_str()) {
+                    self.channel_closed();
+                }
             }
             _ => {}
         }

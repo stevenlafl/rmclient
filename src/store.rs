@@ -85,6 +85,11 @@ pub struct Settings {
     /// with `paper_size()`, which applies the getter's rule.
     #[serde(rename = "PaperSize", default, skip_serializing_if = "Option::is_none")]
     pub paper_size: Option<(u32, u32)>,
+    /// User setting `Auth/automaticMigrate` (Authentication+0x190, a user Settings object): a
+    /// user/new reply with `rm-migrate-auth-v2` sets it true while it is unset. Nothing that
+    /// runs on desktop reads it (docs/traces/dialogs-shell.md row 1).
+    #[serde(rename = "Auth/automaticMigrate", default, skip_serializing_if = "Option::is_none")]
+    pub auth_automatic_migrate: Option<bool>,
 }
 
 /// The sizes the paperSize getter accepts, in its order (table 0x14102b900): reMarkable 1 and
@@ -104,7 +109,7 @@ fn one() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { home_sort_order: 0, grid_zoom: 1.0, paper_size: None }
+        Settings { home_sort_order: 0, grid_zoom: 1.0, paper_size: None, auth_automatic_migrate: None }
     }
 }
 
@@ -142,4 +147,24 @@ pub fn data_dir(cloud: &Cloud) -> Result<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .context("no HOME or XDG_DATA_HOME")?;
     Ok(base.join("rmclient").join(profile_name(cloud)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paper_size_reads_like_the_getter() {
+        let mut s = Settings::default();
+        assert_eq!(s.paper_size(), (1404, 1872));
+        s.paper_size = Some((954, 1696));
+        assert_eq!(s.paper_size(), (954, 1696));
+        s.paper_size = Some((1000, 1000));
+        assert_eq!(s.paper_size(), (1404, 1872));
+        // Unset optional keys stay out of the file, as with QSettings.
+        let j = serde_json::to_value(Settings::default()).unwrap();
+        assert!(j.get("PaperSize").is_none() && j.get("Auth/automaticMigrate").is_none());
+        let back: Settings = serde_json::from_value(serde_json::json!({"PaperSize": [1620, 2160], "Auth/automaticMigrate": true})).unwrap();
+        assert_eq!((back.paper_size(), back.auth_automatic_migrate), ((1620, 2160), Some(true)));
+    }
 }

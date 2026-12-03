@@ -310,6 +310,11 @@ impl Api {
         self
     }
 
+    /// A receiver that wakes on each new user token from auth (authTokenChanged).
+    pub fn token_changes(&self) -> Option<tokio::sync::watch::Receiver<Option<UserToken>>> {
+        self.shared.clone()
+    }
+
     /// AuthProvider::refreshAuthToken: queue Authentication::refreshAuthToken on auth's task.
     /// False when this Api has no auth task behind it (the command line).
     pub fn request_refresh(&self) -> bool {
