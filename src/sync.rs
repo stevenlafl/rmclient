@@ -423,8 +423,10 @@ pub struct Tree {
 impl Tree {
     /// The saved tree for this user, and whether there was one. A tree for another user, or from
     /// an older rmclient, counts as none.
-    /// The saved tree, or a fresh one with the reason the saved one was not used (the load
-    /// error LoadPreviousTree reports).
+    /// The saved tree, or a fresh one with the reason the saved one was not used: the load
+    /// error LoadPreviousTree reports. The app's loadMetadata (FUN_1401ad460, state-tree.cpp)
+    /// fails with "Different user id; {} != {}" (saved, current) and "Unsupported tree version
+    /// {}", so both are load errors there too; a file that does not parse gives serde's text.
     pub fn load(path: &Path, user: &str) -> (Tree, Result<(), String>) {
         let fresh = Tree { version: TREE_VERSION, user: user.into(), ..Default::default() };
         let t = match std::fs::read(path) {
@@ -439,7 +441,7 @@ impl Tree {
             }
             Ok(t) => {
                 log::info!("tree from an older rmclient, starting over");
-                (fresh, Err(format!("tree version {} != {TREE_VERSION}", t.version)))
+                (fresh, Err(format!("Unsupported tree version {}", t.version)))
             }
             Err(e) => (fresh, Err(e)),
         }
@@ -856,10 +858,13 @@ impl Syncer {
             return Err(r.error().into());
         }
         if let Err(e) = verify_goog_hash(&r.headers, &r.body) {
-            // blobFailedIntegrityCheck on a DownloadSchemaJob (build-server-tree.cpp:223).
+            // blobFailedIntegrityCheck on a DownloadSchemaJob (build-server-tree.cpp:223), path
+            // the node id: the entry id, or "." for the root (the root's id in the hash tree,
+            // as the schema writer names it; inferred).
+            let node = filename.strip_suffix(".docSchema").map_or(filename, |n| if n == "root" { "." } else { n });
             self.reports.log(
                 crate::sync_report::Kind::Error(crate::sync_report::error::DOWNLOAD_VERIFICATION_FAILURE),
-                filename,
+                node,
                 format!("error:ChecksumError msg:{}", checksum_text(&r.headers, &r.body)),
             );
             return Err(e.into());

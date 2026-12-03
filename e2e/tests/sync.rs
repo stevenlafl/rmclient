@@ -791,4 +791,29 @@ async fn sync_reports_follow_the_app() {
     std::fs::remove_file(&a.tree_file).unwrap();
     a.run(&user).await.unwrap();
     assert_eq!(reports().await.len(), 2, "the 410 reply is not stored, and nothing follows it");
+
+    // A fresh session: a bad checksum on the root schema fails the run and reports the root's
+    // node id ".", then one on the pdf is retried and reports the file.
+    let mut b = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("b/library"), tree_file: tmp.join("b/tree.json"), reports: Default::default() };
+    let fault = |path: String| {
+        let (c, u) = (c.clone(), base.join("/bench/v1/sync/fault").unwrap());
+        async move { c.post(u).json(&serde_json::json!({"path": path, "badCrc": true})).send().await.unwrap() }
+    };
+    fault("/sync/v3/files/".into()).await;
+    assert!(b.run(&user).await.is_err());
+    fault(format!("/sync/v3/files/{}", sha(b"%PDF-1.7"))).await;
+    b.run(&user).await.unwrap();
+    let r = reports().await;
+    let msgs: Vec<&serde_json::Value> = r[2..].iter().flat_map(|x| x["body"]["messages"].as_array().unwrap()).collect();
+    let dvf: Vec<(&str, &str)> = msgs
+        .iter()
+        .filter(|m| m["type"] == "syncerror:DownloadVerificationFailure")
+        .map(|m| (m["path"].as_str().unwrap(), m["detail"].as_str().unwrap()))
+        .collect();
+    assert_eq!(dvf.len(), 2, "{msgs:?}");
+    assert_eq!(dvf[0].0, ".");
+    assert!(dvf[0].1.starts_with("error:ChecksumError msg:crc32c checksum mismatch"), "{dvf:?}");
+    assert_eq!(dvf[1].0, pdf);
+    assert!(dvf[1].1.starts_with("error:ChecksumError msg:Checksum error: "), "{dvf:?}");
+    assert_eq!(r[2]["body"]["result"], "LibraryError");
 }
