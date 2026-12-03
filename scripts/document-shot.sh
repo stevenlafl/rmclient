@@ -4,8 +4,9 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|library [out.png]
-# library opens nothing and shows the two tiles with their covers.
+#   client/scripts/document-shot.sh notebook|pdf|broken|library [out.png]
+# library opens nothing and shows the tiles with their covers; broken opens a notebook whose
+# page file is not a lines file, which shows the page error overlay.
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -73,8 +74,13 @@ out+=b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs)+1) + b"".join(b"%010d 000
 out+=b"trailer<</Root 1 0 R/Size %d>>\nstartxref\n%d\n%%%%EOF\n" % (len(objs)+1, x)
 open(sys.argv[1],"wb").write(out)
 PY
+BAD=33333333-3333-4333-8333-333333333333
+meta "Broken" >"$LIB/$BAD.metadata"
+content notebook r1 >"$LIB/$BAD.content"
+mkdir -p "$LIB/$BAD"
+printf 'not a lines file, padded out past the header length' >"$LIB/$BAD/r1.rm"
 prof b sync >/dev/null
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = library ] && ID=
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = library ] && ID=
 kwin_wayland --virtual --socket wayland-rmdoc --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
 KP=$!
 trap 'kill $BP $KP 2>/dev/null; sleep 0.5; rm -rf "${W:?}"' EXIT

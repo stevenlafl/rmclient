@@ -39,6 +39,7 @@ pub struct DocumentView {
     centred: bool,
     loaded: Option<(usize, scene::Page)>,
     load_error: Option<String>,
+    pub user_id: String,
     tex: Option<(TextureHandle, (usize, u64, [i64; 4]))>,
     label_until: f64,
     viewport: Rect,
@@ -59,6 +60,7 @@ impl DocumentView {
             centred: false,
             loaded: None,
             load_error: None,
+            user_id: String::new(),
             tex: None,
             label_until: now + PAGE_LABEL_MS,
             viewport: Rect::NOTHING,
@@ -153,11 +155,59 @@ impl DocumentView {
         let scale = vs * self.scale_factor;
         self.clamp(view, scale, r);
         self.paint(ui, view, scale);
-        if let Some(e) = &self.load_error {
-            ui.painter().text(view.center(), Align2::CENTER_CENTER, e, FontId::proportional(14.0), Color32::DARK_RED);
+        if let Some(e) = self.load_error.clone() {
+            self.error_overlay(ui, view, &e);
         }
         self.page_label(ui, view, now);
         out
+    }
+
+    /// PageErrorOverlay.qml (document.md 4.2) for Page::StatusCode LoadError, the one status
+    /// rmclient produces: a .rm the reader refuses or a PDF page that fails to load. No
+    /// background fill; the diagnostics column sits at the bottom centre with no margin (the
+    /// app's margin binding is NaN).
+    fn error_overlay(&self, ui: &egui::Ui, view: Rect, details: &str) {
+        let p = ui.painter();
+        let w = view.width() - 2.0 * 18.0;
+        let title = p.layout("Unable to view page".into(), FontId::proportional(18.0), Color32::BLACK, w);
+        let text = p.layout(
+            "Try restarting your application or contact support if the problem persists".into(),
+            FontId::proportional(15.0),
+            Color32::BLACK,
+            w,
+        );
+        let total = title.size().y + text.size().y;
+        let mut y = view.center().y - total / 2.0;
+        for g in [title, text] {
+            let x = view.center().x - g.size().x / 2.0;
+            let h = g.size().y;
+            p.galley(Pos2::new(x, y), g, Color32::BLACK);
+            y += h;
+        }
+        let page = self.doc.pages.get(self.current).map(|(id, _)| id.as_str()).unwrap_or("<pageid>");
+        let lines = [
+            ("Diagnostic information:".to_string(), true),
+            (self.id.clone(), false),
+            (page.to_string(), false),
+            (details.to_string(), false),
+            (self.user_id.clone(), false),
+            (crate::api::user_agent(), false),
+        ];
+        let gal: Vec<_> = lines
+            .into_iter()
+            .map(|(t, bold)| {
+                // The title line is bold in the app; rmclient has no bold face loaded (ISSUES).
+                let _ = bold;
+                p.layout(t, FontId::proportional(12.0), Color32::BLACK, view.width())
+            })
+            .collect();
+        let mut y = view.max.y - gal.iter().map(|g| g.size().y).sum::<f32>();
+        for g in gal {
+            let x = view.center().x - g.size().x / 2.0;
+            let h = g.size().y;
+            p.galley(Pos2::new(x, y), g, Color32::BLACK);
+            y += h;
+        }
     }
 
     fn header(&mut self, ui: &mut egui::Ui, r: Rect, can_edit: bool, out: &mut Vec<Out>) {

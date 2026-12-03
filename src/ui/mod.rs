@@ -108,6 +108,8 @@ pub struct App {
     dialog: Option<Dialog>,
     /// UserInfo: filled from the user token once that is read.
     email: String,
+    /// UserInfo.id (auth0-profile.UserID), for the page error overlay's diagnostics.
+    user_id: String,
     name: String,
     client_edit: bool,
     /// egui's input time at the last frame, for timers started outside a frame's input.
@@ -196,6 +198,7 @@ impl App {
             entries: Vec::new(),
             dialog: None,
             email: String::new(),
+            user_id: String::new(),
             name: String::new(),
             client_edit: false,
             ui_time: 0.0,
@@ -380,6 +383,7 @@ impl App {
             AuthEvent::UserToken(raw) => {
                 if let Ok(t) = crate::api::UserToken::parse(&raw) {
                     (self.name, self.email) = t.profile();
+                    self.user_id = t.user_id();
                     // parseScopes on every new user token (featuretoggles.cpp).
                     self.client_edit = t.client_edit();
                 }
@@ -389,6 +393,7 @@ impl App {
                 self.device_missing = false;
                 self.email.clear();
                 self.name.clear();
+                self.user_id.clear();
                 // Clearing the user token empties the scopes, so clientEdit goes false.
                 self.client_edit = false;
                 self.wizard.signed_out();
@@ -828,7 +833,9 @@ impl App {
         }
         self.quiet_edit("updateLastOpened", |d| crate::library::edit::document_opened(d, id));
         let now = ctx.input(|i| i.time);
-        self.document = Some(document::DocumentView::open(&dir, id, &e.name, last, now));
+        let mut view = document::DocumentView::open(&dir, id, &e.name, last, now);
+        view.user_id = self.user_id.clone();
+        self.document = Some(view);
     }
 
     /// The document's own writes (open, close). With cloud writes off they are skipped
