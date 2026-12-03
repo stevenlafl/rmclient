@@ -366,8 +366,10 @@ fn download_failures_print_the_exes_variant() {
 
     // A body that ends before its length: the chunk fails, Stream.
     mode(".ext4.verity.gz", b"short");
-    let (ok, _, err) = r.run_full(&args, "");
+    let (ok, out, err) = r.run_full(&args, "");
     assert!(!ok && err == "Error: Download(Stream)\n", "{err}");
+    // The progress task still prints its final line once the sender is dropped.
+    assert!(out.contains(&format!("\rDownloaded: 6 bytes to {}", r.tmp.join("reMarkable/data").join(format!("{n}.ext4.verity.gz")).display())), "{out}");
 
     // No answer: the request fails, Anyhow with the reqwest error's Debug.
     mode(".ext4.verity.gz", b"drop");
@@ -379,8 +381,9 @@ fn download_failures_print_the_exes_variant() {
     // A folder where the target goes: creating the file fails, Io.
     let target = r.tmp.join("reMarkable/data").join(format!("{n}-imx-boot"));
     std::fs::create_dir_all(&target).unwrap();
-    let (ok, _, err) = r.run_full(&args, "");
+    let (ok, out, err) = r.run_full(&args, "");
     assert!(!ok && err == "Error: Download(Io(Os { code: 21, kind: IsADirectory, message: \"Is a directory\" }))\n", "{err}");
+    assert!(out.contains(&format!("\rDownloaded: 0 bytes to {}", target.display())), "{out}");
     std::fs::remove_dir(&target).unwrap();
 
     // A missing object is a 404, saved like any other (no status check), and the run goes on.
@@ -399,5 +402,54 @@ fn check_version_without_an_answer_is_download_anyhow() {
     let (ok, _, err) = r.run_full(&["check-version"], "");
     assert!(!ok);
     assert_eq!(err, format!("Error: Download(Anyhow(\"error sending request for url ({}/host/release-latest)\"))\n", r.bucket));
+    let _ = std::fs::remove_dir_all(&r.root);
+}
+
+/// No writable artifacts folder: the scripts step's FUN_140349e30 gives Destination, logged as
+/// the uuu failure; the artifacts command gives the same error.
+#[test]
+fn no_writable_artifacts_folder_is_download_destination() {
+    let r = rig("nodest");
+    device(&r.sysfs, "3-1.4", "2edd", "0140");
+    put(&r.tmp.join("reMarkable"), b"");
+    put(&r.root.join("data"), b"");
+    let want = "Error: Download(Destination(\"No writable paths to store artifacts in\"))\n";
+    let (ok, out, err) = r.run_full(&["--trace-json", "--delay", "0", "restore"], "");
+    assert!(!ok && err == want, "{err}");
+    let ev = json_lines(&out);
+    assert!(ev.iter().any(|e| e["level"] == "INFO" && e["fields"]["message"] == "No uuu in path error Dowload module error"), "{out}");
+    let (ok, _, err) = r.run_full(&["artifacts"], "");
+    assert!(!ok && err == want, "{err}");
+    let _ = std::fs::remove_dir_all(&r.root);
+}
+
+/// The exe unwraps the uuu-scripts folder and each script write (download.rs:157 and 179), so
+/// a file in the folder's place panics (exit 101).
+#[test]
+fn an_unwritable_scripts_folder_panics() {
+    let r = rig("noscripts");
+    put(&r.tmp.join("reMarkable/data/uuu-scripts"), b"");
+    let _r = SPAWN.read().unwrap_or_else(|e| e.into_inner());
+    let o = Command::new(env!("CARGO_BIN_EXE_rm_recover"))
+        .args(["--delay", "0", "restore"])
+        .env("RM_RECOVER_SYSFS", &r.sysfs)
+        .env("RM_RECOVER_BUCKET", &r.bucket)
+        .env("TMPDIR", &r.tmp)
+        .current_dir(&r.root)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(101), "{err}");
+    assert!(err.contains("called `Result::unwrap()` on an `Err` value: Os { code: 17, kind: AlreadyExists"), "{err}");
+    let _ = std::fs::remove_dir_all(&r.root);
+}
+
+/// A check-version answer that is not a version: ErrorParsingMarker carrying it (0x1403082ff).
+#[test]
+fn check_version_garbage_is_error_parsing_marker() {
+    let r = rig("cvgarbage");
+    put(&r.root.join("bucket/host/release-latest"), b"not a version\n");
+    let (ok, _, err) = r.run_full(&["check-version"], "");
+    assert!(!ok && err == "Error: Download(ErrorParsingMarker(\"not a version\"))\n", "{err}");
     let _ = std::fs::remove_dir_all(&r.root);
 }

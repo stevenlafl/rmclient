@@ -54,14 +54,14 @@ impl std::error::Error for Error {}
 /// step builds which variant is in docs/app/recovery-flash.md section 5: Reqwest only for a
 /// client that does not build, Anyhow for a failed request (its error's text), Destination when
 /// no artifacts folder can be made, Other for a missing file name or body length, Stream for a
-/// failed chunk, Io for the target file. ErrorParsingMarker is never built on these paths.
+/// failed chunk, Io for the target file; ErrorParsingMarker for a check-version answer that is
+/// not a version.
 #[derive(Debug)]
 pub enum DownloadError {
     Io(std::io::Error),
     Reqwest(reqwest::Error),
     Stream,
     Destination(String),
-    #[allow(dead_code)]
     ErrorParsingMarker(String),
     Other,
     Anyhow(String),

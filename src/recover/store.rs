@@ -30,6 +30,14 @@ pub fn artifacts_dir() -> Result<PathBuf> {
     c.into_iter().find(|p| std::fs::create_dir_all(p).is_ok()).context("No writable paths to store artifacts in")
 }
 
+/// The artifacts folder as the exe's callers take it: a failure is Download(Destination) with
+/// FUN_14015e110's message, whether through FUN_140349e30 (the scripts step at 0x1402f722a,
+/// each download) or directly (artifacts, FUN_14015e900 and FUN_14015ee40, wrapped as Download
+/// at 0x14030689e).
+pub fn destination() -> Result<PathBuf, Error> {
+    artifacts_dir().map_err(|e| Error::Download(DownloadError::Destination(e.to_string())))
+}
+
 /// The `Artifacts dir:` listing (FUN_14015e900): `{kind} {name} {size}` per entry, kind D, L
 /// (symlink) or F, stable-sorted by size ascending, then `SUM:`; sizes in the `size` 0.5.0
 /// crate's default Display, as the exe links it (docs/traces/recovery-usb.md row 4).
@@ -106,34 +114,20 @@ pub async fn download(tracer: &Tracer, path: &str) -> Result<PathBuf, Error> {
     // Path::file_name (FUN_140433830), None is Other (0x1402f99d8).
     let name = Path::new(path).file_name().ok_or(dl(DownloadError::Other))?.to_os_string();
     // FUN_140349e30 with no folder given: FUN_14015e110's, else Destination.
-    let dir = artifacts_dir().map_err(|e| dl(DownloadError::Destination(e.to_string())))?;
+    let dir = destination()?;
     let target = dir.join(&name);
     // The body's exact size hint, else Other (0x1402fa490).
     let total = r.content_length().ok_or(dl(DownloadError::Other))?;
     let name = name.to_string_lossy();
     tracer.event(Level::Debug, PUBLIC_ACCESS, &format!("Need to download {}: {name}", size::Size::from_bytes(total)), &[]);
     let mut r = r;
-    let io = |e| dl(DownloadError::Io(e));
-    let mut f = tokio::fs::File::create(&target).await.map_err(io)?;
+    // From here the exe's progress task runs (spawned at 0x1402f9d24, its clock started by
+    // FUN_140169b90). Every way out drops the watch sender (0x1402fbed3 on success, 0x1402fafef
+    // on failure), and the task's changed() then fails, which is what prints the final line
+    // (0x140168e68 to 0x140169452), so a failed create, chunk or write prints it too.
     let start = std::time::Instant::now();
-    // The last print starts unset (nanos 1e9 at +0x58, FUN_140169b90), so the first chunk prints
-    // at once; after that a tick needs more than 100 ms (0x140168fb7, `jbe` skips at exactly 100).
-    let mut last: Option<std::time::Instant> = None;
     let mut got = 0u64;
-    let mut avg = RunningAverage::new();
-    // A failed chunk is Stream, its error dropped (0x1402fb57a).
-    while let Some(chunk) = r.chunk().await.map_err(|_| dl(DownloadError::Stream))? {
-        got += chunk.len() as u64;
-        let now = std::time::Instant::now();
-        avg.insert(now, chunk.len() as u64);
-        f.write_all(&chunk).await.map_err(io)?;
-        if last.is_none_or(|l| now.duration_since(l) > std::time::Duration::from_millis(100)) {
-            last = Some(now);
-            trace::print(&progress_line(got, total.max(got), avg.rate(now)));
-        }
-    }
-    f.flush().await.map_err(io)?;
-    drop(f);
+    let res = body(&mut r, &target, total, &mut got).await;
     trace::print(&format!(
         "{}Downloaded: {} to {} in {:.1} seconds\n",
         progress_clear(),
@@ -141,7 +135,30 @@ pub async fn download(tracer: &Tracer, path: &str) -> Result<PathBuf, Error> {
         target.display(),
         start.elapsed().as_secs_f64()
     ));
+    res.map_err(dl)?;
     Ok(target)
+}
+
+/// The target file and the body loop, with the ticks. Create and write failures are Io
+/// (0x1402fa488, 0x1402fb28e, 0x1402fbcaf), a failed chunk Stream with its error dropped
+/// (0x1402fb57a).
+async fn body(r: &mut reqwest::Response, target: &Path, total: u64, got: &mut u64) -> Result<(), DownloadError> {
+    let mut f = tokio::fs::File::create(target).await.map_err(DownloadError::Io)?;
+    // The last print starts unset (nanos 1e9 at +0x58, FUN_140169b90), so the first chunk prints
+    // at once; after that a tick needs more than 100 ms (0x140168fb7, `jbe` skips at exactly 100).
+    let mut last: Option<std::time::Instant> = None;
+    let mut avg = RunningAverage::new();
+    while let Some(chunk) = r.chunk().await.map_err(|_| DownloadError::Stream)? {
+        f.write_all(&chunk).await.map_err(DownloadError::Io)?;
+        *got += chunk.len() as u64;
+        let now = std::time::Instant::now();
+        avg.insert(now, chunk.len() as u64);
+        if last.is_none_or(|l| now.duration_since(l) > std::time::Duration::from_millis(100)) {
+            last = Some(now);
+            trace::print(&progress_line(*got, total.max(*got), avg.rate(now)));
+        }
+    }
+    f.flush().await.map_err(DownloadError::Io)
 }
 
 /// One progress tick: the clearing, then `\rDownloaded <done> / <total> [<rate>/s]`, no newline.
@@ -260,9 +277,11 @@ pub const SCRIPTS: [(&str, &str); 5] = [
 /// has the embedded script's SHA-256 (FUN_14015da60); a missing or changed file is rewritten
 /// (download.rs:164, 170, 172: the hash as a `[u8; 32]` Debug list, paths Debug-quoted). The
 /// logged hash is the SHA-256 of our script, where the exe logs its own.
-pub fn install_scripts(tracer: &Tracer, dir: &Path) -> Result<PathBuf, Error> {
+pub fn install_scripts(tracer: &Tracer, dir: &Path) -> PathBuf {
     let target = dir.join("uuu-scripts");
-    std::fs::create_dir_all(&target).map_err(Error::Io)?;
+    // The exe unwraps both the folder and each write (download.rs:157:52 and 179:14, panic
+    // locations 0x1406b80a0 and 0x1406b81b8): a failure panics, exit 101.
+    std::fs::create_dir_all(&target).unwrap();
     for (name, text) in SCRIPTS {
         let sum: [u8; 32] = Sha256::digest(text.as_bytes()).into();
         tracer.event(Level::Debug, DOWNLOAD, &format!("Filename: {name} hash: {sum:?} target folder: {target:?}"), &[]);
@@ -272,9 +291,9 @@ pub fn install_scripts(tracer: &Tracer, dir: &Path) -> Result<PathBuf, Error> {
             continue;
         }
         tracer.event(Level::Debug, DOWNLOAD, &format!("target {t:?} missing - here should we extract the uuu script file <{name}>..."), &[]);
-        std::fs::write(&t, text).map_err(Error::Io)?;
+        std::fs::write(&t, text).unwrap();
     }
-    Ok(target)
+    target
 }
 
 /// The image kind's files (FUN_1402f54f0): restore takes the root filesystem image, reset the
@@ -356,10 +375,10 @@ mod listing_tests {
         assert_eq!(lines[4], "SUM: 2.05 MiB");
 
         let t = Tracer::new(false, 0);
-        let s = install_scripts(&t, &dir).unwrap();
+        let s = install_scripts(&t, &dir);
         let p = s.join(SCRIPTS[0].0);
         std::fs::write(&p, b"changed").unwrap();
-        install_scripts(&t, &dir).unwrap();
+        install_scripts(&t, &dir);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), SCRIPTS[0].1, "a changed script is rewritten");
         std::fs::remove_dir_all(&dir).ok();
     }

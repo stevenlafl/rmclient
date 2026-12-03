@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::Error;
+use super::{DownloadError, Error};
 
 use super::cli::{Cli, Command};
 use super::flash::{Flash, Op};
@@ -22,12 +22,14 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
         Command::Restore => recover(&tracer, &cli, Op::Restore).await,
         Command::Reset => recover(&tracer, &cli, Op::Reset).await,
         Command::Artifacts { clear } => {
-            let dir = store::artifacts_dir().map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+            let dir = store::destination()?;
             if *clear {
                 // FUN_14015ee40: the folder's name, then its entries removed and counted; the
-                // folder stays and no listing is printed (captured under Wine).
+                // folder stays and no listing is printed (captured under Wine). A read_dir
+                // failure is Download(Io) (the Err stored as tag 0); that a failed removal is
+                // too is inferred, as the decompile stops before it.
                 trace::print(&format!("Artifacts dir: {}\n", dir.display()));
-                let n = store::clear(&dir).map_err(Error::Io)?;
+                let n = store::clear(&dir).map_err(|e| Error::Download(DownloadError::Io(e)))?;
                 trace::print(&format!("Removed {n} things.\n"));
             } else {
                 trace::print(&store::listing(&dir));
@@ -42,16 +44,11 @@ pub async fn run(cli: Cli) -> Result<(), Error> {
     }
 }
 
-/// `Version { major: 1, minor: 14, patch: 2 }`, as the semver crate's Debug prints it.
+/// semver's parse and Debug (`Version { major: 1, minor: 14, patch: 2 }`); the exe links
+/// semver 1.0.28 (its registry path in the binary), as rmclient does.
 fn version_debug(v: &str) -> Option<(String, (u64, u64, u64), bool)> {
-    let (core, pre) = match v.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (v, None),
-    };
-    let n: Vec<u64> = core.split('.').map(|x| x.parse().ok()).collect::<Option<_>>()?;
-    let [a, b, c] = n[..] else { return None };
-    let pre_s = pre.map(|p| format!(", pre: Prerelease(\"{p}\")")).unwrap_or_default();
-    Some((format!("Version {{ major: {a}, minor: {b}, patch: {c}{pre_s} }}"), (a, b, c), pre.is_some()))
+    let v = semver::Version::parse(v).ok()?;
+    Some((format!("{v:?}"), (v.major, v.minor, v.patch), !v.pre.is_empty()))
 }
 
 /// check-version, as captured from rm_recover.exe under Wine (2026-12-02). A failed GET is
@@ -59,7 +56,11 @@ fn version_debug(v: &str) -> Option<(String, (u64, u64, u64), bool)> {
 async fn check_version() -> Result<(), Error> {
     let latest = store::text("host/release-latest").await.map_err(Error::Download)?;
     let (ours_s, ours, ours_pre) = version_debug(store::VERSION).expect("VERSION parses");
-    let Some((latest_s, theirs, _)) = version_debug(&latest) else { return Err(Error::BucketVersionNotFound) };
+    // An answer that does not parse is ErrorParsingMarker carrying it (0x1403082ff), not
+    // BucketVersionNotFound, which nothing in the exe builds.
+    let Some((latest_s, theirs, _)) = version_debug(&latest) else {
+        return Err(Error::Download(DownloadError::ErrorParsingMarker(latest)));
+    };
     let verdict = match (ours.cmp(&theirs), ours_pre) {
         (std::cmp::Ordering::Less, true) => "this version has changes based on a version older than the latest release",
         (std::cmp::Ordering::Equal, true) => "this version has changes compared to latest release",
@@ -134,9 +135,13 @@ fn discover(t: &Tracer, cli: &Cli) -> Result<(), Error> {
 /// detection and no artifacts listing.
 async fn recover(t: &Tracer, cli: &Cli, op: Op) -> Result<(), Error> {
     let restore = op == Op::Restore;
-    let dir = store::artifacts_dir().map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
-    let prepared = match store::install_scripts(t, &dir) {
-        Ok(scripts) => store::uuu(t, cli.uuu.as_deref()).await.map(|u| (scripts, u)),
+    // FUN_1402f7190: the folder (Destination when none is writable, 0x1402f722a), the scripts,
+    // then uuu; any failure is the "No uuu in path" one.
+    let prepared = match store::destination() {
+        Ok(dir) => {
+            let scripts = store::install_scripts(t, &dir);
+            store::uuu(t, cli.uuu.as_deref()).await.map(|u| (scripts, u))
+        }
         Err(e) => Err(e),
     };
     let (scripts, uuu) = match prepared {

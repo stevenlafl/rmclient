@@ -3808,6 +3808,7 @@ dependencies = [
  "reqwest",
  "rfd",
  "roxmltree",
+ "semver",
  "serde",
  "serde_json",
  "sha1",
