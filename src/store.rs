@@ -1,4 +1,4 @@
-//! Our device identity and device token, one file per cloud:
+//! Our device identity, device token and user token, one file per cloud:
 //! $XDG_CONFIG_HOME/rmclient/<profile>.json (default ~/.config).
 //! RMCLIENT_CONFIG_HOME and RMCLIENT_DATA_HOME, when set, replace the XDG base folders for
 //! rmclient alone: tests use them so the browser that xdg-open starts still sees the user's
@@ -17,6 +17,9 @@ pub struct Profile {
     /// Generated once; the cloud addresses this client by it (sourceDeviceID, targetClientId).
     pub device_id: String,
     pub device_token: Option<String>,
+    /// The last user token, as the app keeps it in QSettings `UserToken` (dialogs.md 2.2, 2.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_token: Option<String>,
 }
 
 pub fn profile_name(cloud: &Cloud) -> String {
@@ -44,7 +47,7 @@ pub fn load(cloud: &Cloud) -> Result<Profile> {
     match std::fs::read(&p) {
         Ok(b) => serde_json::from_slice(&b).with_context(|| format!("reading {}", p.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(Profile { device_id: uuid::Uuid::new_v4().to_string(), device_token: None })
+            Ok(Profile { device_id: uuid::Uuid::new_v4().to_string(), device_token: None, user_token: None })
         }
         Err(e) => Err(e.into()),
     }

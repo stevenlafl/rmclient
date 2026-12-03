@@ -54,7 +54,7 @@ impl Session {
 }
 
 fn fresh(id: &str) -> Profile {
-    Profile { device_id: id.into(), device_token: None }
+    Profile { device_id: id.into(), device_token: None, user_token: None }
 }
 
 #[tokio::test]
@@ -72,13 +72,27 @@ async fn login_pairs_gets_a_user_token_and_starts_the_engine() {
     let p = store::load(&Cloud::Bench(base.clone())).unwrap();
     assert_eq!(p.device_id, "login-ok");
     assert!(p.device_token.is_some());
+    assert_eq!(p.user_token.as_deref(), Some(raw.as_str()), "kept as QSettings UserToken");
+}
+
+#[tokio::test]
+async fn a_stored_user_token_is_used_at_start_without_user_new() {
+    let base = bench().await;
+    let mut api = pair_on_bench(&base, "login-kept", "desktop-windows").await.unwrap();
+    let (status, raw, _) = api.user_new().await.unwrap();
+    assert_eq!(status, 200);
+    let mut s = start(&base, Profile { device_id: "login-kept".into(), device_token: api.device_token.clone(), user_token: Some(raw.clone()) });
+    // No user/new: only a fetch reports DeviceMissing(false) before the token.
+    assert_eq!(s.next().await, Event::UserToken(raw));
+    assert_eq!(*s.switches.lock().unwrap(), vec![true]);
+    assert!(tokio::time::timeout(Duration::from_millis(300), s.events.recv()).await.is_err(), "nothing else at start");
 }
 
 #[tokio::test]
 async fn a_stored_device_token_fetches_a_user_token_at_start() {
     let base = bench().await;
     let api = pair_on_bench(&base, "login-stored", "desktop-windows").await.unwrap();
-    let mut s = start(&base, Profile { device_id: "login-stored".into(), device_token: api.device_token.clone() });
+    let mut s = start(&base, Profile { device_id: "login-stored".into(), device_token: api.device_token.clone(), user_token: None });
     assert_eq!(s.next().await, Event::DeviceMissing(false));
     assert!(matches!(s.next().await, Event::UserToken(_)));
     assert_eq!(*s.switches.lock().unwrap(), vec![true]);
@@ -127,7 +141,7 @@ async fn logout_clears_the_token_stops_the_engine_and_deletes_the_device() {
     assert_eq!(s.next().await, Event::LoggedOut);
     assert_eq!(*s.switches.lock().unwrap(), vec![true, false]);
     let p = store::load(&Cloud::Bench(base.clone())).unwrap();
-    assert_eq!((p.device_id.as_str(), p.device_token.is_none()), ("login-out", true));
+    assert_eq!((p.device_id.as_str(), p.device_token.is_none(), p.user_token.is_none()), ("login-out", true, true));
     // device/delete reached the bench: the old token no longer gets a user token.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut api = Api::new(Cloud::Bench(base.clone()), "login-out".into(), Some(token)).unwrap();

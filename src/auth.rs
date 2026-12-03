@@ -70,9 +70,14 @@ pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver
         }
     };
     let mut a = Auth { cloud, profile, api, events, engine, engine_running: false, refreshing: false, retry_count: 0, next_fetch: None, tokens: tokio::sync::watch::channel(None).0 };
-    // At start with a stored device token the app fetches a user token.
-    if a.api.device_token.is_some() {
-        a.refresh_auth_token().await;
+    // The constructor reads QSettings `UserToken` and sets it (FUN_14007c630, setUserToken
+    // FUN_140089710); setDeviceId (FUN_14007c0c0) then fetches one only when none was stored.
+    // A stored token that is close to expiry is refreshed at once by its timer.
+    let stored = a.profile.user_token.clone().and_then(|raw| UserToken::parse(&raw).ok());
+    match stored {
+        Some(t) => a.set_user_token(t),
+        None if a.api.device_token.is_some() => a.refresh_auth_token().await,
+        None => {}
     }
     loop {
         let wake = a.next_fetch;
@@ -131,8 +136,35 @@ impl Auth {
         self.fetch_user_token().await;
     }
 
+    /// FUN_14007c630: save QSettings `UserToken`, then UserToken::setUserToken (parse the
+    /// expiry, arm the refresh) and authTokenChanged, which starts the engine the first time.
+    fn set_user_token(&mut self, token: UserToken) {
+        if self.profile.user_token.as_deref() != Some(token.raw.as_str()) {
+            self.profile.user_token = Some(token.raw.clone());
+            if let Err(e) = store::save(&self.cloud, &self.profile) {
+                log::error!("cannot store the user token: {e:#}");
+            }
+        }
+        self.schedule_refresh(&token);
+        self.api.set_user_token(Some(token.clone()));
+        self.tokens.send_replace(Some(token.clone()));
+        self.emit(Event::UserToken(token.raw.clone()));
+        if !self.engine_running {
+            let mut api = self.api.clone().with_shared_token(self.tokens.subscribe());
+            api.set_user_token(Some(token));
+            (self.engine)(Some(api));
+            self.engine_running = true;
+        }
+    }
+
+    /// clearUserToken (FUN_14007c270): when a token is held, the setting goes too.
     fn clear_user_token(&mut self) {
         log::info!("Clearing user token");
+        if self.profile.user_token.take().is_some()
+            && let Err(e) = store::save(&self.cloud, &self.profile)
+        {
+            log::error!("cannot clear the stored user token: {e:#}");
+        }
         self.api.set_user_token(None);
         self.tokens.send_replace(None);
         self.next_fetch = None;
@@ -164,16 +196,7 @@ impl Auth {
             }
             self.refreshing = false;
             self.emit(Event::DeviceMissing(false));
-            self.schedule_refresh(&token);
-            self.api.set_user_token(Some(token.clone()));
-            self.tokens.send_replace(Some(token.clone()));
-            self.emit(Event::UserToken(token.raw.clone()));
-            if !self.engine_running {
-                let mut api = self.api.clone().with_shared_token(self.tokens.subscribe());
-                api.set_user_token(Some(token));
-                (self.engine)(Some(api));
-                self.engine_running = true;
-            }
+            self.set_user_token(token);
             return;
         }
         log::warn!("User token error: {status}, {body}");
