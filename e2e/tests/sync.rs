@@ -168,8 +168,8 @@ async fn download_mirrors_the_cloud() {
     assert!(!lib.join(format!("{folder}.metadata")).exists(), "removed entry's files are gone");
 
     // The headers every sync request carries.
-    let log: Vec<[String; 5]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
-    let ours: Vec<&[String; 5]> = log.iter().filter(|l| l[3] == d.t.sync_id).collect();
+    let log: Vec<[String; 6]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    let ours: Vec<&[String; 6]> = log.iter().filter(|l| l[3] == d.t.sync_id).collect();
     assert!(!ours.is_empty());
     assert!(uuid_without_braces(&d.t.sync_id));
     assert!(ours.iter().all(|l| l[4] == "0"), "rm-batch-number 0");
@@ -314,8 +314,8 @@ async fn local_edits_upload() {
     // The root PUT's x-goog-hash is over the hash string (the bench rejects anything else), and
     // the blobs went up before the schemas, the schemas before the root.
     let c = reqwest::Client::new();
-    let log: Vec<[String; 5]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
-    let puts: Vec<&[String; 5]> = log.iter().filter(|l| l[0] == "PUT" && l[3] == a.t.sync_id).collect();
+    let log: Vec<[String; 6]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    let puts: Vec<&[String; 6]> = log.iter().filter(|l| l[0] == "PUT" && l[3] == a.t.sync_id).collect();
     let pos = |n: &str| puts.iter().position(|l| l[2] == n).unwrap_or_else(|| panic!("no PUT of {n}"));
     assert!(pos(&format!("{doc}/p2.rm")) < pos(&format!("{doc}.docSchema")));
     assert!(pos(&format!("{doc}.docSchema")) < pos("root.docSchema"));
@@ -507,7 +507,7 @@ async fn local_edits_upload() {
 
     // An emptied library (tree kept) is not a delete: no tombstones, so it all comes back and
     // the root does not move.
-    let before = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json::<Vec<[String; 5]>>().await.unwrap().len();
+    let before = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json::<Vec<[String; 6]>>().await.unwrap().len();
     for f in std::fs::read_dir(&lib).unwrap().flatten() {
         let p = f.path();
         if p.is_dir() { std::fs::remove_dir_all(&p).unwrap() } else { std::fs::remove_file(&p).unwrap() }
@@ -516,7 +516,7 @@ async fn local_edits_upload() {
     assert_eq!((o.files_uploaded, o.entries_removed), (0, 0), "{o:?}");
     assert_eq!(read(&lib, &format!("{doc}.metadata")), tablet_name);
     assert_eq!(read(&lib, &format!("{folder}.metadata")), fmeta);
-    let log: Vec<[String; 5]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    let log: Vec<[String; 6]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
     assert!(!log[before..].iter().any(|l| l[0] == "PUT"), "no writes after an emptied library");
 
     // Removal: delete the folder with its tombstone, as the app's delete does, with a 412 on
@@ -528,7 +528,7 @@ async fn local_edits_upload() {
     let o = a.run(&user).await.unwrap();
     assert_eq!(o.entries_removed, 1, "{o:?}");
     assert!(!lib.join(format!("{folder}.tombstone")).exists(), "tombstone cleared");
-    let log: Vec<[String; 5]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    let log: Vec<[String; 6]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
     let root_puts = log.iter().filter(|l| l[0] == "PUT" && l[1] == "/sync/v3/root").count();
     assert!(root_puts >= 3, "first upload, the 412, the retry: {root_puts}");
     let o = b.run(&user).await.unwrap();
@@ -617,15 +617,58 @@ async fn lost_blobs_are_uploaded_again() {
     let o = d.run_with(&user, &rmclient::sync::Request { logout: true, entries: vec![] }).await.unwrap();
     assert_eq!((o.files_uploaded, o.entries_uploaded), (1, 1), "{o:?}");
     assert_eq!(recovered().await, vec![sha(&page), sha(&content)]);
-    let log: Vec<[String; 5]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    let log: Vec<[String; 6]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
     assert_eq!(log.iter().filter(|l| l[1] == "/sync/v3/check-files").count(), 1, "one entry, one job");
 
-    // An entry sync (requestEntrySync's ids) checks just those entries, reason Archive.
+    // An entry sync sends no check-files: reason Archive only goes with the archive set, which
+    // nothing fills on desktop (sync-cloud.md row 3). A silently lost blob stays lost until
+    // logout.
     let meta_body = read(&d.library, &format!("{doc}.metadata"));
     c.post(base.join("/bench/v1/sync/drop").unwrap()).json(&json!({"hash": sha(&meta_body), "announce": false})).send().await.unwrap();
     let other = "55555555-5555-4555-8555-555555555555";
     let o = d.run_with(&user, &rmclient::sync::Request { logout: false, entries: vec![other.into(), doc.into()] }).await.unwrap();
-    assert_eq!((o.files_uploaded, o.entries_uploaded), (1, 1), "{o:?}");
-    assert_eq!(recovered().await.last(), Some(&sha(&meta_body)));
+    assert_eq!((o.files_uploaded, o.entries_uploaded), (0, 0), "{o:?}");
+    let log: Vec<[String; 6]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    assert_eq!(log.iter().filter(|l| l[1] == "/sync/v3/check-files").count(), 1, "still only the logout run's");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// rm-parent-hash goes on a document's blob uploads only in Limited mode (`sync:fox`), and a
+/// token with no sync scope does not sync at all (sync-cloud.md row 2).
+#[tokio::test(flavor = "multi_thread")]
+async fn parent_hash_follows_the_sync_scope() {
+    for (scopes, expect) in [("sync:fox", true), ("sync:tortoise", false)] {
+        let cfg = rmbench::Config { scopes: scopes.into(), ..Default::default() };
+        let addr = rmbench::spawn("127.0.0.1:0", cfg).await.unwrap();
+        let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+        let mut tablet_api = paired(&base, "SERIAL-P", "remarkable").await;
+        let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+        let desk = paired(&base, "desk-p", "desktop-windows").await;
+        let user = desk.user.as_ref().unwrap().user_id();
+        let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("parent-{scopes}-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json") };
+        let doc = "11111111-1111-4111-8111-111111111111";
+        let mut docs = BTreeMap::new();
+        docs.insert(doc.to_owned(), vec![(format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()), (format!("{doc}.metadata"), meta("Notes", "DocumentType", ""))]);
+        w.publish(&docs).await;
+        a.run(&user).await.unwrap();
+        std::fs::create_dir_all(a.library.join(doc)).unwrap();
+        std::fs::write(a.library.join(format!("{doc}/p2.rm")), b"page two").unwrap();
+        a.run(&user).await.unwrap();
+        let log: Vec<[String; 6]> = reqwest::Client::new().get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+        let put = log.iter().find(|l| l[0] == "PUT" && l[2] == format!("{doc}/p2.rm")).expect("page uploaded");
+        assert_eq!(!put[5].is_empty(), expect, "{scopes}: {put:?}");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    let cfg = rmbench::Config { scopes: "sync:default".into(), ..Default::default() };
+    let addr = rmbench::spawn("127.0.0.1:0", cfg).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let desk = paired(&base, "desk-n", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("nosync-{}", std::process::id()));
+    let mut a = Syncer { t: Transport::new(desk).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json") };
+    assert!(a.run(&user).await.is_err(), "no sync scope, no sync");
+    std::fs::remove_dir_all(&tmp).ok();
 }

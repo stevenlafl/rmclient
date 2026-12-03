@@ -21,7 +21,7 @@ use url::Url;
 use crate::content;
 use crate::pageconflict;
 
-use crate::api::{Api, Cloud};
+use crate::api::{ProtocolFlag, Api, Cloud};
 
 pub const ERROR_PREFIX: &str = "https://errors.cloud.remarkable.com/";
 const EMPTY_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -588,9 +588,12 @@ pub fn schema_text(version: u32, id: &str, hints: u32, children: &[Child]) -> St
             t.push_str(&format!("{}:{:x}:{}:{}:{}\n", c.hash, c.hints, c.name, c.subfiles, c.size));
         }
     } else {
+        // The top bit marks a directory entry: set on root index lines, 0 on an entry's file
+        // lines (docs/traces/sync-cloud.md row 10).
+        let bit = if id == "." { "80000000" } else { "0" };
         t.push_str("3\n");
         for c in children {
-            t.push_str(&format!("{}:80000000:{}:{}:{}\n", c.hash, c.name, c.subfiles, c.size));
+            t.push_str(&format!("{}:{bit}:{}:{}:{}\n", c.hash, c.name, c.subfiles, c.size));
         }
     }
     t
@@ -709,10 +712,10 @@ impl std::error::Error for ChangedDuringSync {}
 /// rm-parent-hash for an entry's blob uploads (createFileUpload FUN_1402773c0, sync.md PUT
 /// /sync/v3/files): the entry schema's hash on the server (node slot 2, +0x40), when the server
 /// has the entry and the local `.metadata` reads as a document (metadataFileIsDocument
-/// FUN_140272fe0: the metadata reader's type 1). The app also needs a run mode, the sync
-/// context's virtual +0x28, to be 1, and no MissingUpstream mark on the entry. rmclient never
-/// marks MissingUpstream, and assumes its runs are mode 1: which run that value names was not
-/// traced (ISSUES.md).
+/// FUN_140272fe0: the metadata reader's type 1). The caller also checks the two other
+/// conditions: the protocol flag is Limited (`sync:fox`; the sync context's virtual +0x28 is
+/// m_sync.protocolFlag(), docs/traces/sync-cloud.md row 2), and the entry has no
+/// MissingUpstream mark.
 fn parent_hash(library: &Path, id: &str, server: Option<&Entry>) -> Option<String> {
     let s = server.filter(|e| !e.hash.is_empty())?;
     let meta = std::fs::read(library.join(format!("{id}.metadata"))).ok()?;
@@ -879,10 +882,11 @@ impl Syncer {
 
     /// RequestMissingHashes (state 4; request-missing-hashes.cpp FUN_1401f77f0): hashes the
     /// server says it lacks. GET /sync/v3/missing when the root reply had hasMissingHashes
-    /// (DownloadMissingHashesJob FUN_1402b0460), and POST /sync/v3/check-files: on a logout run
-    /// for every server entry with reason Logout ("Logout request - checking {} entries"),
-    /// otherwise for the request's entry ids with reason Archive (enum 2 in the table at
-    /// 0x141018b88: Other, Logout, Archive). Per
+    /// (DownloadMissingHashesJob FUN_1402b0460), and POST /sync/v3/check-files on a logout run
+    /// for every server entry with reason Logout ("Logout request - checking {} entries").
+    /// Reason Archive goes only to the request's archive set (+0x20), which on desktop nothing
+    /// fills (Library::requestEntryLocality has no caller), so an entry sync sends none
+    /// (docs/traces/sync-cloud.md row 3). Per
     /// entry (addCheckMissingHashJobsForEntry FUN_1401f7ed0, FUN_1401fa740) `files` is the
     /// entry schema's server hash, then each of its files' server hashes, in jobs of at most
     /// 500 (FUN_1402af670: a job holding 500 is sent and a new one started); `filename` is the
@@ -902,7 +906,7 @@ impl Syncer {
             log::info!("Logout request - checking {} entries", server.order.len());
             (server.order.clone(), "Logout")
         } else {
-            (req.entries.clone(), "Archive")
+            (Vec::new(), "Archive")
         };
         {
             for id in &ids {
@@ -993,6 +997,10 @@ impl Syncer {
     }
 
     async fn run_once(&mut self, user: &str, req: &Request) -> Result<Outcome> {
+        let flag = self.t.api.user.as_ref().map_or(ProtocolFlag::None, crate::api::UserToken::protocol_flag);
+        // No helper exists for None: the app never syncs ("m_config.protocolFlag !=
+        // ProtocolFlag::None").
+        ensure!(flag != ProtocolFlag::None, "no sync protocol in the user token's scopes");
         let (mut prev, had_tree) = Tree::load(&self.tree_file, user);
         if !had_tree {
             // cleanupFilesystem: a library with no tree for this user is someone else's.
@@ -1061,7 +1069,7 @@ impl Syncer {
             if entry_missing {
                 log::info!(" - found missing hash in server entry {id}.docSchema");
             }
-            let parent = if any_missing { None } else { parent_hash(&self.library, id, s) };
+            let parent = if any_missing || flag != ProtocolFlag::Limited { None } else { parent_hash(&self.library, id, s) };
             let mut recover = entry_missing;
             let local_entry = local.contains_key(&format!("{id}.metadata"));
             // Each file's page: the last .rm before it in name order. The app takes the last .rm
@@ -1293,7 +1301,9 @@ impl Syncer {
             tree_entries.push((id.clone(), e));
         }
 
-        // The root index: one line per entry, as the server had it if nothing changed.
+        // The root index: every node keeps its children sorted by name in byte order (one
+        // lower_bound find-or-create path, docs/traces/sync-cloud.md rows 5 and 6).
+        final_entries.sort_by(|a, b| a.0.cmp(&b.0));
         let lines: Vec<Child> = final_entries
             .iter()
             .map(|(id, e)| Child { hash: e.hash.clone(), hints: e.hints, name: id.clone(), subfiles: e.files.len() as u64, size: e.size() })
@@ -1457,6 +1467,14 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
     // Startup and login request a full sync.
     let mut req = Request::default();
     loop {
+        if api.user_token().await.is_ok() && api.user.as_ref().map(crate::api::UserToken::protocol_flag) == Some(ProtocolFlag::None) {
+            // requestProtocol (FUN_140120350) returns before building the helper: no runs and
+            // no status until a token with a sync scope arrives.
+            log::info!(" - set protocolFlag to 0: not syncing");
+            let Some(next) = kicks.recv().await else { return };
+            req.merge(next);
+            continue;
+        }
         status(Status::Syncing);
         let r = async {
             api.user_token().await?;

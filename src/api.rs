@@ -25,6 +25,14 @@ pub enum Cloud {
     Bench(Url),
 }
 
+/// rmsync::ProtocolFlag (names at 0x141003268).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtocolFlag {
+    None = 0,
+    Limited = 1,
+    Full = 2,
+}
+
 #[derive(Clone, Debug)]
 pub struct UserToken {
     pub raw: String,
@@ -68,6 +76,26 @@ impl UserToken {
         let claims = self.raw.split('.').nth(1).and_then(|p| B64.decode(p.trim_end_matches('=')).ok());
         let v: Value = claims.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
         v["scopes"].as_str().unwrap_or_default().split(' ').any(|s| s == "docedit")
+    }
+
+    /// rmsync::ProtocolFlag from the `scopes` claim (FeatureToggles FUN_14036ee80): the first
+    /// scope containing `sync`, split on `:` into exactly two parts, gives Full for `tortoise`
+    /// and Limited for `fox`; anything else is None, and with None the app builds no sync
+    /// helper, so it never syncs (docs/traces/sync-cloud.md row 2).
+    pub fn protocol_flag(&self) -> ProtocolFlag {
+        let claims = self.raw.split('.').nth(1).and_then(|p| B64.decode(p.trim_end_matches('=')).ok());
+        let v: Value = claims.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        let scopes = v["scopes"].as_str().unwrap_or_default();
+        let Some(scope) = scopes.split(' ').filter(|s| !s.is_empty()).find(|s| s.contains("sync")) else { return ProtocolFlag::None };
+        match scope.split(':').collect::<Vec<_>>().as_slice() {
+            [_, "tortoise"] => ProtocolFlag::Full,
+            [_, "fox"] => ProtocolFlag::Limited,
+            [_, _] => ProtocolFlag::None,
+            _ => {
+                log::warn!("Failed parsing scoped value: sync ({scope})");
+                ProtocolFlag::None
+            }
+        }
     }
 
     /// auth0-profile.UserID: the user id the sync tree is keyed by.
@@ -560,6 +588,12 @@ mod tests {
         assert!(edit("sync:fox docedit  hws"));
         assert!(!edit("DocEdit sync:fox"));
         assert!(!UserToken::parse(&jwt(json!({"exp": 1}))).unwrap().client_edit());
+        let flag = |scopes: &str| UserToken::parse(&jwt(json!({"exp": 1, "scopes": scopes}))).unwrap().protocol_flag();
+        assert_eq!(flag("docedit sync:tortoise"), ProtocolFlag::Full);
+        assert_eq!(flag("sync:fox hws"), ProtocolFlag::Limited);
+        assert_eq!(flag("sync:default sync:fox"), ProtocolFlag::None, "the first sync scope decides");
+        assert_eq!(flag(""), ProtocolFlag::None);
+        assert_eq!(flag("sync:fox:x"), ProtocolFlag::None);
     }
 
     #[test]
