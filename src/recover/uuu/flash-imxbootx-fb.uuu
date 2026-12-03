@@ -1,0 +1,12 @@
+# rmclient, for rm_recover steps FBWriteUBootA and FBWriteUBootB.
+# From NXP mfgtools eMMC scripts, Copyright 2018 NXP, BSD-3-Clause: see NOTICE (rmclient,
+# client/src/recover/uuu/NOTICE; also in the release tarball).
+# Positional arguments, in this order (uuu takes them from the declarations below):
+# @_imxboot   | the -imx-boot file
+# @_partition | the fastboot partition to write: bootloader or bootloader_b
+
+FB: ucmd setenv fastboot_dev mmc
+FB: ucmd setenv mmcdev ${emmc_dev}
+FB: ucmd mmc dev ${emmc_dev}
+FB: flash -scanterm -scanlimited 0x800000 _partition _imxboot
+FB: done

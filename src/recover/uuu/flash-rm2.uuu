@@ -1,0 +1,14 @@
+uuu_version 1.5.165
+# rmclient. rm_recover writes this one out but no step runs it (reMarkable 2).
+# From NXP mfgtools eMMC scripts, Copyright 2018 NXP, BSD-3-Clause: see NOTICE (rmclient,
+# client/src/recover/uuu/NOTICE; also in the release tarball).
+# Positional arguments, in this order (uuu takes them from the declarations below):
+# @_wic     | the whole-disk .wic image
+# @_option  | an option for the flash, -raw2sparse
+
+FB: ucmd setenv fastboot_dev mmc
+FB: ucmd setenv mmcdev ${emmc_dev}
+FB: ucmd mmc dev ${emmc_dev}
+FB[-t 300000]: flash _option all _wic
+FB: acmd reset
+FB: done

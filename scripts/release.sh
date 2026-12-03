@@ -30,9 +30,9 @@ feed="https://github.com/$repo/releases/latest/download/appcast.xml"
 
 mkdir -p "$out"
 tarball="rmclient-$version-linux-$arch.tar.gz"
-# rm_recover ships beside rmclient, where its Recovery page looks. reMarkable's uuu scripts
-# do not ship (scripts/extract-uuu-scripts.py makes them from rm_recover.exe).
-tar -C "$here/target/release" -czf "$out/$tarball" rmclient rm_recover
+# rm_recover ships beside rmclient, where its Recovery page looks. Its uuu scripts are built
+# into it (src/recover/uuu, under NXP's BSD-3-Clause notice there).
+tar -czf "$out/$tarball" -C "$here/target/release" rmclient rm_recover -C "$here/src/recover/uuu" NOTICE
 length=$(stat -c %s "$out/$tarball")
 
 python3 -I - "$version" "https://github.com/$repo/releases/download/v$version/$tarball" "$os_arch" "$length" "$notes" "$out/appcast.xml" <<'PY'

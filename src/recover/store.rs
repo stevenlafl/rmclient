@@ -118,32 +118,26 @@ pub async fn uuu(tracer: &Tracer, over: Option<&str>, dir: &Path) -> Result<Path
     Ok(p)
 }
 
-/// The five scripts rm_recover.exe embeds (rust-embed table 0x140621740), by name and SHA-256.
-/// They are reMarkable's, so they are not in this repo: client/scripts/extract-uuu-scripts.py
-/// copies them out of rm_recover.exe into the folder this reads (RM_RECOVER_SCRIPTS, else
-/// `uuu-scripts` beside the binary).
+/// The five scripts rm_recover.exe embeds (rust-embed table 0x140621740), by the names its steps
+/// use. These are rmclient's own (src/recover/uuu, NOTICE), written to issue the same uuu
+/// commands with the same positional arguments as reMarkable's; tests/uuu_scripts.rs checks
+/// that against rm_recover.exe when it is extracted.
 pub const SCRIPTS: [(&str, &str); 5] = [
-    ("flash-all-sdps.uuu", "70745c2283f72bad54e748f6eff7310ce887f866d447c1ebe629a4e9a2ba62d5"),
-    ("flash-all.uuu", "191ae51d2cac2e0cb356da7f2bbf18664809bece7f80779210e6e073036f3afd"),
-    ("flash-imxbootx-fb.uuu", "3e48dba5dcebe4a666f11843f0a1d0b46a8007b931e95a552819683fc899b9e6"),
-    ("flash-rm2.uuu", "91b2d6770c11bcd8123ec29c5eea87e17c9a767c3ae1f567e4f212de2e3b9d3f"),
-    ("flash-rootfs.uuu", "564cce0135149956544377bfe8ab2933f6adce3104e7d6aede6d23df242fe4ba"),
+    ("flash-all-sdps.uuu", include_str!("uuu/flash-all-sdps.uuu")),
+    ("flash-all.uuu", include_str!("uuu/flash-all.uuu")),
+    ("flash-imxbootx-fb.uuu", include_str!("uuu/flash-imxbootx-fb.uuu")),
+    ("flash-rm2.uuu", include_str!("uuu/flash-rm2.uuu")),
+    ("flash-rootfs.uuu", include_str!("uuu/flash-rootfs.uuu")),
 ];
 
-pub fn scripts_source() -> PathBuf {
-    std::env::var_os("RM_RECOVER_SCRIPTS").map(PathBuf::from).unwrap_or_else(|| {
-        let exe = std::env::current_exe().unwrap_or_default();
-        exe.parent().unwrap_or(Path::new(".")).join("uuu-scripts")
-    })
-}
-
 /// FUN_1402f7190: each script into `<artifacts>/uuu-scripts`, skipped when already there
-/// (download.rs:164, 170, 172). The source copy must match its SHA-256.
+/// (download.rs:164, 170, 172). The logged hash is the SHA-256 of our script, where the exe logs
+/// its own.
 pub fn install_scripts(tracer: &Tracer, dir: &Path) -> Result<PathBuf> {
     let target = dir.join("uuu-scripts");
     std::fs::create_dir_all(&target)?;
-    let src = scripts_source();
-    for (name, sum) in SCRIPTS {
+    for (name, text) in SCRIPTS {
+        let sum = hex::encode(Sha256::digest(text.as_bytes()));
         tracer.event(
             Level::Debug,
             DOWNLOAD,
@@ -161,13 +155,7 @@ pub fn install_scripts(tracer: &Tracer, dir: &Path) -> Result<PathBuf> {
             &format!("target {} missing - here should we extract the uuu script file <>...", t.display()),
             &[],
         );
-        let b = std::fs::read(src.join(name))
-            .with_context(|| format!("{name} not in {} (client/scripts/extract-uuu-scripts.py)", src.display()))?;
-        let got = hex::encode(Sha256::digest(&b));
-        if got != sum {
-            bail!("{name}: SHA-256 {got}, expected {sum}");
-        }
-        std::fs::write(&t, b)?;
+        std::fs::write(&t, text)?;
     }
     Ok(target)
 }

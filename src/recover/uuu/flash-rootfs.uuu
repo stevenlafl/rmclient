@@ -1,0 +1,14 @@
+uuu_version 1.4.149
+# rmclient, for rm_recover steps FBFlashRootfsA and FBFlashRootfsB.
+# From NXP mfgtools eMMC scripts, Copyright 2018 NXP, BSD-3-Clause: see NOTICE (rmclient,
+# client/src/recover/uuu/NOTICE; also in the release tarball).
+# Positional arguments, in this order (uuu takes them from the declarations below):
+# @_part    | the fastboot partition to write: root_a or root_b
+# @_img     | the root filesystem image, as archive/* so uuu decompresses it
+# @_option  | an option for the flash, -raw2sparse
+
+FB: ucmd setenv fastboot_dev mmc
+FB: ucmd setenv mmcdev ${emmc_dev}
+FB: ucmd mmc dev ${emmc_dev}
+FB[-t 60000]: flash _option _part _img
+FB: done

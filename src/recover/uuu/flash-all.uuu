@@ -1,0 +1,25 @@
+uuu_version 1.4.149
+# rmclient, for rm_recover reset on i.MX8MM tablets (step FBFlashAll).
+# From NXP mfgtools eMMC scripts, Copyright 2018 NXP, BSD-3-Clause: see NOTICE (rmclient,
+# client/src/recover/uuu/NOTICE; also in the release tarball).
+# Positional arguments, in this order (uuu takes them from the declarations below):
+# @_imxboot | the -imx-boot file: SPL, U-Boot and the rest of the boot image
+# @_wic     | the whole-disk .wic image, as archive/* so uuu decompresses it
+# @_option  | an option for the big flash, -raw2sparse
+
+# Load the SPL through the i.MX8MM boot ROM, then the rest of the boot image through the SPL.
+SDP: boot -f _imxboot
+SDPV: delay 1000
+SDPV: write -f _imxboot -skipspl
+SDPV: jump
+
+# U-Boot fastboot from here: select the eMMC, write the disk, then the boot partition.
+FB: ucmd setenv fastboot_dev mmc
+FB: ucmd setenv mmcdev ${emmc_dev}
+FB: ucmd mmc dev ${emmc_dev}
+FB[-t 300000]: flash _option all _wic
+FB: flash -scanterm -scanlimited 0x800000 bootloader _imxboot
+# Boot from the first boot partition, keeping the board's ack setting (0 when unset).
+FB: ucmd if env exists emmc_ack; then ; else setenv emmc_ack 0; fi;
+FB: ucmd mmc partconf ${emmc_dev} ${emmc_ack} 1 0
+FB: done

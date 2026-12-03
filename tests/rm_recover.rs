@@ -49,6 +49,19 @@ fn serve(dir: PathBuf) -> String {
     format!("http://{addr}")
 }
 
+/// Writing a script and running one race on Linux: a child forked while another test's script
+/// is open for writing holds that handle until it execs, and running the script meanwhile fails
+/// with ETXTBSY ("text file busy"). Scripts are written under the write lock; children are
+/// spawned under the read lock.
+static SPAWN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn put_exec(p: &Path, b: &[u8]) {
+    let _w = SPAWN.write().unwrap_or_else(|e| e.into_inner());
+    put(p, b);
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn put(p: &Path, b: &[u8]) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, b).unwrap();
@@ -72,14 +85,9 @@ fn rig(tag: &str) -> Rig {
         put(&b.join(format!("device/3.28.0.172/public/chiappa/{n}/{n}{suffix}")), body.as_bytes());
     }
     let tmp = root.join("tmp");
-    // The scripts are reMarkable's and not in the repo; pre-placed stand-ins take the
-    // "exist, skipping extraction" path.
-    for s in ["flash-all-sdps.uuu", "flash-all.uuu", "flash-imxbootx-fb.uuu", "flash-rm2.uuu", "flash-rootfs.uuu"] {
-        put(&tmp.join("reMarkable/data/uuu-scripts").join(s), b"stand-in\n");
-    }
     let log = root.join("uuu.log");
     let uuu = root.join("uuu");
-    put(
+    put_exec(
         &uuu,
         format!(
             "#!/bin/sh\necho \"$*\" >> '{log}'\necho progress\necho note >&2\ncase \"$*\" in\n  *\"$FAIL_ON\"*) [ -n \"$FAIL_ON\" ] && exit 3;;\nesac\ncase \"$*\" in\n  *\"acmd reset\"*) echo 1040 > '{pid}';;\nesac\nexit 0\n",
@@ -88,18 +96,16 @@ fn rig(tag: &str) -> Rig {
         )
         .as_bytes(),
     );
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&uuu, std::fs::Permissions::from_mode(0o755)).unwrap();
     Rig { bucket: serve(b), root, sysfs, tmp, uuu, log }
 }
 
 impl Rig {
     fn run(&self, args: &[&str], fail_on: &str) -> (bool, String) {
+        let _r = SPAWN.read().unwrap_or_else(|e| e.into_inner());
         let o = Command::new(env!("CARGO_BIN_EXE_rm_recover"))
             .args(args)
             .env("RM_RECOVER_SYSFS", &self.sysfs)
             .env("RM_RECOVER_BUCKET", &self.bucket)
-            .env("RM_RECOVER_SCRIPTS", self.root.join("no-scripts"))
             .env("RM_RECOVER_SECOND_MS", "1")
             .env("TMPDIR", &self.tmp)
             .env("FAIL_ON", fail_on)
@@ -143,6 +149,9 @@ fn restore_runs_the_tatsu_family_sequence_and_waits_for_restart() {
         ]
     );
     assert_eq!(std::fs::read(data.join(format!("{n}.ext4.verity.gz"))).unwrap(), b"rootfs");
+    // Our own scripts are written out on first use.
+    let ours = include_str!("../src/recover/uuu/flash-rootfs.uuu");
+    assert_eq!(std::fs::read_to_string(data.join("uuu-scripts/flash-rootfs.uuu")).unwrap(), ours);
     assert!(out.contains("\nDetected a device in recovery mode, status: OK\n"));
     assert!(out.contains("uuu.stderr: note\n"));
     assert!(out.contains("Device has restarted, it seems like the recovery was successful!"));
@@ -197,8 +206,9 @@ fn discovery_refuses_what_is_not_one_device_in_boot_rom_mode() {
     assert!(out.contains("Detected a device in recovery mode, status: OK"), "{out}");
     let (_, out) = r.run(&["--trace-json", "--usbpath", "9:9", "discover-device"], "");
     assert!(out.contains("No device in recovery mode detected, status: FAIL") && out.contains(r#""usb_id":"UNKNOWN""#), "{out}");
+    put(&r.tmp.join("reMarkable/data/leftover.bin"), b"12345");
     let (_, out) = r.run(&["artifacts"], "");
-    assert!(out.contains("Artifacts dir: ") && out.contains("uuu-scripts") && out.contains("SUM: "), "{out}");
+    assert!(out.contains("Artifacts dir: ") && out.contains("leftover.bin") && out.contains("SUM: 5\n"), "{out}");
     let (_, out) = r.run(&["artifacts", "--clear"], "");
     assert!(out.ends_with("SUM: 0\n"), "{out}");
     let (_, out) = r.run(&["check-version"], "");
@@ -209,12 +219,13 @@ fn discovery_refuses_what_is_not_one_device_in_boot_rom_mode() {
 /// rmclient's Recovery page (src/recovery.rs) driving this binary, through a wrapper that sets
 /// the fakes, as the page runs `rm_recover --trace-json <command>`.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // SPAWN, below
 async fn the_recovery_page_reads_this_tool() {
     use rmclient::recovery::{Event, Outcome, State, run};
     let r = rig("page");
     device(&r.sysfs, "3-1.4", "2edd", "0140");
     let tool = r.root.join("rm_recover");
-    put(
+    put_exec(
         &tool,
         format!(
             "#!/bin/sh\nexport RM_RECOVER_SYSFS='{}' RM_RECOVER_BUCKET='{}' RM_RECOVER_SECOND_MS=1 TMPDIR='{}'\nexec '{}' --uuu '{}' --delay 0 \"$@\"\n",
@@ -226,13 +237,16 @@ async fn the_recovery_page_reads_this_tool() {
         )
         .as_bytes(),
     );
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut s = State::default();
     for (discover, command) in [(true, "discover-device"), (false, "restore")] {
         s.start(discover);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        run(tool.clone(), command, tx).await;
+        // Held across the await on purpose: run spawns inside, and this test's runtime is
+        // single-threaded, so nothing else here waits on the lock.
+        {
+            let _spawning = SPAWN.read().unwrap_or_else(|e| e.into_inner());
+            run(tool.clone(), command, tx).await;
+        }
         while let Ok(Event::Trace(t)) = rx.try_recv() {
             s.apply(discover, &t);
         }
