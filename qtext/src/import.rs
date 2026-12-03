@@ -5,8 +5,11 @@
 // is Format's, which like Qt's is order sensitive.
 // SPDX-License-Identifier: LGPL-3.0-only
 //
-// Lists, tables, images and horizontal rules return Unsupported: layout doesn't handle them yet
-// (docs/epub-port.md phases 2-4).
+// Lists are modelled as Qt keeps them: a list is a text object whose index a block format's
+// ObjectIndex names, and a block is in the list while its format names it (QTextBlockGroup).
+// A list whose last block leaves it is deleted (QTextBlockGroup::blockRemoved), and indices are
+// never reused (QTextFormatCollection::createObjectIndex). Tables, images and horizontal rules
+// return Unsupported: layout doesn't handle them yet (docs/epub-port.md phases 2-4).
 
 use crate::document::Block;
 use crate::format::{prop, Format, Value};
@@ -15,7 +18,6 @@ use crate::unicode::is_space;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unsupported {
-    List,
     Table,
     Image,
     HorizontalRule,
@@ -54,6 +56,45 @@ pub struct Imported {
     pub title: Option<String>,
     /// The body's background, which the importer moves onto the root frame format.
     pub root_frame_background: Option<Value>,
+    /// Text objects by index: lists, and None for a deleted list or the root frame.
+    pub objects: Vec<Option<Format>>,
+}
+
+/// QTextHtmlImporter::List.
+struct List {
+    format: Format,
+    list_node: usize,
+    /// The QPointer<QTextList>: the object index once created.
+    list: Option<i32>,
+}
+
+/// QTextFormat::objectIndex: -1 unless the property holds an int.
+fn object_index(f: &Format) -> i32 {
+    match f.get(prop::OBJECT_INDEX) {
+        Some(Value::Int(i)) => *i,
+        _ => -1,
+    }
+}
+
+/// QTextFormat::setObjectIndex.
+fn set_object_index(f: &mut Format, i: i32) {
+    if i == -1 {
+        f.clear(prop::OBJECT_INDEX);
+    } else {
+        f.set_int(prop::OBJECT_INDEX, i);
+    }
+}
+
+/// nextListStyle: disc to circle to square.
+fn next_list_style(s: i32) -> i32 {
+    use crate::html::list_style::*;
+    if s == DISC {
+        CIRCLE
+    } else if s == CIRCLE {
+        SQUARE
+    } else {
+        s
+    }
 }
 
 struct Importer<'p, 'r> {
@@ -73,6 +114,11 @@ struct Importer<'p, 'r> {
     root_frame_background: Option<Value>,
     /// The body's charFormat with its background cleared (processSpecialNodes const_casts it).
     node_char_formats: Vec<Option<Format>>,
+    lists: Vec<List>,
+    /// QTextDocumentPrivate's objects by index (objFormats' length is the next index).
+    objects: Vec<Option<Format>>,
+    /// Whether rootFrame() has run since clear(); it takes the next object index.
+    root_frame_created: bool,
 }
 
 /// QTextHtmlImporter's constructor plus import(): parse `html` and build the document.
@@ -114,6 +160,9 @@ pub fn set_html(html: &str, resources: &dyn Resources, css: crate::css_glue::Css
         title: None,
         root_frame_background: None,
         node_char_formats: vec![None; parser.count()],
+        lists: vec![],
+        objects: vec![],
+        root_frame_created: false,
     };
     imp.import()?;
     let blocks = imp
@@ -129,7 +178,7 @@ pub fn set_html(html: &str, resources: &dyn Resources, css: crate::css_glue::Css
             Block { text: b.text, format: b.format, char_format: b.char_format, ranges }
         })
         .collect();
-    Ok(Imported { blocks, title: imp.title, root_frame_background: imp.root_frame_background })
+    Ok(Imported { blocks, title: imp.title, root_frame_background: imp.root_frame_background, objects: imp.objects })
 }
 
 fn index_of(hay: &[u16], needle: &[u16]) -> Option<usize> {
@@ -179,8 +228,41 @@ impl<'p, 'r> Importer<'p, 'r> {
             None => b.char_format.clone(),
         }
     }
+    /// QTextDocumentPrivate::setBlockFormat on the cursor's block, with the group bookkeeping:
+    /// a list the block leaves is deleted when no block is left in it.
     fn set_block_format(&mut self, f: Format) {
+        let old = object_index(&self.last().format);
+        let new = object_index(&f);
         self.last().format = f;
+        if old != new && self.live_list(old) && !self.blocks.iter().any(|b| object_index(&b.format) == old) {
+            self.objects[old as usize] = None;
+        }
+    }
+    /// QTextCursor::mergeBlockFormat.
+    fn merge_block_format(&mut self, modifier: &Format) {
+        let mut f = self.cursor_block_format();
+        f.merge(modifier);
+        self.set_block_format(f);
+    }
+    /// Whether object index i names a list that still exists.
+    fn live_list(&self, i: i32) -> bool {
+        i >= 0 && self.objects.get(i as usize).is_some_and(|o| o.is_some())
+    }
+    /// QTextDocumentPrivate::rootFrame(): creating it takes an object index.
+    fn root_frame(&mut self) {
+        if !self.root_frame_created {
+            self.root_frame_created = true;
+            self.objects.push(None);
+        }
+    }
+    /// QTextCursor::createList: a new list object, and the cursor's block joins it.
+    fn create_list(&mut self, format: Format) -> i32 {
+        let i = self.objects.len() as i32;
+        self.objects.push(Some(format));
+        let mut modifier = Format::block();
+        set_object_index(&mut modifier, i);
+        self.merge_block_format(&modifier);
+        i
     }
     fn set_block_char_format(&mut self, mut f: Format) {
         f.clear(prop::OBJECT_INDEX);
@@ -412,6 +494,7 @@ impl<'p, 'r> Importer<'p, 'r> {
             el::BODY => {
                 if let Some(bg) = node.char_format.get(prop::BACKGROUND_BRUSH) {
                     if crate::css_glue::brush_is_visible(bg) {
+                        self.root_frame();
                         self.root_frame_background = Some(bg.clone());
                         let mut cf = node.char_format.clone();
                         cf.clear(prop::BACKGROUND_BRUSH);
@@ -420,7 +503,46 @@ impl<'p, 'r> Importer<'p, 'r> {
                 }
                 self.compress = Ws::Remove;
             }
-            el::OL | el::UL => return Err(Unsupported::List),
+            el::OL | el::UL => {
+                let mut style = node.list_style;
+                if node.id == el::UL && !node.has_own_list_style && node.parent != 0 {
+                    let mut n = Some(node.parent);
+                    while let Some(i) = n {
+                        let pn = self.p.at(i);
+                        if pn.id == el::UL {
+                            style = next_list_style(node.list_style);
+                        }
+                        n = if pn.parent != 0 { Some(pn.parent) } else { None };
+                    }
+                }
+                // QTextListFormat(): indent 1, start 1; then the importer's setters.
+                let mut f = Format { format_type: crate::format::format_type::LIST, props: vec![] };
+                f.set_int(prop::LIST_INDENT, 1);
+                f.set_int(prop::LIST_START, 1);
+                f.set_int(prop::LIST_STYLE, style);
+                if let Some(s) = &node.text_list_number_prefix {
+                    f.set_str(prop::LIST_NUMBER_PREFIX, s);
+                }
+                if let Some(s) = &node.text_list_number_suffix {
+                    f.set_str(prop::LIST_NUMBER_SUFFIX, s);
+                }
+                if node.list_start != 1 {
+                    f.set_int(prop::LIST_START, node.list_start);
+                }
+                if node.has_css_list_indent {
+                    self.indent += node.css_list_indent;
+                    f.set_int(prop::LIST_INDENT, node.css_list_indent);
+                } else {
+                    self.indent += 1;
+                    f.set_int(prop::LIST_INDENT, self.indent);
+                }
+                self.lists.push(List { format: f, list_node: self.current, list: None });
+                self.compress = Ws::Remove;
+                // Broken HTML, <ul>Text here<li>Foo: only text makes the list a block of its own.
+                if crate::html::simplified_is_empty(&node.text) {
+                    return Ok(Next::NextNode);
+                }
+            }
             el::TABLE | el::TR => return Err(Unsupported::Table),
             el::IMG => return Err(Unsupported::Image),
             el::HR => return Err(Unsupported::HorizontalRule),
@@ -444,7 +566,18 @@ impl<'p, 'r> Importer<'p, 'r> {
         while depth > end_depth {
             let node = self.p.at(closed);
             match node.id {
-                // Tables and lists never get this far (process_special_nodes refuses them).
+                el::OL | el::UL => {
+                    if !self.lists.is_empty() {
+                        self.lists.pop();
+                        if node.has_css_list_indent {
+                            self.indent -= node.css_list_indent;
+                        } else {
+                            self.indent -= 1;
+                        }
+                        block_tag_closed = true;
+                    }
+                }
+                // Tables never get this far (process_special_nodes refuses them).
                 el::TR | el::TH | el::TD => {
                     block_tag_closed = true;
                     if node.id != el::TR {
@@ -521,8 +654,13 @@ impl<'p, 'r> Importer<'p, 'r> {
             modified_block = true;
         }
 
-        // Lists are refused, so lists.isEmpty() holds.
-        if node.id != el::LI && self.indent != 0 {
+        if node.id != el::LI
+            && self.indent != 0
+            && (self.lists.is_empty() || !self.has_block || {
+                let l = self.lists.last().expect("list").list;
+                !l.is_some_and(|i| self.live_list(i)) || object_index(&self.cursor_block_format()) != l.expect("list")
+            })
+        {
             block.set_int(prop::BLOCK_INDENT, self.indent);
             modified_block = true;
         }
@@ -555,6 +693,9 @@ impl<'p, 'r> Importer<'p, 'r> {
             }
         }
 
+        // The li branch below reads the block format as it was built here.
+        let block_top = block.double(prop::BLOCK_TOP_MARGIN);
+        let block_for_list = block.clone();
         if self.has_block && (!node.is_empty_paragraph || self.force_block_merging) {
             if modified_block {
                 self.set_block_format(block);
@@ -570,6 +711,34 @@ impl<'p, 'r> Importer<'p, 'r> {
         }
 
         // userState lives on the block, outside the formats; nothing here reads it.
+
+        if node.id == el::LI && !self.lists.is_empty() {
+            let live = self.lists.last().expect("list").list.filter(|&i| self.live_list(i));
+            if let Some(i) = live {
+                // QTextList::add: the block's format with the list's index (SetFormat).
+                let mut f = self.cursor_block_format();
+                set_object_index(&mut f, i);
+                self.set_block_format(f);
+            } else {
+                let (f, list_node) = {
+                    let l = self.lists.last().expect("list");
+                    (l.format.clone(), l.list_node)
+                };
+                let i = self.create_list(f);
+                self.lists.last_mut().expect("list").list = Some(i);
+                let list_top = self.p.top_margin(list_node) as f64;
+                if list_top > block_top {
+                    let mut b = block_for_list;
+                    b.set_double(prop::BLOCK_TOP_MARGIN, list_top);
+                    self.merge_block_format(&b);
+                }
+            }
+            if self.has_block {
+                let mut f = Format::block();
+                f.set_int(prop::BLOCK_INDENT, self.p.at(idx).block_format.int(prop::BLOCK_INDENT));
+                self.merge_block_format(&f);
+            }
+        }
 
         self.force_block_merging = node.id == el::BODY || node.id == el::HTML;
 

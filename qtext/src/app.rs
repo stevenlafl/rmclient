@@ -115,6 +115,7 @@ pub fn build_document(html: &str, resources: &dyn Resources, s: &Settings, metri
         root_frame: root_frame(s, imported.root_frame_background),
         blocks: imported.blocks,
         indent_width: 40.0,
+        objects: imported.objects,
     })
 }
 

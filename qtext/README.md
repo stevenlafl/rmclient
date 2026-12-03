@@ -41,8 +41,8 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   source; real Windows most likely uses the font's named instances instead (not built yet,
   ../../docs/epub-port.md section 7).
 - src/layout.rs: QTextDocumentLayout's layoutFrame, layoutFlow and layoutBlock for a root frame of
-  blocks, with the page-break loop and page count. Lists, tables, floats, tabs and inline objects
-  return Unsupported.
+  blocks, with the page-break loop and page count, and list indents (blockIndent reads the list
+  object). Tables, floats, tabs and inline objects return Unsupported.
 - src/line.rs: QTextLayout::createLine and QTextLine::setLineWidth/setNumColumns with
   layout_helper, over items that are already shaped. Fonts (bearings, default height, tab
   width) come in through a trait.
@@ -64,8 +64,9 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   style attributes, and QFontMetrics for em and ex over the app's fonts (AppMetrics). Brushes,
   colors and pens are kept by type only; layout never reads them.
 - src/import.rs: QTextHtmlImporter (qtextdocumentfragment.cpp) writing into a model of the
-  piece table. Lists, tables, images, hr and the few CSS constructs css_glue refuses return
-  Unsupported.
+  piece table, with lists as Qt keeps them (text objects by index; a list deleted when its last
+  block leaves; the root frame taking an index when the body has a background). Tables, images,
+  hr and the few CSS constructs css_glue refuses return Unsupported.
 - src/app.rs: the app's pipeline around setHtml (default font and style sheet, root frame
   margins, the block pass for direction and justification): HTML in, Document out.
 - examples/layout_para.rs: lays out one plain paragraph and prints its lines as JSON.
@@ -127,9 +128,10 @@ ascent, descent, leading) and the page count. That tests layout, fonts and shapi
 HTML importer. scripts/compare-import.sh runs the whole port instead: it builds each file's
 document from the HTML (parser, CSS, importer, the app's setup and block pass), diffs it against
 the document Qt built (root frame format, and every block's text, block format, block char
-format and ranges, which catch Qt's order-sensitive format splits), then lays it out and diffs
-as compare-layout.sh does. css.html is the fixture aimed at the parser, CSS and importer. Last
-run of both (2026-12-03), 0 differences in the model and in the layout:
+format and ranges, which catch Qt's order-sensitive format splits, and the list object each
+block names), then lays it out and diffs as compare-layout.sh does. css.html is the fixture
+aimed at the parser, CSS and importer, lists.html the one for lists. Last run of both
+(2026-12-03), 0 differences in the model and in the layout:
 
     File            Mode   Blocks   Lines   Pages   Differ
     headings.html   A          22     126       4        0
@@ -138,3 +140,5 @@ run of both (2026-12-03), 0 differences in the model and in the layout:
     mixed.html      B          39     308       9        0
     css.html        A          58     159       7        0
     css.html        B          58     159       7        0
+    lists.html      A          68     142       5        0
+    lists.html      B          68     142       5        0

@@ -235,14 +235,15 @@ fn layout_block(
     if bf.int(prop::LAYOUT_DIRECTION) == 1 {
         return Err(Unsupported::Feature(index, "right-to-left block"));
     }
-    if bf.int(prop::OBJECT_INDEX) != 0 && bf.has(prop::OBJECT_INDEX) {
-        return Err(Unsupported::Feature(index, "list"));
-    }
     if let Some(p) = previous {
         let margin = bf.double(prop::BLOCK_TOP_MARGIN).max(p.double(prop::BLOCK_BOTTOM_MARGIN));
         ls.y = ls.y + Fixed::from_real(margin);
     }
-    let indent = bf.int(prop::BLOCK_INDENT) as f64;
+    // blockIndent: the block's indent plus its list's indent, in units of indentWidth.
+    let mut indent = bf.int(prop::BLOCK_INDENT) as f64;
+    if let Some(list) = doc.object_for_format(bf) {
+        indent += list.int(prop::LIST_INDENT) as f64;
+    }
     let indent = if indent == 0.0 { Fixed::ZERO } else { Fixed::from_real(indent * doc.indent_width) };
     let total_left = Fixed::from_real(bf.double(prop::BLOCK_LEFT_MARGIN)) + indent;
     let total_right = Fixed::from_real(bf.double(prop::BLOCK_RIGHT_MARGIN));

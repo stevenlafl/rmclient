@@ -10,10 +10,10 @@ use qtext::fontdb::{FontDb, Platform};
 use qtext::format::Format;
 use serde_json::Value as J;
 
-/// A format as the oracle dumps it: properties by id, ObjectIndex left out (the port has no
-/// text objects; the root frame's index is Qt bookkeeping).
+/// A format as the oracle dumps it: properties by id. The root frame's ObjectIndex is left out:
+/// the oracle dumps it after layout created the frame, the port models only list indices.
 fn normal(f: &Format) -> (i32, Vec<(u32, qtext::format::Value)>) {
-    let mut p: Vec<_> = f.props.iter().filter(|(k, _)| *k != 0).cloned().collect();
+    let mut p: Vec<_> = f.props.iter().filter(|(k, _)| !(*k == 0 && f.format_type == qtext::format::format_type::FRAME)).cloned().collect();
     p.sort_by_key(|(k, _)| *k);
     (f.format_type, p)
 }
@@ -69,6 +69,11 @@ fn main() {
         }
         if normal(&q.char_format) != normal(&p.char_format) {
             report(format!("block {i} char format:\n  qt   {}\n  port {}", show(&q.char_format), show(&p.char_format)));
+        }
+        let qo = qt.object_for_format(&q.format).map(normal);
+        let po = port.object_for_format(&p.format).map(normal);
+        if qo != po {
+            report(format!("block {i} list object:\n  qt   {qo:?}\n  port {po:?}"));
         }
         let qr: Vec<_> = q.ranges.iter().map(|(s, l, f)| (*s, *l, normal(f))).collect();
         let pr: Vec<_> = p.ranges.iter().map(|(s, l, f)| (*s, *l, normal(f))).collect();

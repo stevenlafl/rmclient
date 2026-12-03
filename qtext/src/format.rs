@@ -105,6 +105,10 @@ pub mod prop {
     pub const ANCHOR_HREF: u32 = 0x2031;
     pub const ANCHOR_NAME: u32 = 0x2032;
     pub const LIST_STYLE: u32 = 0x3000;
+    pub const LIST_INDENT: u32 = 0x3001;
+    pub const LIST_NUMBER_PREFIX: u32 = 0x3002;
+    pub const LIST_NUMBER_SUFFIX: u32 = 0x3003;
+    pub const LIST_START: u32 = 0x3004;
     pub const IMAGE_NAME: u32 = 0x5000;
     pub const IMAGE_TITLE: u32 = 0x5001;
     pub const IMAGE_ALT_TEXT: u32 = 0x5002;

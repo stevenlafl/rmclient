@@ -26,4 +26,18 @@ pub struct Document {
     pub blocks: Vec<Block>,
     /// QTextDocument::indentWidth (40 by default).
     pub indent_width: f64,
+    /// The document's text objects by object index (QTextDocument::object): the lists a block
+    /// format's ObjectIndex points at. Frames other than the root are not modelled.
+    pub objects: Vec<Option<Format>>,
+}
+
+impl Document {
+    /// QTextDocument::objectForFormat: the object a format's ObjectIndex names, if any.
+    pub fn object_for_format(&self, f: &Format) -> Option<&Format> {
+        if !f.has(crate::format::prop::OBJECT_INDEX) {
+            return None;
+        }
+        let i = f.int(crate::format::prop::OBJECT_INDEX);
+        usize::try_from(i).ok().and_then(|i| self.objects.get(i)).and_then(|o| o.as_ref())
+    }
 }

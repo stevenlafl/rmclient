@@ -323,6 +323,11 @@ impl Node {
     }
 }
 
+/// QString::simplified().isEmpty(): every UTF-16 unit is a QChar::isSpace.
+pub fn simplified_is_empty(text: &[u16]) -> bool {
+    text.iter().all(|&c| is_space(c as u32))
+}
+
 /// Loads `<link>` and `@import` style sheets: QTextDocument::resource(StyleSheetResource, url),
 /// which the app overrides to serve its preprocessed CSS (epub.md 3.4).
 pub trait Resources {
