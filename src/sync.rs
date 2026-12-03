@@ -545,6 +545,11 @@ pub struct Entry {
     pub hints: u32,
     /// The schema's children, in schema order.
     pub files: Vec<FileRec>,
+    /// The INACTIVE marker (0x40, docs/traces/inactive.md): set when the cloud answers 402 for
+    /// one of the entry's requests, kept in the saved tree, cleared only by a run outside
+    /// Limited mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
 }
 
 impl Entry {
@@ -899,6 +904,9 @@ pub struct Outcome {
     pub hash_mismatches: Vec<String>,
     /// The entries whose resolved conflict asked for that run (requestEntrySync's ids).
     pub again_entries: Vec<String>,
+    /// Entries that are inactive at the end of a Limited run (FinishedAction's list): the
+    /// library shows them as excluded from sync.
+    pub inactive: Vec<String>,
 }
 
 /// A sync request, as the app's DocumentSyncInterfaceHelper builds one (requestEntrySync
@@ -1129,9 +1137,10 @@ type Put = (String, String, Vec<u8>, Option<String>, bool);
 
 /// PUTs, each holding a queue slot while it
 /// runs; the first error in order fails the batch.
-async fn put_files(t: &Transport, files: Vec<Put>) -> Result<()> {
+/// put_files with each file's result, in the given order.
+async fn put_files_each(t: &Transport, files: Vec<Put>) -> Vec<Result<()>> {
     use futures_util::StreamExt;
-    let results: Vec<Result<()>> = futures_util::stream::iter(
+    futures_util::stream::iter(
         files.into_iter().map(|(hash, name, body, parent, recovered)| async move {
             let _slot = t.session.slot().await;
             put_file(t, &hash, &name, body, parent.as_deref(), recovered).await
@@ -1139,8 +1148,26 @@ async fn put_files(t: &Transport, files: Vec<Put>) -> Result<()> {
     )
     .buffered(MAX_JOBS)
     .collect()
-    .await;
-    results.into_iter().collect()
+    .await
+}
+
+/// The entry a file or schema name belongs to: `<id>.ext`, `<id>/page.rm`, `<id>.docSchema`.
+fn entry_of(name: &str) -> &str {
+    name.split(['.', '/']).next().unwrap_or(name)
+}
+
+fn is_inactive_error(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<SyncError>() == Some(&SyncError::InactiveEntry)
+}
+
+/// The record a rolled-back inactive entry keeps in the saved tree: the previous one, or, for
+/// an entry never synced before, an empty one (no files, no hash) so a later run downloads it
+/// rather than reading the absent local files as removals.
+fn inactive_record(p: Option<&Entry>, s: Option<&Entry>) -> Entry {
+    match p {
+        Some(p) => Entry { inactive: true, ..p.clone() },
+        None => Entry { hash: String::new(), version: s.map_or(3, |e| e.version), hints: s.map_or(0, |e| e.hints), files: Vec::new(), inactive: true },
+    }
 }
 
 /// Blobs, each holding a queue slot while it runs, results in the given order.
@@ -1337,7 +1364,7 @@ impl Syncer {
         for e in &index.children {
             t.order.push(e.name.clone());
             if let Some(p) = prev.entries.get(&e.name).filter(|p| p.hash == e.hash) {
-                t.entries.insert(e.name.clone(), Entry { hints: e.hints, ..p.clone() });
+                t.entries.insert(e.name.clone(), Entry { hints: e.hints, inactive: false, ..p.clone() });
                 continue;
             }
             let s = fetched.remove(&e.name).expect("fetched above")?;
@@ -1346,7 +1373,7 @@ impl Syncer {
                 safe_name(&f.name)?;
                 files.push(FileRec { name: f.name.clone(), hash: f.hash.clone(), size: f.size, hints: f.hints });
             }
-            t.entries.insert(e.name.clone(), Entry { hash: e.hash.clone(), version: s.version, hints: e.hints, files });
+            t.entries.insert(e.name.clone(), Entry { hash: e.hash.clone(), version: s.version, hints: e.hints, files, inactive: false });
         }
         Ok(t)
     }
@@ -1559,6 +1586,15 @@ impl Syncer {
         // is the whole run's from the start. rmclient estimates each entry's bytes here (a file
         // whose server and local hashes differ: an upload when only the local side moved since
         // the last run, else a download) and swaps in the real figure when the transfer starts.
+        // Outside Limited mode an entry still marked INACTIVE has its files hashed again rather
+        // than taken from the saved hashes (docs/traces/inactive.md, Full mode).
+        if flag != ProtocolFlag::Limited {
+            for id in ids.iter().filter(|id| prev.entries.get(*id).is_some_and(|e| e.inactive)) {
+                for n in self.entry_files(id) {
+                    cache.remove(&n);
+                }
+            }
+        }
         let mut changed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let mut est_down: BTreeMap<String, u64> = BTreeMap::new();
         let mut est_up = 0u64;
@@ -1634,6 +1670,21 @@ impl Syncer {
                 log::info!(" - found missing hash in server entry {id}.docSchema");
             }
             let parent = if any_missing || flag != ProtocolFlag::Limited { None } else { parent_hash(&self.library, id, s) };
+            // Node::isInactive (FUN_1401e9af0): Limited, INACTIVE, and no MissingUpstream. The
+            // local tree step marks such an entry Rollback: the root keeps the server's hash,
+            // nothing is transferred, and the saved tree keeps the previous record.
+            if flag == ProtocolFlag::Limited && p.is_some_and(|e| e.inactive) && !any_missing {
+                log::info!(" - entry {id} is inactive, rolled back");
+                if let Some(e) = s {
+                    final_entries.push((id.clone(), e.clone()));
+                }
+                tree_entries.push((id.clone(), inactive_record(p, s)));
+                kept_entries.push((id.clone(), inactive_record(p, s)));
+                if changed.remove(id) {
+                    self.progress.finish(1, self.t.session.throttled());
+                }
+                continue;
+            }
             let mut recover = entry_missing;
             let local_entry = local.contains_key(&format!("{id}.metadata"));
             // checkFileIntegrity (FUN_14025eef0): the entry's .pdf or .epub, synced before, is
@@ -1769,6 +1820,21 @@ impl Syncer {
                     self.progress.done += c.size;
                 }
                 prefetched.insert(c.name.clone(), r);
+            }
+            // A 402 on one of the entry's downloads (ErrorCode 11, onNetworkJobFailed case 0xb):
+            // the entry's lock is released, it is rolled back and marked INACTIVE, and the run
+            // goes on with no report.
+            if prefetched.values().any(|r| r.as_ref().is_err_and(is_inactive_error)) {
+                log::info!(" - entry {id} answered 402, rolled back and marked inactive");
+                if let Some(e) = s {
+                    final_entries.push((id.clone(), e.clone()));
+                }
+                tree_entries.push((id.clone(), inactive_record(p, s)));
+                kept_entries.push((id.clone(), inactive_record(p, s)));
+                if changed.remove(id) {
+                    self.progress.finish(1, self.t.session.throttled());
+                }
+                continue;
             }
             for i in order {
                 let (n, r) = &res[i];
@@ -1950,7 +2016,7 @@ impl Syncer {
                 let version = client_version.max(read_version);
                 let (text, hash) = node(version, id, hints, file_children(&final_files));
                 schema_uploads.push((format!("{id}.docSchema"), hash.clone(), text, entry_missing));
-                Entry { hash, version, hints, files: final_files }
+                Entry { hash, version, hints, files: final_files, inactive: false }
             };
             final_entries.push((id.clone(), e.clone()));
             tree_entries.push((id.clone(), e));
@@ -1962,10 +2028,10 @@ impl Syncer {
         // The root index: every node keeps its children sorted by name in byte order (one
         // lower_bound find-or-create path, docs/traces/sync-cloud.md rows 5 and 6).
         final_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let lines: Vec<Child> = final_entries
-            .iter()
-            .map(|(id, e)| Child { hash: e.hash.clone(), hints: e.hints, name: id.clone(), subfiles: e.files.len() as u64, size: e.size() })
-            .collect();
+        let root_lines_of = |final_entries: &[(String, Entry)]| -> Vec<Child> {
+            final_entries.iter().map(|(id, e)| Child { hash: e.hash.clone(), hints: e.hints, name: id.clone(), subfiles: e.files.len() as u64, size: e.size() }).collect()
+        };
+        let mut lines: Vec<Child> = root_lines_of(&final_entries);
         let server_lines: Vec<(String, String)> = server.order.iter().map(|id| (id.clone(), server.entries[id].hash.clone())).collect();
         let final_lines: Vec<(String, String)> = lines.iter().map(|c| (c.name.clone(), c.hash.clone())).collect();
         let root_changed = final_lines != server_lines || !schema_uploads.is_empty();
@@ -2010,10 +2076,57 @@ impl Syncer {
                 let bytes: u64 = blobs.iter().map(|b| b.2.len() as u64).sum();
                 self.progress.total = self.progress.total - std::mem::take(&mut est_up) + bytes;
                 self.progress.emit(self.t.session.throttled());
-                put_files(&self.t, blobs).await?;
+                let names: Vec<String> = blobs.iter().map(|b| b.1.clone()).collect();
+                let results = put_files_each(&self.t, blobs).await;
+                let mut inactive_now = std::collections::BTreeSet::new();
+                for (name, r) in names.iter().zip(results) {
+                    match r {
+                        Ok(()) => {}
+                        Err(e) if is_inactive_error(&e) => {
+                            inactive_now.insert(entry_of(name).to_string());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
                 self.progress.done += bytes;
                 self.progress.finish(std::mem::take(&mut upload_entries), self.t.session.throttled());
-                put_files(&self.t, schema_uploads.iter().map(|(name, hash, text, recovered)| (hash.clone(), name.clone(), text.clone().into_bytes(), None, *recovered)).collect()).await?;
+                schema_uploads.retain(|(name, ..)| !inactive_now.contains(entry_of(name)));
+                let names: Vec<String> = schema_uploads.iter().map(|u| u.0.clone()).collect();
+                let results = put_files_each(&self.t, schema_uploads.iter().map(|(name, hash, text, recovered)| (hash.clone(), name.clone(), text.clone().into_bytes(), None, *recovered)).collect()).await;
+                for (name, r) in names.iter().zip(results) {
+                    match r {
+                        Ok(()) => {}
+                        Err(e) if is_inactive_error(&e) => {
+                            inactive_now.insert(entry_of(name).to_string());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                // 402 on an upload: those entries are rolled back to the server's hash in the
+                // root and keep their previous record, marked INACTIVE.
+                for id in &inactive_now {
+                    log::info!(" - entry {id} answered 402, rolled back and marked inactive");
+                    let (sv, pv) = (server.entries.get(id), prev.entries.get(id));
+                    final_entries.retain(|(i, _)| i != id);
+                    if let Some(e) = sv {
+                        final_entries.push((id.clone(), e.clone()));
+                    }
+                    for (i, e) in tree_entries.iter_mut() {
+                        if i == id {
+                            *e = inactive_record(pv, sv);
+                        }
+                    }
+                }
+                final_entries.sort_by(|a, b| a.0.cmp(&b.0));
+                lines = root_lines_of(&final_entries);
+                // Every change rolled back by 402s: the root is the server's, nothing to send.
+                let unchanged: Vec<(String, String)> = lines.iter().map(|c| (c.name.clone(), c.hash.clone())).collect();
+                if unchanged == server_lines && schema_uploads.is_empty() {
+                    next.order = tree_entries.iter().map(|(id, _)| id.clone()).collect();
+                    next.entries = tree_entries.into_iter().collect();
+                    next.cache = cache;
+                    return self.finish_run(next, flag, out);
+                }
                 let root_version = client_version.max(server.root_version);
                 let root_lines: Vec<Child> = lines.iter().map(|c| Child { hints: if root_version >= 4 { c.hints } else { 0x8000_0000 }, ..c.clone() }).collect();
                 let (text, root_hash) = node(root_version, ".", server.root_hints, root_lines);
@@ -2043,6 +2156,18 @@ impl Syncer {
             }
         }
         next.cache = cache;
+        self.finish_run(next, flag, out)
+    }
+
+    /// SavePreviousTree and Finished: clear INACTIVE outside Limited mode, save the tree, and
+    /// list the entries left inactive (FinishedAction's list for the library).
+    fn finish_run(&mut self, mut next: Tree, flag: ProtocolFlag, mut out: Outcome) -> Result<Outcome> {
+        if flag != ProtocolFlag::Limited {
+            for e in next.entries.values_mut() {
+                e.inactive = false;
+            }
+        }
+        out.inactive = next.entries.iter().filter(|(_, e)| e.inactive).map(|(id, _)| id.clone()).collect();
         next.last_sync = crate::sync_report::now_ms();
         if let Err(e) = next.save(&self.tree_file) {
             // saveTree FUN_140284250: UnableToSaveTree with the error ("Failed to move to final
@@ -2393,7 +2518,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rmclient-tree-{}", std::process::id()));
         let f = dir.join("tree.json");
         let mut t = Tree { version: TREE_VERSION, user: "u1".into(), generation: 3, root: Some(h("r")), ..Default::default() };
-        t.entries.insert("e".into(), Entry { hash: h("e"), version: 3, hints: 0, files: vec![FileRec { name: "e.metadata".into(), hash: h("m"), size: 2, hints: 0 }] });
+        t.entries.insert("e".into(), Entry { hash: h("e"), version: 3, hints: 0, files: vec![FileRec { name: "e.metadata".into(), hash: h("m"), size: 2, hints: 0 }], inactive: false });
         t.save(&f).unwrap();
         assert_eq!(Tree::load(&f, "u1"), (t.clone(), Ok(())));
         assert_eq!(Tree::load(&f, "u2").0, Tree { version: TREE_VERSION, user: "u2".into(), ..Default::default() });
@@ -2600,7 +2725,7 @@ mod tests {
     fn parent_hash_is_the_server_schema_of_a_document() {
         let dir = std::env::temp_dir().join(format!("rmclient-parent-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let e = |hash: &str| Entry { hash: hash.into(), version: 3, hints: 0, files: vec![] };
+        let e = |hash: &str| Entry { hash: hash.into(), version: 3, hints: 0, files: vec![], inactive: false };
         std::fs::write(dir.join("d.metadata"), br#"{"type":"DocumentType","visibleName":"x"}"#).unwrap();
         std::fs::write(dir.join("c.metadata"), br#"{"type":"CollectionType","visibleName":"x"}"#).unwrap();
         assert_eq!(parent_hash(&dir, "d", Some(&e(&h("s")))), Some(h("s")));

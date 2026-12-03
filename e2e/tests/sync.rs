@@ -974,3 +974,54 @@ async fn progress_counts_follow_the_app() {
     assert_eq!((last.transferred, last.scheduled, last.progress, last.throttled), (2, 2, 1.0, true), "{c:?}");
     assert!(c.iter().skip(1).all(|c| c.throttled), "throttled once the 429 came back: {c:?}");
 }
+
+/// A 402 on an entry's upload (docs/traces/inactive.md): the run goes on, the entry is rolled
+/// back to the server's copy and marked INACTIVE in the saved tree. In Limited mode later runs
+/// leave it alone; in Full mode the mark is cleared and the next run uploads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_402_marks_the_entry_inactive() {
+    for scopes in ["sync:fox", "sync:tortoise"] {
+        let cfg = rmbench::Config { scopes: scopes.into(), ..Default::default() };
+        let addr = rmbench::spawn("127.0.0.1:0", cfg).await.unwrap();
+        let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+        let mut tablet_api = paired(&base, "SERIAL-I", "remarkable").await;
+        let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+        let desk = paired(&base, "desk-i", "desktop-windows").await;
+        let user = desk.user.as_ref().unwrap().user_id();
+        let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("inactive-{scopes}-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
+        let doc = "11111111-1111-4111-8111-111111111111";
+        let mut docs = BTreeMap::new();
+        docs.insert(doc.to_owned(), vec![(format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()), (format!("{doc}.metadata"), meta("Notes", "DocumentType", ""))]);
+        w.publish(&docs).await;
+        a.run(&user).await.unwrap();
+        let root_before = a.run(&user).await.unwrap().root;
+        std::fs::create_dir_all(a.library.join(doc)).unwrap();
+        std::fs::write(a.library.join(format!("{doc}/p2.rm")), b"page two").unwrap();
+        let hash = hex::encode(Sha256::digest(b"page two"));
+        let c = reqwest::Client::new();
+        c.post(base.join("/bench/v1/sync/fault").unwrap()).json(&json!({"path": format!("/sync/v3/files/{hash}"), "status": 402})).send().await.unwrap();
+        let out = a.run(&user).await.expect("a 402 does not fail the run");
+        assert_eq!(out.root, root_before, "{scopes}: nothing left to upload, the root stays");
+        let puts = |log: &[[String; 6]]| log.iter().filter(|l| l[0] == "PUT" && l[2] == format!("{doc}/p2.rm")).count();
+        let log: Vec<[String; 6]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+        assert_eq!(puts(&log), 1, "{scopes}: one upload attempt");
+        let after = log.iter().position(|l| l[0] == "PUT" && l[2] == format!("{doc}/p2.rm")).unwrap();
+        assert!(!log[after..].iter().any(|l| l[0] == "PUT" && l[1] == "/sync/v3/root"), "{scopes}: no root upload: {log:?}");
+        let tree: Value = serde_json::from_slice(&std::fs::read(&a.tree_file).unwrap()).unwrap();
+        let next = a.run(&user).await.unwrap();
+        let log: Vec<[String; 6]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+        if scopes == "sync:fox" {
+            assert_eq!(out.inactive, [doc], "Limited: listed as inactive");
+            assert_eq!(tree["entries"][doc]["inactive"], true, "Limited: kept in the tree");
+            assert_eq!(next.inactive, [doc]);
+            assert_eq!(puts(&log), 1, "Limited: an inactive entry is not uploaded again");
+        } else {
+            assert!(out.inactive.is_empty(), "Full: the mark is cleared before the tree is saved");
+            assert!(tree["entries"][doc].get("inactive").is_none());
+            assert_eq!(puts(&log), 2, "Full: the next run uploads it");
+        }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+}
