@@ -4,4 +4,5 @@
 
 pub mod css;
 pub mod index;
+pub mod matcher;
 pub mod xhtml;

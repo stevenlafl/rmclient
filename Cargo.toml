@@ -48,3 +48,4 @@ ab_glyph = "0.2"
 # library authorId (QUuid::createUuidV5).
 libc = "0.2"
 sha1 = "0.10"
+pcre2 = "0.2"
