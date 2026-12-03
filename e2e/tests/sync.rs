@@ -412,5 +412,28 @@ async fn local_edits_upload() {
     assert!(o.entries_removed >= 1);
     assert!(!b.library.join(format!("{folder}.metadata")).exists());
     assert_eq!(read(&b.library, &format!("{doc}.metadata")), tablet_name);
+
+    // Entry files are findFilesInEntry's: .highlights/ goes up, .thumbnails/ and .local do
+    // not. A permanent delete through the library edits then removes all of it on the server.
+    let hl = "33333333-3333-4333-8333-333333333333";
+    std::fs::write(lib.join(format!("{hl}.metadata")), meta("Highlighted", "DocumentType", "")).unwrap();
+    std::fs::write(lib.join(format!("{hl}.content")), br#"{"fileType":"pdf"}"#).unwrap();
+    std::fs::write(lib.join(format!("{hl}.local")), b"local only").unwrap();
+    for (d, f) in [("highlights", "h.json"), ("thumbnails", "t.png")] {
+        std::fs::create_dir_all(lib.join(format!("{hl}.{d}"))).unwrap();
+        std::fs::write(lib.join(format!("{hl}.{d}/{f}")), b"x").unwrap();
+    }
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.files_uploaded, 3, "metadata, content, highlight: {o:?}");
+    b.run(&user).await.unwrap();
+    assert!(b.library.join(format!("{hl}.highlights/h.json")).is_file());
+    assert!(!b.library.join(format!("{hl}.thumbnails")).exists() && !b.library.join(format!("{hl}.local")).exists());
+    use rmclient::library::{edit, load};
+    edit::trash(&lib, &[hl.to_string()]).unwrap();
+    edit::delete(&lib, &load(&lib), &[hl.to_string()]).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.entries_removed, 1, "{o:?}");
+    b.run(&user).await.unwrap();
+    assert!(!b.library.join(format!("{hl}.metadata")).exists() && !b.library.join(format!("{hl}.highlights")).exists());
     std::fs::remove_dir_all(&tmp).ok();
 }

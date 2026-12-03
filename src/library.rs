@@ -92,8 +92,9 @@ pub fn content_tags(c: &Value) -> Vec<(String, i64)> {
         .unwrap_or_default()
 }
 
-/// Library.tagLabels(): every entry tag name once. The order was not traced (a virtual call
-/// behind FUN_14048b350); newest first by timestamp, as the tags view sorts, is inferred.
+/// Library.tagLabels(): every entry tag name once. Not traced (a virtual call behind
+/// FUN_14048b350); inferred: newest first by timestamp, as the tags view sorts, and entries in
+/// the trash left out.
 pub fn tag_labels(all: &[Entry]) -> Vec<String> {
     let mut t: Vec<&(String, i64)> = all.iter().filter(|e| e.parent != TRASH_ID).flat_map(|e| &e.tags).collect();
     t.sort_by_key(|t| std::cmp::Reverse(t.1));
@@ -498,7 +499,8 @@ pub mod edit {
             for suffix in [".pdf", ".epub", ".epubindex"] {
                 add(format!("{id}{suffix}"))?;
             }
-            const IMAGES: [&str; 4] = ["jpeg", "jpg", "png", "bmp"];
+            // The page image formats (FUN_14057c850): png, jpg, jpeg, as `*.%0` filters.
+            const IMAGES: [&str; 3] = ["png", "jpg", "jpeg"];
             for suffix in ["", ".textconversion", ".highlights"] {
                 let d = format!("{id}{suffix}");
                 let Ok(rd) = std::fs::read_dir(dir.join(&d)) else { continue };
@@ -561,9 +563,10 @@ pub mod edit {
 
     /// cloneEntry(docId, collectionId) (FUN_1404dc640, Document::clone FUN_14065a590): a new
     /// document with a new id, named `tr("%1 copy")` through uniqueVisibleName, in `target`.
-    /// The app builds the new Document from the source's .content (so page ids are kept) and
-    /// copies the page files through DocumentCopyHelper; here every file of the entry is
-    /// copied as is. The metadata is the new Document's own: only visibleName and parent come
+    /// The app builds the new Document from the source's .content and copies the page files
+    /// through DocumentCopyHelper, which maps source page ids to the new document's
+    /// (FUN_1406b2640); that the ids come out the same is inferred. Here every file of the
+    /// entry is copied as is. The metadata is the new Document's own: only visibleName and parent come
     /// from the clone (setVisibleName FUN_1406843c0, setParent FUN_140684270, then the move to
     /// `target`); the writer (FUN_14084d720) always adds lastOpened and lastOpenedPage for a
     /// document. createdTime = now and the zeroed lastOpened are inferred. Folders cannot be copied (canCopy).

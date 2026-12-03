@@ -419,11 +419,10 @@ impl TagPopup {
     }
 }
 
-/// The popup; Some(()) when accepted (a click outside, or a created tag), None while open.
-/// Escape cancels in the app only through the pointTo item going away; here it accepts like a
-/// click outside (UX-FIX(elements/TagSelectionPopup.qml:311): the app has no key to close the
-/// popup; we take Escape as the outside click, so it applies like the app's close does).
-pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<()> {
+/// The popup; Some(true) when accepted (a click outside, or a created tag), Some(false) on
+/// Escape (the popup has no key handling; Escape reaches the navigator, whose selection clear
+/// hides the Tag button and so cancels the popup), None while open.
+pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<bool> {
     let r = ui.max_rect();
     let outside = ui.interact(r, ui.scope_id().with("tag-outside"), Sense::click());
     let card = egui::Rect::from_center_size(r.center(), Vec2::new(350.0, if p.create_mode { 180.0 } else { 320.0 }));
@@ -431,8 +430,11 @@ pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<
     ui.painter().rect_stroke(card, 4.0, egui::Stroke::new(1.0, Color32::from_gray(0xbb)), egui::StrokeKind::Outside);
     let mut res = None;
     let inside = ui.input(|i| i.pointer.interact_pos()).is_some_and(|q| card.contains(q));
-    if (outside.clicked() && !inside) || ui.input(|i| i.key_pressed(Key::Escape)) {
-        res = Some(());
+    if outside.clicked() && !inside {
+        res = Some(true);
+    }
+    if ui.input(|i| i.key_pressed(Key::Escape)) {
+        res = Some(false);
     }
     ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(15.0)), |ui| {
         if p.create_mode {
@@ -447,7 +449,7 @@ pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<
                 let create = ui.add(egui::Button::new(RichText::new("Create").color(LIGHT)).fill(DARK).min_size(Vec2::new(150.0, 32.0))).clicked();
                 if (create || enter) && p.create(all) {
                     p.create_mode = false;
-                    res = Some(());
+                    res = Some(true);
                 }
                 if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(150.0, 32.0))).clicked() {
                     p.create_mode = false;

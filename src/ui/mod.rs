@@ -189,11 +189,28 @@ impl App {
         for id in std::mem::take(&mut self.export_ids) {
             let Some(e) = self.entries.iter().find(|e| e.id == id) else { continue };
             let name: String = e.name.chars().take(250).collect::<String>().replace(['/', '\\'], "_");
-            if let Err(err) = crate::library::edit::export_rmdoc(&dir, &id, &folder.join(format!("{name}.rmdoc"))) {
+            let out = folder.join(format!("{name}.rmdoc"));
+            // Until the app's naming is traced, never replace a file.
+            let res = if out.exists() { Err(anyhow::anyhow!("{} already exists", out.display())) } else { crate::library::edit::export_rmdoc(&dir, &id, &out) };
+            if let Err(err) = res {
                 log::warn!("Unable to export {} as Bundle: {err:#}", e.name);
                 self.toast = Some((format!("Unable to export {} as Bundle", e.name), 0.0));
                 self.toast_pending = true;
             }
+        }
+    }
+
+    /// DropManager.handleDropped for an external drop on the grid: importFromUrls into the
+    /// current folder, only when every file is supported (supportedFormat).
+    fn take_drop(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if dropped.is_empty() || !self.logged_in || self.library.in_trash() {
+            return;
+        }
+        if dropped.iter().all(|p| crate::library::edit::is_supported_format(p)) {
+            self.import(dropped);
+        } else {
+            log::info!("drop refused: unsupported file in {dropped:?}");
         }
     }
 
@@ -475,9 +492,11 @@ impl App {
                     }
                 } else {
                     // cloneEntry(id, current folder) per id.
-                    self.edit("cloneEntry", |d, all| {
+                    self.edit("cloneEntry", |d, _| {
                         for id in &clip.ids {
-                            if let Err(e) = crate::library::edit::clone(d, all, id, &target) {
+                            // Each clone sees the ones before it, so uniqueVisibleName holds.
+                            let all = crate::library::load(d);
+                            if let Err(e) = crate::library::edit::clone(d, &all, id, &target) {
                                 log::warn!("Failed to clone entry {id:?}: {e:#}");
                             }
                         }
@@ -744,7 +763,13 @@ impl App {
             Dialog::Tags => {
                 let all = crate::library::tag_labels(&self.entries);
                 match sheets::tag_popup(ui, &mut self.tag_popup, &all) {
-                    Some(()) => {
+                    // Escape: the navigator clears the selection, which hides the Tag button the
+                    // popup points to, and that cancels it (onVisibleChanged -> cancel()).
+                    Some(false) => {
+                        self.library.selection.clear();
+                        true
+                    }
+                    Some(true) => {
                         if self.tag_popup.modified {
                             let ids = std::mem::take(&mut self.library.selection);
                             let (tags, keep) = (self.tag_popup.selected.clone(), self.tag_popup.partial.clone());
@@ -951,16 +976,7 @@ impl eframe::App for App {
         if let Some(files) = picked {
             self.import(files);
         }
-        // DropManager.handleDropped for an external drop on the grid: importFromUrls into the
-        // current folder, only when every file is supported (supportedFormat).
-        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).filter(|p| !p.as_os_str().is_empty()).collect());
-        if !dropped.is_empty() && self.logged_in && !self.library.in_trash() {
-            if dropped.iter().all(|p| crate::library::edit::is_supported_format(p)) {
-                self.import(dropped);
-            } else {
-                log::info!("drop refused: unsupported file in {dropped:?}");
-            }
-        }
+
         while let Ok(e) = self.events.try_recv() {
             self.event(ctx, e);
             any = true;
@@ -982,6 +998,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self_screenshot(&ctx, &mut self.frames);
+        self.take_drop(&ctx);
         ctx.input(|i| {
             if let Some(r) = i.viewport().inner_rect {
                 self.main_size = r.size();
@@ -1120,11 +1137,28 @@ mod tests {
         app.run(&ctx, A::Tag);
         assert_eq!(app.dialog, Some(Dialog::Tags));
         assert_eq!((app.tag_popup.partial.clone(), app.tag_popup.visible_tags[0].clone()), (vec!["A".to_string()], "A".to_string()));
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui));
+        };
+        let esc = || egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        // Escape cancels: nothing applied, selection cleared.
+        app.tag_popup.toggle("Z");
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![esc()]);
+        assert!(app.dialog.is_none() && app.library.selection.is_empty());
+        assert!(app.entries.iter().all(|e| e.tags.iter().all(|t| t.0 != "Z")));
+        // A click outside the card accepts.
+        app.library.selection = docs.clone();
+        app.run(&ctx, A::Tag);
         app.tag_popup.toggle("B");
         app.tag_popup.input = "  C ".into();
         assert!(app.tag_popup.create(&[]));
-        let input = egui::RawInput { events: vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }], ..Default::default() };
-        let _ = ctx.run_ui(input, |ui| app.dialogs(ui));
+        let at = Pos2::new(1250.0, 860.0);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        frame(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
         assert!(app.dialog.is_none() && app.library.selection.is_empty());
         let names = |id: &str| app.entries.iter().find(|e| e.id == id).unwrap().tags.iter().map(|t| t.0.clone()).collect::<Vec<_>>();
         assert_eq!(names(&docs[0]), ["A", "B", "C"]);
@@ -1227,12 +1261,50 @@ mod tests {
         assert_eq!(e.parent, f);
         assert_eq!(app.entries.len(), 2, "the .txt and the PDF add nothing");
         assert!(app.toast.as_ref().unwrap().0.contains("not built"));
-        // Export as rM file into a folder: one <name>.rmdoc.
+        // Export as rM file into a folder: one <name>.rmdoc, never over an existing file.
         let id = app.entries.iter().find(|e| e.name == "From bundle").unwrap().id.clone();
         std::fs::write(dir.join(format!("{id}.content")), b"{}").unwrap();
-        app.export_ids = vec![id];
+        app.export_ids = vec![id.clone()];
         app.export_bundles(&base);
-        assert!(base.join("From bundle.rmdoc").is_file());
+        let first = std::fs::read(base.join("From bundle.rmdoc")).unwrap();
+        app.toast = None;
+        std::fs::write(dir.join(format!("{id}.content")), b"{\"changed\":1}").unwrap();
+        app.export_ids = vec![id.clone()];
+        app.export_bundles(&base);
+        assert_eq!(std::fs::read(base.join("From bundle.rmdoc")).unwrap(), first);
+        assert!(app.toast.is_some());
+
+        // Two copies pasted at once of documents with the same name get distinct names.
+        let twin = crate::library::edit::import_rmdoc(&dir, &base.join("From bundle.rmdoc"), &f).unwrap();
+        app.entries = crate::library::load(&dir);
+        app.library.selection = vec![id.clone(), twin];
+        app.run(&egui::Context::default(), A::Copy);
+        app.run(&egui::Context::default(), A::Paste);
+        let mut copies: Vec<&str> = app.entries.iter().filter(|e| e.name.starts_with("From bundle copy")).map(|e| e.name.as_str()).collect();
+        copies.sort();
+        assert_eq!(copies, ["From bundle copy", "From bundle copy 2"]);
+
+        // A file dropped on the window imports into the current folder.
+        #[derive(Debug)]
+        struct Dropped(std::path::PathBuf);
+        impl egui::DroppedFile for Dropped {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|e| e.to_string())
+            }
+        }
+        app.logged_in = true;
+        let before = app.entries.len();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))),
+            dropped_files: vec![std::sync::Arc::new(Dropped(base.join("From bundle.rmdoc")))],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest()));
+        assert_eq!(app.entries.len(), before + 1);
         std::fs::remove_dir_all(&base).ok();
     }
 

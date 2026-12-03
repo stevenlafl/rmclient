@@ -840,21 +840,14 @@ impl Syncer {
     /// An entry's local files, as findFilesInEntry (FUN_1402d3510) gathers them: `<id>.<ext>`
     /// beside the entry and everything under `<id>/`, sorted by name.
     fn entry_files(&self, id: &str) -> Vec<String> {
-        let mut v = Vec::new();
-        let mut stack = vec![id.to_owned()];
-        for f in std::fs::read_dir(&self.library).into_iter().flatten().flatten() {
-            if let Some(n) = f.file_name().to_str()
-                && n.strip_prefix(id).is_some_and(|r| r.starts_with('.'))
-                && !n.ends_with(".tombstone")
-            {
-                match f.file_type() {
-                    Ok(t) if t.is_file() => v.push(n.to_owned()),
-                    // `<id>.<x>/...` belongs to the entry too (FUN_14081b300).
-                    Ok(t) if t.is_dir() => stack.push(n.to_owned()),
-                    _ => {}
-                }
-            }
-        }
+        // findFilesInEntry (local-tree-builder.cpp FUN_1402d3510): the suffix table at
+        // 0x14101bbb0 without .local and .epubindex, then the directories `<id>`,
+        // `<id>.textconversion`, `<id>.highlights` (the table at 0x141013620 without
+        // .thumbnails).
+        const FILES: [&str; 7] = [".content", ".pagedata", ".metadata", ".pdf", ".epub", ".crdt", ".template"];
+        const DIRS: [&str; 3] = ["", ".textconversion", ".highlights"];
+        let mut v: Vec<String> = FILES.iter().map(|s| format!("{id}{s}")).filter(|n| self.library.join(n).is_file()).collect();
+        let mut stack: Vec<String> = DIRS.iter().map(|s| format!("{id}{s}")).filter(|n| self.library.join(n).is_dir()).collect();
         while let Some(rel) = stack.pop() {
             for f in std::fs::read_dir(self.library.join(&rel)).into_iter().flatten().flatten() {
                 let Some(n) = f.file_name().to_str().map(str::to_owned) else { continue };
