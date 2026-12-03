@@ -32,6 +32,15 @@ pub struct Face {
     use_typo_metrics: bool,
     min_rsb: i16,
     x_avg_char_width: i16,
+    /// DWRITE_FONT_METRICS.xHeight as Wine fills it: OS/2 sxHeight from version 2, else upem/2
+    /// (proton-wine dlls/dwrite/opentype.c:2037-2076).
+    pub x_height: i32,
+    /// The family DWrite reports: WWS name (21) unless fsSelection says the typographic name is
+    /// WWS-conformant, then typographic (16), then family (1) (opentype.c:2636-2692).
+    pub family: String,
+    /// OS/2 usWeightClass, and fsSelection italic or oblique.
+    pub weight: i32,
+    pub italic: bool,
     /// The same file for harfrust (HB in Qt reads the face through the engine's table
     /// callbacks, which serve the file's own tables).
     pub hb: harfrust::Font,
@@ -44,7 +53,17 @@ impl Face {
         let os2 = f.os2()?;
         let hhea = f.hhea()?;
         let upem = f.head()?.units_per_em();
+        let sx = if os2.version() >= 2 { os2.sx_height().unwrap_or(0) as i32 } else { 0 };
+        let fs = os2.fs_selection().bits();
+        let mut weight = os2.us_weight_class() as i32;
+        if weight <= 9 {
+            weight *= 100;
+        }
         Ok(Face {
+            x_height: if sx == 0 { upem as i32 / 2 } else { sx },
+            family: family_name(&f, fs & 0x100 == 0),
+            weight,
+            italic: fs & 0x1 != 0 || fs & 0x200 != 0,
             upem,
             typo: (os2.s_typo_ascender(), os2.s_typo_descender(), os2.s_typo_line_gap()),
             win: (os2.us_win_ascent(), os2.us_win_descent()),
@@ -64,6 +83,22 @@ impl Face {
     pub fn data(&self) -> &[u8] {
         &self.data
     }
+}
+
+/// One name-table string, Windows platform, preferring US English.
+fn name_string(f: &FontRef, id: u16) -> Option<String> {
+    let name = f.name().ok()?;
+    let data = name.string_data();
+    let recs: Vec<_> = name.name_record().iter().filter(|r| r.platform_id() == 3 && r.name_id().to_u16() == id).collect();
+    let r = recs.iter().find(|r| r.language_id() == 0x409).or_else(|| recs.first())?;
+    let s = r.string(data).ok()?;
+    let s: String = s.chars().collect();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn family_name(f: &FontRef, try_wws: bool) -> String {
+    let ids: &[u16] = if try_wws { &[21, 16, 1] } else { &[16, 1] };
+    ids.iter().find_map(|&id| name_string(f, id)).unwrap_or_default()
 }
 
 /// A QFontEngine for one face at one pixel size.
@@ -144,6 +179,10 @@ impl Engine {
     }
     pub fn leading(&self) -> Fixed {
         self.leading
+    }
+    /// QWindowsFontEngineDirectWrite::xHeight: DESIGN_TO_LOGICAL of the DWrite metric.
+    pub fn x_height(&self) -> Fixed {
+        self.design_to_logical(self.face.x_height as f64)
     }
 
     /// glyphIndex (GetGlyphIndicesW): 0 when the font has no glyph.

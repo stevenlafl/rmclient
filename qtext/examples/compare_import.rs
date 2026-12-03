@@ -1,0 +1,99 @@
+//! The whole pipeline against the oracle: builds the document from the HTML with qtext (parser,
+//! CSS, importer, the app's setup and block pass), diffs it against the document the oracle's Qt
+//! built (root frame format, each block's text, block format, block char format and ranges),
+//! then lays out qtext's own document and diffs the layout.
+//!   compare_import <html> <oracle json> <qrc dir> <A|B>
+#[path = "common/oracle.rs"]
+mod oracle;
+use qtext::font::Mode;
+use qtext::fontdb::{FontDb, Platform};
+use qtext::format::Format;
+use serde_json::Value as J;
+
+/// A format as the oracle dumps it: properties by id, ObjectIndex left out (the port has no
+/// text objects; the root frame's index is Qt bookkeeping).
+fn normal(f: &Format) -> (i32, Vec<(u32, qtext::format::Value)>) {
+    let mut p: Vec<_> = f.props.iter().filter(|(k, _)| *k != 0).cloned().collect();
+    p.sort_by_key(|(k, _)| *k);
+    (f.format_type, p)
+}
+
+fn show(f: &Format) -> String {
+    let (t, p) = normal(f);
+    let mut s = format!("type {t}");
+    for (k, v) in p {
+        s += &format!(" {k:#x}={v:?}");
+    }
+    s
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let html = std::fs::read_to_string(&a[1]).unwrap();
+    let j: J = serde_json::from_str(&std::fs::read_to_string(&a[2]).unwrap()).unwrap();
+    let mode = if a[4] == "A" { Mode::A } else { Mode::B };
+    let qt = oracle::load_doc(&j);
+    let qrc = std::path::Path::new(&a[3]);
+    let metrics = qtext::css_glue::AppMetrics::new(FontDb::app_fonts(qrc, mode, Platform::Wine).unwrap());
+    let port = match qtext::app::build_document(&html, &qtext::html::NoResources, &qtext::app::Settings::default(), Box::new(metrics)) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("import unsupported: {e:?}");
+            std::process::exit(2);
+        }
+    };
+
+    let mut bad = 0;
+    let mut report = |what: String| {
+        bad += 1;
+        if bad <= 12 {
+            println!("{what}");
+        }
+    };
+    if normal(&qt.root_frame) != normal(&port.root_frame) {
+        report(format!("root frame:\n  qt   {}\n  port {}", show(&qt.root_frame), show(&port.root_frame)));
+    }
+    if qt.blocks.len() != port.blocks.len() {
+        report(format!("blocks: qt {}, port {}", qt.blocks.len(), port.blocks.len()));
+    }
+    for (i, (q, p)) in qt.blocks.iter().zip(&port.blocks).enumerate() {
+        if q.text != p.text {
+            report(format!(
+                "block {i} text:\n  qt   {:?}\n  port {:?}",
+                String::from_utf16_lossy(&q.text),
+                String::from_utf16_lossy(&p.text)
+            ));
+        }
+        if normal(&q.format) != normal(&p.format) {
+            report(format!("block {i} format:\n  qt   {}\n  port {}", show(&q.format), show(&p.format)));
+        }
+        if normal(&q.char_format) != normal(&p.char_format) {
+            report(format!("block {i} char format:\n  qt   {}\n  port {}", show(&q.char_format), show(&p.char_format)));
+        }
+        let qr: Vec<_> = q.ranges.iter().map(|(s, l, f)| (*s, *l, normal(f))).collect();
+        let pr: Vec<_> = p.ranges.iter().map(|(s, l, f)| (*s, *l, normal(f))).collect();
+        if qr != pr {
+            let mut s = format!("block {i} ranges:");
+            for (s0, l, f) in &q.ranges {
+                s += &format!("\n  qt   {s0}+{l} {}", show(f));
+            }
+            for (s0, l, f) in &p.ranges {
+                s += &format!("\n  port {s0}+{l} {}", show(f));
+            }
+            report(s);
+        }
+    }
+    let model_ok = bad == 0;
+    println!("model: {} blocks, {bad} differ", qt.blocks.len());
+
+    let mut db = FontDb::app_fonts(qrc, mode, Platform::Wine).unwrap();
+    let l = match qtext::layout::layout(&port, &mut db) {
+        Ok(l) => l,
+        Err(e) => {
+            println!("layout unsupported: {e:?}");
+            std::process::exit(2);
+        }
+    };
+    let layout_ok = oracle::diff_layout(&j, &l);
+    std::process::exit(if model_ok && layout_ok { 0 } else { 1 });
+}

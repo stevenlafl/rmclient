@@ -150,13 +150,53 @@ impl FontDb {
         Ok(())
     }
 
-    /// The app's EPUB fonts from a qrc dir: EB Garamond Regular and Italic.
+    /// QFontDatabase::addApplicationFont for a file: family, weight and style as DWrite reads them.
+    pub fn add_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        let face = Face::new(std::fs::read(path)?).map_err(|e| std::io::Error::other(format!("{}: {e:?}", path.display())))?;
+        self.faces.push(Registered { family: face.family.clone(), weight: face.weight, italic: face.italic, face: Arc::new(face) });
+        Ok(())
+    }
+
+    /// Every font the app registers, in its order: the qrc's UI fonts with reMarkable Sans
+    /// Medium last (the app font comes from its family), the icon font, then the EPUB fonts,
+    /// EB Garamond Italic and Regular (main, _global.c:46489-46497; the oracle's appFonts).
     pub fn app_fonts(qrc: &std::path::Path, mode: Mode, platform: Platform) -> std::io::Result<FontDb> {
         let mut db = FontDb::new(mode, platform);
-        let err = |e: read_fonts::ReadError| std::io::Error::other(format!("{e:?}"));
-        db.add("EB Garamond", 400, true, std::fs::read(qrc.join("fonts/EBGaramond-Italic-VariableFont_wght.ttf"))?).map_err(err)?;
-        db.add("EB Garamond", 400, false, std::fs::read(qrc.join("fonts/EBGaramond-VariableFont_wght.ttf"))?).map_err(err)?;
+        for f in [
+            "reMarkableSerifSmall-Regular.ttf",
+            "reMarkableSerifSmall-RegularItalic.ttf",
+            "reMarkableSerifSmall-Bold.ttf",
+            "reMarkableSerifSmall-BoldItalic.ttf",
+            "reMarkableSans-Light.ttf",
+            "reMarkableSans-Regular.ttf",
+            "reMarkableSans-Bold.ttf",
+            "reMarkableSans-BoldItalic.ttf",
+            "reMarkableSans-ExtraBold.ttf",
+            "reMarkableSans-ExtraBoldItalic.ttf",
+            "reMarkableSans-RegularItalic.ttf",
+            "reMarkableSans-Medium.ttf",
+            "icomoon_clients.ttf",
+            "fonts/EBGaramond-Italic-VariableFont_wght.ttf",
+            "fonts/EBGaramond-VariableFont_wght.ttf",
+        ] {
+            db.add_file(&qrc.join(f))?;
+        }
         Ok(db)
+    }
+
+    /// QGuiApplication::font(): QFont(family of reMarkable Sans Medium, -1, -1, false), which
+    /// keeps the platform default size, 12 pt (16 px at 96 dpi), and Normal weight.
+    pub fn app_font() -> FontSpec {
+        FontSpec {
+            families: vec!["reMarkable Sans".into()],
+            pixel_size: -1,
+            point_size: 12.0,
+            weight: 400,
+            italic: false,
+            capitalization: 0,
+            letter_spacing: None,
+            word_spacing: 0.0,
+        }
     }
 
     /// The engine index for a font: the first family that matches, then the closest style.

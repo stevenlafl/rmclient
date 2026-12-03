@@ -3,11 +3,16 @@
 //! (docs/epub-port.md). LGPL-3.0-only, because it is a line-by-line port of Qt's LGPL code;
 //! see LICENSES/.
 
+pub mod app;
 pub mod breaks;
 pub mod css;
+pub mod css_glue;
 pub mod document;
 pub mod fontdb;
 pub mod format;
+pub mod html;
+mod html_tables;
+pub mod import;
 pub mod layout;
 pub mod font;
 pub mod fixed;

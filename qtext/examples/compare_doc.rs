@@ -2,35 +2,11 @@
 //! text) with qtext, and diffs every block position and line against the oracle's own layout.
 //! This checks layout separately from the HTML importer.
 //!   compare_doc <oracle json> <qrc dir> <A|B>
-use qtext::document::{Block, Document};
+#[path = "common/oracle.rs"]
+mod oracle;
 use qtext::font::Mode;
-use qtext::fontdb::{FontDb, FontSpec, Platform};
-use qtext::format::{Format, Value};
+use qtext::fontdb::{FontDb, Platform};
 use serde_json::Value as J;
-
-fn value(v: &J) -> Value {
-    match v {
-        J::Number(n) if n.is_i64() => Value::Int(n.as_i64().unwrap() as i32),
-        J::Number(n) => Value::Double(n.as_f64().unwrap()),
-        J::Bool(b) => Value::Bool(*b),
-        J::String(s) => Value::Str(s.clone()),
-        J::Array(a) if a.iter().all(|x| x.is_string()) => Value::StrList(a.iter().map(|x| x.as_str().unwrap().to_string()).collect()),
-        J::Array(a) => Value::Lengths(a.iter().map(|x| (x["lengthType"].as_i64().unwrap() as i32, x["value"].as_f64().unwrap())).collect()),
-        J::Object(o) if o.contains_key("lengthType") => Value::Length(o["lengthType"].as_i64().unwrap() as i32, o["value"].as_f64().unwrap()),
-        J::Object(o) => Value::Other(o.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string()),
-        J::Null => Value::Other(String::new()),
-    }
-}
-
-fn format(j: &J) -> Format {
-    let mut f = Format { format_type: j["formatType"].as_i64().unwrap_or(0) as i32, ..Default::default() };
-    for (k, v) in j.as_object().unwrap() {
-        if let Some(h) = k.strip_prefix("0x") {
-            f.set(u32::from_str_radix(h, 16).unwrap(), value(v));
-        }
-    }
-    f
-}
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -41,28 +17,7 @@ fn main() {
         println!("the root frame has child frames; not supported yet");
         std::process::exit(2);
     }
-    let blocks = j["blocks"].as_array().unwrap();
-    let doc = Document {
-        page_width: 1404.0,
-        page_height: 1872.0,
-        default_font: FontSpec::app_document_font(),
-        root_frame: format(&j["rootFrame"]["format"]),
-        indent_width: 40.0,
-        blocks: blocks
-            .iter()
-            .map(|b| Block {
-                text: b["text"].as_str().unwrap().encode_utf16().collect(),
-                format: format(&b["format"]),
-                char_format: format(&b["charFormat"]),
-                ranges: b["ranges"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|r| (r["start"].as_u64().unwrap() as usize, r["length"].as_u64().unwrap() as usize, format(&r["format"])))
-                    .collect(),
-            })
-            .collect(),
-    };
+    let doc = oracle::load_doc(&j);
     let l = match qtext::layout::layout(&doc, &mut db) {
         Ok(l) => l,
         Err(e) => {
@@ -70,47 +25,5 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let mut bad = 0;
-    let mut lines = 0;
-    let qt_pages = j["pageCount"].as_i64().unwrap() as i32;
-    for (i, (q, p)) in blocks.iter().zip(&l.blocks).enumerate() {
-        let (qx, qy) = (q["x"].as_f64().unwrap(), q["y"].as_f64().unwrap());
-        if (qx, qy) != (p.x, p.y) {
-            bad += 1;
-            if bad <= 8 {
-                println!("block {i}: qt at ({qx}, {qy}), port at ({}, {})", p.x, p.y);
-            }
-        }
-        let ql = q["lines"].as_array().unwrap();
-        if ql.len() != p.lines.len() {
-            bad += 1;
-            println!("block {i}: qt {} lines, port {}", ql.len(), p.lines.len());
-        }
-        for (k, (qline, pl)) in ql.iter().zip(&p.lines).enumerate() {
-            lines += 1;
-            let qv = [
-                qline["textStart"].as_f64().unwrap(),
-                qline["textLength"].as_f64().unwrap(),
-                qline["y"].as_f64().unwrap(),
-                qline["height"].as_f64().unwrap(),
-                qline["naturalTextWidth"].as_f64().unwrap(),
-                qline["ascent"].as_f64().unwrap(),
-                qline["descent"].as_f64().unwrap(),
-                qline["leading"].as_f64().unwrap(),
-            ];
-            let pv = [pl.text_start as f64, pl.text_length as f64, pl.y, pl.height, pl.natural_text_width, pl.ascent, pl.descent, pl.leading];
-            if qv != pv {
-                bad += 1;
-                if bad <= 8 {
-                    println!("block {i} line {k}: qt {qv:?}\n{:>17}port {pv:?}", "");
-                }
-            }
-        }
-    }
-    println!(
-        "{} blocks, {lines} lines, pages qt {qt_pages} port {}: {bad} differ",
-        blocks.len(),
-        l.page_count
-    );
-    std::process::exit(if bad == 0 && qt_pages == l.page_count && blocks.len() == l.blocks.len() { 0 } else { 1 });
+    std::process::exit(if oracle::diff_layout(&j, &l) { 0 } else { 1 });
 }

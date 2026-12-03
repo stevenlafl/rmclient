@@ -120,6 +120,8 @@ pub mod prop {
     pub const FRAME_BOTTOM_MARGIN: u32 = 0x4006;
     pub const FRAME_LEFT_MARGIN: u32 = 0x4007;
     pub const FRAME_RIGHT_MARGIN: u32 = 0x4008;
+    pub const FRAME_BORDER_BRUSH: u32 = 0x4009;
+    pub const FRAME_BORDER_STYLE: u32 = 0x4010;
     pub const PAGE_BREAK_POLICY: u32 = 0x7000;
 }
 
