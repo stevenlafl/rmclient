@@ -160,7 +160,8 @@ impl Default for Session {
 /// The settings value for the queue's limit (settings+0x14) and the cap on maxNetworkJobs.
 const DEFAULT_JOBS: usize = 16;
 const MAX_JOBS: usize = 64;
-/// How long the rate-limited state lasts after the last rate-limited reply (settings+0x3c0).
+/// How long the rate-limited state lasts after the last rate-limited reply (Synchronizer
+/// settings +0x20, sync+0x3c0: 180 from the constructor, replaced by setSettings FUN_1401cf0d0).
 const RATE_LIMIT_HOLD: Duration = Duration::from_secs(180);
 
 /// A running job's slot in the queue; frees it when dropped.
@@ -270,8 +271,10 @@ pub fn rate_limited(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
 /// Requests for one sync run: the common headers, redirect mode 2 and the retry rules.
 pub struct Transport {
     http: reqwest::Client,
-    api: Api,
-    /// The Api whose user token send refreshes; behind a lock so requests can run at once.
+    /// Which cloud: fixed for the Transport's life.
+    cloud: Cloud,
+    /// The Api whose user token is refreshed and read; behind a lock so requests can run at
+    /// once.
     auth: tokio::sync::Mutex<Api>,
     /// The sync service's network settings.
     pub session: std::sync::Arc<Session>,
@@ -288,7 +291,7 @@ impl Transport {
     }
 
     pub fn with_session(api: Api, session: std::sync::Arc<Session>) -> Result<Self> {
-        Ok(Self { http: session.http_client()?, auth: tokio::sync::Mutex::new(api.clone()), api, session, sync_id: uuid::Uuid::new_v4().to_string(), batch: 0 })
+        Ok(Self { http: session.http_client()?, cloud: api.cloud.clone(), auth: tokio::sync::Mutex::new(api), session, sync_id: uuid::Uuid::new_v4().to_string(), batch: 0 })
     }
 
     /// A new client after disableHTTP2 changed, which also drops the connection cache, as the
@@ -301,7 +304,7 @@ impl Transport {
     /// Bench mode follows redirects only to loopback hosts, so a bench can never send this
     /// client to the real cloud.
     fn allowed(&self, u: &Url) -> Result<()> {
-        if let Cloud::Bench(_) = self.api.cloud {
+        if let Cloud::Bench(_) = self.cloud {
             let host = u.host_str().unwrap_or_default();
             ensure!(matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1"), "bench mode refused a redirect to {u}");
         }
@@ -310,11 +313,16 @@ impl Transport {
 
     pub async fn send(&self, method: Method, path: &str, filename: Option<&str>, extra: &[(&str, String)], body: Option<Vec<u8>>) -> Result<Reply> {
         ensure!(path.starts_with('/'), "path must start with /");
-        ensure!(method == Method::GET || writes_allowed(&self.api.cloud), "cloud writes are off (RMCLIENT_CLOUD_WRITES): refused {method} {path}");
-        let token = self.auth.lock().await.user_token().await?;
-        let mut base = self.api.gateway();
+        ensure!(method == Method::GET || writes_allowed(&self.cloud), "cloud writes are off (RMCLIENT_CLOUD_WRITES): refused {method} {path}");
+        // The gateway host comes from the user token (its tectonic claim), so both are read
+        // from the same, refreshed Api.
+        let (token, mut base) = {
+            let mut api = self.auth.lock().await;
+            let token = api.user_token().await?;
+            (token, api.gateway())
+        };
         base.set_path(path);
-        self.api.check(&base)?;
+        self.auth.lock().await.check(&base)?;
         let mut attempt = 0;
         loop {
             let reply = self.send_once(&method, base.clone(), &token, filename, extra, body.as_deref()).await?;
@@ -343,11 +351,11 @@ impl Transport {
     /// FUN_1401f3d70, so no rm-sync-id or rm-batch-number. Returns the status, None on a
     /// transport error.
     pub async fn post_report(&self, body: String) -> Option<u16> {
-        if !writes_allowed(&self.api.cloud) {
+        if !writes_allowed(&self.cloud) {
             log::info!("sync report not sent: cloud writes are off (RMCLIENT_CLOUD_WRITES)");
             return None;
         }
-        let mut api = self.api.clone();
+        let mut api = self.auth.lock().await;
         let token = api.user_token().await.ok()?;
         let mut url = api.gateway();
         url.set_path("/sync/reports/v1");
@@ -1205,11 +1213,9 @@ impl Syncer {
         r
     }
 
-    /// A blob fetched ahead by fetch_blobs, its report messages logged now.
-    fn take_blob(&mut self, pre: &mut BTreeMap<String, (Result<Vec<u8>>, Reports)>, name: &str) -> Result<Vec<u8>> {
-        let (r, rep) = pre.remove(name).expect("prefetched with its entry");
-        self.log_reports(rep);
-        r
+    /// A blob fetched ahead by fetch_blobs.
+    fn take_blob(&mut self, pre: &mut BTreeMap<String, Result<Vec<u8>>>, name: &str) -> Result<Vec<u8>> {
+        pre.remove(name).expect("prefetched with its entry")
     }
 
     fn log_reports(&mut self, rep: Reports) {
@@ -1406,7 +1412,7 @@ impl Syncer {
     }
 
     async fn run_once(&mut self, user: &str, req: &Request) -> Result<Outcome> {
-        let flag = self.t.api.user.as_ref().map_or(ProtocolFlag::None, crate::api::UserToken::protocol_flag);
+        let flag = self.t.auth.lock().await.user.as_ref().map_or(ProtocolFlag::None, crate::api::UserToken::protocol_flag);
         // No helper exists for None: the app never syncs ("m_config.protocolFlag !=
         // ProtocolFlag::None").
         ensure!(flag != ProtocolFlag::None, "no sync protocol in the user token's scopes");
@@ -1629,7 +1635,13 @@ impl Syncer {
                 .filter_map(|&i| s.and_then(|e| e.get(&res[i].0)))
                 .map(|f| Child { hash: f.hash.clone(), hints: f.hints, name: f.name.clone(), subfiles: 0, size: f.size })
                 .collect();
-            let mut prefetched: BTreeMap<String, (Result<Vec<u8>>, Reports)> = need.iter().map(|c| c.name.clone()).zip(fetch_blobs(&self.t, need.clone()).await).collect();
+            // Every job's report messages are logged as it ends, even when an earlier file's
+            // failure ends the run before its blob is used.
+            let mut prefetched: BTreeMap<String, Result<Vec<u8>>> = BTreeMap::new();
+            for (c, (r, rep)) in need.iter().zip(fetch_blobs(&self.t, need.clone()).await) {
+                self.log_reports(rep);
+                prefetched.insert(c.name.clone(), r);
+            }
             for i in order {
                 let (n, r) = &res[i];
                 let sf = s.and_then(|e| e.get(n));
@@ -1833,7 +1845,7 @@ impl Syncer {
             last_sync: 0,
         };
         if root_changed {
-            if !writes_allowed(&self.t.api.cloud) {
+            if !writes_allowed(&self.t.cloud) {
                 log::warn!("cloud writes are off (RMCLIENT_CLOUD_WRITES): {} files and {} entries wait for upload", uploads.len(), schema_uploads.len());
                 out.writes_skipped = true;
             } else {
