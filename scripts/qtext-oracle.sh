@@ -36,7 +36,7 @@ run() {
     (cd "$work" && WINEPREFIX=$root/wine-prefix WINEDEBUG=-all WINEDLLOVERRIDES=winedbg.exe=d \
         WINEPATH="Z:${app//\//\\}" QTEXT_ORACLE_PLATFORMS="Z:${app//\//\\}\\platforms" \
         QTEXT_ORACLE_SCALE_FACTOR=${scale:-} \
-        xvfb-run -a wine "$exe" "$@" 2>&1 | grep -v -e radv -e 'X connection to' -e wineusb >&2) || true
+        timeout 300 xvfb-run -a wine "$exe" "$@" 2>&1 | grep -v -e radv -e 'X connection to' -e wineusb >&2) || true
 }
 
 mode=${1:-}
