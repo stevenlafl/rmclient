@@ -13,6 +13,7 @@ mod menu;
 mod recovery;
 mod screenshare;
 mod sheets;
+mod update;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -125,6 +126,8 @@ pub struct App {
     /// exportAsRmBundle: the ids, and the folder its dialog returns.
     export_ids: Vec<String>,
     export_folder: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// WinSparkle's updater (PlatformApp +0x1d8): its own window over everything.
+    updater: update::Updater,
 }
 
 impl App {
@@ -174,6 +177,7 @@ impl App {
             picked: Arc::default(),
             export_ids: Vec::new(),
             export_folder: Arc::default(),
+            updater: update::Updater::default(),
         }
     }
 
@@ -395,6 +399,13 @@ impl App {
             A::OpenSupportPage => self.open_url("https://support.remarkable.com"),
             A::JoinScreenShare => self.send(Cmd::JoinActive),
             A::About => self.dialog = Some(Dialog::About),
+            // checkForUpdatesAction: enableAppStoresNudge is false off macOS, so
+            // canUpdateThroughSparkle() ? checkForUpdate() : nothing.
+            A::CheckForUpdates => {
+                if self.updater.enabled() {
+                    self.updater.check_now(&ctx);
+                }
+            }
             A::WhatsNew => self.dialog = Some(Dialog::WhatsNew),
             // onTag: Library.tagLabels(), the tags of every selected entry, show().
             // FileImportDialog (desktop/FileImportDialog.qml:8-9): the portal's file picker, then
@@ -666,6 +677,8 @@ impl App {
                     }
                 }
             }
+            // WinSparkle's window is its own top-level window over the app.
+            self.updater.draw(ui);
             self.paint_toast(ui);
         });
     }
@@ -968,6 +981,8 @@ impl eframe::App for App {
     /// Runs before every pass and also while the main window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let mut any = false;
+        // SparkleWindows' init at start: automatic checks every 3600 s.
+        self.updater.start(ctx);
         let folder = self.export_folder.lock().unwrap().take();
         if let Some(folder) = folder {
             self.export_bundles(&folder);

@@ -33,13 +33,17 @@ pub fn profile_name(cloud: &Cloud) -> String {
     }
 }
 
-fn path(cloud: &Cloud) -> Result<PathBuf> {
-    let base = std::env::var_os("RMCLIENT_CONFIG_HOME")
+/// RMCLIENT_CONFIG_HOME, else $XDG_CONFIG_HOME, else ~/.config.
+pub fn config_base() -> Result<PathBuf> {
+    std::env::var_os("RMCLIENT_CONFIG_HOME")
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .context("no HOME or XDG_CONFIG_HOME")?;
-    Ok(base.join("rmclient").join(format!("{}.json", profile_name(cloud))))
+        .context("no HOME or XDG_CONFIG_HOME")
+}
+
+fn path(cloud: &Cloud) -> Result<PathBuf> {
+    Ok(config_base()?.join("rmclient").join(format!("{}.json", profile_name(cloud))))
 }
 
 pub fn load(cloud: &Cloud) -> Result<Profile> {

@@ -1,0 +1,57 @@
+name: Build & Release (Tagged Version)
+
+# A v* tag builds rmclient and publishes a GitHub release with the tarball and the Sparkle
+# appcast the built-in updater reads (client/src/update.rs). The build itself is
+# client/scripts/release.sh, which runs the same way locally.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0  # Fetch all history for the changelog
+
+    - name: Install build tools
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake pkg-config libssl-dev
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    - name: Extract version from tag
+      id: extract_version
+      run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+
+    - name: Generate release notes
+      run: |
+        PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+        if [ -z "$PREV_TAG" ]; then
+          git log --pretty=format:"- %s (%h)" --reverse > RELEASE_NOTES.md
+        else
+          git log --pretty=format:"- %s (%h)" --reverse ${PREV_TAG}..HEAD > RELEASE_NOTES.md
+        fi
+
+    - name: Build
+      run: client/scripts/release.sh "${{ steps.extract_version.outputs.VERSION }}" "${{ github.repository }}" RELEASE_NOTES.md dist
+
+    - name: Create Release
+      uses: softprops/action-gh-release@v2
+      with:
+        name: rmclient ${{ github.ref_name }}
+        draft: false
+        prerelease: ${{ contains(github.ref, '-pre') || contains(github.ref, '-rc') }}
+        body_path: RELEASE_NOTES.md
+        files: |
+          dist/rmclient-*.tar.gz
+          dist/appcast.xml
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
