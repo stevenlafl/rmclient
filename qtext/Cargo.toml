@@ -1,0 +1,9 @@
+[package]
+name = "qtext"
+version = "0.1.0"
+edition = "2024"
+description = "A Rust port of the parts of Qt 6.10.3's rich text layout that decide pagination (QTextDocument, QTextLayout, QUnicodeTools), for rmclient's EPUB pages"
+license = "LGPL-3.0-only"
+publish = false
+
+[dependencies]
