@@ -154,12 +154,17 @@ pub struct App {
     picked: Arc<Mutex<Option<Vec<std::path::PathBuf>>>>,
     /// exportAsRmBundle: the ids, and the folder its dialog returns.
     export_ids: Vec<String>,
+    /// ExportDialog's format while its folder dialog is open; None for exportAsRmBundle.
+    export_format: Option<crate::export::Format>,
+    /// ExportDialog's state: the format radio and "Keep password protection".
+    export_dialog: (crate::export::Format, bool),
     export_folder: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// WinSparkle's updater (PlatformApp +0x1d8): its own window over everything.
     updater: update::Updater,
     /// The DocumentView sheet over the library, while a document is open (main.md 10.1).
     document: Option<document::DocumentView>,
-    /// Dev hook RMCLIENT_OPEN_DOCUMENT=<id>: opens that document once it is in the library.
+    /// Dev hook RMCLIENT_OPEN_DOCUMENT=<id>: opens that document once it is in the library;
+    /// `export:<id>` selects it and opens the Export dialog instead.
     auto_open: Option<String>,
 }
 
@@ -242,6 +247,8 @@ impl App {
             auto_open: std::env::var("RMCLIENT_OPEN_DOCUMENT").ok(),
             picked: Arc::default(),
             export_ids: Vec::new(),
+            export_format: None,
+            export_dialog: (crate::export::Format::Pdf, true),
             export_folder: Arc::default(),
             updater: update::Updater::default(),
         }
@@ -250,6 +257,123 @@ impl App {
     pub fn with_sync_kick(mut self, k: SyncKick) -> Self {
         self.sync_kick = Some(k);
         self
+    }
+
+    /// ExportDialog (dialogs.md 3.3): Selected, File format and Options columns and an Export
+    /// button. Returns true when it closes. Not built: page mode, the export PasswordDialog for
+    /// locked documents, and PDF itself (its export logs and reports the failure).
+    fn export_dialog_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        use crate::export::Format;
+        let r = ui.max_rect();
+        ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 0x88));
+        let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut go = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let names: Vec<String> = self.export_ids.iter().filter_map(|id| self.entries.iter().find(|e| &e.id == id)).map(|e| e.name.clone()).collect();
+        let one = names.len() == 1;
+        let locked = self.export_ids.iter().any(|id| self.entries.iter().any(|e| &e.id == id && e.locked_by_password));
+        let card = egui::Rect::from_center_size(r.center(), Vec2::new(119.0 * 2.0 + 137.0 + 80.0 + 64.0, 300.0));
+        ui.painter().rect_filled(card, 8.0, LIGHT);
+        let (fmt, keep) = &mut self.export_dialog;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(32.0)), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Export").size(20.0).color(DARK));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("\u{2715}").color(DARK)).frame(false)).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(16.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 40.0;
+                ui.vertical(|ui| {
+                    ui.set_width(119.0);
+                    ui.label(egui::RichText::new("Selected").strong().color(DARK));
+                    // getDocumentTitles(ids, 5): long names cut to 6 + "..." + 6.
+                    for (i, n) in names.iter().enumerate() {
+                        if i == 5 {
+                            ui.label(egui::RichText::new("...").color(DARK));
+                            break;
+                        }
+                        let c: Vec<char> = n.chars().collect();
+                        let t = if c.len() > 16 { format!("{}...{}", c[..6].iter().collect::<String>(), c[c.len() - 6..].iter().collect::<String>()) } else { n.clone() };
+                        ui.label(egui::RichText::new(t).color(DARK));
+                    }
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(119.0);
+                    ui.label(egui::RichText::new("File format").strong().color(DARK));
+                    for f in [Format::Pdf, Format::Png, Format::Svg] {
+                        // PNG and SVG only for exactly one document.
+                        let enabled = f == Format::Pdf || one;
+                        ui.add_enabled_ui(enabled, |ui| {
+                            if ui.radio(*fmt == f, egui::RichText::new(f.label()).color(DARK)).clicked() {
+                                *fmt = f;
+                            }
+                        });
+                    }
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(137.0);
+                    ui.label(egui::RichText::new("Options").strong().color(DARK));
+                    if locked && *fmt == Format::Pdf {
+                        ui.checkbox(keep, egui::RichText::new("Keep password\nprotection").color(DARK));
+                    }
+                });
+            });
+            ui.add_space(32.0);
+            if ui.add_sized([ui.available_width(), 48.0], egui::Button::new(egui::RichText::new("Export").size(16.0).color(LIGHT)).fill(DARK)).clicked() {
+                go = true;
+            }
+        });
+        if go {
+            // saveAs(): the folder dialog (PDF of one document would use a save-file dialog;
+            // PDF export itself is not built).
+            let f = self.export_dialog.0;
+            self.export_format = Some(f);
+            let label = if f == Format::Pdf { "Save items" } else { "Place folder here" };
+            log::info!("export: folder dialog ({label})");
+            let (slot, ctx) = (self.export_folder.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                if let Some(d) = rt.block_on(rfd::AsyncFileDialog::new().set_title("Choose a folder").pick_folder()) {
+                    *slot.lock().unwrap() = Some(d.path().to_owned());
+                    ctx.request_repaint();
+                }
+            });
+            close = true;
+        }
+        close
+    }
+
+    /// ExportTask for PNG and SVG (docs/traces/library.md 12, export.md): a new folder named by
+    /// validUniqueFilePath(folder, visibleName, ""), one file per page in it, then
+    /// "Finished exporting '%1' to '%2'" or "Unable to export %1 as PNG|SVG|PDF".
+    fn export_documents(&mut self, format: crate::export::Format, folder: &std::path::Path) {
+        let Some(dir) = self.library_dir.clone() else { return };
+        for id in std::mem::take(&mut self.export_ids) {
+            let Some(e) = self.entries.iter().find(|e| e.id == id).cloned() else { continue };
+            let msg = match self.export_one(&dir, &e, format, folder) {
+                Ok(target) => format!("Finished exporting '{}' to '{}'", e.name, target.display()),
+                Err(err) => {
+                    log::warn!("export of {}: {err:#}", e.name);
+                    format!("Unable to export {} as {}", e.name, format.label())
+                }
+            };
+            self.toast = Some((msg, 0.0));
+            self.toast_pending = true;
+        }
+    }
+
+    fn export_one(&self, dir: &std::path::Path, e: &crate::library::Entry, format: crate::export::Format, folder: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+        anyhow::ensure!(format != crate::export::Format::Pdf, "PDF export is not built yet");
+        let target = crate::library::edit::unique_file_path(folder, &e.name, "");
+        std::fs::create_dir_all(&target).map_err(|_| anyhow::anyhow!("Unable to create '{}'", target.display()))?;
+        let doc = crate::scene::Doc::open(dir, &e.id);
+        let landscape = crate::export::is_landscape(dir, &e.id);
+        let out = crate::export::export_pages(&doc, &e.name, landscape, format, None, &target, &mut |_| true)?;
+        anyhow::ensure!(!out.is_empty(), "no pages written");
+        Ok(target)
     }
 
     /// One `<name>.rmdoc` per selected document in `folder`, named by validUniqueFilePath
@@ -670,6 +794,7 @@ impl App {
             // label "Place folder here"), then one .rmdoc per document.
             A::ExportRmBundle => {
                 self.export_ids = self.library.selection.clone();
+                self.export_format = None;
                 let (slot, ctx) = (self.export_folder.clone(), ctx.clone());
                 std::thread::spawn(move || {
                     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
@@ -764,7 +889,17 @@ impl App {
                 self.clip = Some(Clip { cut: false, ..clip });
             }
             A::CreateNew => self.dialog = Some(Dialog::Naming("New notebook")),
-            A::Export => self.dialog = Some(Dialog::Export),
+            A::Export => {
+                // open(documents): none selected warns and stays closed.
+                let docs: Vec<String> = self.library.selection.iter().filter(|id| self.entries.iter().any(|e| &e.id == *id && e.kind == crate::library::Kind::Document)).cloned().collect();
+                if docs.is_empty() {
+                    log::warn!("No document selected for export.");
+                } else {
+                    self.export_ids = docs;
+                    self.export_dialog = (crate::export::Format::Pdf, true);
+                    self.dialog = Some(Dialog::Export);
+                }
+            }
             // closeAction in the main window: hide an open document; nothing else on Windows.
             A::Close => {}
             // Formatting actions have no trigger in the library; Numbered list does nothing.
@@ -891,11 +1026,21 @@ impl App {
 
     fn main_window(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        if let Some(id) = self.auto_open.clone()
-            && self.entries.iter().any(|e| e.id == id)
-        {
-            self.auto_open = None;
-            self.open_document(&ctx, &id, None);
+        let hook = self.auto_open.clone();
+        if let Some(h) = hook {
+            let (export, id) = match h.strip_prefix("export:") {
+                Some(i) => (true, i.to_owned()),
+                None => (false, h.clone()),
+            };
+            if self.entries.iter().any(|e| e.id == id) {
+                self.auto_open = None;
+                if export {
+                    self.library.selection = vec![id];
+                    self.run(&ctx, A::Export);
+                } else {
+                    self.open_document(&ctx, &id, None);
+                }
+            }
         }
         let c = self.ctx();
         let info = menu::Info {
@@ -1300,7 +1445,7 @@ impl App {
                     None => false,
                 }
             }
-            Dialog::Export => sheets::placeholder(ui, "Export", "Export comes with stage 4."),
+            Dialog::Export => self.export_dialog_ui(ui),
         };
         if close {
             self.dialog = None;
@@ -1478,7 +1623,10 @@ impl eframe::App for App {
         }
         let folder = self.export_folder.lock().unwrap().take();
         if let Some(folder) = folder {
-            self.export_bundles(&folder);
+            match self.export_format.take() {
+                Some(f) => self.export_documents(f, &folder),
+                None => self.export_bundles(&folder),
+            }
         }
         let picked = self.picked.lock().unwrap().take();
         if let Some(files) = picked {
@@ -1818,6 +1966,37 @@ mod tests {
 
     /// importFromUrls from the picker or a drop: an .rmdoc lands in the current folder, a PDF
     /// fails with only a log line (not built yet), an unsupported file is skipped.
+    #[test]
+    fn export_png_and_svg_into_a_new_folder() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let base = std::env::temp_dir().join(format!("rmclient-export-ui-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("library");
+        let id = "11111111-1111-4111-8111-111111111111";
+        std::fs::create_dir_all(dir.join(id)).unwrap();
+        std::fs::write(dir.join(format!("{id}.metadata")), r#"{"visibleName":"Notes v1.2","type":"DocumentType","parent":"","lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{id}.content")), r#"{"fileType":"notebook","formatVersion":1,"pages":["p1","p2"]}"#).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Lines_v2.rm"), dir.join(id).join("p1.rm")).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        let out = base.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        for (f, ext) in [(crate::export::Format::Png, "png"), (crate::export::Format::Svg, "svg")] {
+            app.export_ids = vec![id.into()];
+            app.export_documents(f, &out);
+            assert!(app.toast.as_ref().unwrap().0.starts_with("Finished exporting 'Notes v1.2' to '"), "{:?}", app.toast);
+            // The folder is validUniqueFilePath(folder, name, ""): the second gets " (1)".
+            let folder = if ext == "png" { out.join("Notes v1_2") } else { out.join("Notes v1_2 (1)") };
+            for n in [1, 2] {
+                assert!(folder.join(format!("Notes v1_2 - page {n}.{ext}")).is_file(), "{folder:?} page {n}");
+            }
+        }
+        app.export_ids = vec![id.into()];
+        app.export_documents(crate::export::Format::Pdf, &out);
+        assert_eq!(app.toast.as_ref().unwrap().0, "Unable to export Notes v1.2 as PDF");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     #[test]
     fn import_files_into_the_current_folder() {
         use crate::library::edit;

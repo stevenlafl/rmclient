@@ -4,6 +4,7 @@ pub mod engine;
 pub mod inactive;
 pub mod ink;
 pub mod library;
+pub mod export;
 pub mod pdf;
 pub mod content;
 pub mod crdt;

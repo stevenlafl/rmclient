@@ -116,13 +116,44 @@ impl Scene {
 
     /// Draws the layer tree (the "tree" phase of FUN_1408a98a0) onto `tile`.
     pub fn draw_tree(&self, tile: &mut Canvas, xf: Xform) {
+        self.draw_tree_where(tile, xf, &|_| true);
+    }
+
+    /// draw_tree with an item filter (the vectorizer's raster passes, export.md 4.4): lines and
+    /// glyph ranges `keep` refuses are skipped.
+    pub fn draw_tree_where(&self, tile: &mut Canvas, xf: Xform, keep: &dyn Fn(&ItemValue) -> bool) {
         let mut r = Renderer::new(tile, xf);
-        self.draw_group(&mut r, ROOT);
+        self.draw_group(&mut r, ROOT, keep);
         r.flush();
     }
 
+    /// Every live item of the visible groups in draw order, with the summed offset of the
+    /// anchored groups it sits in (scene units).
+    pub fn walk(&self, f: &mut dyn FnMut(&ItemValue, (f64, f64))) {
+        self.walk_group(ROOT, (0.0, 0.0), f);
+    }
+
+    fn walk_group(&self, node: Id, off: (f64, f64), f: &mut dyn FnMut(&ItemValue, (f64, f64))) {
+        if !self.visible.get(&node).copied().unwrap_or(true) {
+            return;
+        }
+        let Some(items) = self.children.get(&node) else { return };
+        for it in items.iter().filter(|i| i.deleted_length.unwrap_or(0) == 0) {
+            match value(it) {
+                Some(ItemValue::Group(g)) => {
+                    if let Some(n) = g.node_id {
+                        let (ox, oy) = self.offsets.get(&n).copied().unwrap_or((0.0, 0.0));
+                        self.walk_group(n, (off.0 + ox, off.1 + oy), f);
+                    }
+                }
+                Some(v) => f(v, off),
+                None => {}
+            }
+        }
+    }
+
     /// FUN_1408ccfe0 for one group.
-    fn draw_group(&self, r: &mut Renderer, node: Id) {
+    fn draw_group(&self, r: &mut Renderer, node: Id, keep: &dyn Fn(&ItemValue) -> bool) {
         if !self.visible.get(&node).copied().unwrap_or(true) {
             return;
         }
@@ -152,11 +183,12 @@ impl Scene {
                             r.xf.dx += ox * r.xf.m11;
                             r.xf.dy += oy * r.xf.m22;
                         }
-                        self.draw_group(r, n);
+                        self.draw_group(r, n, keep);
                         r.flush();
                         r.xf = saved;
                     }
                 }
+                Some(v @ (ItemValue::Line(_) | ItemValue::Glyph(_))) if !keep(v) => {}
                 Some(ItemValue::Line(l)) => {
                     let src = l.source_id.filter(|s| *s != Id::default());
                     let (tool, color) = match (src, batch) {
