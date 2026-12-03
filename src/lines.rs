@@ -606,9 +606,11 @@ pub struct Point {
 pub const MAX_POINTS: usize = 30000;
 
 impl Points {
-    /// Points as the app holds them: version 1 converted to version 2 on read (speed and
-    /// width times 4, direction times 255 / 2π, pressure times 255, rounded).
+    /// Points as the app holds them: version 1 converted to version 2 on read (FUN_140a20dd0:
+    /// speed and width times 4, direction times 255 / 2π, pressure times 255, each `roundf`
+    /// then `(int)` then narrowed, so out of range values wrap rather than clamp).
     pub fn v2(&self) -> Vec<Point> {
+        let r = |x: f32| x.round() as i32;
         match self {
             Points::V2(p) => p.clone(),
             Points::V1(p) => p
@@ -616,10 +618,10 @@ impl Points {
                 .map(|&[x, y, speed, dir, width, pressure]| Point {
                     x,
                     y,
-                    speed: (speed * 4.0).round() as u16,
-                    width: (width * 4.0).round() as u16,
-                    direction: (dir * 255.0 / std::f32::consts::TAU).round() as u8,
-                    pressure: (pressure * 255.0).round() as u8,
+                    speed: r(speed * 4.0) as u16,
+                    width: r(width * 4.0) as u16,
+                    direction: r(dir * 255.0 / std::f32::consts::TAU) as u8,
+                    pressure: r(pressure * 255.0) as u8,
                 })
                 .collect(),
         }
@@ -1296,6 +1298,9 @@ pub struct File {
     /// (offset, length) of every run of bytes past the known fields, at any level. Empty when
     /// this reader understood the whole file.
     pub leftovers: Vec<(usize, usize)>,
+    /// A last block whose payload the file cuts short (allowed when its minVersion is 0; the
+    /// app warns and stops reading there), kept whole and written back.
+    pub truncated_tail: Vec<u8>,
 }
 
 impl File {
@@ -1323,6 +1328,7 @@ impl File {
             version_field,
             blocks: Vec::new(),
             leftovers: Vec::new(),
+            truncated_tail: Vec::new(),
         };
         ensure!(
             file.version() == Some(6),
@@ -1332,6 +1338,7 @@ impl File {
         let log = Rc::new(RefCell::new(Vec::new()));
         let mut p = 43;
         let mut blocks = Vec::new();
+        let mut truncated_tail = Vec::new();
         while p < b.len() {
             ensure!(b.len() - p >= 8, "Unable to read header at {p}");
             let len = u32::from_le_bytes(b[p..p + 4].try_into()?) as usize;
@@ -1346,6 +1353,7 @@ impl File {
                     min_version == 0,
                     "Unable to read payload for block with tag {tag} at position {p}"
                 );
+                truncated_tail = b[p..].to_vec();
                 break;
             }
             let end = start + len;
@@ -1364,6 +1372,7 @@ impl File {
         Ok(File {
             blocks,
             leftovers,
+            truncated_tail,
             ..file
         })
     }
@@ -1438,6 +1447,7 @@ impl File {
             out.extend_from_slice(&bl.extra_header);
             out.extend_from_slice(&w.v);
         }
+        out.extend_from_slice(&self.truncated_tail);
         out
     }
 

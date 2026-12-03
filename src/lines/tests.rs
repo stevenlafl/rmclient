@@ -244,6 +244,14 @@ fn version_one_points_convert_as_the_app_does() {
         (q.speed, q.width, q.direction, q.pressure),
         (2, 9, 128, 128)
     );
+    // roundf is half away from zero (99.555 is 100, not 99), and the narrowing wraps:
+    // pressure 2.0 is 510, which a u8 holds as 254; a negative direction wraps too.
+    let p = Points::V1(vec![[0.0, 0.0, -0.125, -0.1, 0.375, 2.0]]);
+    let q = p.v2()[0];
+    assert_eq!(
+        (q.speed, q.width, q.direction, q.pressure),
+        (65535, 2, 252, 254)
+    );
 }
 
 #[test]
@@ -271,6 +279,26 @@ fn version_rule_keeps_or_refuses_newer_blocks() {
     // A newer PageStats with minVersion 2: refused before reading.
     let e = with(tag::PAGE_STATS, 5, 2).unwrap_err();
     assert!(format!("{e:#}").contains("higher version"), "{e:#}");
+}
+
+#[test]
+fn a_cut_off_last_block_loads_only_when_optional_and_is_kept() {
+    let base = &fixtures()
+        .into_iter()
+        .find(|(n, _)| n == "Normal_AB.rm")
+        .unwrap()
+        .1;
+    let cut = |min: u8| {
+        let mut b = base.clone();
+        // Says 9 payload bytes, has 2.
+        b.extend_from_slice(&[9, 0, 0, 0, 0, min, 1, tag::PAGE_STATS, 0x1c, 0x01]);
+        b
+    };
+    let b = cut(0);
+    let f = File::read(&b).unwrap();
+    assert_eq!(f.truncated_tail.len(), 10);
+    assert_eq!(f.write(), b);
+    assert!(File::read(&cut(1)).is_err());
 }
 
 #[test]
