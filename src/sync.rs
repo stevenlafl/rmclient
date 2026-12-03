@@ -478,8 +478,9 @@ fn tombstone_name(name: &str) -> String {
 }
 
 /// One file's resolution: FUN_1402b9100 (rules FUN_1402b9dc0, then adjustResourceResolution
-/// FUN_1402b7930 for resources).
-pub fn resolve_file(name: &str, server: Option<&str>, local: Option<&str>, prev: Option<&str>, tombstone: bool, entry_removed_locally: bool) -> Res {
+/// FUN_1402b7930 for resources). `page` is the last `.rm` before the file in the entry's
+/// child order (FUN_1402b8e70 passes it along).
+pub fn resolve_file(name: &str, page: Option<&str>, server: Option<&str>, local: Option<&str>, prev: Option<&str>, tombstone: bool, entry_removed_locally: bool) -> Res {
     // FUN_1402b7d30: when both sides have the file and exactly one copy is empty, the non-empty
     // copy wins, for .metadata, .content and .rm.
     if let (Some(s), Some(l)) = (server, local)
@@ -504,6 +505,12 @@ pub fn resolve_file(name: &str, server: Option<&str>, local: Option<&str>, prev:
         Res::Download if local.is_some() => {
             log::info!("Resource {name} has changed on server, resolution changed: Server -> Local");
             Res::Upload
+        }
+        // Any other resolution needs a page: the resource's path must start with the page's
+        // minus ".rm" (chopped(3), no slash added), else it is removed locally.
+        _ if !page.and_then(|p| p.strip_suffix(".rm")).is_some_and(|p| name.starts_with(p)) => {
+            log::warn!("Resource {name} does not belong to any page!");
+            Res::RemoveLocally
         }
         // checkImageDeletion FUN_1402b7780, when the entry itself is not being removed.
         Res::RemoveOnServer if !tombstone && !entry_removed_locally => {
@@ -938,11 +945,30 @@ impl Syncer {
             }
             let entry_tomb = self.library.join(tombstone_name(id)).is_file();
             let local_entry = local.contains_key(&format!("{id}.metadata"));
+            // Each file's page: the last .rm before it in name order. The app takes the last .rm
+            // before it in the node's child order; its local scan and the schemas it writes put
+            // a page's resources right after the page, in name order, but the order of a node
+            // merged from both sides was not traced (inferred).
+            let pages: BTreeMap<&str, Option<&str>> = {
+                let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
+                sorted.sort_unstable();
+                let mut last = None;
+                sorted
+                    .into_iter()
+                    .map(|n| {
+                        let page = last;
+                        if n.ends_with(".rm") {
+                            last = Some(n);
+                        }
+                        (n, page)
+                    })
+                    .collect()
+            };
             let mut res: Vec<(String, Res)> = names
                 .iter()
                 .map(|n| {
                     let tomb = self.library.join(tombstone_name(n)).is_file();
-                    let r = resolve_file(n, s.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), local.get(n).map(|l| l.0.as_str()), p.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), tomb, !local_entry);
+                    let r = resolve_file(n, pages[n.as_str()], s.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), local.get(n).map(|l| l.0.as_str()), p.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), tomb, !local_entry);
                     (n.clone(), r)
                 })
                 .collect();
@@ -1514,14 +1540,21 @@ mod tests {
     fn file_rules() {
         let (a, e) = (Some("a"), Some(EMPTY_SHA));
         // An empty copy loses to a non-empty one.
-        assert_eq!(resolve_file("x.metadata", a, e, a, false, false), Res::Download);
-        assert_eq!(resolve_file("x/p.rm", e, a, None, false, false), Res::Upload);
-        assert_eq!(resolve_file("x.pdf", e, a, Some(EMPTY_SHA), false, false), Res::Upload, "plain table for other files");
+        assert_eq!(resolve_file("x.metadata", None, a, e, a, false, false), Res::Download);
+        assert_eq!(resolve_file("x/p.rm", None, e, a, None, false, false), Res::Upload);
+        assert_eq!(resolve_file("x.pdf", None, e, a, Some(EMPTY_SHA), false, false), Res::Upload, "plain table for other files");
         // Resources (two slashes) are not edited in place.
-        assert_eq!(resolve_file("x/r/i.png", a, Some("b"), a, false, false), Res::Download);
-        assert_eq!(resolve_file("x/r/i.png", a, None, a, false, false), Res::Download, "no tombstone");
-        assert_eq!(resolve_file("x/r/i.png", a, None, a, true, false), Res::RemoveOnServer);
-        assert_eq!(resolve_file("x/p.rm", a, None, a, false, false), Res::RemoveOnServer, "pages need no tombstone");
+        assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, Some("b"), a, false, false), Res::Download);
+        assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, None, a, false, false), Res::Download, "no tombstone");
+        assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, None, a, true, false), Res::RemoveOnServer);
+        assert_eq!(resolve_file("x/p.rm", None, a, None, a, false, false), Res::RemoveOnServer, "pages need no tombstone");
+        // A resource must follow its page: otherwise it is removed locally, whatever else
+        // changed, except the three adjustments that come first.
+        assert_eq!(resolve_file("x/r/i.png", None, a, a, a, false, false), Res::RemoveLocally);
+        assert_eq!(resolve_file("x/r/i.png", Some("x/q.rm"), None, a, None, false, false), Res::RemoveLocally, "new local, no page");
+        assert_eq!(resolve_file("x/r/i.png", Some("x/q.rm"), a, Some("b"), a, false, false), Res::Download, "changed locally comes first");
+        assert_eq!(resolve_file("x/r2/i.png", Some("x/r.rm"), a, a, a, false, false), Res::Either, "a bare prefix, no slash");
+        assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, a, a, false, false), Res::Either);
     }
 
     #[test]
