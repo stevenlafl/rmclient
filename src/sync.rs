@@ -1140,7 +1140,15 @@ impl Syncer {
                 }
                 continue;
             }
-            let unchanged = s.is_some_and(|s| s.files == final_files);
+            // checkSchemaMigration (FUN_1402b8c40; ResolveTreeAction builds the resolver with
+            // +0x18 = 0, so it always runs): an entry on both sides whose server schema version
+            // is not the run's (the local tree hashes at the run's version) is marked ForUpload
+            // and Rehash, so its schema is written again ("Force upload").
+            let migrate = local_entry && s.is_some_and(|s| s.version != client_version);
+            if migrate {
+                log::info!("Entry={id} local version {client_version} != server version {}. Force upload", s.map_or(0, |s| s.version));
+            }
+            let unchanged = !migrate && s.is_some_and(|s| s.files == final_files);
             let e = if unchanged {
                 s.cloned().unwrap()
             } else {

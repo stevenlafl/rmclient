@@ -539,5 +539,19 @@ async fn local_edits_upload() {
     assert_eq!(o.entries_removed, 1, "{o:?}");
     b.run(&user).await.unwrap();
     assert!(!b.library.join(format!("{hl}.metadata")).exists() && !b.library.join(format!("{hl}.highlights")).exists());
+
+    // The cloud moves to schema version 4: checkSchemaMigration rewrites every entry both sides
+    // have as v4 (no file changes), with a v4 root index; then it is clean, and another client
+    // reads the v4 schemas back.
+    c.post(base.join("/bench/v1/sync/schema").unwrap()).json(&json!({"version": 4})).send().await.unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.entries_uploaded), (0, 1), "{o:?}");
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.entries_uploaded), (0, 0), "{o:?}");
+    let o = b.run(&user).await.unwrap();
+    assert!(o.hash_mismatches.is_empty() && o.files_uploaded == 0 && o.entries_uploaded == 0, "{o:?}");
+    let t = rmclient::sync::Tree::load(&b.tree_file, &user).0;
+    assert_eq!((t.root_version, t.entries[doc].version), (4, 4));
+    assert_eq!(read(&b.library, &format!("{doc}.metadata")), tablet_name);
     std::fs::remove_dir_all(&tmp).ok();
 }
