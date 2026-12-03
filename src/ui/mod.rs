@@ -1814,8 +1814,7 @@ impl App {
     /// The confirmation's accept: DocumentController.deletePages.
     fn page_delete(&mut self, pages: Vec<usize>) {
         let Some((id, current, _)) = self.page_target() else { return };
-        let blank = crate::pageedit::blank_page();
-        if let Some(cur) = self.page_op("deletePages", |lib| crate::pageedit::delete(lib, &id, &pages, current, blank.as_deref())) {
+        if let Some(cur) = self.page_op("deletePages", |lib| crate::pageedit::delete(lib, &id, &pages, current)) {
             self.set_page_after_edit(cur, None);
         }
     }
@@ -1866,10 +1865,7 @@ impl App {
         let r = match clip.action {
             overview::ClipAction::Copy => self.page_op("copyPages", |lib| crate::pageedit::copy(lib, &clip.doc, &clip.pages, &here, index, current).map(|r| r.0)),
             _ if same => self.page_op("movePages", |lib| crate::pageedit::move_pages(lib, &here, &clip.pages, index, current)),
-            _ => {
-                let blank = crate::pageedit::blank_page();
-                self.page_op("movePages", |lib| crate::pageedit::move_across(lib, &clip.doc, &clip.pages, &here, index, (src_current, current), blank.as_deref()))
-            }
+            _ => self.page_op("movePages", |lib| crate::pageedit::move_across(lib, &clip.doc, &clip.pages, &here, index, (src_current, current))),
         };
         let Some(cur) = r else {
             let text = match clip.action {

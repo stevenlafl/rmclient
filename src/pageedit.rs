@@ -118,6 +118,9 @@ pub fn add(lib: &Library, id: &str, pos: usize) -> Result<usize> {
     d.edit.insert(pos, &page, "Blank", -1);
     let folder = d.folder(lib);
     std::fs::create_dir_all(&folder).with_context(|| format!("Could not create directory {}", folder.display()))?;
+    // The app's store timer writes the empty page about 10 s later (page-edits-open.md B);
+    // here it is written with the add.
+    crate::sync::write_atomic(&folder.join(format!("{page}.rm")), &blank_page(&lib.author, LAYER_1))?;
     d.finish(lib, true, pos as i64)
 }
 
@@ -139,14 +142,13 @@ fn delete_page_files(lib: &Library, doc: &str, page: &str) -> Result<()> {
     Ok(())
 }
 
-/// deletePages (page-edits.md 3.2). `blank_rm` is the `.rm` storePage writes for the page added
-/// when none is left. Returns the new current page.
-pub fn delete(lib: &Library, id: &str, indexes: &[usize], current: usize, blank_rm: Option<&[u8]>) -> Result<usize> {
+/// The first layer's label, `tr("Layer %1").arg(1)` in rmclient's one language.
+const LAYER_1: &str = "Layer 1";
+
+/// deletePages (page-edits.md 3.2). Returns the new current page.
+pub fn delete(lib: &Library, id: &str, indexes: &[usize], current: usize) -> Result<usize> {
     let mut d = Open::new(lib, id).context("Cannot delete page, unable to ensure correct format version")?;
     let n = d.edit.live().len();
-    if blank_rm.is_none() && (0..n).all(|i| indexes.contains(&i)) {
-        bail!("deleting every page needs the replacement page's .rm, not traced yet");
-    }
     log::info!("Deleting pages {indexes:?} from {id}");
     let before = d.edit.last_opened();
     let ids = d.edit.delete(indexes);
@@ -160,7 +162,7 @@ pub fn delete(lib: &Library, id: &str, indexes: &[usize], current: usize, blank_
         d.edit.insert(0, &page, "Blank", -1);
         let folder = d.folder(lib);
         std::fs::create_dir_all(&folder)?;
-        crate::sync::write_atomic(&folder.join(format!("{page}.rm")), blank_rm.unwrap_or_default())?;
+        crate::sync::write_atomic(&folder.join(format!("{page}.rm")), &blank_page(&lib.author, LAYER_1))?;
     }
     d.edit.fix_last_opened(before);
     d.edit.drop_page_tags(&ids);
@@ -292,7 +294,7 @@ pub fn copy(lib: &Library, src: &str, indexes: &[usize], dst: &str, position: us
 
 /// movePages across documents (page-edits.md 3.3): CopyExternalPagesTask on the target, then
 /// DeletePagesTask on the source. Returns the target's current page.
-pub fn move_across(lib: &Library, src: &str, indexes: &[usize], dst: &str, position: usize, current: (usize, usize), blank_rm: Option<&[u8]>) -> Result<usize> {
+pub fn move_across(lib: &Library, src: &str, indexes: &[usize], dst: &str, position: usize, current: (usize, usize)) -> Result<usize> {
     let ft = std::fs::read(lib.dir.join(format!("{dst}.content"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     ensure!(ft.is_some(), "Invalid source and/or target while moving..");
     let (page, copied) = copy(lib, src, indexes, dst, position, current.1)?;
@@ -300,15 +302,57 @@ pub fn move_across(lib: &Library, src: &str, indexes: &[usize], dst: &str, posit
     let live = s.edit.live();
     drop(s);
     let gone: Vec<usize> = copied.iter().filter_map(|c| live.iter().position(|x| x == c)).collect();
-    delete(lib, src, &gone, current.0, blank_rm)?;
+    delete(lib, src, &gone, current.0)?;
     Ok(page)
 }
 
-/// The `.rm` storePage writes for the replacement page of a full delete. Not traced yet
-/// (ISSUES.md, Page overview), so None: a delete that would leave no page is refused rather
-/// than writing a file the app would not.
-pub fn blank_page() -> Option<Vec<u8>> {
-    None
+/// The `.rm` storePage writes for a new, empty page (docs/traces/page-edits-open.md C):
+/// writeSceneFileV6's header, then Uuid2Index with our author at 1, Conversion 1:1 not on the
+/// device, PageStats with one load, every SceneInfo field the desktop writer emits (paper 1404 x
+/// 1872, preferredLayout mode 1), and the tree of a fresh scene: root 0:1 and its first layer
+/// 0:11, labelled `label` (`tr("Layer %1").arg(1)`).
+pub fn blank_page(author: &[u8; 16], label: &str) -> Vec<u8> {
+    fn h(s: &str) -> Vec<u8> {
+        hex::decode(s.replace(' ', "")).expect("hex")
+    }
+    fn block(out: &mut Vec<u8>, tag: u8, min: u8, version: u8, payload: &[u8]) {
+        out.extend((payload.len() as u32).to_le_bytes());
+        out.extend([0, min, version, tag]);
+        out.extend(payload);
+    }
+    let mut out = b"reMarkable .lines file, version=6          ".to_vec();
+    let mut uuids = h("01 0c 13000000 10");
+    uuids.extend(author);
+    uuids.extend(h("0100"));
+    block(&mut out, 0x09, 1, 1, &uuids);
+    block(&mut out, 0x00, 1, 1, &h("1f0101 2100 3100"));
+    block(&mut out, 0x0a, 0, 1, &h("14 01000000 24 00000000 34 00000000 44 00000000 54 00000000"));
+    let info = h(concat!(
+        "1c 06000000 1f0000 2f0000",
+        "2c 05000000 1f0000 2101",
+        "3c 05000000 1f0000 2101",
+        "5c 08000000 7c050000 50070000",
+        "6c 28000000 1f0000 2c 20000000 0000000000000000000000000000000000000000000000000000000000000000",
+        "7c 10000000 0000000000f09540 0000000000409d40",
+        "8c01 18000000 1f0000 2c 10000000 0000000000f09540 0000000000409d40",
+        "9c01 09000000 1f000e 2c 01000000 01",
+    ));
+    block(&mut out, 0x0d, 0, 1, &info);
+    block(&mut out, 0x01, 1, 1, &h("1f000b 2f0000 3101 4c 03000000 1f0001"));
+    block(&mut out, 0x02, 1, 2, &h("1f0001 2c 0a000000 1f0000 2c 02000000 0001 3c 05000000 1f0000 2101"));
+    // The label: an LWW string, varint length, is-ASCII flag 1, the bytes (lines-format.md).
+    let mut s = vec![label.len() as u8, 1];
+    s.extend(label.as_bytes());
+    let mut lww = h("1f000c 2c");
+    lww.extend((s.len() as u32).to_le_bytes());
+    lww.extend(&s);
+    let mut node = h("1f000b 2c");
+    node.extend((lww.len() as u32).to_le_bytes());
+    node.extend(&lww);
+    node.extend(h("3c 05000000 1f0000 2101"));
+    block(&mut out, 0x02, 1, 2, &node);
+    block(&mut out, 0x04, 1, 1, &h("1f0001 2f000d 3f0000 4f0000 54 00000000 6c 04000000 02 2f000b"));
+    out
 }
 
 /// QUuid::createUuidV5 (SHA-1, RFC 4122 section 4.3) of `name` in `ns`.
@@ -337,6 +381,25 @@ mod tests {
     fn uuid_v5_matches_python() {
         // python3 -c "import uuid; print(uuid.uuid5(uuid.NAMESPACE_X500, 'abc'))"
         assert_eq!(hex::encode(uuid_v5(&X500, b"abc")), "53e882a663b1578b8bf18f0878cfa6b7");
+    }
+
+    #[test]
+    fn blank_page_follows_the_trace() {
+        let a = [0x11u8; 16];
+        let b = blank_page(&a, "Layer 1");
+        // Block lengths from page-edits-open.md C: 25, 7, 25, 155, 16, 28, 35, 26.
+        let mut p = 43;
+        let mut lens = Vec::new();
+        while p < b.len() {
+            let n = u32::from_le_bytes(b[p..p + 4].try_into().unwrap()) as usize;
+            lens.push((b[p + 7], n));
+            p += 8 + n;
+        }
+        assert_eq!(p, b.len());
+        assert_eq!(lens, [(9, 25), (0, 7), (10, 25), (13, 155), (1, 16), (2, 28), (2, 35), (4, 26)]);
+        // Our own reader takes it, with the author at index 1 and the layer label.
+        let f = crate::lines::File::read(&b).unwrap();
+        assert_eq!(f.write(), b);
     }
 
     #[test]
@@ -382,6 +445,7 @@ mod tests {
         let l = live(&t.0);
         assert_eq!((l[0].as_str(), l[2].as_str()), ("A", "B"));
         assert_eq!(c["cPages"]["lastOpened"]["value"], l[1].as_str());
+        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[1]))).unwrap(), blank_page(&author, "Layer 1"));
         // .pagedata stays (page-edits.md 1.2).
         assert!(t.0.join("D.pagedata").exists());
         let m: Value = serde_json::from_slice(&std::fs::read(t.0.join("D.metadata")).unwrap()).unwrap();
@@ -393,15 +457,14 @@ mod tests {
     fn delete_removes_files_and_refills() {
         let (t, author) = library();
         let lib = Library { dir: &t.0, author };
-        assert_eq!(delete(&lib, "D", &[1], 2, Some(b"blank")).unwrap(), 1);
+        assert_eq!(delete(&lib, "D", &[1], 2).unwrap(), 1);
         assert!(!t.0.join("D/B.rm").exists());
         assert!(!t.0.join("D.thumbnails/B.png").exists());
         assert_eq!(live(&t.0), ["A", "C"]);
-        delete(&lib, "D", &[0, 1], 1, Some(b"blank")).unwrap();
+        delete(&lib, "D", &[0, 1], 1).unwrap();
         let l = live(&t.0);
         assert_eq!(l.len(), 1);
-        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[0]))).unwrap(), b"blank");
-        assert!(delete(&lib, "D", &[0], 0, None).is_err(), "no replacement page, no full delete");
+        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[0]))).unwrap(), blank_page(&author, "Layer 1"));
     }
 
     #[test]
