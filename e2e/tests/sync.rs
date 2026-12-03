@@ -672,3 +672,57 @@ async fn parent_hash_follows_the_sync_scope() {
     assert!(a.run(&user).await.is_err(), "no sync scope, no sync");
     std::fs::remove_dir_all(&tmp).ok();
 }
+
+/// deletedImmutableAction (docs/traces/sync-cloud.md row 8): a synced document's .pdf gone
+/// locally is removed on the server with None (the default), downloaded again with ReDownload,
+/// and leaves the entry as it was with Rollback.
+#[tokio::test]
+async fn a_missing_pdf_follows_deleted_immutable_action() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-3", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-p", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("immutable-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json") };
+    let c = reqwest::Client::new();
+    let set = |a: &'static str| {
+        let (c, u) = (c.clone(), base.join("/bench/v1/sync/schema").unwrap());
+        async move { c.post(u).json(&serde_json::json!({"deletedImmutableAction": a})).send().await.unwrap() }
+    };
+    let doc = "33333333-3333-4333-8333-333333333333";
+    let pdf = format!("{doc}.pdf");
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![(format!("{doc}.content"), br#"{"fileType":"pdf"}"#.to_vec()), (format!("{doc}.metadata"), meta("Paper", "DocumentType", "")), (pdf.clone(), b"%PDF-1.7".to_vec())],
+    );
+    w.publish(&docs).await;
+
+    // ReDownload (sent in any case): the file comes back, nothing goes up.
+    set("redownload").await;
+    let mut a = syncer("a");
+    a.run(&user).await.unwrap();
+    std::fs::remove_file(a.library.join(&pdf)).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(read(&a.library, &pdf), b"%PDF-1.7");
+    assert_eq!((o.files_fetched, o.files_uploaded), (1, 0), "{o:?}");
+
+    // Rollback: the entry keeps its previous record, so nothing moves and the file stays gone.
+    set("Rollback").await;
+    std::fs::remove_file(a.library.join(&pdf)).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert!(!a.library.join(&pdf).exists());
+    assert_eq!((o.files_fetched, o.files_uploaded, o.entries_uploaded), (0, 0, 0), "{o:?}");
+
+    // None: an ordinary local delete, so the server loses the pdf too.
+    set("None").await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.entries_uploaded, 1, "{o:?}");
+    let mut b = syncer("b");
+    b.run(&user).await.unwrap();
+    assert!(!b.library.join(&pdf).exists());
+    assert!(b.library.join(format!("{doc}.metadata")).exists());
+}

@@ -382,6 +382,9 @@ pub struct Tree {
     /// unchanged files are not hashed again.
     #[serde(default)]
     pub cache: BTreeMap<String, (u64, i128, String)>,
+    /// The cloud's deletedImmutableAction (Synchronizer settings +0x1c), kept across runs.
+    #[serde(default)]
+    pub deleted_immutable_action: u8,
 }
 
 impl Tree {
@@ -752,10 +755,19 @@ struct ServerTree {
     entries: BTreeMap<String, Entry>,
     /// The root reply's hasMissingHashes: the run asks GET /sync/v3/missing.
     has_missing: bool,
+    /// The root reply's deletedImmutableAction, when it carries one.
+    deleted_immutable_action: Option<u8>,
+}
+
+/// deletedImmutableAction by name, case-insensitive (root reply parser FUN_1402b2020, table
+/// 0x141011bc0): what the run does when a synced document's .pdf or .epub is missing locally
+/// (checkFileIntegrity FUN_14025eef0, docs/traces/sync-cloud.md row 8).
+pub fn deleted_immutable_action(name: &str) -> Option<u8> {
+    ["none", "failentry", "rollback", "redownload"].iter().position(|n| n.eq_ignore_ascii_case(name)).map(|i| i as u8)
 }
 
 impl Syncer {
-    async fn root(&mut self) -> Result<Option<(String, i64, u32, bool)>> {
+    async fn root(&mut self) -> Result<Option<(String, i64, u32, bool, Option<u8>)>> {
         let r = self.t.send(Method::GET, "/sync/v4/root", Some("roothash"), &[], None).await?;
         if r.status == 404 && r.error_id().as_deref() == Some("sync/root-not-found") {
             return Ok(None);
@@ -775,7 +787,8 @@ impl Syncer {
         let hash = v["hash"].as_str().filter(|h| valid_hash(h)).context("Missing hash key")?.to_ascii_lowercase();
         let schema = v["schemaVersion"].as_u64().filter(|s| (1..=4).contains(s)).unwrap_or(3) as u32;
         let has_missing = v["hasMissingHashes"].as_bool().unwrap_or(false);
-        Ok(Some((hash, generation, schema, has_missing)))
+        let dia = v["deletedImmutableAction"].as_str().and_then(deleted_immutable_action);
+        Ok(Some((hash, generation, schema, has_missing, dia)))
     }
 
     async fn schema(&mut self, hash: &str, filename: &str, out: &mut Outcome) -> Result<Schema> {
@@ -852,14 +865,14 @@ impl Syncer {
     /// The server tree: from the saved tree when the root has not moved, else the root index and
     /// every entry schema whose hash changed.
     async fn server_tree(&mut self, prev: &Tree, out: &mut Outcome) -> Result<ServerTree> {
-        let Some((root, generation, schema, has_missing)) = self.root().await? else {
+        let Some((root, generation, schema, has_missing, dia)) = self.root().await? else {
             log::info!("new account: no root yet");
-            return Ok(ServerTree { generation: 0, root: None, schema: 3, root_version: 3, root_hints: 0, order: Vec::new(), entries: BTreeMap::new(), has_missing: false });
+            return Ok(ServerTree { generation: 0, root: None, schema: 3, root_version: 3, root_hints: 0, order: Vec::new(), entries: BTreeMap::new(), has_missing: false, deleted_immutable_action: None });
         };
         out.generation = generation;
         out.root = Some(root.clone());
         if prev.root.as_deref() == Some(&root) && prev.entries.values().all(|e| !e.hash.is_empty()) {
-            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries: prev.entries.clone(), has_missing });
+            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries: prev.entries.clone(), has_missing, deleted_immutable_action: dia });
         }
         let index = self.schema(&root, "root.docSchema", out).await?;
         let mut t = ServerTree {
@@ -871,6 +884,7 @@ impl Syncer {
             order: Vec::new(),
             entries: BTreeMap::new(),
             has_missing,
+            deleted_immutable_action: dia,
         };
         for e in &index.children {
             uuid::Uuid::parse_str(&e.name).with_context(|| format!("root index entry {} is not a uuid", e.name))?;
@@ -1031,6 +1045,15 @@ impl Syncer {
         ids.extend(local_new);
 
         let mut cache = std::mem::take(&mut prev.cache);
+        // onServerRootHashAvailable (FUN_140208330): a value in the root reply replaces the
+        // stored one; None until the cloud sends one.
+        let dia = match server.deleted_immutable_action {
+            Some(v) if v != prev.deleted_immutable_action => {
+                log::info!("cloud signalled deletedImmutableAction change: {} -> {v}", prev.deleted_immutable_action);
+                v
+            }
+            _ => prev.deleted_immutable_action,
+        };
         let mut final_entries: Vec<(String, Entry)> = Vec::new();
         // final_entries as the tree records them after an upload (conflicts marked, see below).
         let mut tree_entries: Vec<(String, Entry)> = Vec::new();
@@ -1082,6 +1105,46 @@ impl Syncer {
             let parent = if any_missing || flag != ProtocolFlag::Limited { None } else { parent_hash(&self.library, id, s) };
             let mut recover = entry_missing;
             let local_entry = local.contains_key(&format!("{id}.metadata"));
+            // checkFileIntegrity (FUN_14025eef0): the entry's .pdf or .epub, synced before, is
+            // gone locally while the entry is still there. Each value first reports
+            // syncerror:ImmutableFileDeleted (sync reports are not built).
+            let missing_immutable = if local_entry {
+                p.into_iter().flat_map(|e| &e.files).map(|f| &f.name).find(|n| (n.ends_with(".pdf") || n.ends_with(".epub")) && !n.contains('/') && !local.contains_key(*n)).cloned()
+            } else {
+                None
+            };
+            let mut force_download: Option<String> = None;
+            if let Some(f) = &missing_immutable {
+                match dia {
+                    1 | 2 => {
+                        // 1 FailEntry: " - failing entry since file {} is missing", error
+                        // "Missing file:{}" for the entry; that the rest of the run goes on and
+                        // the entry is left as the server has it is inferred. 2 Rollback: the
+                        // entry is marked 0x100 and the resolver restores its previous hashes
+                        // (FUN_1402ba7b0), so the run keeps its previous record.
+                        let keep = if dia == 1 {
+                            log::info!(" - failing entry since file {f} is missing");
+                            s
+                        } else {
+                            log::info!(" - rollback entry due to missing file:{f}");
+                            p
+                        };
+                        if let Some(e) = keep {
+                            final_entries.push((id.clone(), e.clone()));
+                            tree_entries.push((id.clone(), e.clone()));
+                        }
+                        if let Some(e) = s {
+                            kept_entries.push((id.clone(), e.clone()));
+                        }
+                        continue;
+                    }
+                    3 => {
+                        log::info!(" - force download of missing file:{f}");
+                        force_download = Some(f.clone());
+                    }
+                    _ => {}
+                }
+            }
             // Each file's page: the last .rm before it in name order. The app takes the last .rm
             // before it in the node's child order; its local scan and the schemas it writes put
             // a page's resources right after the page, in name order, but the order of a node
@@ -1113,6 +1176,14 @@ impl Syncer {
                 .iter()
                 .map(|n| FileSides { server: s.is_some_and(|e| e.get(n).is_some()), local: local.contains_key(n) })
                 .collect();
+            // FUN_1402b7ce0: a file marked ForceDownload (0x2000) that the server has is
+            // downloaded, whatever the hashes say.
+            if let Some(f) = &force_download
+                && s.is_some_and(|e| e.get(f).is_some())
+                && let Some((_, r)) = res.iter_mut().find(|(n, _)| n == f)
+            {
+                *r = Res::Download;
+            }
             override_entry(id, p.is_some(), s.is_some(), local_entry, entry_tomb, &sides, &mut res);
             for (n, r) in &res {
                 if *r == Res::RemoveOnServer {
@@ -1327,6 +1398,7 @@ impl Syncer {
         let mut next = Tree {
             version: TREE_VERSION,
             user: user.into(),
+            deleted_immutable_action: dia,
             generation: server.generation,
             root: server.root.clone(),
             root_version: server.root_version,
@@ -1369,6 +1441,7 @@ impl Syncer {
                 next = Tree {
                     version: TREE_VERSION,
                     user: user.into(),
+                    deleted_immutable_action: dia,
                     generation,
                     root: Some(root_hash),
                     root_version,
