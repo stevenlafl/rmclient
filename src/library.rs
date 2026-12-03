@@ -851,9 +851,12 @@ pub mod edit {
 
     /// The import job for a PDF (FUN_14049dd90 -> FUN_14049e600, docs/traces/import.md 7): a
     /// new id, the file copied byte for byte to `<id>.pdf`, then pdfium with no password. A
-    /// wrong-password PDF is kept, locked, with no pages and no thumbnail until it is unlocked
-    /// (`set_pdf_pages`); any other failure removes the copy ("Failed to read imported
-    /// document"). `source` stays "" (the file dialog and drops pass no options). Not done:
+    /// wrong-password PDF is kept, locked, with no thumbnail and an empty PageMap: initialize
+    /// fails before the renderer reports a page count, so doSetPageCount never runs
+    /// (ensureDocumentRendererAvailable FUN_140560130), and the writer falls back to the v1
+    /// fields, whose constructor default for originalPageCount is -1 (FUN_14064f3c0 +0x408,
+    /// FUN_140663050). Its pages come with the first unlocked load (`set_pdf_pages`). Any other
+    /// failure removes the copy ("Failed to read imported document"). `source` stays "" (the file dialog and drops pass no options). Not done:
     /// the free-space check (FUN_14049f9f0's threshold was not read). documentMetadata is
     /// written as `{}` when the PDF has neither title nor author (inferred).
     pub fn import_pdf(dir: &Path, file: &Path, parent: &str, visual_name: &str) -> Result<String> {
@@ -914,6 +917,7 @@ pub mod edit {
         let Value::Object(mut c) = c else { unreachable!() };
         if locked {
             c.insert("lockedByPassword".into(), Value::Bool(true));
+            c.insert("originalPageCount".into(), json!(-1));
         }
         write_json(&dir.join(format!("{id}.content")), &c)?;
         // onImported: the job's collection, or root when the id is not a collection.
@@ -1242,6 +1246,8 @@ mod tests {
         let c = serde_json::from_slice::<Value>(&std::fs::read(lib.join(format!("{lid}.content"))).unwrap()).unwrap();
         assert_eq!(c["lockedByPassword"], true);
         assert!(c.get("pages").is_none());
+        assert_eq!((c["originalPageCount"].as_i64(), c["pageCount"].as_i64()), (Some(-1), Some(0)));
+        assert_eq!(c["redirectionPageMap"], serde_json::json!([]));
         assert!(!lib.join(format!("{lid}.thumbnails")).exists());
         edit::set_pdf_pages(&lib, &lid, 1).unwrap();
         let e = load(&lib).into_iter().find(|e| e.id == lid).unwrap();

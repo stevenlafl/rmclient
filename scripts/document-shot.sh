@@ -95,7 +95,7 @@ cp "$C/tests/data/rm/Normal_A_stroke_2_layers_v3.3.2.rm" "$LIB/$ANC/s1.rm"
 if [ "$WHICH" = locked ] || [ "$WHICH" = password ]; then
   LOCK=55555555-5555-4555-8555-555555555555
   meta "Locked PDF" >"$LIB/$LOCK.metadata"
-  printf '{"fileType":"pdf","formatVersion":1,"lockedByPassword":true,"pageCount":1,"pages":["l1"]}' >"$LIB/$LOCK.content"
+  printf '{"fileType":"pdf","formatVersion":1,"lockedByPassword":true,"originalPageCount":1,"pageCount":1,"pages":["l1"],"redirectionPageMap":[0]}' >"$LIB/$LOCK.content"
   mutool clean -E aes-128 -U secret -O owner "$LIB/$PDF.pdf" "$LIB/$LOCK.pdf"
 fi
 if [ "$WHICH" = imported ]; then

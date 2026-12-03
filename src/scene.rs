@@ -257,16 +257,16 @@ impl Doc {
         Doc { dir: dir.into(), id: id.into(), pages, is_pdf, pdf, password: None }
     }
 
-    /// The source PDF page behind page `i`, if any. An unset redir on a PDF page is read as
-    /// the page's own index (inferred; ISSUES.md).
+    /// The source PDF page behind page `i`, if any. An unset redir is -1, a note page: the
+    /// PageData constructor (FUN_14086c580) starts the register at value -1, timestamp 0:0,
+    /// and the reader (FUN_1408722f0) keeps that when the page has no `redir` key.
     pub fn source_index(&self, i: usize) -> Option<usize> {
         if !self.is_pdf {
             return None;
         }
         match self.pages.get(i)?.1 {
             Some(r) if r >= 0 => Some(r as usize),
-            Some(_) => None,
-            None => Some(i),
+            _ => None,
         }
     }
 
