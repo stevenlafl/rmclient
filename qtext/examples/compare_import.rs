@@ -3,7 +3,7 @@
 //! built (root frame format, each block's text, separator, block format, block char format,
 //! ranges, and the list or table object its formats name),
 //! then lays out qtext's own document and diffs the layout.
-//!   compare_import <html> <oracle json> <qrc dir> <A|B>
+//!   compare_import <html> <oracle json> <qrc dir> <A|B> [ltr|rtl]
 #[path = "common/oracle.rs"]
 mod oracle;
 use qtext::font::Mode;
@@ -36,7 +36,9 @@ fn main() {
     let qt = oracle::load_doc(&j);
     let qrc = std::path::Path::new(&a[3]);
     let metrics = qtext::css_glue::AppMetrics::new(FontDb::app_fonts(qrc, mode, Platform::Wine).unwrap());
-    let port = match qtext::app::build_document(&html, &qtext::html::NoResources, &qtext::app::Settings::default(), Box::new(metrics)) {
+    // The book's direction, as the oracle's block pass got it (QTEXT_ORACLE_DIRECTION).
+    let settings = qtext::app::Settings { direction: (a.get(5).map(String::as_str) == Some("rtl")) as i32, ..Default::default() };
+    let port = match qtext::app::build_document(&html, &qtext::html::NoResources, &settings, Box::new(metrics)) {
         Ok(d) => d,
         Err(e) => {
             println!("import unsupported: {e:?}");

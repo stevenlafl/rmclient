@@ -160,6 +160,14 @@ pub fn diff_layout(j: &J, l: &DocumentLayout) -> bool {
                 qline["leading"].as_f64().unwrap(),
             ];
             let pv = [pl.text_start as f64, pl.text_length as f64, pl.y, pl.height, pl.natural_text_width, pl.ascent, pl.descent, pl.leading];
+            // QTextLine::x, in dumps that have it: where text-indent and the indent went.
+            let x_differs = qline.get("x").and_then(J::as_f64).is_some_and(|x| x != pl.x);
+            if x_differs {
+                bad += 1;
+                if bad <= 8 {
+                    println!("block {i} line {k}: qt x {}, port x {}", qline["x"], pl.x);
+                }
+            }
             if qv != pv {
                 bad += 1;
                 if bad <= 8 {

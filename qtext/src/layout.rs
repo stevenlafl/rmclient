@@ -265,10 +265,37 @@ impl Fonts for BlockFonts<'_> {
     }
 }
 
+/// QTextBlock::textDirection (qtextobject.cpp:1069-1110): the block format's direction, else
+/// the document's default text option (Auto here), else the first strong character's. Qt scans
+/// fragment by fragment, pairing surrogates only within one; the block text is scanned whole.
+fn text_direction(b: &Block) -> bool {
+    match b.format.int(prop::LAYOUT_DIRECTION) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    let s = &b.text;
+    let mut i = 0;
+    while i < s.len() {
+        let mut c = s[i] as u32;
+        if crate::unicode::is_high_surrogate(c) && i + 1 < s.len() && crate::unicode::is_low_surrogate(s[i + 1] as u32) {
+            i += 1;
+            c = crate::unicode::surrogate_to_ucs4(c, s[i] as u32);
+        }
+        match crate::unicode::properties(c).direction {
+            0 => return false,
+            1 | 13 => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Itemize and shape one block (QTextEngine::itemize, then shape per item).
 /// Returns the shaped items and the (position, script) runs QTextEngine::attributes passes on.
 #[allow(clippy::type_complexity)]
-fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize) -> Result<(Vec<Item>, Vec<(usize, u8)>, Vec<Option<FloatInfo>>), Unsupported> {
+fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize, rtl: bool) -> Result<(Vec<Item>, Vec<(usize, u8)>, Vec<Option<FloatInfo>>), Unsupported> {
     let s = &b.text;
     let default_caps = doc.default_font.capitalization;
     let caps_of = |f: &Format| {
@@ -282,7 +309,8 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize) -> Resu
         }
     };
     let runs: Vec<(usize, Caps)> = b.ranges.iter().map(|(_, len, f)| (*len, caps_of(f))).collect();
-    let script_items = itemize(s, &runs, ItemizeOptions { object_handlers: true, ..Default::default() }).map_err(Unsupported::Itemize)?;
+    // layoutBlock sets the layout's option.textDirection to the block's direction.
+    let script_items = itemize(s, &runs, ItemizeOptions { object_handlers: true, rtl, ..Default::default() }).map_err(Unsupported::Itemize)?;
     let mut items = Vec::with_capacity(script_items.len());
     let mut floats = Vec::with_capacity(script_items.len());
     for (k, si) in script_items.iter().enumerate() {
@@ -1385,9 +1413,6 @@ fn layout_block(
     wrap: WrapMode,
 ) -> Result<BlockLayout, Unsupported> {
     let bf = &b.format;
-    if bf.int(prop::LAYOUT_DIRECTION) == 1 {
-        return Err(Unsupported::Feature(index, "right-to-left block"));
-    }
     if let Some(p) = previous {
         let margin = bf.double(prop::BLOCK_TOP_MARGIN).max(p.double(prop::BLOCK_BOTTOM_MARGIN));
         ls.y = ls.y + Fixed::from_real(margin);
@@ -1398,11 +1423,14 @@ fn layout_block(
         indent += list.int(prop::LIST_INDENT) as f64;
     }
     let indent = if indent == 0.0 { Fixed::ZERO } else { Fixed::from_real(indent * doc.indent_width) };
-    let total_left = Fixed::from_real(bf.double(prop::BLOCK_LEFT_MARGIN)) + indent;
-    let total_right = Fixed::from_real(bf.double(prop::BLOCK_RIGHT_MARGIN));
+    // A right-to-left block takes its indent on the right (extraMargin is 0: the document's
+    // default text option has no AddSpaceForLineAndParagraphSeparators).
+    let rtl = text_direction(b);
+    let total_left = Fixed::from_real(bf.double(prop::BLOCK_LEFT_MARGIN)) + if rtl { Fixed::ZERO } else { indent };
+    let total_right = Fixed::from_real(bf.double(prop::BLOCK_RIGHT_MARGIN)) + if rtl { indent } else { Fixed::ZERO };
     let pos = (ls.x_left.to_real(), ls.y.to_real());
 
-    let (mut items, script_runs, floats) = shape_block(doc, b, db, index)?;
+    let (mut items, script_runs, floats) = shape_block(doc, b, db, index, rtl)?;
     if ls.in_cell && floats.iter().any(Option::is_some) {
         return Err(Unsupported::Feature(index, "float in a table"));
     }
@@ -1435,9 +1463,10 @@ fn layout_block(
     let mut lines = Vec::new();
     while let Some(k) = e.create_line() {
         e.lines[k].leading_included = true;
+        // text-indent comes off the start side: the left, or the right in a right-to-left block.
         let margins = |ls: &LayoutStruct, text_indent: Fixed| {
             let (left, right) = ls.float_margins(ls.y);
-            (left.max(l) + text_indent, right.min(r))
+            if rtl { (left.max(l), right.min(r) - text_indent) } else { (left.max(l) + text_indent, right.min(r)) }
         };
         let mut text_indent = Fixed::ZERO;
         if first_line {

@@ -120,6 +120,10 @@ pub fn shape_text(s: &[u16], si: &ScriptItem, len: usize, engine: &Engine, font_
     let font = ShaperFont::new(&engine.face.hb).with_scale_separate(px, -px).with_font_funcs(Some(&funcs));
     let features = [Feature::new(Tag::new(b"kern"), 1, ..)];
     harfrust::shape(&font, &mut buffer, ShapeOptions::new().features(&features)).map_err(|_| Unsupported::Fallback(start))?;
+    // HB_DIRECTION_IS_BACKWARD: Qt keeps glyphs in logical order (qtextengine.cpp:1712-1713).
+    if si.bidi_level % 2 == 1 {
+        buffer.reverse();
+    }
 
     let infos = buffer.glyph_infos();
     let positions = buffer.glyph_positions();

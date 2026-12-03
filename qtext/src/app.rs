@@ -2,7 +2,8 @@
 // (FUN_14070de10, _global.c:1206984) before and after setHtml, and the block pass
 // (FUN_14070e1d0, _global.c:1207122) after it. Values are the desktop ones the oracle uses
 // (scripts/qtext-oracle/qtext-oracle.cpp documentSetup and blockPass): text scale 1, no user
-// font, line-height setting 0, side margins 125, top and bottom 0, a left-to-right book.
+// font, line-height setting 0, side margins 125, top and bottom 0. The book's direction is
+// Settings::direction, which the app derives from the book's language (FUN_1405e3e60).
 // SPDX-License-Identifier: LGPL-3.0-only
 
 use crate::document::{Block, Document};
