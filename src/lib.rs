@@ -4,5 +4,6 @@ pub mod engine;
 pub mod recovery;
 pub mod rfb;
 pub mod store;
+pub mod sync;
 pub mod ui;
 pub mod webrtc;

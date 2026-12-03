@@ -56,6 +56,13 @@ impl UserToken {
         (get("Name"), get("Email"))
     }
 
+    /// auth0-profile.UserID: the user id the sync tree is keyed by.
+    pub fn user_id(&self) -> String {
+        let claims = self.raw.split('.').nth(1).and_then(|p| B64.decode(p.trim_end_matches('=')).ok());
+        let v: Value = claims.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        v["auth0-profile"]["UserID"].as_str().unwrap_or_default().to_owned()
+    }
+
     /// The app refreshes 37.5 s before exp.
     pub fn needs_refresh(&self) -> bool {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
@@ -77,6 +84,9 @@ pub struct Api {
     pub device_token: Option<String>,
     pub user: Option<UserToken>,
     webapp: Option<String>,
+    /// The one user token auth.rs keeps fresh (the app's shared UserToken). When set,
+    /// user_token() reads it instead of fetching its own.
+    shared: Option<tokio::sync::watch::Receiver<Option<UserToken>>>,
 }
 
 /// The Windows app's User-Agent, byte for byte (docs/screenshare-ui.md section 10). Steven's
@@ -90,7 +100,7 @@ pub fn user_agent() -> String {
 impl Api {
     pub fn new(cloud: Cloud, device_id: String, device_token: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder().user_agent(user_agent()).build()?;
-        Ok(Self { http, cloud, device_id, device_token, user: None, webapp: None })
+        Ok(Self { http, cloud, device_id, device_token, user: None, webapp: None, shared: None })
     }
 
     /// In bench mode, refuse anything but the bench's own host and port.
@@ -270,7 +280,19 @@ impl Api {
         Ok(self.user.as_ref().unwrap())
     }
 
+    /// Read the user token from auth's channel from now on.
+    pub fn with_shared_token(mut self, rx: tokio::sync::watch::Receiver<Option<UserToken>>) -> Self {
+        self.shared = Some(rx);
+        self
+    }
+
     pub async fn user_token(&mut self) -> Result<String> {
+        if let Some(rx) = &self.shared {
+            let t = rx.borrow().clone();
+            let t = t.context("no user token (logged out or not fetched yet)")?;
+            self.user = Some(t.clone());
+            return Ok(t.raw);
+        }
         if self.user.as_ref().is_none_or(UserToken::needs_refresh) {
             self.refresh_user_token().await?;
         }

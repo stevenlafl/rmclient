@@ -59,3 +59,13 @@ pub fn save(cloud: &Cloud, p: &Profile) -> Result<()> {
     std::fs::rename(tmp, &path)?;
     Ok(())
 }
+
+/// Per-cloud data: $XDG_DATA_HOME/rmclient/<profile>/ (default ~/.local/share), holding the
+/// synced library (xochitl's layout) and the sync tree.
+pub fn data_dir(cloud: &Cloud) -> Result<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .context("no HOME or XDG_DATA_HOME")?;
+    Ok(base.join("rmclient").join(profile_name(cloud)))
+}
