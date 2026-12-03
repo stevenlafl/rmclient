@@ -223,8 +223,14 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
                             Ok(req) => {
                                 let ver = rfb::negotiate(req);
                                 v.version = Some(ver);
-                                v.peer.send(&rfb::encode_handshake(ver, script.width, script.height))?;
-                                v.peer.send(&rfb::encode_rotation(ver, script.rotation))?;
+                                // A viewer that left before its handshake was answered costs only
+                                // its own peer, as in the update path.
+                                if v.peer.send(&rfb::encode_handshake(ver, script.width, script.height)).is_err()
+                                    || v.peer.send(&rfb::encode_rotation(ver, script.rotation)).is_err()
+                                {
+                                    closed = true;
+                                    continue;
+                                }
                                 // A new viewer needs the whole picture.
                                 started = false;
                                 if script.second_channel.is_some() && v.second.is_none() {
