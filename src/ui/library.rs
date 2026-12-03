@@ -44,6 +44,9 @@ pub struct Library {
     /// Scroll the focused tile into view next frame.
     scroll_focus: bool,
     pub search_visible: bool,
+    /// ContentSearch's field (displayText) and whether it takes focus next frame.
+    search_text: String,
+    search_focus: bool,
     pub grid_zoom: f32,
     /// The grid's last available width, for the zoom rule (library.md 3.2).
     grid_avail: f32,
@@ -69,6 +72,8 @@ impl Default for Library {
             focus: None,
             scroll_focus: false,
             search_visible: false,
+            search_text: String::new(),
+            search_focus: false,
             grid_zoom: 1.0,
             grid_avail: 0.0,
             scroll_top: false,
@@ -467,6 +472,14 @@ impl Library {
                 draw(ui);
                 return;
             }
+            // Content's Search action: Ctrl+F (StandardKey.Find) unless the Tags view shows.
+            if c.active && self.filter != Filter::Tags && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+                self.show_search();
+            }
+            if self.search_visible {
+                self.search_ui(ui, c, entries, &mut out);
+                return;
+            }
             // ActionHeader: the ActionBar while something is selected (main.md 9.5), else the
             // NavigationBar.
             if !self.selection.is_empty() {
@@ -502,7 +515,7 @@ impl Library {
                     ui.add_space(16.0);
                     // Search: no selection and the Tags view hidden.
                     if self.selection.is_empty() && self.filter != Filter::Tags && ui.button("\u{1f50d}").clicked() {
-                        self.search_visible = true;
+                        self.show_search();
                     }
                     for (a, text) in [
                         (A::EmptyTrash, "Empty trash"),
@@ -618,6 +631,7 @@ impl Library {
             (n, (avail / n).floor())
         };
         let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        let searching = self.search_visible;
         if c.active && self.rename_id.is_none() && ui.ctx().memory(|m| m.focused().is_none()) {
             let layout = GridLayout { folders: folders.len(), files: files.len(), fcols: fcols as usize, fw, cols: columns as usize, tw: tile_w };
             let items: Vec<&Entry> = folders.iter().chain(files).copied().collect();
@@ -679,7 +693,7 @@ impl Library {
                         }
                         resp.context_menu(|ui| context_menu(ui, c, out));
                         if resp.double_clicked() {
-                            if folder {
+                            if folder || searching {
                                 enter = Some((*e).clone());
                             } else {
                                 out.push(Out::Open);
@@ -705,7 +719,11 @@ impl Library {
             out.push(Out::Rename(id, text));
         }
         if let Some(e) = enter {
-            self.enter(&e);
+            if searching {
+                self.activate_result(&e);
+            } else {
+                self.enter(&e);
+            }
         } else if let Some((id, ctrl, shift)) = clicked {
             self.focus = Some(id.clone());
             if shift && !ctrl {
@@ -721,6 +739,103 @@ impl Library {
                 self.selection = vec![id];
             }
         }
+    }
+
+    /// ContentSearch.show(): clear the field, show it, focus it.
+    pub fn show_search(&mut self) {
+        self.search_text.clear();
+        self.search_visible = true;
+        self.search_focus = true;
+    }
+
+    /// ContentSearch.hide(); on close Content focuses the grid.
+    fn hide_search(&mut self) {
+        self.search_text.clear();
+        self.search_visible = false;
+        self.focus = None;
+    }
+
+    /// The two LibrarySearch models (library.md 7): collections, then entries, under the
+    /// location root (rootDirectoryId: "" or the trash), sorted Alphabetically.
+    fn search_results<'a>(&self, all: &'a [Entry]) -> (Vec<&'a Entry>, Vec<&'a Entry>) {
+        let root = if self.in_trash() { TRASH_ID } else { "" };
+        let (f, _) = self.entry_filter();
+        let c = if f == fb::DOCUMENTS || f & fb::PINNED != 0 { fb::COLLECTIONS | (f & fb::PINNED) } else { 0 };
+        let o = lib::SortOrder::Alphabetically;
+        let folders = if c == 0 { Vec::new() } else { lib::search(all, root, c, &self.search_text, o) };
+        (folders, lib::search(all, root, f, &self.search_text, o))
+    }
+
+    /// activate() in search (ContentEntriesBase): a document opens its folder and is selected
+    /// and scrolled to; a folder opens. Search hides.
+    fn activate_result(&mut self, e: &Entry) {
+        self.hide_search();
+        if e.kind == lib::Kind::Collection {
+            self.navigate_to(&e.id);
+        } else {
+            self.navigate_to(&e.parent);
+            self.selection = vec![e.id.clone()];
+            self.focus = Some(e.id.clone());
+            self.scroll_focus = true;
+        }
+    }
+
+    /// ContentSearch.qml: field and close button, "Search results" and the results grid, or
+    /// the no-results placeholder.
+    fn search_ui(&mut self, ui: &mut egui::Ui, c: &Ctx, all: &[Entry], out: &mut Vec<Out>) {
+        let (folders, files) = if self.search_text.is_empty() { (Vec::new(), Vec::new()) } else { self.search_results(all) };
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.set_height(HEADER_HEIGHT);
+            ui.add_space(16.0);
+            let field = egui::TextEdit::singleline(&mut self.search_text)
+                .hint_text(RichText::new("Search for an item").color(DARK.gamma_multiply(0.5)))
+                .desired_width(ui.available_width() - 80.0);
+            let r = ui.add(field);
+            if std::mem::take(&mut self.search_focus) {
+                r.request_focus();
+            }
+            let (esc, down) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::ArrowDown)));
+            if (r.has_focus() || r.lost_focus()) && esc {
+                close = true;
+            } else if r.has_focus() && down {
+                // Down: no results hides search and focuses the grid; else the first result.
+                if let Some(first) = folders.iter().chain(&files).next() {
+                    r.surrender_focus();
+                    self.focus = Some(first.id.clone());
+                    self.selection = vec![first.id.clone()];
+                } else {
+                    close = true;
+                }
+            }
+            if ui.button("\u{2715}").clicked() {
+                close = true;
+            }
+        });
+        if close || (ui.input(|i| i.key_pressed(egui::Key::Escape)) && ui.ctx().memory(|m| m.focused().is_none())) {
+            self.hide_search();
+            return;
+        }
+        if self.search_text.is_empty() {
+            return;
+        }
+        if folders.is_empty() && files.is_empty() {
+            let r = ui.available_rect_before_wrap();
+            let inner = egui::Rect::from_center_size(r.center(), Vec2::new((r.width() - 224.0).max(100.0), 160.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Find what you're looking for").size(20.0).color(DARK));
+                    ui.add_space(16.0);
+                    ui.label(RichText::new("Please try again with different spelling, or try a new search.").size(16.0).color(DARK));
+                });
+            });
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(RichText::new("Search results").size(20.0).color(DARK));
+        });
+        self.grid(ui, c, all, &folders, &files, out);
     }
 
     /// Keys on the grid (EntryGridView.qml:33-39) and on a focused tile
@@ -753,6 +868,12 @@ impl Library {
                 } else {
                     self.selection.push(ids[idx].clone());
                 }
+                return;
+            }
+            Key::Enter if self.search_visible => {
+                // activate() in search acts on the focused result.
+                let e = items[idx].clone();
+                self.activate_result(&e);
                 return;
             }
             Key::Enter => {
@@ -966,6 +1087,35 @@ fn sidebar_item(ui: &mut egui::Ui, label: &str, highlighted: bool, width: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_covers_the_location_and_opens_results_in_place() {
+        use crate::library::{FileType, Kind};
+        let e = |id: &str, name: &str, kind, parent: &str| Entry {
+            id: id.into(), name: name.into(), kind, file_type: FileType::Notebook, parent: parent.into(), pinned: false,
+            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(),
+        };
+        let all = vec![
+            e("d", "Drafts", Kind::Collection, ""),
+            e("n1", "Meeting notes", Kind::Document, "d"),
+            e("n2", "notes 2", Kind::Document, ""),
+            e("t", "Old notes", Kind::Document, TRASH_ID),
+        ];
+        let mut l = Library::default();
+        l.navigate_to("d");
+        l.show_search();
+        l.search_text = "NOTES".into();
+        let (f, d) = l.search_results(&all);
+        let ids = |v: Vec<&Entry>| v.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert!(f.is_empty());
+        assert_eq!(ids(d), ["n1", "n2"], "whole My files from inside a folder, A-Z, trash left out");
+        l.search_text = "draft".into();
+        assert_eq!(ids(l.search_results(&all).0), ["d"]);
+        let n1 = all[1].clone();
+        l.activate_result(&n1);
+        assert!(!l.search_visible && l.search_text.is_empty());
+        assert_eq!((l.dir.as_str(), l.selection.clone()), ("d", vec!["n1".to_string()]), "its folder, selected");
+    }
 
     #[test]
     fn arrows_follow_the_grid_layout() {

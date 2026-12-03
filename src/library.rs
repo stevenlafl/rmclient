@@ -341,6 +341,18 @@ pub fn view<'a>(all: &'a [Entry], dir: &str, f: u32, ignore_parent: bool, order:
     v
 }
 
+/// LibrarySearch (FUN_140bbe7b0; library.md 2.10) with a term: every descendant of `root`
+/// that passes the filter and whose visibleName contains the term, case-insensitive
+/// (indexOf with Qt::CaseInsensitive; Rust's lowercase stands in for Qt's case folding).
+pub fn search<'a>(all: &'a [Entry], root: &str, f: u32, term: &str, order: SortOrder) -> Vec<&'a Entry> {
+    let mut v = Vec::new();
+    descendants(all, root, &mut v);
+    let t = term.to_lowercase();
+    v.retain(|e| admits(e, f) && e.name.to_lowercase().contains(&t));
+    sort(&mut v, order);
+    v
+}
+
 /// Whether a directory id still exists ("" root and trash always do).
 pub fn dir_exists(all: &[Entry], dir: &str) -> bool {
     dir.is_empty() || dir == TRASH_ID || all.iter().any(|e| e.id == dir && e.kind == Kind::Collection)
