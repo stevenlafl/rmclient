@@ -532,11 +532,14 @@ pub struct FileSides {
 /// - undeleteEntryWithoutTombstone (FUN_1402b8460): a local removal without `<id>.tombstone`
 ///   is not trusted; the entry is downloaded again ("Entry {} is deleted locally, but no
 ///   tombstone marker found. Will try to un-delete entry with {} files").
+/// - deleteEntryWithMetafileOnly (FUN_1402b8920): when the entry has several files and only its
+///   `.metadata` would keep a final hash, that goes too ("Only metadata of document left due to
+///   conflict: {}, removing"): removed locally if it was to be uploaded, else on the server.
 /// - a removal on one side while the other still has files keeps the entry whole: "Resolver got
 ///   local remove for entry {}, but not all files were removed. Uploading instead", and the
 ///   server-side mirror, "... Downloading instead".
 ///
-/// deleteEntryWithMetafileOnly (FUN_1402b8920) is not traced and not applied.
+/// docs/traces/sync-cloud.md row 7.
 pub fn override_entry(id: &str, prev: bool, server_entry: bool, local_entry: bool, tombstone: bool, sides: &[FileSides], res: &mut [(String, Res)]) {
     if !prev || (server_entry && local_entry) {
         return;
@@ -552,12 +555,19 @@ pub fn override_entry(id: &str, prev: bool, server_entry: bool, local_entry: boo
         return;
     }
     // FUN_1401e99c0(entry, 3): files with a final hash, i.e. kept by their resolution.
-    if !res.iter().any(|(_, r)| matches!(r, Res::Upload | Res::Download | Res::Either | Res::Conflict)) {
+    let kept: Vec<usize> = (0..res.len()).filter(|&i| matches!(res[i].1, Res::Upload | Res::Download | Res::Either | Res::Conflict)).collect();
+    if kept.is_empty() {
         return;
     }
     let on_server = sides.iter().filter(|f| f.server).count();
     let on_local = sides.iter().filter(|f| f.local).count();
     if on_server > 0 && on_local > 0 {
+        return;
+    }
+    if kept.len() == 1 && res.len() > 1 && res[kept[0]].0 == format!("{id}.metadata") {
+        log::info!("Only metadata of document left due to conflict: {id}, removing");
+        let r = &mut res[kept[0]].1;
+        *r = if *r == Res::Upload { Res::RemoveLocally } else { Res::RemoveOnServer };
         return;
     }
     if on_server == 0 && on_local > 0 {
@@ -1711,6 +1721,21 @@ mod tests {
         let mut x = r(&[Res::Upload, Res::RemoveLocally]);
         override_entry("e", true, false, true, false, &sides(&[(false, true, true), (false, true, true)]), &mut x);
         assert_eq!(x[1].1, Res::Upload);
+        // deleteEntryWithMetafileOnly: removed on the server, only a renamed .metadata left to
+        // upload: it is removed locally instead, and the entry is gone.
+        let named = |v: &[(&str, Res)]| v.iter().map(|(n, r)| (n.to_string(), *r)).collect::<Vec<_>>();
+        let mut x = named(&[("e.metadata", Res::Upload), ("e.content", Res::RemoveLocally)]);
+        override_entry("e", true, false, true, true, &sides(&[(false, true, true), (false, true, true)]), &mut x);
+        assert_eq!(x[0].1, Res::RemoveLocally);
+        assert_eq!(x[1].1, Res::RemoveLocally);
+        // The same with a page kept as well: the step 4 rule, uploaded instead.
+        let mut x = named(&[("e.metadata", Res::Upload), ("e/p.rm", Res::Upload), ("e.content", Res::RemoveLocally)]);
+        override_entry("e", true, false, true, true, &sides(&[(false, true, true), (false, true, true), (false, true, true)]), &mut x);
+        assert_eq!(x[2].1, Res::Upload);
+        // Mirror: deleted locally (with tombstone), only the server's .metadata to download.
+        let mut x = named(&[("e.metadata", Res::Download), ("e.content", Res::RemoveOnServer)]);
+        override_entry("e", true, true, false, true, &sides(&[(true, false, true), (true, false, true)]), &mut x);
+        assert_eq!(x[0].1, Res::RemoveOnServer);
         // New entries are never overridden.
         let mut x = r(&[Res::RemoveOnServer]);
         override_entry("e", false, true, false, false, &sides(&[(true, false, false)]), &mut x);
