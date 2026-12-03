@@ -480,7 +480,7 @@ impl Library {
                         };
                         if editing {
                             let id = ui.scope_id().with(("rename", &e.id));
-                            let size = if folder { 16.0 } else { 16.0 };
+                            let size = 16.0;
                             let te = egui::TextEdit::singleline(rename_text).id(id).font(FontId::proportional(size));
                             let r = ui.put(name_rect, te);
                             if std::mem::take(rename_focus) {
@@ -692,7 +692,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let e = |id: &str, kind, ft, parent: &str, pinned| Entry {
             id: id.into(), name: id.into(), kind, file_type: ft, parent: parent.into(), pinned,
-            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0,
+            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, tags: Vec::new(),
         };
         let all = vec![
             e("dir", Kind::Collection, FileType::Undefined, "", true),
@@ -723,7 +723,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let dir = |id: &str, parent: &str, pinned| Entry {
             id: id.into(), name: id.to_uppercase(), kind: Kind::Collection, file_type: FileType::Undefined,
-            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0,
+            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0, tags: Vec::new(),
         };
         let mut all = vec![dir("a", "", false), dir("b", "a", true), dir("t", TRASH_ID, false)];
         let mut l = Library::default();

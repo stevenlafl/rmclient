@@ -338,6 +338,150 @@ pub fn confirm(ui: &mut egui::Ui, title: &str, line: &str, accept: &str) -> Opti
     res
 }
 
+/// TagSelectionPopup (elements/TagSelectionPopup.qml) state: the shown tags, which are fully
+/// or partly selected over the selected entries, and the "New tag" field.
+#[derive(Debug, Default)]
+pub struct TagPopup {
+    pub visible_tags: Vec<String>,
+    pub selected: Vec<String>,
+    pub partial: Vec<String>,
+    pub modified: bool,
+    pub create_mode: bool,
+    pub input: String,
+}
+
+/// maxTagsInPopup.
+const MAX_TAGS_IN_POPUP: usize = 35;
+
+impl TagPopup {
+    /// onTag + show(): `tags` is Library.tagLabels(), `per_entry` each selected entry's tags.
+    /// A tag every entry has is selected, one only some have is partial
+    /// (updateSelectedTags), then sortVisibleTags; with no tags at all, the onboarding tags.
+    pub fn show(tags: &[String], per_entry: &[Vec<String>]) -> Self {
+        let mut count: Vec<(String, usize)> = Vec::new();
+        for e in per_entry {
+            for t in e {
+                match count.iter_mut().find(|(n, _)| n == t) {
+                    Some(c) => c.1 += 1,
+                    None => count.push((t.clone(), 1)),
+                }
+            }
+        }
+        let (mut selected, mut partial) = (Vec::new(), Vec::new());
+        for (t, n) in count {
+            if n < per_entry.len() { partial.push(t) } else { selected.push(t) }
+        }
+        let mut p = Self { selected, partial, ..Default::default() };
+        p.sort_visible(tags);
+        p
+    }
+
+    /// TagUtils.sortVisibleTags: partial then selected, reversed, then the rest of allTags.
+    fn sort_visible(&mut self, all: &[String]) {
+        let mut v: Vec<String> = self.partial.iter().chain(&self.selected).cloned().collect();
+        v.reverse();
+        for t in all {
+            if !v.contains(t) {
+                v.push(t.clone());
+            }
+        }
+        if v.is_empty() {
+            v = vec!["Important".into(), "Follow up".into()];
+        }
+        self.visible_tags = v;
+    }
+
+    /// toggleTagSelection.
+    pub fn toggle(&mut self, tag: &str) {
+        self.partial.retain(|t| t != tag);
+        match self.selected.iter().position(|t| t == tag) {
+            Some(i) => {
+                self.selected.remove(i);
+            }
+            None => self.selected.push(tag.into()),
+        }
+        self.modified = true;
+    }
+
+    /// createNewTag in create mode: trimmed, added to the selection if new; then accept().
+    /// Returns false (stay open) when the trimmed name is empty.
+    pub fn create(&mut self, all: &[String]) -> bool {
+        let tag = self.input.trim().to_owned();
+        if tag.is_empty() {
+            return false;
+        }
+        if !self.selected.contains(&tag) {
+            self.selected.push(tag);
+        }
+        self.sort_visible(all);
+        self.modified = true;
+        true
+    }
+}
+
+/// The popup; Some(()) when accepted (a click outside, or a created tag), None while open.
+/// Escape cancels in the app only through the pointTo item going away; here it accepts like a
+/// click outside (UX-FIX(elements/TagSelectionPopup.qml:311): the app has no key to close the
+/// popup; we take Escape as the outside click, so it applies like the app's close does).
+pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<()> {
+    let r = ui.max_rect();
+    let outside = ui.interact(r, ui.scope_id().with("tag-outside"), Sense::click());
+    let card = egui::Rect::from_center_size(r.center(), Vec2::new(350.0, if p.create_mode { 180.0 } else { 320.0 }));
+    ui.painter().rect_filled(card, 4.0, LIGHT);
+    ui.painter().rect_stroke(card, 4.0, egui::Stroke::new(1.0, Color32::from_gray(0xbb)), egui::StrokeKind::Outside);
+    let mut res = None;
+    let inside = ui.input(|i| i.pointer.interact_pos()).is_some_and(|q| card.contains(q));
+    if (outside.clicked() && !inside) || ui.input(|i| i.key_pressed(Key::Escape)) {
+        res = Some(());
+    }
+    ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(15.0)), |ui| {
+        if p.create_mode {
+            ui.add_space(20.0);
+            let field = ui.add(egui::TextEdit::singleline(&mut p.input).hint_text("Enter tag name").char_limit(20).desired_width(f32::INFINITY));
+            if !field.has_focus() && !field.lost_focus() {
+                field.request_focus();
+            }
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                let create = ui.add(egui::Button::new(RichText::new("Create").color(LIGHT)).fill(DARK).min_size(Vec2::new(150.0, 32.0))).clicked();
+                if (create || enter) && p.create(all) {
+                    p.create_mode = false;
+                    res = Some(());
+                }
+                if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(150.0, 32.0))).clicked() {
+                    p.create_mode = false;
+                }
+            });
+        } else {
+            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let shown: Vec<String> = p.visible_tags.iter().take(MAX_TAGS_IN_POPUP).cloned().collect();
+                    for t in shown {
+                        let mark = if p.selected.contains(&t) {
+                            "\u{2713} "
+                        } else if p.partial.contains(&t) {
+                            "\u{2012} "
+                        } else {
+                            ""
+                        };
+                        let sel = p.selected.contains(&t) || p.partial.contains(&t);
+                        if ui.add(egui::Button::new(format!("{mark}{t}")).selected(sel)).clicked() {
+                            p.toggle(&t);
+                        }
+                    }
+                });
+            });
+            ui.add_space(15.0);
+            if ui.button("+ New tag").clicked() {
+                p.create_mode = true;
+                p.input.clear();
+            }
+        }
+    });
+    res
+}
+
 /// NamingDialog (dialogs.md 3.5): title, `Name`, the field, and a `Create` button. Returns
 /// Some(true) to create (button, Return or Enter, only when the trimmed name is not empty),
 /// Some(false) on Escape or a click on the backdrop, None while open. `fresh` selects the

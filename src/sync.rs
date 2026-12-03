@@ -525,6 +525,7 @@ pub struct FileSides {
 /// - a removal on one side while the other still has files keeps the entry whole: "Resolver got
 ///   local remove for entry {}, but not all files were removed. Uploading instead", and the
 ///   server-side mirror, "... Downloading instead".
+///
 /// deleteEntryWithMetafileOnly (FUN_1402b8920) is not traced and not applied.
 pub fn override_entry(id: &str, prev: bool, server_entry: bool, local_entry: bool, tombstone: bool, sides: &[FileSides], res: &mut [(String, Res)]) {
     if !prev || (server_entry && local_entry) {

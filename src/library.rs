@@ -52,6 +52,8 @@ pub struct Entry {
     pub last_modified: i64,
     pub created: i64,
     pub pinned: bool,
+    /// `.content` tags: name and timestamp (ms), as Tag's fromJson (FUN_14087b800) reads them.
+    pub tags: Vec<(String, i64)>,
 }
 
 /// QString::toLongLong of the value's string form: anything else is 0.
@@ -73,7 +75,35 @@ pub fn parse_metadata(id: &str, text: &[u8]) -> Option<Entry> {
         last_modified: ms(&v["lastModified"]),
         created: ms(&v["createdTime"]),
         pinned: v["pinned"].as_bool().unwrap_or(false),
+        tags: Vec::new(),
     })
+}
+
+/// The `tags` array of a `.content`: `{"name": .., "timestamp": ..}` objects (Tag toJson
+/// FUN_14087b9c0 writes the timestamp as a JSON number).
+pub fn content_tags(c: &Value) -> Vec<(String, i64)> {
+    c["tags"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| Some((t["name"].as_str()?.to_owned(), t["timestamp"].as_f64().unwrap_or(0.0) as i64)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Library.tagLabels(): every entry tag name once. The order was not traced (a virtual call
+/// behind FUN_14048b350); newest first by timestamp, as the tags view sorts, is inferred.
+pub fn tag_labels(all: &[Entry]) -> Vec<String> {
+    let mut t: Vec<&(String, i64)> = all.iter().filter(|e| e.parent != TRASH_ID).flat_map(|e| &e.tags).collect();
+    t.sort_by_key(|t| std::cmp::Reverse(t.1));
+    let mut out: Vec<String> = Vec::new();
+    for (n, _) in t {
+        if !out.contains(n) {
+            out.push(n.clone());
+        }
+    }
+    out
 }
 
 /// Document::setContentMetadata (document.cpp, FUN_1406669f0): an empty fileType is filled
@@ -141,6 +171,7 @@ pub fn load(dir: &Path) -> Vec<Entry> {
                     e.file_type = file_type(dir, id, c["fileType"].as_str().unwrap_or_default());
                 }
                 e.page_count = page_count(&c);
+                e.tags = content_tags(&c);
                 out.push(e)
             }
             None => log::warn!("cannot read {name}"),
@@ -162,8 +193,8 @@ pub mod filter {
 
 pub const TRASH_ID: &str = "trash";
 
-/// The filter (FUN_140bbccc0) for one entry; tags are not synced into Entry yet, so the Tags
-/// bit admits nothing.
+/// The filter (FUN_140bbccc0) for one entry. The Tags bit admits tagged entries; filterTags
+/// (the tags view) is not built.
 fn admits(e: &Entry, f: u32) -> bool {
     use filter::*;
     let ty = match e.kind {
@@ -176,7 +207,7 @@ fn admits(e: &Entry, f: u32) -> bool {
         },
         _ => false,
     };
-    ty && (f & PINNED == 0 || e.pinned) && f & TAGS == 0
+    ty && (f & PINNED == 0 || e.pinned) && (f & TAGS == 0 || !e.tags.is_empty())
 }
 
 /// QCollator numeric compare of lower-cased names, approximated: digit runs compare by value.
@@ -488,6 +519,32 @@ pub mod edit {
         Ok(())
     }
 
+    /// setEntryTags(id, tags, keepTags) (FUN_1404e1f30, merge FUN_14087fa00): an existing tag
+    /// stays if it is in `tags` or `keep`, keeping its timestamp; a tag in `tags` not present
+    /// is added with timestamp now; then lastModified = now (FUN_1406840c0) and the entry is
+    /// dirty. Tags live in `.content` (a missing one is started as `{}`, inferred).
+    pub fn set_entry_tags(dir: &Path, id: &str, tags: &[String], keep: &[String]) -> Result<()> {
+        let mut meta = read_meta(dir, id).with_context(|| format!("entry {id} does not exist"))?;
+        let cp = dir.join(format!("{id}.content"));
+        let mut c = match std::fs::read(&cp).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        let now: i64 = now_ms().parse()?;
+        let old = super::content_tags(&Value::Object(c.clone()));
+        let mut new: Vec<(String, i64)> = old.iter().filter(|(n, _)| tags.contains(n) || keep.contains(n)).cloned().collect();
+        for t in tags {
+            if !new.iter().any(|(n, _)| n == t) {
+                new.push((t.clone(), now));
+            }
+        }
+        log::info!("setEntryTags: {id} to {:?}", new.iter().map(|t| &t.0).collect::<Vec<_>>());
+        c.insert("tags".into(), Value::Array(new.into_iter().map(|(n, ts)| json!({"name": n, "timestamp": ts})).collect()));
+        write_json(&cp, &c)?;
+        meta.insert("lastModified".into(), Value::String(now.to_string()));
+        write_json(&dir.join(format!("{id}.metadata")), &meta)
+    }
+
     /// deleteEntries (FUN_1404df200): only entries in the trash ("Tried to delete an entry not
     /// located under trash {}"), folders with everything under them. Each gets `<id>.tombstone`
     /// (deleteEntry FUN_1404ce1b0; the content, the entry id, is inferred) and loses its
@@ -551,7 +608,7 @@ mod tests {
     use super::*;
 
     fn ent(id: &str, name: &str, kind: Kind, ft: FileType, parent: &str, lm: i64, pinned: bool) -> Entry {
-        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, pinned }
+        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, pinned, tags: Vec::new() }
     }
 
     #[test]
@@ -670,6 +727,22 @@ mod tests {
         assert!(dir.join(format!("{c1}.content")).exists() && !dir.join(format!("{c1}.tombstone")).exists());
         assert!(!std::fs::read_to_string(dir.join(format!("{c1}.metadata"))).unwrap().contains("tags"));
         assert!(edit::clone(&dir, &all, &odd, "").is_err(), "folders cannot be copied");
+
+        // Tags: added with a timestamp, kept by keepTags, dropped otherwise.
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        edit::set_entry_tags(&dir, &c1, &s(&["Work", "Home"]), &[]).unwrap();
+        let ts = load(&dir).into_iter().find(|e| e.id == c1).unwrap().tags;
+        assert_eq!(ts.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["Work", "Home"]);
+        assert!(ts[0].1 > 1_600_000_000_000);
+        std::fs::write(dir.join(format!("{c1}.content")), br#"{"fileType":"notebook","tags":[{"name":"Old","timestamp":5},{"name":"Work","timestamp":7},{"name":"Gone","timestamp":9}]}"#).unwrap();
+        edit::set_entry_tags(&dir, &c1, &s(&["Work", "New"]), &s(&["Old"])).unwrap();
+        let c = std::fs::read_to_string(dir.join(format!("{c1}.content"))).unwrap();
+        let v: Value = serde_json::from_str(&c).unwrap();
+        assert_eq!(v["fileType"], "notebook", "other keys kept");
+        let ts = content_tags(&v);
+        assert_eq!(&ts[..2], &[("Old".to_string(), 5), ("Work".to_string(), 7)]);
+        assert_eq!(ts.len(), 3);
+        assert_eq!(tag_labels(&load(&dir))[0], "New", "newest first");
 
         // A batch keeps going past an id it cannot move.
         edit::trash(&dir, &["missing".to_string(), odd.clone()]).unwrap();

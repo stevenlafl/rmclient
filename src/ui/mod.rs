@@ -49,6 +49,8 @@ enum Dialog {
     Export,
     /// navigator._confirmDeleteDialog with its title (main.md 9.9).
     ConfirmDelete(&'static str),
+    /// TagSelectionPopup from the Tag action (Navigator.qml onTag).
+    Tags,
 }
 
 /// NavigatorSelection.copyData (library.md 5): ids, the folder they came from, and whether
@@ -117,6 +119,7 @@ pub struct App {
     /// The naming dialog's text field and whether it just opened (select all, focus).
     naming_text: String,
     naming_fresh: bool,
+    tag_popup: sheets::TagPopup,
 }
 
 impl App {
@@ -162,6 +165,7 @@ impl App {
             toast_pending: false,
             naming_text: String::new(),
             naming_fresh: false,
+            tag_popup: sheets::TagPopup::default(),
         }
     }
 
@@ -334,6 +338,18 @@ impl App {
             A::JoinScreenShare => self.send(Cmd::JoinActive),
             A::About => self.dialog = Some(Dialog::About),
             A::WhatsNew => self.dialog = Some(Dialog::WhatsNew),
+            // onTag: Library.tagLabels(), the tags of every selected entry, show().
+            A::Tag => {
+                let per_entry: Vec<Vec<String>> = self
+                    .library
+                    .selection
+                    .iter()
+                    .filter_map(|id| self.entries.iter().find(|e| &e.id == id))
+                    .map(|e| e.tags.iter().map(|t| t.0.clone()).collect())
+                    .collect();
+                self.tag_popup = sheets::TagPopup::show(&crate::library::tag_labels(&self.entries), &per_entry);
+                self.dialog = Some(Dialog::Tags);
+            }
             A::CreateCollection => {
                 self.naming_text = crate::library::unique_visible_name(&self.entries, "Folder");
                 self.naming_fresh = true;
@@ -651,6 +667,27 @@ impl App {
                 None => false,
             },
             Dialog::Naming(title) => sheets::placeholder(ui, title, "Notebooks come with the editor (stage 4)."),
+            // onAccepted: if modified, setEntryTags(id, selectedTags, partiallySelectedTags)
+            // for each selected entry, then clear the selection.
+            Dialog::Tags => {
+                let all = crate::library::tag_labels(&self.entries);
+                match sheets::tag_popup(ui, &mut self.tag_popup, &all) {
+                    Some(()) => {
+                        if self.tag_popup.modified {
+                            let ids = std::mem::take(&mut self.library.selection);
+                            let (tags, keep) = (self.tag_popup.selected.clone(), self.tag_popup.partial.clone());
+                            self.edit("setEntryTags", |d, _| {
+                                for id in &ids {
+                                    crate::library::edit::set_entry_tags(d, id, &tags, &keep)?;
+                                }
+                                Ok(())
+                            });
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            }
             Dialog::ConfirmDelete(title) => {
                 let line = if self.library.selection.len() > 1 {
                     "The items will be deleted permanently across all your synced devices."
@@ -976,6 +1013,32 @@ mod tests {
         app.dialog = None;
         app.run(&ctx, A::Restore);
         assert_eq!(parent(&app, &a).as_deref(), Some(""));
+
+        // Tag: a partial tag stays on the entries that have it, a new one goes on all.
+        let docs: Vec<String> = (0..2)
+            .map(|i| {
+                let id = uuid::Uuid::new_v4().to_string();
+                std::fs::write(dir.join(format!("{id}.metadata")), br#"{"type":"DocumentType","visibleName":"d","parent":""}"#).unwrap();
+                let tags = if i == 0 { r#"[{"name":"A","timestamp":1}]"# } else { "[]" };
+                std::fs::write(dir.join(format!("{id}.content")), format!(r#"{{"tags":{tags}}}"#)).unwrap();
+                id
+            })
+            .collect();
+        app.entries = crate::library::load(&dir);
+        app.library.navigate_to("");
+        app.library.selection = docs.clone();
+        app.run(&ctx, A::Tag);
+        assert_eq!(app.dialog, Some(Dialog::Tags));
+        assert_eq!((app.tag_popup.partial.clone(), app.tag_popup.visible_tags[0].clone()), (vec!["A".to_string()], "A".to_string()));
+        app.tag_popup.toggle("B");
+        app.tag_popup.input = "  C ".into();
+        assert!(app.tag_popup.create(&[]));
+        let input = egui::RawInput { events: vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }], ..Default::default() };
+        let _ = ctx.run_ui(input, |ui| app.dialogs(ui));
+        assert!(app.dialog.is_none() && app.library.selection.is_empty());
+        let names = |id: &str| app.entries.iter().find(|e| e.id == id).unwrap().tags.iter().map(|t| t.0.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&docs[0]), ["A", "B", "C"]);
+        assert_eq!(names(&docs[1]), ["B", "C"]);
 
         // New folder's default name is unique library-wide.
         app.library.navigate_to("");
