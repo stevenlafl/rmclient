@@ -346,7 +346,7 @@ pub async fn images(tracer: &Tracer, reset: bool, usbpath: Option<&str>) -> Resu
             // 0x1402f6585 to 0x1402f6654: the exe prints the download's own Result with Debug
             // (0x14030add0: `Ok(<path Debug>)` or `Err(<variant>)`) and drops it either way, so
             // a failed block map is not an error and reset goes on to -imx-boot; uuu finds the
-            // file by its folder (-bmap). The final line of a failed one lands after this print,
+            // file by the image's name (-bmap, docs/app/recovery-flash.md section 7). The final line of a failed one lands after this print,
             // as it lands after the ERROR event elsewhere.
             trace::print(&format!("bmap-download, {p:?}\n"));
             print_pending();
