@@ -278,8 +278,11 @@ fn add_next_cluster(pos: &mut usize, end: usize, line: &mut ScriptLine, glyph_co
 }
 
 impl Engine<'_> {
-    /// QTextEngine::findItem.
+    /// QTextEngine::findItem: None (Qt's -1) past the end of the string.
     fn find_item(&self, pos: usize) -> Option<usize> {
+        if pos >= self.string.len() {
+            return None;
+        }
         // Qt's binary search returns the last item whose position <= pos.
         let mut found = None;
         for (k, it) in self.items.iter().enumerate() {

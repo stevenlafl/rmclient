@@ -5,5 +5,6 @@
 
 pub mod breaks;
 pub mod fixed;
+pub mod itemize;
 pub mod line;
 pub mod unicode;
