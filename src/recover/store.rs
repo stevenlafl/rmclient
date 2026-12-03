@@ -28,21 +28,29 @@ pub fn artifacts_dir() -> Result<PathBuf> {
     c.into_iter().find(|p| std::fs::create_dir_all(p).is_ok()).context("No writable paths to store artifacts in")
 }
 
-/// The `Artifacts dir:` listing (FUN_14015e900): one line per entry, then `SUM:` of the sizes.
-/// The entry line's three fields are name, size and kind here; the app's first and third
-/// fields were not traced.
+/// The `Artifacts dir:` listing (FUN_14015e900): `{kind} {name} {size}` per entry, kind D, L
+/// (symlink) or F, stable-sorted by size ascending, then `SUM:`; sizes in the `size` 0.5.0
+/// crate's default Display, as the exe links it (docs/traces/recovery-usb.md row 4).
 pub fn listing(dir: &Path) -> String {
     let mut s = format!("Artifacts dir: {}\n", dir.display());
-    let mut total = 0u64;
-    let mut entries: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        let Ok(m) = e.metadata() else { continue };
-        total += m.len();
-        let kind = if m.is_dir() { "dir" } else { "file" };
-        s.push_str(&format!("{} {} {kind}\n", e.file_name().to_string_lossy(), m.len()));
+    let mut rows: Vec<(&str, String, u64)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let m = std::fs::symlink_metadata(e.path()).ok()?;
+            let kind = if m.is_dir() { "D" } else if m.file_type().is_symlink() { "L" } else { "F" };
+            // nFileSizeHigh:Low, which Windows reports as 0 for a directory.
+            let len = if m.is_dir() { 0 } else { m.len() };
+            Some((kind, e.file_name().to_string_lossy().into_owned(), len))
+        })
+        .collect();
+    rows.sort_by_key(|r| r.2);
+    let total: u64 = rows.iter().map(|r| r.2).sum();
+    for (kind, name, len) in rows {
+        s.push_str(&format!("{kind} {name} {}\n", size::Size::from_bytes(len)));
     }
-    s.push_str(&format!("SUM: {total}\n"));
+    s.push_str(&format!("SUM: {}\n", size::Size::from_bytes(total)));
     s
 }
 
@@ -96,16 +104,20 @@ pub fn host_triple() -> String {
     format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
 }
 
-/// uuu: `--uuu` as given, else `host/<version>/<triple>-public/bin/uuu` into the artifacts
-/// folder. Which version the app puts in the path was not traced; rmclient uses
-/// `host/release-latest`, for which a Linux uuu is published (1.14.2, x86_64).
+/// uuu: `--uuu` as given, else `host/<major.minor.patch of VERSION>/<triple>-public/bin/uuu`
+/// into the artifacts folder: the exe fetches its own version's uuu, with no release-latest
+/// lookup (docs/traces/recovery-usb.md row 4; the Linux 1.14.1 object exists).
 pub async fn uuu(tracer: &Tracer, over: Option<&str>, dir: &Path) -> Result<PathBuf> {
     if let Some(p) = over {
         tracer.event(Level::Debug, trace::RECOVERY, &format!("Will use uuu from override: {p}"), &[]);
         return Ok(PathBuf::from(p));
     }
-    let v = text("host/release-latest").await?;
-    let path = format!("host/{v}/{}-public/bin/uuu", host_triple());
+    let core = VERSION.split_once('-').map_or(VERSION, |(c, _)| c);
+    let pre = VERSION.split_once('-').map(|(_, p)| format!(", pre: Prerelease(\"{p}\")")).unwrap_or_default();
+    let [a, b, c]: [&str; 3] = core.split('.').collect::<Vec<_>>().try_into().map_err(|_| anyhow::anyhow!("VERSION"))?;
+    // public_access.rs:58, the semver Version's Debug.
+    tracer.event(Level::Debug, PUBLIC_ACCESS, &format!("version: Version {{ major: {a}, minor: {b}, patch: {c}{pre} }}"), &[]);
+    let path = format!("host/{a}.{b}.{c}/{}-public/bin/uuu", host_triple());
     tracer.event(
         Level::Debug,
         PUBLIC_ACCESS,
@@ -130,7 +142,8 @@ pub const SCRIPTS: [(&str, &str); 5] = [
     ("flash-rootfs.uuu", include_str!("uuu/flash-rootfs.uuu")),
 ];
 
-/// FUN_1402f7190: each script into `<artifacts>/uuu-scripts`, skipped when already there
+/// FUN_1402f7190: each script into `<artifacts>/uuu-scripts`, skipped only when the file there
+/// has the embedded script's SHA-256 (FUN_14015da60); a missing or changed file is rewritten
 /// (download.rs:164, 170, 172). The logged hash is the SHA-256 of our script, where the exe logs
 /// its own.
 pub fn install_scripts(tracer: &Tracer, dir: &Path) -> Result<PathBuf> {
@@ -145,7 +158,7 @@ pub fn install_scripts(tracer: &Tracer, dir: &Path) -> Result<PathBuf> {
             &[],
         );
         let t = target.join(name);
-        if t.exists() {
+        if std::fs::read(&t).is_ok_and(|b| hex::encode(Sha256::digest(&b)) == sum) {
             tracer.event(Level::Debug, DOWNLOAD, &format!("target {} exist, skipping extraction", t.display()), &[]);
             continue;
         }
@@ -197,5 +210,34 @@ mod tests {
             "device/3.28.0.172/public/chiappa/remarkable-production-image-3.28.0.172-chiappa-public/remarkable-production-image-3.28.0.172-chiappa-public-imx-boot"
         );
         assert_eq!(image_files(true), [".wic.zst", ".wic.bmap", "-imx-boot"]);
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    #[test]
+    fn listing_and_script_check_follow_the_exe() {
+        let dir = std::env::temp_dir().join(format!("rmclient-artifacts-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("uuu-scripts")).unwrap();
+        std::fs::write(dir.join("big"), vec![0u8; 2150000]).unwrap();
+        std::fs::write(dir.join("small"), b"abc").unwrap();
+        let l = listing(&dir);
+        eprintln!("{l}");
+        let lines: Vec<&str> = l.lines().collect();
+        assert_eq!(lines[1], "D uuu-scripts 0 bytes");
+        assert_eq!(lines[2], "F small 3 bytes");
+        assert_eq!(lines[3], "F big 2.05 MiB");
+        assert_eq!(lines[4], "SUM: 2.05 MiB");
+
+        let t = Tracer::new(false, 0);
+        let s = install_scripts(&t, &dir).unwrap();
+        let p = s.join(SCRIPTS[0].0);
+        std::fs::write(&p, b"changed").unwrap();
+        install_scripts(&t, &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), SCRIPTS[0].1, "a changed script is rewritten");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

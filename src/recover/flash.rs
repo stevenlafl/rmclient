@@ -81,8 +81,7 @@ pub struct Flash<'a> {
     /// The SSH key for step 15; restore and reset pass none, so it is skipped.
     pub key: Option<PathBuf>,
     pub delay: Duration,
-    /// Echo uuu's stdout (`uuu.stdout:`). The CLI byte behind this was not traced; rmclient
-    /// ties it to `-v`.
+    /// Echo uuu's stdout (`uuu.stdout:`): the `-v` count is not 0 (Cli+0xb9, FUN_14014bb30).
     pub echo_stdout: bool,
     /// One second of the restart wait (shortened only by tests).
     pub second: Duration,
@@ -154,7 +153,7 @@ impl Flash<'_> {
                     ("task", json!(STEPS[step as usize].0)),
                     ("progress", json!(progress)),
                     ("status", json!("PENDING")),
-                    // FUN_14014c1b0(op): its text was not traced.
+                    // FUN_14014c1b0: the operation's name.
                     ("flashmode_cmd", json!(command)),
                 ],
             );
@@ -216,7 +215,7 @@ impl Flash<'_> {
                         ("command", json!(command)),
                         ("progress", json!(100.0)),
                         ("status", json!("OK")),
-                        // Rendered from the arguments struct (vtable 0x1406b70e0, not traced).
+                        // The FlashArgs usbpath, recorded with record_str (0x140350ac0).
                         ("uuu_usbpath", json!(self.usbpath)),
                     ],
                 );

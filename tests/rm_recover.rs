@@ -200,7 +200,7 @@ fn discovery_refuses_what_is_not_one_device_in_boot_rom_mode() {
     assert!(!ok && r.calls().is_empty(), "{out}");
     device(&r.sysfs, "3-2", "2edd", "0150");
     let (_, out) = r.run(&["discover-device"], "");
-    assert!(out.contains("Mode: Linux, ProcessorFamily: None, usb-path: 3:1\nMode: ImxSdp, ProcessorFamily: Some(5), usb-path: 3:2\n"), "{out}");
+    assert!(out.contains("Mode: Linux, ProcessorFamily: None, usb-path: 3:1\nMode: ImxSdp, ProcessorFamily: Some(Tatsu), usb-path: 3:2\n"), "{out}");
     assert!(out.contains("Multiple devices detected"));
     let (_, out) = r.run(&["--usbpath", "3:2", "discover-device"], "");
     assert!(out.contains("Detected a device in recovery mode, status: OK"), "{out}");
@@ -208,9 +208,9 @@ fn discovery_refuses_what_is_not_one_device_in_boot_rom_mode() {
     assert!(out.contains("No device in recovery mode detected, status: FAIL") && out.contains(r#""usb_id":"UNKNOWN""#), "{out}");
     put(&r.tmp.join("reMarkable/data/leftover.bin"), b"12345");
     let (_, out) = r.run(&["artifacts"], "");
-    assert!(out.contains("Artifacts dir: ") && out.contains("leftover.bin") && out.contains("SUM: 5\n"), "{out}");
+    assert!(out.contains("Artifacts dir: ") && out.contains("F leftover.bin 5 bytes\n") && out.contains("SUM: 5 bytes\n"), "{out}");
     let (_, out) = r.run(&["artifacts", "--clear"], "");
-    assert!(out.ends_with("SUM: 0\n"), "{out}");
+    assert!(out.ends_with("SUM: 0 bytes\n"), "{out}");
     let (_, out) = r.run(&["check-version"], "");
     assert!(out.contains("Latest release: \tVersion { major: 1, minor: 14, patch: 2 }\n\t\tthis version has changes based on a version older than the latest release"), "{out}");
     let _ = std::fs::remove_dir_all(&r.root);
@@ -254,5 +254,29 @@ async fn the_recovery_page_reads_this_tool() {
     assert_eq!(s.discover_result, Outcome::Ok);
     assert_eq!((s.recovery_result, s.progress, s.last_task.as_str()), (Outcome::Ok, 100.0, "FBReset"));
     assert_eq!(r.calls().len(), 7);
+    let _ = std::fs::remove_dir_all(&r.root);
+}
+
+/// No --uuu: the exe fetches host/<its own major.minor.patch>/<triple>-public/bin/uuu, and a
+/// failed fetch is INFO under restore and ERROR under reset (recovery.rs:473 and 539).
+#[test]
+fn uuu_comes_from_the_exes_own_version() {
+    let r = rig("uuufetch");
+    device(&r.sysfs, "3-1.4", "2edd", "0140");
+    let level = |out: &str| {
+        json_lines(out)
+            .into_iter()
+            .find(|v| v["fields"]["message"].as_str().is_some_and(|m| m.starts_with("No uuu in path")))
+            .map(|v| v["level"].as_str().unwrap().to_string())
+    };
+    let (ok, out) = r.run(&["--trace-json", "--delay", "0", "restore"], "");
+    assert!(!ok);
+    assert_eq!(level(&out).as_deref(), Some("INFO"), "{out}");
+    let (_, out) = r.run(&["--trace-json", "--delay", "0", "reset"], "");
+    assert_eq!(level(&out).as_deref(), Some("ERROR"), "{out}");
+    let b = r.root.join("bucket").join(format!("host/1.14.1/{}-unknown-linux-gnu-public/bin/uuu", std::env::consts::ARCH));
+    put(&b, &std::fs::read(&r.uuu).unwrap());
+    let (_, out) = r.run(&["--delay", "0", "restore"], "");
+    assert!(!r.calls().is_empty(), "the fetched uuu ran: {out}");
     let _ = std::fs::remove_dir_all(&r.root);
 }

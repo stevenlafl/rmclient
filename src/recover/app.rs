@@ -37,6 +37,15 @@ pub async fn run(cli: Cli) -> Result<()> {
 }
 
 /// `Version { major: 1, minor: 14, patch: 2 }`, as the semver crate's Debug prints it.
+/// Option<ProcessorFamily>'s derived Debug (0x14030ac80, inner FUN_140163f50).
+fn family_debug(f: Option<u8>) -> String {
+    const NAMES: [&str; 6] = ["rM2", "Imx8", "Imx93", "Ferrari", "Chiappa", "Tatsu"];
+    match f.and_then(|n| NAMES.get(n as usize)) {
+        Some(n) => format!("Some({n})"),
+        None => "None".into(),
+    }
+}
+
 fn version_debug(v: &str) -> Option<(String, (u64, u64, u64), bool)> {
     let (core, pre) = match v.split_once('-') {
         Some((c, p)) => (c, Some(p)),
@@ -102,8 +111,7 @@ fn detect(t: &Tracer, cli: &Cli, command: &str) -> Result<Option<usb::Device>> {
         }
         Detection::Multiple(v) => {
             for d in &v {
-                // The family's Debug text was not traced; shown as the Option of its number.
-                trace::print(&format!("Mode: {}, ProcessorFamily: {:?}, usb-path: {}\n", d.mode.debug_name(), d.family, d.usbpath));
+                trace::print(&format!("Mode: {}, ProcessorFamily: {}, usb-path: {}\n", d.mode.debug_name(), family_debug(d.family), d.usbpath));
             }
             fail(&format!(
                 "{command}: multiple devices detected, specify which device to recover by passing --usbpath <USBPATH> or disconnect the other devices"
@@ -145,7 +153,9 @@ async fn recover(t: &Tracer, cli: &Cli, op: Op) -> Result<()> {
     let uuu = match store::uuu(t, cli.uuu.as_deref(), &dir).await {
         Ok(p) => p,
         Err(e) => {
-            t.event(Level::Error, RECOVERY, &format!("No uuu in path error {e:#}"), &[]);
+            // Two copies in the source: recovery.rs:473 (restore) logs INFO, 539 (reset) ERROR.
+            let level = if op == Op::Restore { Level::Info } else { Level::Error };
+            t.event(level, RECOVERY, &format!("No uuu in path error {e:#}"), &[]);
             return Err(e);
         }
     };
@@ -178,6 +188,13 @@ async fn recover(t: &Tracer, cli: &Cli, op: Op) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn family_debug_is_the_option_of_the_name() {
+        assert_eq!(super::family_debug(Some(4)), "Some(Chiappa)");
+        assert_eq!(super::family_debug(Some(0)), "Some(rM2)");
+        assert_eq!(super::family_debug(None), "None");
+    }
+
     use super::*;
 
     #[test]
