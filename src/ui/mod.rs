@@ -108,6 +108,11 @@ pub struct App {
     email: String,
     name: String,
     client_edit: bool,
+    /// egui's input time at the last frame, for timers started outside a frame's input.
+    ui_time: f64,
+    /// LibraryHelpers deletedItems and its deletedItemsTimer.
+    deleted_items: u32,
+    deleted_window_until: f64,
     paper: (u32, u32),
     hwc_language: String,
     clip: Option<Clip>,
@@ -187,6 +192,9 @@ impl App {
             email: String::new(),
             name: String::new(),
             client_edit: false,
+            ui_time: 0.0,
+            deleted_items: 0,
+            deleted_window_until: 0.0,
             paper: crate::store::load_settings().paper_size(),
             hwc_language: "en_US".into(),
             clip: None,
@@ -208,16 +216,14 @@ impl App {
         self
     }
 
-    /// One `<name>.rmdoc` per selected document in `folder` (the name, cut to 250 characters as
-    /// saveAs does; the file name itself is inferred, the worker's naming was not traced).
+    /// One `<name>.rmdoc` per selected document in `folder`, named by validUniqueFilePath
+    /// (ExportTask::execute FUN_14068e4e0, docs/traces/library.md 12).
     fn export_bundles(&mut self, folder: &std::path::Path) {
         let Some(dir) = self.library_dir.clone() else { return };
         for id in std::mem::take(&mut self.export_ids) {
             let Some(e) = self.entries.iter().find(|e| e.id == id) else { continue };
-            let name: String = e.name.chars().take(250).collect::<String>().replace(['/', '\\'], "_");
-            let out = folder.join(format!("{name}.rmdoc"));
-            // Until the app's naming is traced, never replace a file.
-            let res = if out.exists() { Err(anyhow::anyhow!("{} already exists", out.display())) } else { crate::library::edit::export_rmdoc(&dir, &id, &out) };
+            let out = crate::library::edit::unique_file_path(folder, &e.name, "rmdoc");
+            let res = crate::library::edit::export_rmdoc(&dir, &id, &out);
             if let Err(err) = res {
                 log::warn!("Unable to export {} as Bundle: {err:#}", e.name);
                 self.toast = Some((format!("Unable to export {} as Bundle", e.name), 0.0));
@@ -251,10 +257,11 @@ impl App {
             }
             Ok(())
         });
-        if let Some(e) = failed.first() {
-            // Not the app's message: its import failure notification was not traced.
-            self.toast = Some((e.clone(), 0.0));
-            self.toast_pending = true;
+        // The app tells the user nothing when an import fails: the failure is a log line and
+        // DocumentImporter.failed only drops the item from ImportProgress (FUN_1404a0710,
+        // docs/traces/library.md 11).
+        for e in &failed {
+            log::warn!("import failed: {e}");
         }
     }
 
@@ -278,6 +285,7 @@ impl App {
             log::warn!("{what}: {e:#}");
         }
         let before = std::mem::replace(&mut self.entries, crate::library::load(&dir));
+        self.library_notifications(&before);
         // An entry sync for the entries the edit changed, added or removed (requestEntrySync
         // FUN_140137620; that the app asks one per library edit is inferred, see ISSUES.md).
         let mut ids: Vec<String> = self.entries.iter().filter(|e| !before.contains(e)).map(|e| e.id.clone()).collect();
@@ -286,6 +294,49 @@ impl App {
             && !ids.is_empty()
         {
             tx.send(crate::sync::Request { logout: false, entries: ids }).ok();
+        }
+    }
+
+    /// LibraryHelpers.qml's Library connections (library.md 10.4): entriesTrashed,
+    /// entriesRestored and entriesDeleted, each shown for Values.popupTimeout (4000 ms). Which ids
+    /// the library puts in each signal is taken from the edit's effect: entries that moved into
+    /// or out of the trash, and entries that are gone (inferred; the emitters were not traced).
+    /// "%n item(s) were deleted" counts signals within one popupTimeout window, not items, and
+    /// has no English translation, so it shows as written (docs/traces/library.md 14). Names
+    /// are not middle-elided to half the content width as the app does.
+    fn library_notifications(&mut self, before: &[crate::library::Entry]) {
+        use crate::library::TRASH_ID;
+        let now = self.ui_time;
+        let moved = |into: bool| -> Vec<&crate::library::Entry> {
+            self.entries
+                .iter()
+                .filter(|e| before.iter().any(|b| b.id == e.id && (b.parent == TRASH_ID) != into && (e.parent == TRASH_ID) == into))
+                .collect()
+        };
+        let line = |v: &[&crate::library::Entry], one: &str, many: &str| match v {
+            [e] => one.replace("%1", &e.name),
+            _ => many.replace("%1", &v.len().to_string()),
+        };
+        let trashed = moved(true);
+        let restored = moved(false);
+        let mut msg = None;
+        if !trashed.is_empty() {
+            msg = Some(line(&trashed, "\"%1\" was moved to Trash", "%1 items were moved to Trash"));
+        }
+        if !restored.is_empty() {
+            msg = Some(line(&restored, "\"%1\" was restored to My files", "%1 items were restored to My files"));
+        }
+        if before.iter().any(|b| !self.entries.iter().any(|e| e.id == b.id)) {
+            if now >= self.deleted_window_until {
+                self.deleted_window_until = now + TOAST_SECS;
+                self.deleted_items = 0;
+            }
+            self.deleted_items += 1;
+            msg = Some(format!("{} item(s) were deleted", self.deleted_items));
+        }
+        if let Some(m) = msg {
+            self.toast = Some((m, 0.0));
+            self.toast_pending = true;
         }
     }
 
@@ -489,7 +540,7 @@ impl App {
                 // TagsView.tagAction: each selected page's tags count like an entry's.
                 let pages = crate::library::tagged_pages(&self.entries);
                 for sel in &self.library.page_selection {
-                    if let Some(p) = pages.iter().find(|p| (&p.doc, p.page) == (&sel.0, sel.1)) {
+                    if let Some(p) = pages.iter().find(|p| (&p.doc, p.page) == (&sel.0, sel.1 as i64)) {
                         per_entry.push(p.tags.clone());
                     }
                 }
@@ -601,8 +652,9 @@ impl App {
             Event::Sync(s) => {
                 let now = ctx.input(|i| i.time);
                 self.library.sync_status(s, now);
-                // LibraryHelpers.qml:65: syncStatusChanged with status > 2 (a failure,
-                // inferred) shows "Unable to sync" for 10000 ms.
+                // LibraryHelpers.qml:65: syncStatusChanged with status > 2 shows "Unable to
+                // sync" for 10000 ms. rmsync::Status 3-9 are the failures; 2 (Aborted) is not,
+                // and rmclient never aborts a run (docs/traces/library.md 7).
                 if s == crate::engine::SyncState::Failed {
                     self.toast(ctx, "Unable to sync", 10.0);
                 }
@@ -1117,6 +1169,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.ui_time = ui.input(|i| i.time);
         let ctx = ui.ctx().clone();
         self_screenshot(&ctx, &mut self.frames);
         self.take_drop(&ctx);
@@ -1401,8 +1454,35 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// LibraryHelpers' toasts after trash, restore and permanent delete edits.
+    #[test]
+    fn library_edits_raise_the_app_notifications() {
+        use crate::library::edit;
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let base = std::env::temp_dir().join(format!("rmclient-notify-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("library");
+        let a = edit::create_collection(&dir, "", "Alpha").unwrap();
+        let b = edit::create_collection(&dir, "", "Beta").unwrap();
+        let c = edit::create_collection(&dir, "", "Gamma").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        let text = |app: &App| app.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        app.edit("moveEntriesToTrash", |d, _| edit::trash(d, std::slice::from_ref(&a)));
+        assert_eq!(text(&app), "\"Alpha\" was moved to Trash");
+        app.edit("moveEntriesToTrash", |d, _| edit::trash(d, &[b.clone(), c.clone()]));
+        assert_eq!(text(&app), "2 items were moved to Trash");
+        app.edit("restoreEntriesFromTrash", |d, _| edit::restore(d, std::slice::from_ref(&a)));
+        assert_eq!(text(&app), "\"Alpha\" was restored to My files");
+        app.edit("deleteEntries", |d, all| edit::delete(d, all, std::slice::from_ref(&b)).map(|_| ()));
+        assert_eq!(text(&app), "1 item(s) were deleted");
+        app.edit("deleteEntries", |d, all| edit::delete(d, all, std::slice::from_ref(&c)).map(|_| ()));
+        assert_eq!(text(&app), "2 item(s) were deleted", "counts deletions within the popup timeout");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     /// importFromUrls from the picker or a drop: an .rmdoc lands in the current folder, a PDF
-    /// says it is not built yet, an unsupported file is skipped.
+    /// fails with only a log line (not built yet), an unsupported file is skipped.
     #[test]
     fn import_files_into_the_current_folder() {
         use crate::library::edit;
@@ -1425,7 +1505,7 @@ mod tests {
         let e = app.entries.iter().find(|e| e.name == "From bundle").expect("imported");
         assert_eq!(e.parent, f);
         assert_eq!(app.entries.len(), 2, "the .txt and the PDF add nothing");
-        assert!(app.toast.as_ref().unwrap().0.contains("not built"));
+        assert!(app.toast.is_none(), "a failed import shows nothing, as in the app");
         // Export as rM file into a folder: one <name>.rmdoc, never over an existing file.
         let id = app.entries.iter().find(|e| e.name == "From bundle").unwrap().id.clone();
         std::fs::write(dir.join(format!("{id}.content")), b"{}").unwrap();
@@ -1437,9 +1517,11 @@ mod tests {
         app.export_ids = vec![id.clone()];
         app.export_bundles(&base);
         assert_eq!(std::fs::read(base.join("From bundle.rmdoc")).unwrap(), first);
-        assert!(app.toast.is_some());
+        assert!(base.join("From bundle (1).rmdoc").is_file(), "a taken name gets (1)");
+        assert!(app.toast.is_none());
 
         // Two copies pasted at once of documents with the same name get distinct names.
+        std::fs::remove_file(base.join("From bundle (1).rmdoc")).unwrap();
         let twin = crate::library::edit::import_rmdoc(&dir, &base.join("From bundle.rmdoc"), &f).unwrap();
         app.entries = crate::library::load(&dir);
         app.library.selection = vec![id.clone(), twin];

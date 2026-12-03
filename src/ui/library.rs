@@ -886,10 +886,13 @@ impl Library {
             self.drag_hover = None;
         }
         if let Some(p) = pos {
-            // The drag icon (image://dragicon/N): the count, offset like the Windows hot spot.
-            let at = egui::Rect::from_min_size(p + Vec2::new(-20.0, -20.0), Vec2::new(28.0, 28.0));
-            painter.rect_filled(at, 14.0, DARK);
-            painter.text(at.center(), egui::Align2::CENTER_CENTER, ids.len().to_string(), egui::FontId::proportional(14.0), LIGHT);
+            // image://dragicon/N (FUN_1405fa580): a 32x32 cell with a black 30 px circle at
+            // (1, 1) and N in white, centred. Hot spot (-20, -20) on Windows puts the cell's
+            // top-left 20 px right of and below the cursor (Qt's hot-spot meaning, inferred).
+            // N is selection.size, downloading items included (DropManager.qml:120,143).
+            let cell = egui::Rect::from_min_size(p + Vec2::new(20.0, 20.0), Vec2::new(32.0, 32.0));
+            painter.circle_filled(cell.min + Vec2::new(16.0, 16.0), 15.0, Color32::BLACK);
+            painter.text(cell.center(), egui::Align2::CENTER_CENTER, self.selection.len().max(1).to_string(), egui::FontId::proportional(13.0), Color32::WHITE);
         }
         ui.ctx().request_repaint();
     }
@@ -921,7 +924,7 @@ impl Library {
         });
         ui.add_space(20.0);
         // TagFilter: up to 50 pills unless expanded; "View all" / "View less".
-        let labels = lib::tag_labels_with_pages(all);
+        let labels = lib::tag_labels(all);
         ui.horizontal_wrapped(|ui| {
             ui.add_space(24.0);
             ui.spacing_mut().item_spacing.x = 20.0;
@@ -1023,12 +1026,17 @@ impl Library {
                         }
                         Item::Page(p) => {
                             let resp = ui.interact(rect, ui.scope_id().with((&p.doc, p.page)), Sense::click());
-                            if resp.double_clicked() {
-                                out.push(Out::OpenPage(p.doc.clone(), p.page));
-                            } else if resp.clicked() {
-                                page_toggled = Some((p.doc.clone(), p.page));
+                            // A tag group whose page id is gone lists as page -1: nothing to open
+                            // or select.
+                            let index = usize::try_from(p.page).ok();
+                            if let Some(pg) = index {
+                                if resp.double_clicked() {
+                                    out.push(Out::OpenPage(p.doc.clone(), pg));
+                                } else if resp.clicked() {
+                                    page_toggled = Some((p.doc.clone(), pg));
+                                }
                             }
-                            let picked = page_sel.contains(&(p.doc.clone(), p.page));
+                            let picked = index.is_some_and(|pg| page_sel.contains(&(p.doc.clone(), pg)));
                             let p_ = ui.painter();
                             let cover = egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.bottom() - BOTTOM));
                             p_.rect_filled(cover, 2.0, Color32::WHITE);

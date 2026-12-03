@@ -2,6 +2,7 @@
 //! library folder (populateEntries rejects other names), with the keys MetadataFile reads
 //! (../../cloud/docs/api/sync.md, Per-document files).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::Value;
@@ -53,7 +54,8 @@ pub struct Entry {
     pub created: i64,
     /// `.metadata` lastOpened (ms); lastModified when absent (FUN_14084cef0, document.md).
     pub last_opened: i64,
-    /// `.content` sizeInBytes, a decimal string (Document +0x240, inferred; 0 when absent).
+    /// Document +0x240: `.content` sizeInBytes (a decimal string, toLongLong), else the files'
+    /// sizes on disk (FUN_1406651d0, `disk_size`).
     pub size_bytes: i64,
     pub pinned: bool,
     /// `.content` tags: name and timestamp (ms), as Tag's fromJson (FUN_14087b800) reads them.
@@ -63,6 +65,22 @@ pub struct Entry {
     pub page_tags: Vec<(String, String, i64)>,
     /// The visible pages' ids in order (see `page_ids`).
     pub page_ids: Vec<String>,
+}
+
+/// FUN_1406651d0 through FUN_14083df70: a document's size when `.content` has no sizeInBytes.
+/// The files beside the entry with the suffixes of table 0x14101bbb0, plus everything one level
+/// inside its folders (table 0x141013620); a folder counts 0 (inferred: QFileInfo-like sizes).
+fn disk_size(dir: &Path, id: &str) -> i64 {
+    const FILES: [&str; 9] = [".content", ".pagedata", ".metadata", ".pdf", ".epub", ".epubindex", ".crdt", ".local", ".template"];
+    const DIRS: [&str; 4] = ["", ".thumbnails", ".textconversion", ".highlights"];
+    let size = |p: &Path| std::fs::metadata(p).ok().filter(std::fs::Metadata::is_file).map_or(0, |m| m.len() as i64);
+    let mut n: i64 = FILES.iter().map(|x| size(&dir.join(format!("{id}{x}")))).sum();
+    for d in DIRS {
+        for f in std::fs::read_dir(dir.join(format!("{id}{d}"))).into_iter().flatten().flatten() {
+            n += size(&f.path());
+        }
+    }
+    n
 }
 
 /// QString::toLongLong of the value's string form: anything else is 0.
@@ -135,54 +153,72 @@ pub fn page_ids(c: &Value) -> Vec<String> {
     c["pages"].as_array().map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
 
-/// One tagged page, as Library.taggedPages() lists them for the tags view (not traced; the
-/// fields are those TagsView reads: documentId, page, tags, timestamp, isPage).
+/// One tagged page, a PageTagsReport (FUN_140640c60, JSON by FUN_140697ae0):
+/// {page, tags, timestamp, documentId, title, isPage: true}.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaggedPage {
     pub doc: String,
-    /// 0-based page index.
-    pub page: usize,
+    pub title: String,
+    /// 0-based index of the page id in the document's pages, -1 when it is not there
+    /// (FUN_140663450).
+    pub page: i64,
+    /// The page's tag names in name order (std::less<tag::Name>).
     pub tags: Vec<String>,
-    /// The page's newest tag timestamp (inferred).
+    /// The page's newest tag timestamp (findNewestTimeStamp FUN_1406495a0).
     pub timestamp: i64,
 }
 
-/// Library.taggedPages(): the tagged pages of documents outside the trash (inferred), a page
-/// whose id is not among the visible pages left out.
+/// Library.taggedPages() (FUN_1404ad3c0): every non-empty page-tag group of every document not
+/// in the trash, a page id missing from the page list included (page -1). The order is hash
+/// order in the app; TagsView sorts by timestamp (docs/traces/library.md 8).
 pub fn tagged_pages(all: &[Entry]) -> Vec<TaggedPage> {
     let mut out = Vec::new();
-    for e in all.iter().filter(|e| e.kind == Kind::Document && e.parent != TRASH_ID) {
-        let mut by_page: Vec<TaggedPage> = Vec::new();
+    for e in all.iter().filter(|e| e.kind == Kind::Document && !trashed(all, e)) {
+        let mut groups: BTreeMap<&str, BTreeMap<&str, i64>> = BTreeMap::new();
         for (pid, name, ts) in &e.page_tags {
-            let Some(page) = e.page_ids.iter().position(|p| p == pid) else { continue };
-            match by_page.iter_mut().find(|t| t.page == page) {
-                Some(t) => {
-                    if !t.tags.contains(name) {
-                        t.tags.push(name.clone());
-                    }
-                    t.timestamp = t.timestamp.max(*ts);
-                }
-                None => by_page.push(TaggedPage { doc: e.id.clone(), page, tags: vec![name.clone()], timestamp: *ts }),
-            }
+            let ts0 = groups.entry(pid).or_default().entry(name).or_insert(*ts);
+            *ts0 = (*ts0).max(*ts);
         }
-        out.extend(by_page);
+        for (pid, tags) in groups {
+            let page = e.page_ids.iter().position(|p| p == pid).map_or(-1, |i| i as i64);
+            let timestamp = tags.values().copied().max().unwrap_or(0);
+            out.push(TaggedPage { doc: e.id.clone(), title: e.name.clone(), page, tags: tags.keys().map(|n| n.to_string()).collect(), timestamp });
+        }
     }
     out
 }
 
-/// Library.tagLabels(true): entry and page tag names once, newest first (inferred, as
-/// `tag_labels`).
-pub fn tag_labels_with_pages(all: &[Entry]) -> Vec<String> {
-    let mut t: Vec<(&String, i64)> = all.iter().filter(|e| e.parent != TRASH_ID).flat_map(|e| e.tags.iter().map(|(n, ts)| (n, *ts))).collect();
-    t.extend(all.iter().filter(|e| e.parent != TRASH_ID).flat_map(|e| e.page_tags.iter().map(|(_, n, ts)| (n, *ts))));
-    t.sort_by_key(|t| std::cmp::Reverse(t.1));
-    let mut out: Vec<String> = Vec::new();
-    for (n, _) in t {
-        if !out.contains(n) {
-            out.push(n.clone());
+/// isTrashed: reparent copies the parent's trashed flag to each child, so anything under the
+/// trash at any depth is trashed (FUN_140682f20, docs/traces/library.md 6).
+pub fn trashed(all: &[Entry], e: &Entry) -> bool {
+    let mut parent = e.parent.as_str();
+    for _ in 0..10_000 {
+        if parent == TRASH_ID {
+            return true;
+        }
+        match all.iter().find(|x| x.id == parent) {
+            Some(p) => parent = p.parent.as_str(),
+            None => return false,
         }
     }
-    out
+    false
+}
+
+/// Library.tagLabels() = tagLabels(true) (DotFiles FUN_1404d69e0): for every entry not trashed
+/// and not Invalid (Unknown here), its entry tags, and a document's page tags; one per name (case-sensitive),
+/// keeping the newest timestamp; sorted by (timestamp, name) descending.
+pub fn tag_labels(all: &[Entry]) -> Vec<String> {
+    let mut newest: BTreeMap<&str, i64> = BTreeMap::new();
+    for e in all.iter().filter(|e| e.kind != Kind::Unknown && !trashed(all, e)) {
+        let page_tags = e.page_tags.iter().filter(|_| e.kind == Kind::Document).map(|(_, n, ts)| (n, *ts));
+        for (n, ts) in e.tags.iter().map(|(n, ts)| (n, *ts)).chain(page_tags) {
+            let t = newest.entry(n).or_insert(ts);
+            *t = (*t).max(ts);
+        }
+    }
+    let mut v: Vec<(i64, &str)> = newest.into_iter().map(|(n, ts)| (ts, n)).collect();
+    v.sort_by(|a, b| b.cmp(a));
+    v.into_iter().map(|(_, n)| n.to_owned()).collect()
 }
 
 /// A LibraryNavigator with the Tags bit, ignoreParent from the root and filterTags (library.md
@@ -194,21 +230,6 @@ pub fn tagged<'a>(all: &'a [Entry], f: u32, tags: &[String]) -> Vec<&'a Entry> {
     v.retain(|e| admits(e, f) && tags.iter().all(|t| e.tags.iter().any(|(n, _)| n == t)));
     v.sort_by_key(|e| std::cmp::Reverse(e.last_modified));
     v
-}
-
-/// Library.tagLabels(): every entry tag name once. Not traced (a virtual call behind
-/// FUN_14048b350); inferred: newest first by timestamp, as the tags view sorts, and entries in
-/// the trash left out.
-pub fn tag_labels(all: &[Entry]) -> Vec<String> {
-    let mut t: Vec<&(String, i64)> = all.iter().filter(|e| e.parent != TRASH_ID).flat_map(|e| &e.tags).collect();
-    t.sort_by_key(|t| std::cmp::Reverse(t.1));
-    let mut out: Vec<String> = Vec::new();
-    for (n, _) in t {
-        if !out.contains(n) {
-            out.push(n.clone());
-        }
-    }
-    out
 }
 
 /// Document::setContentMetadata (document.cpp, FUN_1406669f0): an empty fileType is filled
@@ -276,7 +297,7 @@ pub fn load(dir: &Path) -> Vec<Entry> {
                     e.file_type = file_type(dir, id, c["fileType"].as_str().unwrap_or_default());
                 }
                 e.page_count = page_count(&c);
-                e.size_bytes = ms(&c["sizeInBytes"]);
+                e.size_bytes = if c.get("sizeInBytes").is_some() { ms(&c["sizeInBytes"]) } else if e.kind == Kind::Document { disk_size(dir, id) } else { 0 };
                 e.tags = content_tags(&c);
                 e.page_tags = content_page_tags(&c);
                 e.page_ids = page_ids(&c);
@@ -572,8 +593,13 @@ pub mod edit {
         }
         log::info!("Moving {id} to {target}");
         let mut m = read_meta(dir, id)?;
+        // setParent (FUN_140684270) bumps lastModified only when the parent really changes;
+        // moveEntryToTrash's flag 1 bumps it always (docs/traces/library.md 1).
+        let changed = m.get("parent").and_then(Value::as_str).unwrap_or_default() != target;
         m.insert("parent".into(), Value::String(target.into()));
-        m.insert("lastModified".into(), Value::String(now_ms()));
+        if changed || target == TRASH_ID {
+            m.insert("lastModified".into(), Value::String(now_ms()));
+        }
         write_json(&dir.join(format!("{id}.metadata")), &m)
     }
 
@@ -591,6 +617,25 @@ pub mod edit {
         }
         ensure!(moved > 0 || ids.is_empty(), "nothing moved");
         Ok(())
+    }
+
+    /// validUniqueFilePath (FUN_1403c4310): `<folder>/<name>.<ext>` with each of `.\\/:*?"<>|` in
+    /// the name replaced by `_`, or the first free `<name> (n).<ext>` from n = 1; an existing
+    /// file is never replaced. The app cuts a name whose path part reaches 255 characters; its
+    /// exact arithmetic was not read, so this keeps name plus suffix under 255 (approximate).
+    pub fn unique_file_path(folder: &Path, name: &str, ext: &str) -> std::path::PathBuf {
+        let clean: String = name.chars().map(|c| if ".\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+        let ext = ext.trim_start_matches('.');
+        let dot = if ext.is_empty() { String::new() } else { format!(".{ext}") };
+        let fit = |suffix: &str| -> String {
+            let room = 254usize.saturating_sub(suffix.chars().count());
+            clean.chars().take(room).collect::<String>() + suffix
+        };
+        let first = folder.join(fit(&dot));
+        if !first.exists() {
+            return first;
+        }
+        (1..).map(|n| folder.join(fit(&format!(" ({n}){dot}")))).find(|p| !p.exists()).unwrap()
     }
 
     /// moveEntryToTrash (FUN_1404e0b80): a move to the trash ("moving {:?} to trash").
@@ -807,7 +852,10 @@ pub mod edit {
             }
             let meta = read_meta(&work, &id).context("Failed to load import")?;
             let name = meta.get("visibleName").and_then(Value::as_str).unwrap_or_default().to_owned();
-            let parent = if parent.is_empty() || dir.join(format!("{parent}.metadata")).is_file() { parent } else { "" };
+            // onImported (FUN_1404d3930): the job's collection, or root when the id is not a
+            // collection; "trash" resolves to the trash.
+            let is_collection = read_meta(dir, parent).is_ok_and(|m| m.get("type").and_then(Value::as_str) == Some("CollectionType"));
+            let parent = if parent == TRASH_ID || is_collection { parent } else { "" };
             clone_document(&work, &id, dir, &name, parent)
         })();
         if let Err(e) = std::fs::remove_dir_all(&work) {
@@ -869,6 +917,11 @@ pub mod edit {
         let cv = Value::Object(c.clone());
         let ids = super::page_ids(&cv);
         let mut all = super::content_page_tags(&cv);
+        // FUN_140896c80: nothing at all when the document has no page tags and none are given;
+        // otherwise the store is rewritten and lastModified bumped, changed or not.
+        if all.is_empty() && tags.is_empty() {
+            return Ok(());
+        }
         for &pg in pages {
             let Some(pid) = ids.get(pg) else { continue };
             let old: Vec<(String, String, i64)> = all.iter().filter(|t| &t.0 == pid).cloned().collect();
@@ -966,6 +1019,42 @@ mod tests {
     }
 
     #[test]
+    fn moves_names_and_sizes_follow_the_app() {
+        let dir = std::env::temp_dir().join(format!("rmclient-traced-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "11111111-1111-4111-8111-111111111111";
+        let f = "22222222-2222-4222-8222-222222222222";
+        std::fs::write(dir.join(format!("{id}.metadata")), r#"{"visibleName":"D","type":"DocumentType","parent":"","lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{f}.metadata")), r#"{"visibleName":"F","type":"CollectionType","parent":"","lastModified":"1"}"#).unwrap();
+        let lm = || serde_json::from_slice::<Value>(&std::fs::read(dir.join(format!("{id}.metadata"))).unwrap()).unwrap()["lastModified"].as_str().unwrap().to_owned();
+        edit::move_entry(&dir, id, "").unwrap();
+        assert_eq!(lm(), "1", "same parent: no bump");
+        edit::move_entry(&dir, id, f).unwrap();
+        assert_ne!(lm(), "1", "new parent: bumped");
+
+        // No page tags and none given: nothing written, no bump.
+        std::fs::write(dir.join(format!("{id}.metadata")), r#"{"visibleName":"D","type":"DocumentType","parent":"","lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{id}.content")), r#"{"pages":["a"]}"#).unwrap();
+        edit::set_page_tags(&dir, id, &[0], &[], &[]).unwrap();
+        assert_eq!(lm(), "1");
+
+        // No sizeInBytes: the files on disk (content 15 + metadata + page 4).
+        std::fs::create_dir_all(dir.join(id)).unwrap();
+        std::fs::write(dir.join(format!("{id}/p.rm")), b"page").unwrap();
+        let meta_len = std::fs::metadata(dir.join(format!("{id}.metadata"))).unwrap().len() as i64;
+        let e = load(&dir).into_iter().find(|e| e.id == id).unwrap();
+        assert_eq!(e.size_bytes, 15 + meta_len + 4);
+
+        // validUniqueFilePath: the app's character set, then (1), (2).
+        let p = edit::unique_file_path(&dir, "Notes v1.2: a/b", "rmdoc");
+        assert_eq!(p.file_name().unwrap(), "Notes v1_2_ a_b.rmdoc");
+        std::fs::write(&p, b"").unwrap();
+        assert_eq!(edit::unique_file_path(&dir, "Notes v1.2: a/b", "rmdoc").file_name().unwrap(), "Notes v1_2_ a_b (1).rmdoc");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn page_tags_merge_per_page() {
         let dir = std::env::temp_dir().join(format!("rmclient-pagetags-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1007,8 +1096,28 @@ mod tests {
         let mut f = ent("f", "Folder", Kind::Collection, FileType::Undefined, "", 0, false);
         f.tags = vec![("Old".into(), 0)];
         let all = vec![d, f];
-        assert_eq!(tagged_pages(&all), [TaggedPage { doc: "d".into(), page: 1, tags: vec!["Work".into(), "Todo".into()], timestamp: 9 }]);
-        assert_eq!(tag_labels_with_pages(&all), ["Todo", "Work", "Old"]);
+        // Every non-empty group, a page id missing from the list as -1; tags in name order.
+        assert_eq!(
+            tagged_pages(&all),
+            [
+                TaggedPage { doc: "d".into(), title: "Doc".into(), page: -1, tags: vec!["Work".into()], timestamp: 7 },
+                TaggedPage { doc: "d".into(), title: "Doc".into(), page: 1, tags: vec!["Todo".into(), "Work".into()], timestamp: 9 },
+            ]
+        );
+        // Newest timestamp per name; ties by name descending, case-sensitive; nested trash out.
+        assert_eq!(tag_labels(&all), ["Todo", "Work", "Old"]);
+        let base = all.clone();
+        let mut all = all;
+        let mut g = ent("g", "In trash", Kind::Collection, FileType::Undefined, TRASH_ID, 0, false);
+        g.tags = vec![("Gone".into(), 99)];
+        let mut h = ent("h", "Nested", Kind::Document, FileType::Notebook, "g", 0, false);
+        h.tags = vec![("Gone2".into(), 99)];
+        let mut k = ent("k", "Tie", Kind::Document, FileType::Notebook, "", 0, false);
+        k.tags = vec![("a".into(), 9), ("B".into(), 9)];
+        all.extend([g, h, k]);
+        assert_eq!(tag_labels(&all), ["a", "Todo", "B", "Work", "Old"]);
+        assert!(trashed(&all, &all[2]) && trashed(&all, &all[3]) && !trashed(&all, &all[0]));
+        let all = base;
         let ids = |v: Vec<&Entry>| v.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(tagged(&all, filter::TAGS | filter::DOCUMENTS, &[])), ["d"]);
         assert_eq!(ids(tagged(&all, filter::TAGS | filter::DOCUMENTS, &["Work".into(), "Todo".into()])), Vec::<String>::new(), "AND: the document lacks Todo");
