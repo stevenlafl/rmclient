@@ -1,8 +1,7 @@
-// Port of Qt 6.10.3 qtbase/src/gui/text/qtextengine.cpp: QTextEngine::itemize and the Itemizer,
-// for left-to-right text. SPDX-License-Identifier: LGPL-3.0-only
+// Port of Qt 6.10.3 qtbase/src/gui/text/qtextengine.cpp: QTextEngine::itemize (:1968-2222) and
+// the Itemizer, with the bidi levels from crate::bidi. SPDX-License-Identifier: LGPL-3.0-only
 //
-// Not ported yet, and refused rather than approximated: the bidi algorithm (QBidiAlgorithm, run
-// only when checkForBidi finds right-to-left or embedding characters), the emoji segmenter
+// Not ported yet, and refused rather than approximated: the emoji segmenter
 // (emoji_presentation_scanner.c, which moves emoji sequences to Script_Emoji items) and
 // QFont::Capitalize (it needs word boundaries).
 
@@ -45,6 +44,7 @@ pub struct ScriptItem {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unsupported {
+    /// A state where Qt's bidi algorithm reaches Q_UNREACHABLE, at this position.
     Bidi(usize),
     Emoji(usize),
     Capitalize,
@@ -58,6 +58,9 @@ pub struct ItemizeOptions {
     /// The document layout has object handlers (QAbstractTextDocumentLayoutPrivate::hasHandlers):
     /// true for QTextDocument's own layout, which registers the image handler.
     pub object_handlers: bool,
+    /// QTextEngine::isRightToLeft: the option's text direction (the block's direction in a
+    /// document) is right to left, so the paragraph's base level is 1.
+    pub rtl: bool,
 }
 
 const MAX_ITEM_LENGTH: usize = 4096;
@@ -67,25 +70,6 @@ struct Analysis {
     script: u8,
     bidi_level: u8,
     flags: Flags,
-}
-
-/// QBidiAlgorithm::checkForBidi with an LTR base level: Some(position) where bidi would run.
-fn check_for_bidi(s: &[u16]) -> Option<usize> {
-    const R: u8 = 1;
-    const AN: u8 = 5;
-    const LRE: u8 = 11;
-    const PDI: u8 = 22;
-    const AL: u8 = 13;
-    for (i, &c) in s.iter().enumerate() {
-        if c >= 0x590 {
-            let d = properties(c as u32).direction;
-            // DirR, DirAN, and DirLRE..DirPDF less DirNSM and DirBN, plus the isolates.
-            if d == R || d == AN || d == AL || ((LRE..=PDI).contains(&d) && d != 17 && d != 18) {
-                return Some(i);
-            }
-        }
-    }
-    None
 }
 
 /// Characters whose emoji category could make the segmenter mark an emoji sequence.
@@ -179,13 +163,11 @@ pub fn itemize(s: &[u16], runs: &[(usize, Caps)], opt: ItemizeOptions) -> Result
     if length == 0 {
         return Ok(Vec::new());
     }
-    if let Some(p) = check_for_bidi(s) {
-        return Err(Unsupported::Bidi(p));
-    }
+    let (levels, _has_bidi) = crate::bidi::levels(s, opt.rtl).map_err(|e| Unsupported::Bidi(e.0))?;
     if let Some(p) = emoji_risk(s) {
         return Err(Unsupported::Emoji(p));
     }
-    let mut a = vec![Analysis { script: 0, bidi_level: 0, flags: Flags::None }; length];
+    let mut a: Vec<Analysis> = levels.iter().map(|&l| Analysis { script: 0, bidi_level: l, flags: Flags::None }).collect();
     let runs_s = scripts(s);
     for (k, &(pos, script)) in runs_s.iter().enumerate() {
         let end = runs_s.get(k + 1).map_or(length, |r| r.0);
@@ -203,7 +185,10 @@ pub fn itemize(s: &[u16], runs: &[(usize, Caps)], opt: ItemizeOptions) -> Result
                 }
             }
             0x2028 => Flags::LineOrParagraphSeparator,
-            0x09 => Flags::Tab,
+            0x09 => {
+                a[i].bidi_level = opt.rtl as u8;
+                Flags::Tab
+            }
             0x20 if opt.show_tabs_and_spaces => Flags::Space,
             0xa0 if opt.show_tabs_and_spaces => Flags::Nbsp,
             _ => Flags::None,
@@ -246,8 +231,16 @@ mod tests {
     }
 
     #[test]
+    fn bidi_levels_split_items() {
+        // The oracle (scripts/qtext-oracle bidi rtl) on "A \u{5d0}\u{5d1} 12\t": the tab takes the base level.
+        let opt = ItemizeOptions { rtl: true, ..Default::default() };
+        let items = itemize(&u16s("A \u{5d0}\u{5d1} 12\t"), &[], opt).unwrap();
+        let got: Vec<(usize, u8)> = items.iter().map(|i| (i.position, i.bidi_level)).collect();
+        assert_eq!(got, [(0, 2), (1, 1), (2, 1), (5, 2), (7, 1)]);
+    }
+
+    #[test]
     fn refuses_what_is_not_ported() {
-        assert_eq!(itemize(&u16s("a \u{5d0}"), &[], Default::default()), Err(Unsupported::Bidi(2)));
         assert_eq!(itemize(&u16s("hi \u{1f600}"), &[], Default::default()), Err(Unsupported::Emoji(3)));
         assert!(itemize(&u16s("\u{a9} 2024 #1"), &[], Default::default()).is_ok(), "text-presentation and keycap bases alone are fine");
     }

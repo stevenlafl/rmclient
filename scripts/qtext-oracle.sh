@@ -3,13 +3,18 @@
 # desktop app's own Qt 6.10.3 DLLs under Wine, as the reference for the Rust port of Qt's
 # EPUB pagination.
 #
-#   qtext-oracle.sh layout <html file> <A|B>   JSON: pageCount, blockCount, every line
+#   qtext-oracle.sh layout <html file> <A|B> [ltr|rtl]
+#                                              JSON: pageCount, blockCount, every line; rtl
+#                                              lays the book out right to left
 #   qtext-oracle.sh breaks <hex file> [opts]   JSON: QCharAttributes bytes per position; each
 #                                              input line is hex UTF-16 code units
 #   qtext-oracle.sh xml <hex file>             one JSON line per document (one hex line each):
 #                                              the app's token copy loop over QBuffers, with
 #                                              Qt's reader tokens, attributes, error, and the
 #                                              writer's bytes (qtext-oracle.cpp xmlMode)
+#   qtext-oracle.sh bidi <hex file> <ltr|rtl>  JSON: QTextEngine::itemize items (position,
+#                                              bidi level, script, flags) and bidiReorder's
+#                                              visual order per hex UTF-16 line
 #   qtext-oracle.sh linebreaktest [N] [opts]   compare the first N (default all) cases of the
 #                                              UCD 17.0.0 LineBreakTest.txt with Qt's line breaks
 #
@@ -39,15 +44,16 @@ winpath() { local p; p=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); echo "Z:
 run() {
     (cd "$work" && WINEPREFIX=$root/wine-prefix WINEDEBUG=-all WINEDLLOVERRIDES=winedbg.exe=d \
         WINEPATH="Z:${app//\//\\}" QTEXT_ORACLE_PLATFORMS="Z:${app//\//\\}\\platforms" \
-        QTEXT_ORACLE_SCALE_FACTOR=${scale:-} \
+        QTEXT_ORACLE_SCALE_FACTOR=${scale:-} QTEXT_ORACLE_DIRECTION=${direction:-0} \
         timeout 300 xvfb-run -a wine "$exe" "$@" 2>&1 | grep -v -e radv -e 'X connection to' -e wineusb >&2) || true
 }
 
 mode=${1:-}
 case $mode in
 layout)
-    [[ $# -eq 3 && -f $2 ]] || { echo "usage: $0 layout <html file> <A|B>" >&2; exit 2; }
+    [[ ($# -eq 3 || $# -eq 4) && -f $2 ]] || { echo "usage: $0 layout <html file> <A|B> [ltr|rtl]" >&2; exit 2; }
     case $3 in A) scale= ;; B) scale=1.25 ;; *) echo "mode is A or B" >&2; exit 2 ;; esac
+    case ${4:-ltr} in ltr) direction=0 ;; rtl) direction=1 ;; *) echo "direction is ltr or rtl" >&2; exit 2 ;; esac
     cp -- "$2" "$work/in.html"
     run layout "$(winpath "$qrc")" in.html out.json
     [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
@@ -57,6 +63,13 @@ breaks)
     [[ $# -ge 2 && -f $2 ]] || { echo "usage: $0 breaks <hex file> [options]" >&2; exit 2; }
     cp -- "$2" "$work/in.hex"
     run breaks in.hex out.json ${3:-0x39}
+    [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
+    cat "$work/out.json"
+    ;;
+bidi)
+    [[ $# -eq 3 && -f $2 && ($3 == ltr || $3 == rtl) ]] || { echo "usage: $0 bidi <hex file> <ltr|rtl>" >&2; exit 2; }
+    cp -- "$2" "$work/in.hex"
+    run bidi in.hex out.json "$3"
     [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
     cat "$work/out.json"
     ;;
@@ -130,7 +143,7 @@ print("%d cases, %d match, %d differ" % (len(cases), len(cases) - bad, bad))
 PY
     ;;
 *)
-    sed -n '2,16p' "$0" >&2
+    sed -n '2,24p' "$0" >&2
     exit 2
     ;;
 esac

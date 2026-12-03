@@ -4,6 +4,7 @@
 //! see LICENSES/.
 
 pub mod app;
+pub mod bidi;
 pub mod breaks;
 pub mod css;
 pub mod css_glue;
