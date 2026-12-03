@@ -370,10 +370,28 @@ impl Api {
         let mut req = u.as_str().into_client_request()?;
         req.headers_mut().insert("Authorization", HeaderValue::from_str(&format!("Bearer {tok}"))?);
         req.headers_mut().insert("User-Agent", HeaderValue::from_str(&user_agent())?);
-        let (ws, _) = tokio_tungstenite::connect_async(req).await?;
+        // TCP first, then TLS and the upgrade, as connect_async does, so that a failed TCP
+        // connect can be told apart: Qt reports it state-first, which changes the app's retry
+        // delay (engine.rs notifications).
+        let host = u.host_str().unwrap_or_default().to_string();
+        let port = u.port_or_known_default().unwrap_or(443);
+        let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await.map_err(TcpConnectFailed)?;
+        let (ws, _) = tokio_tungstenite::client_async_tls(req, tcp).await?;
         Ok(ws)
     }
 }
+
+/// The notifications socket's TCP connect (name lookup included) failed.
+#[derive(Debug)]
+pub struct TcpConnectFailed(pub std::io::Error);
+
+impl std::fmt::Display for TcpConnectFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for TcpConnectFailed {}
 
 /// Authentication's LoginResult enum (dialogs.md 2.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

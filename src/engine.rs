@@ -511,19 +511,24 @@ impl Engine {
     }
 }
 
-/// The notifications socket: reconnects with backoff (growing by 1.5 plus jitter, up to 30 s,
-/// as onNotificationSocketError FUN_1402e9970 does), pings and reopens if no pong comes, and
-/// asks auth for a new token on auth errors. The starting interval, the jitter bound and the
-/// ping and pong times come from a config struct whose values were not traced: 500 ms, 500 ms,
-/// 45 s and 10 s are the tablet's. Forwards the two Screenshare events, as the app's roomNotification does, and
-/// SyncComplete, which onNotificationReceived (FUN_1402e9270) turns into a sync.
+/// The notifications socket (Notifications, notifications.cpp; docs/screenshare-ui.md section 9).
+/// Timings from the config built at 0x1400394ff: reconnect 500 ms, jitter bound 500 ms, ping
+/// every 45 s, pong wait 10 s, connect timeout 10 s. A dropped or rejected socket is retried
+/// after 500 ms: checkIfShouldConnect restarts the reconnect timer at 500 ms when the socket
+/// goes Unconnected or Closing. Only a failed TCP connect waits longer: Qt reports it with
+/// stateChanged before errorOccurred, so onNotificationSocketError (FUN_1402e9970) then grows
+/// the just-restarted timer once, to (500 + jitter) * 1.5 ms (f32, truncated, at most 30 s).
+/// The app's backoff never builds past that. Asks auth for a new token on auth errors, and
+/// forwards the two Screenshare events, as roomNotification does, and SyncComplete, which
+/// onNotificationReceived (FUN_1402e9270) turns into a sync.
 async fn notifications(mut api: Api, tx: UnboundedSender<Notification>) {
-    let mut delay = Duration::from_millis(500);
+    const RECONNECT_MS: u32 = 500;
+    const JITTER_MS: u32 = 500;
     loop {
-        match api.connect_notifications().await {
-            Ok(mut ws) => {
+        let mut delay = Duration::from_millis(RECONNECT_MS.into());
+        match tokio::time::timeout(Duration::from_secs(10), api.connect_notifications()).await {
+            Ok(Ok(mut ws)) => {
                 log::info!("Connected to notifications server");
-                delay = Duration::from_millis(500);
                 let mut ping = interval(Duration::from_secs(45));
                 ping.tick().await;
                 let mut pong_due: Option<Instant> = None;
@@ -558,21 +563,30 @@ async fn notifications(mut api: Api, tx: UnboundedSender<Notification>) {
                     }
                 }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 log::info!("notifications connect failed: {err:#}");
+                if err.downcast_ref::<crate::api::TcpConnectFailed>().is_some() {
+                    let jitter = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() % JITTER_MS;
+                    delay = Duration::from_millis(grown_interval(RECONNECT_MS, jitter).into());
+                }
                 auth_refresh(&mut api, &format!("{err:#}")).await;
             }
+            // The connect timer (+0x20) closes the socket, which then goes Unconnected.
+            Err(_) => log::info!("notifications connect timed out"),
         }
         if tx.is_closed() {
             return;
         }
         sleep(delay).await;
-        if delay < Duration::from_secs(30) {
-            let jitter = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() % 500;
-            delay = Duration::from_millis(((delay.as_millis() as u64 + jitter as u64) as f64 * 1.5) as u64)
-                .min(Duration::from_secs(30));
-        }
     }
+}
+
+/// FUN_1402e9970's step: below 30 s, (interval + jitter) * 1.5 in f32, truncated, capped.
+fn grown_interval(interval: u32, jitter: u32) -> u32 {
+    if interval >= 30000 {
+        return interval;
+    }
+    (((interval + jitter) as f32 * 1.5f32) as u32).min(30000)
 }
 
 /// onNotificationSocketError (FUN_1402e9970): an error text holding any of these asks for a
@@ -586,5 +600,16 @@ async fn auth_refresh(api: &mut Api, err: &str) {
         {
             log::warn!("token refresh failed: {err:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod notification_timing_tests {
+    use super::grown_interval;
+
+    #[test]
+    fn a_failed_connect_waits_as_the_app_does() {
+        assert_eq!((grown_interval(500, 0), grown_interval(500, 499)), (750, 1498));
+        assert_eq!((grown_interval(29999, 499), grown_interval(30000, 499)), (30000, 30000));
     }
 }
