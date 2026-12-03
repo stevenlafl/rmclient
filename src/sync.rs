@@ -642,6 +642,12 @@ pub struct Outcome {
     pub hash_mismatches: Vec<String>,
 }
 
+/// Files whose conflicts the app merges (resolvers registered in XoApp for file types 2, .rm,
+/// and 3, .content; FUN_140132750 gives the type). Every other type takes the server's copy.
+fn crdt_merged(name: &str) -> bool {
+    name.ends_with(".rm") || name.ends_with(".content")
+}
+
 /// A local file changed between hashing and upload.
 #[derive(Debug)]
 struct ChangedDuringSync(String);
@@ -1000,6 +1006,22 @@ impl Syncer {
                             server_files.push(sf.clone());
                         }
                     }
+                    // A conflict on a file with no CRDT merge: the app downloads the server's copy
+                    // as <file>.remote and resolves with choice 2, Theirs (onEntryUpdate
+                    // FUN_140135fe0 at 1401362b6); the .metadata resolver (metadata-resolver.cpp,
+                    // FUN_140131b90) keeps any choice but Ours, and processSyncConflict moves
+                    // the .remote copy over the local file. So the server's copy wins.
+                    Res::Conflict if !crdt_merged(n) => {
+                        let f = sf.cloned().unwrap();
+                        log::warn!(" - resolve: conflict in file: {n}, taking the server's copy");
+                        out.conflicts.push(n.clone());
+                        let data = self.blob(&Child { hash: f.hash.clone(), hints: f.hints, name: f.name.clone(), subfiles: 0, size: f.size }).await?;
+                        write_atomic(&self.library.join(n), &data)?;
+                        cache.remove(n);
+                        out.files_fetched += 1;
+                        final_files.push(f.clone());
+                        server_files.push(f);
+                    }
                     Res::Download => {
                         let f = sf.cloned().unwrap();
                         log::info!(" - resolve: download needed: {n}");
@@ -1020,9 +1042,10 @@ impl Syncer {
                         server_files.push(sf.cloned().unwrap());
                     }
                     Res::Conflict => {
-                        // The app downloads the server's copy as a conflict file and merges it
-                        // (not traced). We leave the local file alone, upload nothing for it and
-                        // keep the previous hash, so the conflict shows again next run.
+                        // .rm and .content: the app merges the server's copy into ours with its
+                        // CRDT resolvers (crdtconflictresolver.cpp), not built. We leave the
+                        // local file alone, upload nothing for it and keep the previous hash, so
+                        // the conflict shows again next run.
                         log::warn!(" - resolve: conflict in file: {n}");
                         out.conflicts.push(n.clone());
                         conflict = true;
@@ -1066,12 +1089,12 @@ impl Syncer {
             };
             final_entries.push((id.clone(), e.clone()));
             if conflict {
-                // Record the previous hash for the conflicting files, or none (see above).
+                // Record the previous hash for the unmerged files, or none (see above).
                 e.files = e
                     .files
                     .into_iter()
                     .filter_map(|f| {
-                        if !out.conflicts.contains(&f.name) {
+                        if !(out.conflicts.contains(&f.name) && crdt_merged(&f.name)) {
                             return Some(f);
                         }
                         p.and_then(|p| p.get(&f.name)).cloned()

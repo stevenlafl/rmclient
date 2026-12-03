@@ -338,21 +338,17 @@ async fn local_edits_upload() {
     assert_eq!((o.files_fetched, o.files_uploaded), (1, 0), "{o:?}");
     assert_eq!(read(&lib, &format!("{doc}/p1.rm")), b"page one, tablet");
 
-    // Conflict: both sides rename. The local file stays, nothing is uploaded for it, and it is
-    // reported again on the next run.
+    // Conflict: both sides rename. As in the app, the server's .metadata wins: it replaces
+    // ours, nothing is uploaded, and the next run is clean.
     docs.insert(doc.to_owned(), files(meta("Tablet name", "DocumentType", ""), b"page one, tablet"));
     w.publish(&docs).await;
     let mine = meta("Desktop name", "DocumentType", "");
     std::fs::write(lib.join(format!("{doc}.metadata")), &mine).unwrap();
     let o = a.run(&user).await.unwrap();
     assert_eq!(o.conflicts, vec![format!("{doc}.metadata")], "{o:?}");
-    assert_eq!(o.files_uploaded, 0);
-    assert_eq!(read(&lib, &format!("{doc}.metadata")), mine);
-    let o = a.run(&user).await.unwrap();
-    assert_eq!(o.conflicts.len(), 1, "still in conflict");
-    // Taking the tablet's name back clears it.
+    assert_eq!((o.files_uploaded, o.files_fetched), (0, 1));
     let tablet_name = meta("Tablet name", "DocumentType", "");
-    std::fs::write(lib.join(format!("{doc}.metadata")), &tablet_name).unwrap();
+    assert_eq!(read(&lib, &format!("{doc}.metadata")), tablet_name);
     let o = a.run(&user).await.unwrap();
     assert!(o.conflicts.is_empty(), "{o:?}");
     assert_eq!(o.files_uploaded, 0);
@@ -373,7 +369,8 @@ async fn local_edits_upload() {
     assert!(!lib.join(format!("{doc}/p2.rm")).exists());
     let tablet_name = meta("Tablet name 2", "DocumentType", "");
 
-    // A file both sides added with different content (no previous record) stays a conflict.
+    // A page both sides added with different content (no previous record) stays a conflict:
+    // pages are CRDT-merged in the app, not built here.
     std::fs::write(lib.join(format!("{doc}/p3.rm")), b"desktop p3").unwrap();
     docs.get_mut(doc).unwrap().push((format!("{doc}/p3.rm"), b"tablet p3".to_vec()));
     w.publish(&docs).await;
