@@ -60,28 +60,36 @@ impl FontSpec {
 /// recalcFont then resolveFont(defaultFont): what format.font() gives the layout.
 pub fn resolve_font(f: &Format, default: &FontSpec) -> FontSpec {
     let mut s = default.clone();
+    // recalcFont walks the properties in insertion order with QVariant's conversions, so a
+    // later point or pixel size wins over an earlier one.
     for (id, v) in &f.props {
-        match (*id, v) {
-            (prop::FONT_FAMILIES, Value::StrList(l)) => s.families = l.clone(),
-            (prop::FONT_FAMILIES, Value::Str(x)) => s.families = vec![x.clone()],
-            (prop::FONT_POINT_SIZE, Value::Num(p)) => {
-                s.point_size = *p;
+        match *id {
+            prop::FONT_FAMILIES => {
+                s.families = match v {
+                    Value::StrList(l) => l.clone(),
+                    Value::Str(x) => vec![x.clone()],
+                    _ => vec![],
+                }
+            }
+            // QFont::setPointSizeF and setPixelSize ignore sizes of 0 or less.
+            prop::FONT_POINT_SIZE if v.to_real() > 0.0 => {
+                s.point_size = v.to_real();
                 s.pixel_size = -1;
             }
-            (prop::FONT_PIXEL_SIZE, Value::Num(p)) => {
-                s.pixel_size = *p as i32;
+            prop::FONT_PIXEL_SIZE if v.to_int() > 0 => {
+                s.pixel_size = v.to_int();
                 s.point_size = -1.0;
             }
-            (prop::FONT_WEIGHT, Value::Num(w)) if *w >= 0.0 => s.weight = *w as i32,
-            (prop::FONT_ITALIC, Value::Bool(b)) => s.italic = *b,
-            (prop::FONT_CAPITALIZATION, Value::Num(c)) => s.capitalization = *c as i32,
-            (prop::FONT_WORD_SPACING, Value::Num(w)) => s.word_spacing = *w,
+            prop::FONT_WEIGHT if v.to_int() >= 0 => s.weight = v.to_int(),
+            prop::FONT_ITALIC => s.italic = v.to_bool(),
+            prop::FONT_CAPITALIZATION => s.capitalization = v.to_int(),
+            prop::FONT_WORD_SPACING => s.word_spacing = v.to_real(),
             _ => {}
         }
     }
     if f.has(prop::FONT_LETTER_SPACING) || f.has(prop::FONT_LETTER_SPACING_TYPE) {
-        let t = if f.has(prop::FONT_LETTER_SPACING_TYPE) { f.int(prop::FONT_LETTER_SPACING_TYPE) } else { 0 };
-        s.letter_spacing = Some((t, f.double(prop::FONT_LETTER_SPACING)));
+        let t = f.get(prop::FONT_LETTER_SPACING_TYPE).map_or(0, |v| v.to_int());
+        s.letter_spacing = Some((t, f.get(prop::FONT_LETTER_SPACING).map_or(0.0, |v| v.to_real())));
     }
     if f.has(prop::FONT_SIZE_ADJUSTMENT) {
         const SCALE: [f64; 7] = [0.7, 0.8, 1.0, 1.2, 1.5, 2.0, 2.4];

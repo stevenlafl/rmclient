@@ -10,7 +10,8 @@ use serde_json::Value as J;
 
 fn value(v: &J) -> Value {
     match v {
-        J::Number(n) => Value::Num(n.as_f64().unwrap()),
+        J::Number(n) if n.is_i64() => Value::Int(n.as_i64().unwrap() as i32),
+        J::Number(n) => Value::Double(n.as_f64().unwrap()),
         J::Bool(b) => Value::Bool(*b),
         J::String(s) => Value::Str(s.clone()),
         J::Array(a) if a.iter().all(|x| x.is_string()) => Value::StrList(a.iter().map(|x| x.as_str().unwrap().to_string()).collect()),
@@ -25,7 +26,7 @@ fn format(j: &J) -> Format {
     let mut f = Format { format_type: j["formatType"].as_i64().unwrap_or(0) as i32, ..Default::default() };
     for (k, v) in j.as_object().unwrap() {
         if let Some(h) = k.strip_prefix("0x") {
-            f.props.insert(u32::from_str_radix(h, 16).unwrap(), value(v));
+            f.set(u32::from_str_radix(h, 16).unwrap(), value(v));
         }
     }
     f

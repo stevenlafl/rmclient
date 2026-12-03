@@ -1,12 +1,13 @@
 // QTextFormat's property map and the getters layout reads (qtbase/src/gui/text/qtextformat.h and
 // qtextformat.cpp, Qt 6.10.3). SPDX-License-Identifier: LGPL-3.0-only
 
-use std::collections::BTreeMap;
-
 /// A property value: the types the HTML importer stores.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
-    Num(f64),
+    /// QMetaType::Int (and the other integer types).
+    Int(i32),
+    /// QMetaType::Double or Float.
+    Double(f64),
     Bool(bool),
     Str(String),
     StrList(Vec<String>),
@@ -15,6 +16,41 @@ pub enum Value {
     Lengths(Vec<(i32, f64)>),
     /// Colors, brushes, pens: layout never reads them.
     Other(String),
+}
+
+impl Value {
+    /// QVariant::toInt: doubles round half away from zero (qIntegerConversionFromFPHelper,
+    /// qmetatype.cpp), bools give 0 or 1, numeric strings parse.
+    pub fn to_int(&self) -> i32 {
+        match self {
+            Value::Int(v) => *v,
+            Value::Double(v) if v.is_nan() => 0,
+            Value::Double(v) => v.round() as i64 as i32,
+            Value::Bool(b) => *b as i32,
+            Value::Str(s) => s.trim().parse::<i64>().map(|v| v as i32).unwrap_or(0),
+            _ => 0,
+        }
+    }
+    /// QVariant::toReal.
+    pub fn to_real(&self) -> f64 {
+        match self {
+            Value::Int(v) => *v as f64,
+            Value::Double(v) => *v,
+            Value::Bool(b) => *b as i32 as f64,
+            Value::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+            _ => 0.0,
+        }
+    }
+    /// QVariant::toBool.
+    pub fn to_bool(&self) -> bool {
+        match self {
+            Value::Bool(b) => *b,
+            Value::Int(v) => *v != 0,
+            Value::Double(v) => *v != 0.0,
+            Value::Str(s) => !(s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false")),
+            _ => false,
+        }
+    }
 }
 
 /// QTextFormat::Property ids (qtextformat.h:105-230).
@@ -45,7 +81,35 @@ pub mod prop {
     pub const FONT_ITALIC: u32 = 0x2004;
     pub const FONT_FIXED_PITCH: u32 = 0x2008;
     pub const FONT_PIXEL_SIZE: u32 = 0x2009;
+    pub const FONT_UNDERLINE: u32 = 0x2005;
+    pub const FONT_OVERLINE: u32 = 0x2006;
+    pub const FONT_STRIKE_OUT: u32 = 0x2007;
+    pub const FONT_STYLE_HINT: u32 = 0x1FE3;
+    pub const FONT_STYLE_STRATEGY: u32 = 0x1FE4;
+    pub const FONT_KERNING: u32 = 0x1FE5;
+    pub const FONT_HINTING_PREFERENCE: u32 = 0x1FE6;
+    pub const BACKGROUND_BRUSH: u32 = 0x820;
+    pub const FOREGROUND_BRUSH: u32 = 0x821;
+    pub const BACKGROUND_IMAGE_URL: u32 = 0x823;
+    pub const BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH: u32 = 0x1060;
+    pub const HEADING_LEVEL: u32 = 0x1070;
+    pub const BLOCK_QUOTE_LEVEL: u32 = 0x1080;
+    pub const BLOCK_CODE_LANGUAGE: u32 = 0x1090;
+    pub const BLOCK_MARKER: u32 = 0x10A0;
+    pub const TEXT_UNDERLINE_COLOR: u32 = 0x2020;
     pub const TEXT_VERTICAL_ALIGNMENT: u32 = 0x2021;
+    pub const TEXT_OUTLINE: u32 = 0x2022;
+    pub const TEXT_UNDERLINE_STYLE: u32 = 0x2023;
+    pub const TEXT_TOOL_TIP: u32 = 0x2024;
+    pub const IS_ANCHOR: u32 = 0x2030;
+    pub const ANCHOR_HREF: u32 = 0x2031;
+    pub const ANCHOR_NAME: u32 = 0x2032;
+    pub const LIST_STYLE: u32 = 0x3000;
+    pub const IMAGE_NAME: u32 = 0x5000;
+    pub const IMAGE_TITLE: u32 = 0x5001;
+    pub const IMAGE_ALT_TEXT: u32 = 0x5002;
+    pub const IMAGE_WIDTH: u32 = 0x5010;
+    pub const IMAGE_HEIGHT: u32 = 0x5011;
     pub const OBJECT_TYPE: u32 = 0x2f00;
     pub const FRAME_BORDER: u32 = 0x4000;
     pub const FRAME_MARGIN: u32 = 0x4001;
@@ -74,46 +138,111 @@ pub mod line_height {
     pub const LINE_DISTANCE: i32 = 4;
 }
 
+/// QTextFormat::FormatType.
+pub mod format_type {
+    pub const INVALID: i32 = 0;
+    pub const BLOCK: i32 = 1;
+    pub const CHAR: i32 = 2;
+    pub const LIST: i32 = 3;
+    pub const FRAME: i32 = 5;
+}
+
+/// QTextFormat. Properties keep their insertion order, as QTextFormatPrivate's QList does: Qt
+/// compares formats property by property in that order, so the same properties set in a
+/// different order make a different format index, which splits fragments and text items.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Format {
     /// QTextFormat::type(): 1 block, 2 char, 3 list, 5 frame.
     pub format_type: i32,
-    pub props: BTreeMap<u32, Value>,
+    pub props: Vec<(u32, Value)>,
 }
 
 impl Format {
-    pub fn has(&self, id: u32) -> bool {
-        self.props.contains_key(&id)
+    pub fn block() -> Format {
+        Format { format_type: format_type::BLOCK, props: Vec::new() }
+    }
+    pub fn char() -> Format {
+        Format { format_type: format_type::CHAR, props: Vec::new() }
     }
 
-    /// QTextFormat::doubleProperty: 0 unless the value is a double (ints count, as QVariant
-    /// converts them).
+    /// QTextFormat::setProperty (insertProperty): replace in place, else append. An invalid
+    /// QVariant would clear; callers use clear.
+    pub fn set(&mut self, id: u32, v: Value) {
+        match self.props.iter_mut().find(|(k, _)| *k == id) {
+            Some(p) => p.1 = v,
+            None => self.props.push((id, v)),
+        }
+    }
+    pub fn set_int(&mut self, id: u32, v: i32) {
+        self.set(id, Value::Int(v));
+    }
+    pub fn set_double(&mut self, id: u32, v: f64) {
+        self.set(id, Value::Double(v));
+    }
+    pub fn set_bool(&mut self, id: u32, v: bool) {
+        self.set(id, Value::Bool(v));
+    }
+    pub fn set_str(&mut self, id: u32, v: &str) {
+        self.set(id, Value::Str(v.to_string()));
+    }
+    pub fn clear(&mut self, id: u32) {
+        self.props.retain(|(k, _)| *k != id);
+    }
+    pub fn get(&self, id: u32) -> Option<&Value> {
+        self.props.iter().find(|(k, _)| *k == id).map(|(_, v)| v)
+    }
+    pub fn property_count(&self) -> usize {
+        self.props.len()
+    }
+
+    /// QTextFormat::merge: the other format's properties win; formats of different types
+    /// don't merge.
+    pub fn merge(&mut self, other: &Format) {
+        if self.format_type != other.format_type {
+            return;
+        }
+        for (k, v) in &other.props {
+            self.set(*k, v.clone());
+        }
+    }
+
+    pub fn has(&self, id: u32) -> bool {
+        self.get(id).is_some()
+    }
+
+    /// QTextFormat::doubleProperty: 0 unless the value is a double.
     pub fn double(&self, id: u32) -> f64 {
-        match self.props.get(&id) {
-            Some(Value::Num(v)) => *v,
+        match self.get(id) {
+            Some(Value::Double(v)) => *v,
             _ => 0.0,
         }
     }
 
-    /// QTextFormat::intProperty.
+    /// QTextFormat::intProperty: 0 unless the value is an int, except that a missing or
+    /// non-int LayoutDirection reads as Qt::LayoutDirectionAuto (2).
     pub fn int(&self, id: u32) -> i32 {
-        match self.props.get(&id) {
-            Some(Value::Num(v)) => *v as i32,
-            Some(Value::Bool(b)) => *b as i32,
+        match self.get(id) {
+            Some(Value::Int(v)) => *v,
+            _ if id == prop::LAYOUT_DIRECTION => 2,
             _ => 0,
         }
     }
 
+    /// QTextFormat::boolProperty: false unless the value is a bool.
     pub fn bool(&self, id: u32) -> bool {
-        match self.props.get(&id) {
-            Some(Value::Bool(b)) => *b,
-            Some(Value::Num(v)) => *v != 0.0,
-            _ => false,
+        matches!(self.get(id), Some(Value::Bool(true)))
+    }
+
+    /// QTextFormat::stringProperty.
+    pub fn string(&self, id: u32) -> String {
+        match self.get(id) {
+            Some(Value::Str(s)) => s.clone(),
+            _ => String::new(),
         }
     }
 
     pub fn length(&self, id: u32) -> (i32, f64) {
-        match self.props.get(&id) {
+        match self.get(id) {
             Some(Value::Length(t, v)) => (*t, *v),
             _ => (0, 0.0),
         }
