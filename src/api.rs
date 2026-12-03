@@ -99,6 +99,13 @@ pub fn user_agent() -> String {
     USER_AGENT.to_owned()
 }
 
+/// A JSON body as the app's requests carry one (http::Request::setJsonBody, FUN_140304960):
+/// `content-type: application/json` and QJsonDocument::toJson(Indented), the format every call
+/// rmclient makes passes (device/new 0x14007daa5, the room broker 0x14011b7b7).
+fn json_body(rb: reqwest::RequestBuilder, body: &Value) -> reqwest::RequestBuilder {
+    rb.header(reqwest::header::CONTENT_TYPE, "application/json").body(crate::content::qt_json(body))
+}
+
 impl Api {
     pub fn new(cloud: Cloud, device_id: String, device_token: Option<String>) -> Result<Self> {
         let http = reqwest::Client::builder().user_agent(user_agent()).build()?;
@@ -189,7 +196,7 @@ impl Api {
             return Pairing::Failed { result: LoginResult::Ok, message: format!("{e:#}") };
         }
         let body = json!({"deviceID": self.device_id, "deviceDesc": desc, "code": code, "secret": ""});
-        let (status, text, err) = match self.http.post(u).json(&body).send().await {
+        let (status, text, err) = match json_body(self.http.post(u), &body).send().await {
             Ok(r) => {
                 let status = r.status().as_u16();
                 match r.text().await {
@@ -313,7 +320,7 @@ impl Api {
         let mut u = self.gateway();
         u.set_path(&format!("/screenshare/v1{path}"));
         self.check(&u)?;
-        let r = self.http.request(method, u).bearer_auth(tok).json(&body).send().await?;
+        let r = json_body(self.http.request(method, u).bearer_auth(tok), &body).send().await?;
         let status = r.status();
         let text = r.text().await?;
         if status.as_u16() == 404 {
@@ -545,6 +552,45 @@ mod tests {
         assert!(a.check(&a.notifications_url()).is_ok());
         assert!(a.check(&Url::parse("https://bench.tectonic.remarkable.com/x").unwrap()).is_err());
         assert!(a.check(&Url::parse("http://127.0.0.1:9999/x").unwrap()).is_err());
+    }
+
+    /// device/new goes out as the app sends it: Qt's indented JSON, keys sorted, with
+    /// content-type application/json (bytes from PyQt6's QJsonDocument::toJson(Indented)).
+    #[tokio::test]
+    async fn device_new_body_is_qt_indented_json() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = c.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_lowercase();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let len: usize = text[..h]
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .map_or(0, |v| v.trim().parse().unwrap());
+                    if req.len() >= h + 4 + len {
+                        break;
+                    }
+                }
+            }
+            c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\ntok").unwrap();
+            String::from_utf8(req).unwrap()
+        });
+        let mut a = Api::new(Cloud::Bench(base), "d".into(), None).unwrap();
+        assert!(matches!(a.device_new("abcdefgh", "desktop-windows").await, Pairing::Token(t) if t == "tok"));
+        let req = server.join().unwrap();
+        let (head, body) = req.split_once("\r\n\r\n").unwrap();
+        assert!(head.to_lowercase().contains("\r\ncontent-type: application/json"), "{head}");
+        assert_eq!(
+            body,
+            "{\n    \"code\": \"abcdefgh\",\n    \"deviceDesc\": \"desktop-windows\",\n    \"deviceID\": \"d\",\n    \"secret\": \"\"\n}\n"
+        );
     }
 
     #[test]

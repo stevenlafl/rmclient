@@ -1235,9 +1235,14 @@ impl Syncer {
         Ok(out)
     }
 
-    /// PUT /sync/v3/files/{hash} (UploadBlobJob, UploadSchemaJob): x-goog-hash over the body.
+    /// PUT /sync/v3/files/{hash} (UploadBlobJob, UploadSchemaJob): x-goog-hash over the body,
+    /// and the content-type the request's body setter adds: a schema's text body
+    /// `text/plain; charset=UTF-8` (FUN_1403048e0), a blob's file body
+    /// `application/octet-stream` (FUN_140304aa0). rm-parent-hash is not sent; see ISSUES.md.
     async fn put_file(&mut self, hash: &str, name: &str, body: Vec<u8>) -> Result<()> {
-        let r = self.t.send(Method::PUT, &format!("/sync/v3/files/{hash}"), Some(name), &[("x-goog-hash", goog_hash(&body))], Some(body)).await?;
+        let ct = if name.ends_with(".docSchema") { "text/plain; charset=UTF-8" } else { "application/octet-stream" };
+        let extra = [("x-goog-hash", goog_hash(&body)), ("content-type", ct.to_owned())];
+        let r = self.t.send(Method::PUT, &format!("/sync/v3/files/{hash}"), Some(name), &extra, Some(body)).await?;
         if !r.ok() {
             if String::from_utf8_lossy(&r.body).contains("invalid checksum") {
                 log::warn!("Cloud rejected upload of {name}: invalid checksum");
@@ -1250,7 +1255,8 @@ impl Syncer {
     /// PUT /sync/v3/root (UploadRootHashJob): compare-and-swap on the generation, broadcast on
     /// the final batch (one batch here); x-goog-hash over the 64-character hash.
     async fn put_root(&mut self, hash: &str, generation: i64) -> Result<i64> {
-        let body = serde_json::to_vec(&serde_json::json!({"hash": hash, "generation": generation, "broadcast": true}))?;
+        // Indented, as setJsonBody's caller in UploadRootHashJob passes (0x1402e7391).
+        let body = crate::content::qt_json(&serde_json::json!({"hash": hash, "generation": generation, "broadcast": true}));
         let extra = [("x-goog-hash", goog_hash(hash.as_bytes())), ("content-type", "application/json".to_owned())];
         let r = self.t.send(Method::PUT, "/sync/v3/root", Some("roothash"), &extra, Some(body)).await?;
         if !r.ok() {
@@ -1582,6 +1588,56 @@ mod tests {
             assert_eq!(s.children.len(), 1);
             assert_eq!(node_hash(&s, &text), hash);
         }
+    }
+
+    /// What the upload requests look like on the wire: each PUT's content-type as the app's
+    /// body setters add it, and the root body in Qt's indented JSON.
+    #[test]
+    fn upload_requests_carry_the_apps_content_types_and_json() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = url::Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let (mut c, _) = l.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head, body) = loop {
+                    let n = c.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).into_owned();
+                    if let Some(h) = text.find("\r\n\r\n") {
+                        let len: usize = text[..h]
+                            .lines()
+                            .find_map(|l| l.to_lowercase().strip_prefix("content-length: ").map(|v| v.trim().parse().unwrap()))
+                            .unwrap_or(0);
+                        if req.len() >= h + 4 + len {
+                            break (text[..h].to_lowercase(), text[h + 4..].to_string());
+                        }
+                    }
+                };
+                let reply = r#"{"generation":2}"#;
+                write!(c, "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+                seen.push((head, body));
+            }
+            seen
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut api = Api::new(Cloud::Bench(base), "dev".into(), None).unwrap();
+        api.user = Some(crate::api::UserToken { raw: "t".into(), exp: u64::MAX / 2, tectonic: None });
+        let dir = std::env::temp_dir();
+        let mut d = Syncer { t: Transport::new(api).unwrap(), library: dir.clone(), tree_file: dir.join("unused.json") };
+        rt.block_on(async {
+            d.put_file(&h("s"), "x.docSchema", b"3\n".to_vec()).await.unwrap();
+            d.put_file(&h("b"), "x/p.rm", b"bytes".to_vec()).await.unwrap();
+            assert_eq!(d.put_root(&h("r"), 1).await.unwrap(), 2);
+        });
+        let seen = server.join().unwrap();
+        assert!(seen[0].0.contains("\r\ncontent-type: text/plain; charset=utf-8\r\n"), "{}", seen[0].0);
+        assert!(seen[1].0.contains("\r\ncontent-type: application/octet-stream\r\n"), "{}", seen[1].0);
+        assert!(seen[2].0.contains("\r\ncontent-type: application/json\r\n"), "{}", seen[2].0);
+        assert_eq!(seen[2].1, format!("{{\n    \"broadcast\": true,\n    \"generation\": 1,\n    \"hash\": \"{}\"\n}}\n", h("r")));
     }
 
     #[test]
