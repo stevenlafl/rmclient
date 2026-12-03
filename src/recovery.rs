@@ -97,9 +97,10 @@ pub fn command(discover: bool, keep_user_data: bool) -> &'static str {
 }
 
 /// Run `tool --trace-json <command>` and report each line that parses and matches, then
-/// Finished. Output on stdout and stderr is read alike, line by line; the app reads stdout only
-/// and parses each read as one chunk (docs/traces/recovery-usb.md row 7), which drops lines
-/// that arrive together. Which to keep waits on Steven (ISSUES.md, rm_recover).
+/// Finished.
+/// UX-FIX(devicerecovery process runner, docs/traces/recovery-usb.md row 7): the app reads
+/// stdout only and parses each read as one chunk, so lines that arrive together are lost; we
+/// read stdout and stderr line by line because a lost progress line leaves the page stale.
 pub async fn run(tool: PathBuf, command: &'static str, events: UnboundedSender<Event>) {
     let child = Command::new(&tool)
         .args(["--trace-json", command])

@@ -83,9 +83,10 @@ impl Recovery {
     }
 
     fn start(&mut self, ctx: &egui::Context, discover: bool, keep: bool) {
-        // The app's process runner, started while running, finishes at once with "Executable {}
-        // already running" (docs/traces/recovery-usb.md row 7); rmclient ignores the second
-        // click. Which to keep waits on Steven (ISSUES.md, rm_recover).
+        // UX-FIX(devicerecovery process runner, docs/traces/recovery-usb.md row 7): the app,
+        // started while running, finishes at once with "Executable {} already running" while
+        // the first flash goes on; we ignore the second click because that error misreports a
+        // run that is still working.
         if self.running.is_some() {
             return;
         }

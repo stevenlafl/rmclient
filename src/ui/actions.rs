@@ -398,11 +398,13 @@ pub fn shortcut_text(a: A, c: &Ctx) -> String {
 
 /// The action a key press triggers, if exactly one matches.
 ///
-/// UX-FIX(ActionManager.qml:241-243 italicAction, 383-386 importFilesAction; main.md 4.4):
-/// in the library italicAction is hidden but enabled, so Ctrl+I matches two enabled actions,
-/// which Qt's shortcut map treats as ambiguous and fires neither (inferred from Qt's
-/// QShortcutMap; not seen running): Import's own shortcut is dead there. We let only visible
-/// actions take shortcuts, so Ctrl+I imports in the library and still formats in a document.
+/// UX-FIX(ActionManager.qml:241-243 italicAction, 383-386 importFilesAction; main.md 4.4,
+/// docs/traces/qt-runtime.md row 1): when two enabled bindings share a key, Qt's shortcut map
+/// hands each press to the next one in turn. So in the library Ctrl+I alternates between the
+/// hidden italicAction (does nothing) and Import, Ctrl+F4 with document windows open closes
+/// only on closeAction's turns, and Del in a document never runs Delete selection. We give each
+/// key one fixed action, letting only visible actions take shortcuts, because a key that works
+/// on every other press looks broken.
 pub fn match_shortcut(input: &eframe::egui::InputState, c: &Ctx) -> Option<A> {
     let mut hit = None;
     for &a in WITH_SHORTCUTS {
