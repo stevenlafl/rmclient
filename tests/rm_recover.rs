@@ -193,7 +193,7 @@ fn discovery_refuses_what_is_not_one_device_in_boot_rom_mode() {
     assert!(out.contains("No device detected, connect with usb-cable and push power button to enter recovery mode, status: FAIL"));
     // A running tablet (Steven's, 04b3:4010) is found but not in recovery.
     device(&r.sysfs, "3-1", "04b3", "4010");
-    let (_, out) = r.run(&["discover-device"], "");
+    let (_, out) = r.run(&["--trace-json", "discover-device"], "");
     assert!(out.contains("possible device detected, but not in recovery mode"), "{out}");
     assert!(out.contains("No device in recovery mode detected, status: FAIL"));
     let (ok, out) = r.run(&["--uuu", &r.uuu.to_string_lossy(), "restore"], "");

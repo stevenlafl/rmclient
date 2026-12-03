@@ -5,8 +5,11 @@
 //!
 //! Fields keep the order of each event's metadata (docs/app/recovery-flash.md section 4).
 //! Without `--trace-json` the line follows tracing's default text format (inferred: only the
-//! JSON form was captured). The default level is INFO; `-v` adds DEBUG, `-vv` TRACE (the help
-//! text).
+//! JSON form was captured). Levels by `-v` count, measured under Wine
+//! (scripts/rm-recover-sandbox.sh, 2026-12-03): the main fn's `v - 1 < 3 ? 2 - (v - 1) : WARN`
+//! (0x140306004), so 1 INFO, 2 DEBUG, 3 TRACE, 0 and 4+ WARN; except that `--trace-json` with
+//! no `-v` logs INFO, which is what lets the desktop app read the status lines. The help text's
+//! "-v=DEBUG -vv=TRACE" is one step off.
 
 use std::io::Write;
 
@@ -46,10 +49,11 @@ pub struct Tracer {
 
 impl Tracer {
     pub fn new(json: bool, verbose: u8) -> Self {
-        let max = match verbose {
-            0 => Level::Info,
-            1 => Level::Debug,
-            _ => Level::Trace,
+        let max = match (json, verbose) {
+            (true, 0) | (_, 1) => Level::Info,
+            (_, 2) => Level::Debug,
+            (_, 3) => Level::Trace,
+            _ => Level::Warn,
         };
         Tracer { json, max }
     }
@@ -131,6 +135,17 @@ mod tests {
         let t = Tracer::new(true, 0);
         let l = t.line(Level::Info, FLASH, "restore", &[("command", json!("restore")), ("progress", json!(50.0))], "T".into());
         assert_eq!(l, r#"{"timestamp":"T","level":"INFO","fields":{"message":"restore","command":"restore","progress":50.0},"target":"recovery_cli::flash"}"#);
-        assert!(Tracer::new(false, 0).max == Level::Info && Tracer::new(false, 2).max == Level::Trace);
+        // Measured under Wine: (json, -v count) -> level.
+        for (json, v, want) in [
+            (true, 0, Level::Info),
+            (false, 0, Level::Warn),
+            (false, 1, Level::Info),
+            (true, 2, Level::Debug),
+            (false, 3, Level::Trace),
+            (true, 4, Level::Warn),
+            (false, 9, Level::Warn),
+        ] {
+            assert_eq!(Tracer::new(json, v).max, want, "json {json}, -v x{v}");
+        }
     }
 }
