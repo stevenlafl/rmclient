@@ -330,15 +330,122 @@ fn the_side_whose_pages_are_on_disk_wins() {
 }
 
 #[test]
-fn empty_and_older_files_are_not_merged() {
+fn empty_files_and_two_non_v2_files_take_the_preset() {
     let dir = Path::new("/nonexistent-rmclient-test");
     let c = qt_json(&content(&[(U1, 1)], vec![]));
     assert_eq!(resolve(b"", &c, dir, Preset::Theirs), Resolution::Theirs);
     assert_eq!(resolve(&c, b"{}", dir, Preset::Ours), Resolution::Ours);
     let v1 = qt_json(&json!({"formatVersion": 1, "pages": ["p1"]}));
-    assert_eq!(resolve(&v1, &c, dir, Preset::Theirs), Resolution::NeedsConversion);
-    let v3 = qt_json(&json!({"formatVersion": 3}));
-    assert_eq!(resolve(&v3, &c, dir, Preset::Theirs), Resolution::Theirs);
+    let v3 = qt_json(&json!({"formatVersion": 3, "pages": ["p1"]}));
+    let none = qt_json(&json!({"pages": ["p1"]}));
+    assert_eq!(resolve(&v1, &v3, dir, Preset::Theirs), Resolution::Theirs);
+    assert_eq!(resolve(&none, &v1, dir, Preset::Ours), Resolution::Ours);
+}
+
+#[test]
+fn format_version_reads_as_qt_does() {
+    let v = |j: Value| format_version(j.as_object().unwrap());
+    assert_eq!(v(json!({})), 1);
+    assert_eq!(v(json!({"formatVersion": 0})), 1);
+    assert_eq!(v(json!({"formatVersion": -4})), 1);
+    assert_eq!(v(json!({"formatVersion": "2"})), 1);
+    assert_eq!(v(json!({"formatVersion": 2.5})), 1);
+    assert_eq!(v(json!({"formatVersion": 2.0})), 2);
+    assert_eq!(v(json!({"formatVersion": 3})), 3);
+}
+
+#[test]
+fn appended_indexes_follow_the_app() {
+    let seq: Vec<String> = std::iter::successors(Some("a".to_string()), |s| Some(idx_after(s))).skip(1).take(28).collect();
+    assert_eq!(&seq[..3], ["ba", "bb", "bc"]);
+    assert_eq!(&seq[24..28], ["by", "bz", "ca", "cb"]);
+    assert_eq!(idx_after("mz"), "na");
+    assert_eq!(idx_after("nz"), "oa");
+    assert_eq!(idx_after("zy"), "zza");
+    assert_eq!(idx_after("zz"), "zzaa");
+    assert_eq!(idx_after(""), "aa");
+    // Each key sorts after the one before it.
+    let mut s = "a".to_string();
+    for _ in 0..2000 {
+        let n = idx_after(&s);
+        assert!(n.as_bytes() > s.as_bytes(), "{s} -> {n}");
+        s = n;
+    }
+}
+
+#[test]
+fn a_v1_file_converts_to_cpages() {
+    let mut c = json!({
+        "formatVersion": 1, "fileType": "pdf", "pageCount": 3, "zoomMode": "bestFit",
+        "pages": ["p1", "p2", "p3"], "redirectionPageMap": [0, -1, 1], "originalPageCount": 2,
+    });
+    convert(c.as_object_mut().unwrap(), &["Blank".into(), "LS Grid".into()]);
+    let r = |ts: &str, v: Value| reg(ts, v);
+    let want = json!({
+        "formatVersion": 2, "fileType": "pdf", "pageCount": 3, "zoomMode": "bestFit",
+        "cPages": {
+            "uuids": [{"first": DEFAULT_AUTHORS[0], "second": 1}],
+            "pages": [
+                {"id": "p1", "idx": r("1:2", json!("ba")), "template": r("1:2", json!("Blank")), "redir": r("1:2", json!(0))},
+                {"id": "p2", "idx": r("1:2", json!("bb")), "template": r("1:2", json!("LS Grid"))},
+                {"id": "p3", "idx": r("1:2", json!("bc")), "template": r("1:2", json!("Blank")), "redir": r("1:2", json!(1))},
+            ],
+            "original": r("1:1", json!(2)),
+            "lastOpened": r("0:0", json!("")),
+        },
+    });
+    assert_eq!(String::from_utf8(qt_json(&c)).unwrap(), String::from_utf8(qt_json(&want)).unwrap());
+}
+
+#[test]
+fn conversion_edge_cases() {
+    let redirs = |c: &Value| -> Vec<Option<i64>> {
+        c["cPages"]["pages"].as_array().unwrap().iter().map(|p| p.get("redir").map(|r| r["value"].as_i64().unwrap())).collect()
+    };
+    // A map of the wrong length: each page points at its own index.
+    let mut c = json!({"pages": ["a", "b", "c"], "redirectionPageMap": [0, 1], "originalPageCount": 3});
+    convert(c.as_object_mut().unwrap(), &[]);
+    assert_eq!(redirs(&c), [Some(0), Some(1), Some(2)]);
+    // An entry out of range rejects the map, but `original` still takes the count.
+    let mut c = json!({"pages": ["a", "b"], "redirectionPageMap": [0, 5], "originalPageCount": 2});
+    convert(c.as_object_mut().unwrap(), &[]);
+    assert_eq!(redirs(&c), [None, None]);
+    assert_eq!(c["cPages"]["original"], reg("1:1", json!(2)));
+    // No map: no redir, `original` stays unset, templates default to Blank.
+    let mut c = json!({"pages": ["a", "a", "b"]});
+    convert(c.as_object_mut().unwrap(), &["Grid".into()]);
+    assert_eq!(redirs(&c), [None, None]);
+    assert_eq!(c["pageCount"], json!(2));
+    assert_eq!(c["cPages"]["original"], reg("0:0", json!(-1)));
+    let t: Vec<&str> = c["cPages"]["pages"].as_array().unwrap().iter().map(|p| p["template"]["value"].as_str().unwrap()).collect();
+    assert_eq!(t, ["Grid", "Blank"]);
+    assert_eq!(templates("Grid\r\n  Lines \n\nDots\n"), ["Grid", "Lines"]);
+}
+
+#[test]
+fn a_v1_side_is_converted_and_merged() {
+    let root = scratch();
+    let folder = root.join("doc");
+    std::fs::create_dir_all(&folder).unwrap();
+    for p in ["p1", "p2"] {
+        std::fs::write(folder.join(format!("{p}.rm")), b"").unwrap();
+    }
+    std::fs::write(root.join("doc.pagedata"), "Grid\nLines\n").unwrap();
+    let ours = json!({"formatVersion": 1, "fileType": "notebook", "pages": ["p1"]});
+    let theirs = content(&[(DEFAULT_AUTHORS[0], 1)], vec![page("p1", ("1:2", "ba")), page("p2", ("1:3", "bb"))]);
+    let m = match resolve(&qt_json(&ours), &qt_json(&theirs), &folder, Preset::Theirs) {
+        Resolution::Merged(m) => serde_json::from_slice::<Value>(&m).unwrap(),
+        r => panic!("{r:?}"),
+    };
+    let pages = m["cPages"]["pages"].as_array().unwrap();
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0]["template"], reg("1:2", json!("Grid")));
+    assert_eq!(pages[1]["id"], json!("p2"));
+    for f in ["doc/p1.rm", "doc/p2.rm", "doc.pagedata"] {
+        std::fs::remove_file(root.join(f)).unwrap();
+    }
+    std::fs::remove_dir(&folder).unwrap();
+    std::fs::remove_dir(&root).unwrap();
 }
 
 #[test]

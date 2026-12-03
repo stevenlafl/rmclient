@@ -11,9 +11,6 @@ use std::path::Path;
 pub enum Resolution {
     /// Choice 0: neither side's page list matches the page files on disk. Nothing changes.
     Unresolved,
-    /// A side is formatVersion 1 (or has none): the app converts it to 2 first
-    /// (FUN_140100cf0), which is not built.
-    NeedsConversion,
     /// Choice 1: keep our file.
     Ours,
     /// Choice 2: take their file.
@@ -30,22 +27,37 @@ pub enum Preset {
     Theirs,
 }
 
-/// resolveContent (FUN_140101db0). `folder` is the document's page folder, `<library>/<id>`.
+/// resolveContent (FUN_140101db0). `folder` is the document's page folder, `<library>/<id>`;
+/// `<library>/<id>.pagedata` beside it gives the templates when a side needs converting.
 pub fn resolve(ours: &[u8], theirs: &[u8], folder: &Path, preset: Preset) -> Resolution {
     let fallback = match preset {
         Preset::Ours => Resolution::Ours,
         Preset::Theirs => Resolution::Theirs,
     };
-    let (Some(o), Some(t)) = (object(ours), object(theirs)) else { return fallback };
+    let (Some(mut o), Some(mut t)) = (object(ours), object(theirs)) else { return fallback };
     if o.is_empty() || t.is_empty() {
         return fallback;
     }
-    for side in [&o, &t] {
-        match side.get("formatVersion").and_then(Value::as_i64) {
-            Some(2) => {}
-            // Which versions FUN_140100cf0 accepts was not traced; 1 is the pages-list format.
-            Some(1) | None => return Resolution::NeedsConversion,
-            Some(_) => return fallback,
+    let (vo, vt) = (format_version(&o), format_version(&t));
+    if vo != 2 && vt != 2 {
+        log::warn!("Only version 2 is supported for crdt resolution our={vo} their={vt}");
+        return fallback;
+    }
+    // FUN_140100cf0: both sides read the local .pagedata (their `.content.remote` loses 15
+    // characters, our `.content` 8, then `.pagedata` is appended), at most 10 MiB
+    // (FUN_1403c2af0's limit; reading a larger file as none is inferred).
+    if vo != 2 || vt != 2 {
+        let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let pagedata = folder.with_file_name(format!("{name}.pagedata"));
+        let text = std::fs::read(&pagedata).ok().filter(|b| b.len() <= 0xa0_0000).unwrap_or_default();
+        let templates = templates(&String::from_utf8_lossy(&text));
+        if vo != 2 {
+            convert(&mut o, &templates);
+            log::info!("Converted our .content to v2 {}", folder.display());
+        }
+        if vt != 2 {
+            convert(&mut t, &templates);
+            log::info!("Converted their .content to v2 {}", folder.display());
         }
     }
     // matchContentsAgainstFS (FUN_140101a70), skipped for pdf and epub (FUN_140101c60).
@@ -104,6 +116,121 @@ fn matches_filesystem(c: &Map<String, Value>, folder: &Path) -> bool {
         }
     }
     true
+}
+
+/// FUN_1406cefc0(c, 1): 1 when the key is missing, and anything below 1 counts as 1.
+/// QJsonValue::toInt gives 0 for a non-integer.
+fn format_version(c: &Map<String, Value>) -> i64 {
+    c.get("formatVersion").map_or(1, |v| json_int(v).max(1))
+}
+
+/// The `.pagedata` lines, trimmed, up to the first empty one (FUN_140100cf0).
+fn templates(text: &str) -> Vec<String> {
+    text.split('\n').map(str::trim).take_while(|l| !l.is_empty()).map(String::from).collect()
+}
+
+/// The v1 to v2 conversion (FUN_1406cd640, PageMap::initializePages FUN_140871670). The pages
+/// are inserted in order by default author 1 (FUN_140a95f20 on the FUN_140a96db0 table), the
+/// only entry of the new table, each appended with the next idx after the previous page's.
+fn convert(c: &mut Map<String, Value>, templates: &[String]) {
+    let ids: Vec<String> = match c.get("pages") {
+        Some(Value::Array(a)) => a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect(),
+        _ => Vec::new(),
+    };
+    // FUN_1406cf100, FUN_1406cf450, FUN_1406cf9f0: the map is read only when both keys are
+    // there, and dropped whole when the count is below 1 or an entry is below -1 or not
+    // below the count.
+    let (map, original) = if c.contains_key("redirectionPageMap") && c.contains_key("originalPageCount") {
+        let count = c.get("originalPageCount").map_or(0, json_int);
+        let raw: Vec<i64> = match c.get("redirectionPageMap") {
+            Some(Value::Array(a)) => a.iter().map(json_int).collect(),
+            _ => Vec::new(),
+        };
+        let ok = count >= 1 && raw.iter().all(|r| *r >= -1 && *r < count);
+        if !ok {
+            log::warn!("Invalid redirection map for originalPageCount {count} - rejecting");
+        }
+        (if ok { raw } else { Vec::new() }, count)
+    } else {
+        (Vec::new(), -1)
+    };
+    let using_map = !map.is_empty() && original >= 0;
+    let map_fits = !map.is_empty() && map.len() == ids.len();
+    if !map.is_empty() && !map_fits {
+        log::warn!("Inconsistent pagemap vs redirection map count ({} vs {})", ids.len(), map.len());
+    }
+    if templates.len() != ids.len() {
+        log::warn!("Inconsistent pagemap vs templatemap count ({} vs {})", ids.len(), templates.len());
+    }
+    let mut pm = PageMap::new();
+    pm.authors.insert(parse_uuid(DEFAULT_AUTHORS[0]).unwrap(), 1);
+    pm.authors.last = 1;
+    // FUN_140871670 sets `original` once (counter 1); insertPage's mode 0 (FUN_1408715d0) bumps
+    // each page register it wrote, so those end at counter 2.
+    let ts = |counter| Id { author: 1, counter };
+    if original > 0 {
+        pm.original = Reg { ts: ts(1), value: original };
+    }
+    let mut last = String::from("a");
+    for (i, id) in ids.iter().enumerate() {
+        if pm.pages.contains_key(id) {
+            continue;
+        }
+        let idx = idx_after(&last);
+        let mut page = Page { idx: Reg { ts: ts(2), value: idx.clone() }, ..Page::default() };
+        let template = templates.get(i).cloned().unwrap_or_else(|| "Blank".into());
+        page.template = Reg { ts: ts(2), value: template };
+        let redir = if !using_map { -1 } else if map_fits { map[i] } else { i as i64 };
+        if redir != -1 {
+            page.redir = Reg { ts: ts(2), value: redir };
+        }
+        pm.pages.insert(id.clone(), page);
+        last = idx;
+    }
+    c.insert("cPages".into(), pm.to_json());
+    c.insert("formatVersion".into(), 2.into());
+    c.insert("pageCount".into(), pm.pages.len().into());
+    for k in ["originalPageCount", "redirectionPageMap", "pages"] {
+        c.remove(k);
+    }
+}
+
+/// QJsonValue::toInt(0): a number that is a whole value in int range, else 0.
+fn json_int(v: &Value) -> i64 {
+    let n = as_int(v);
+    if i32::try_from(n).is_ok() && v.as_f64().is_some_and(|f| f == n as f64) { n } else { 0 }
+}
+
+/// The idx that follows `s` when appending (FUN_140a99620 with fill 'a' and threshold 'n'):
+/// add one to the last letter that is not 'z' and reset the rest to 'a' (or append 'a' when
+/// all are 'z'); then append 'a' when the result is one letter, or when none of the letters
+/// up to the middle is below 'n'.
+fn idx_after(s: &str) -> String {
+    let mut b = s.as_bytes().to_vec();
+    match b.iter().rposition(|c| *c != b'z') {
+        Some(p) => {
+            b[p] += 1;
+            for c in &mut b[p + 1..] {
+                *c = b'a';
+            }
+        }
+        None => b.push(b'a'),
+    }
+    let n = b.len();
+    if n == 1 {
+        b.push(b'a');
+    } else {
+        for i in 0..n {
+            if b[i] < b'n' {
+                break;
+            }
+            if n / 2 <= i {
+                b.push(b'a');
+                break;
+            }
+        }
+    }
+    String::from_utf8(b).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------------------------
