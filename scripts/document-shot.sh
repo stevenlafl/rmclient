@@ -4,7 +4,7 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release --bin rmclient --example import) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
 # whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
@@ -15,7 +15,8 @@
 # export opens the Export dialog on the notebook; limited-select selects a badged tile in Limited
 # mode, which shows "Cloud limit reached"; templates opens a notebook of empty pages, one per
 # template kind (lines, grid, hexagons, calligraphy, a planner with text, Isometric), at page
-# $PAGE (0-based, default 0; needs the app's resources, scripts/extract.sh).
+# $PAGE (0-based, default 0; needs the app's resources, scripts/extract.sh); export-locked opens
+# the Export dialog on the locked PDF, which asks for its password first.
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -97,7 +98,7 @@ meta "Anchored" >"$LIB/$ANC.metadata"
 content notebook s1 >"$LIB/$ANC.content"
 mkdir -p "$LIB/$ANC"
 cp "$C/tests/data/rm/Normal_A_stroke_2_layers_v3.3.2.rm" "$LIB/$ANC/s1.rm"
-if [ "$WHICH" = locked ] || [ "$WHICH" = password ]; then
+if [ "$WHICH" = locked ] || [ "$WHICH" = password ] || [ "$WHICH" = export-locked ]; then
   LOCK=55555555-5555-4555-8555-555555555555
   meta "Locked PDF" >"$LIB/$LOCK.metadata"
   printf '{"fileType":"pdf","formatVersion":1,"lockedByPassword":true,"originalPageCount":1,"pageCount":1,"pages":["l1"],"redirectionPageMap":[0]}' >"$LIB/$LOCK.content"
@@ -113,7 +114,7 @@ if [ "$WHICH" = imported ]; then
   "$C/target/release/examples/import" "$LIB" "$W/Report.pdf" >/dev/null
 fi
 prof b sync >/dev/null
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK
 kwin_wayland --virtual --socket wayland-rmdoc --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
 KP=$!
 trap 'kill $BP $KP 2>/dev/null; sleep 0.5; rm -rf "${W:?}"' EXIT

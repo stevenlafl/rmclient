@@ -158,6 +158,11 @@ pub struct App {
     export_format: Option<crate::export::Format>,
     /// ExportDialog's state: the format radio and "Keep password protection".
     export_dialog: (crate::export::Format, bool),
+    /// ExportDialog.password: given in its own PasswordDialog, or by the open document's
+    /// unlock (main.qml:161); emptied when the dialog closes (reset()).
+    export_password: String,
+    /// The export-layout PasswordDialogs still to answer, the one shown last first.
+    export_pw: Vec<PasswordDialog>,
     export_folder: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// WinSparkle's updater (PlatformApp +0x1d8): its own window over everything.
     updater: update::Updater,
@@ -250,6 +255,8 @@ impl App {
             export_ids: Vec::new(),
             export_format: None,
             export_dialog: (crate::export::Format::Pdf, true),
+            export_password: String::new(),
+            export_pw: Vec::new(),
             export_folder: Arc::default(),
             updater: update::Updater::default(),
         }
@@ -261,12 +268,19 @@ impl App {
     }
 
     /// ExportDialog (dialogs.md 3.3): Selected, File format and Options columns and an Export
-    /// button. Returns true when it closes. Not built: page mode and the export PasswordDialog
-    /// for locked documents (their export fails without the password).
+    /// button. Returns true when it closes. Not built: page mode. While a password dialog is
+    /// up the dialog's content is hidden (content.visible) and the password card shows.
     fn export_dialog_ui(&mut self, ui: &mut egui::Ui) -> bool {
         use crate::export::Format;
         let r = ui.max_rect();
         ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 0x88));
+        if !self.export_pw.is_empty() {
+            let close = self.export_password_ui(ui, r);
+            if close {
+                self.export_close();
+            }
+            return close;
+        }
         let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let mut go = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let names: Vec<String> = self.export_ids.iter().filter_map(|id| self.entries.iter().find(|e| &e.id == id)).map(|e| e.name.clone()).collect();
@@ -349,13 +363,119 @@ impl App {
                         *slot.lock().unwrap() = Some(d.path().to_owned());
                         ctx.request_repaint();
                     }
-                    None if file => log::info!("File name not set while exporting PDF"),
-                    None => {}
+                    // A cancelled picker hands back an empty path: the export is dropped and the
+                    // dialog's state reset, as close() would.
+                    None => {
+                        if file {
+                            log::info!("File name not set while exporting PDF");
+                        }
+                        *slot.lock().unwrap() = Some(std::path::PathBuf::new());
+                        ctx.request_repaint();
+                    }
                 }
             });
-            close = true;
+            return true;
+        }
+        if close {
+            self.export_close();
         }
         close
+    }
+
+    /// ExportDialog.close() without an export: reset() empties the password and the dialogs.
+    fn export_close(&mut self) {
+        self.export_password.clear();
+        self.export_pw.clear();
+        self.export_ids.clear();
+    }
+
+    /// unlockWithPassword: the worker loads the PDF with it; result 2 is invalidPassword,
+    /// anything else counts as loaded (a real load error then shows in the view). A PDF imported
+    /// locked gets its pages from this first load (doSetPageCount, import.md 4).
+    fn unlock(&mut self, id: &str, pw: &str) -> bool {
+        let bytes = self.library_dir.as_ref().and_then(|dir| std::fs::read(dir.join(format!("{id}.pdf"))).ok());
+        let res = bytes.map(|b| crate::pdf::import_info(&b, Some(pw)));
+        if matches!(&res, Some(Err(e)) if e.to_string() == "incorrect password") {
+            return false;
+        }
+        if let Some(Ok(info)) = &res
+            && self.entries.iter().any(|e| e.id == id && e.page_ids.is_empty())
+        {
+            let n = info.pages;
+            self.quiet_edit("doSetPageCount", |d| crate::library::edit::set_pdf_pages(d, id, n));
+        }
+        true
+    }
+
+    /// PasswordDialog in exportLayout (ExportDialog.qml passwordDialogExportComponent): a close
+    /// button, the title, "Enter password to export "<name>"" as the field's title (names over
+    /// 30 characters keep 15 on each side of "..."), and one wide "Next" button; no Cancel.
+    /// Next or Return unlocks; the right password becomes the export password. Close and
+    /// Escape close the export dialog too. Returns true when the export dialog closes.
+    fn export_password_ui(&mut self, ui: &mut egui::Ui, r: egui::Rect) -> bool {
+        let Some(d) = self.export_pw.last_mut() else { return false };
+        let mut action = None;
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            action = Some(false);
+        }
+        let w = 455.0;
+        let card = egui::Rect::from_center_size(r.center(), Vec2::new(w + 64.0, 330.0));
+        ui.painter().rect_filled(card, 8.0, LIGHT);
+        let c: Vec<char> = d.name.chars().collect();
+        let name = if c.len() > 30 { format!("{}...{}", c[..15].iter().collect::<String>(), c[c.len() - 15..].iter().collect::<String>()) } else { d.name.clone() };
+        ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(32.0)), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Password protected PDF").size(24.0).color(DARK));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("\u{2715}").color(DARK)).frame(false)).on_hover_text("Close").clicked() {
+                        action = Some(false);
+                    }
+                });
+            });
+            ui.add_space(24.0);
+            ui.label(egui::RichText::new(format!("Enter password to export \"{name}\"")).size(15.0).color(DARK));
+            ui.horizontal(|ui| {
+                let field = egui::TextEdit::singleline(&mut d.text).password(!d.show).desired_width(w - 48.0).min_size(Vec2::new(0.0, 48.0)).font(egui::FontId::proportional(20.0)).text_color(DARK).background_color(Color32::WHITE);
+                let resp = ui.add(field);
+                if d.fresh {
+                    resp.request_focus();
+                    d.fresh = false;
+                }
+                if resp.changed() && !d.text.is_empty() {
+                    d.invalid = false;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    action = Some(true);
+                }
+                let eye = if d.show { "\u{25C9}" } else { "\u{25CE}" };
+                if ui.add(egui::Button::new(egui::RichText::new(eye).size(20.0)).frame(false)).on_hover_text(if d.show { "eye_closed" } else { "eye" }).clicked() {
+                    d.show = !d.show;
+                }
+            });
+            if d.invalid {
+                ui.label(egui::RichText::new("Incorrect password. Please try again.").size(15.0).color(DARK));
+            }
+            ui.add_space(24.0);
+            if ui.add_sized([w, 48.0], egui::Button::new(egui::RichText::new("Next").size(16.0).color(LIGHT)).fill(DARK)).clicked() {
+                action = Some(true);
+            }
+        });
+        match action {
+            Some(false) => return true,
+            Some(true) => {
+                let (id, pw) = (d.id.clone(), d.text.clone());
+                if self.unlock(&id, &pw) {
+                    // acceptAction: root.password = password; the dialog hides.
+                    self.export_password = pw;
+                    self.export_pw.pop();
+                } else if let Some(d) = self.export_pw.last_mut() {
+                    d.invalid = true;
+                    d.fresh = true;
+                }
+            }
+            None => {}
+        }
+        false
     }
 
     /// ExportTask for PNG and SVG (docs/traces/library.md 12, export.md): a new folder named by
@@ -375,6 +495,8 @@ impl App {
             self.toast = Some((msg, 0.0));
             self.toast_pending = true;
         }
+        // performExport then root.close(): reset() empties the password.
+        self.export_password.clear();
     }
 
     fn export_one(&self, dir: &std::path::Path, e: &crate::library::Entry, format: crate::export::Format, folder: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
@@ -382,7 +504,11 @@ impl App {
             // A single PDF goes to the file the save dialog returned; several into the folder
             // as validUniqueFilePath(folder, name, "pdf").
             let target = if folder.is_dir() { crate::library::edit::unique_file_path(folder, &e.name, "pdf") } else { folder.to_owned() };
-            let doc = crate::scene::Doc::open(dir, &e.id);
+            let mut doc = crate::scene::Doc::open(dir, &e.id);
+            // performExport: the password goes only with a locked document.
+            if e.locked_by_password {
+                doc.password = Some(self.export_password.clone());
+            }
             // keepPassword is set only for a locked document (exportFile).
             let keep = e.locked_by_password && self.export_dialog.1;
             let bytes = crate::export::pdf_document(&doc, crate::export::is_landscape(dir, &e.id), None, keep)?;
@@ -391,7 +517,10 @@ impl App {
         }
         let target = crate::library::edit::unique_file_path(folder, &e.name, "");
         std::fs::create_dir_all(&target).map_err(|_| anyhow::anyhow!("Unable to create '{}'", target.display()))?;
-        let doc = crate::scene::Doc::open(dir, &e.id);
+        let mut doc = crate::scene::Doc::open(dir, &e.id);
+        if e.locked_by_password {
+            doc.password = Some(self.export_password.clone());
+        }
         let landscape = crate::export::is_landscape(dir, &e.id);
         let out = crate::export::export_pages(&doc, &e.name, landscape, format, None, &target, &mut |_| true)?;
         anyhow::ensure!(!out.is_empty(), "no pages written");
@@ -917,6 +1046,16 @@ impl App {
                 if docs.is_empty() {
                     log::warn!("No document selected for export.");
                 } else {
+                    // open(): every locked document gets a password dialog while no password is
+                    // set; each one created is shown over the last.
+                    self.export_pw = if self.export_password.is_empty() {
+                        docs.iter()
+                            .filter_map(|id| self.entries.iter().find(|e| &e.id == id && e.locked_by_password))
+                            .map(|e| PasswordDialog { id: e.id.clone(), page: None, name: e.name.clone(), text: String::new(), show: false, invalid: false, fresh: true })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     self.export_ids = docs;
                     self.export_dialog = (crate::export::Format::Pdf, true);
                     self.dialog = Some(Dialog::Export);
@@ -1215,21 +1354,9 @@ impl App {
             Some(false) => self.password = None,
             Some(true) => {
                 let (id, page, pw) = (d.id.clone(), d.page, d.text.clone());
-                let bytes = self.library_dir.as_ref().and_then(|dir| std::fs::read(dir.join(format!("{id}.pdf"))).ok());
-                // unlockWithPassword: the worker loads the PDF with it; result 2 is
-                // invalidPassword, anything else counts as loaded (a real load error then shows
-                // in the view).
-                let res = bytes.map(|b| crate::pdf::import_info(&b, Some(&pw)));
-                let ok = !matches!(&res, Some(Err(e)) if e.to_string() == "incorrect password");
-                if ok {
-                    // A PDF imported locked gets its pages from this first load (doSetPageCount,
-                    // stored by the initial-load handler; import.md 4).
-                    if let Some(Ok(info)) = &res
-                        && self.entries.iter().any(|e| e.id == id && e.page_ids.is_empty())
-                    {
-                        let n = info.pages;
-                        self.quiet_edit("doSetPageCount", |d| crate::library::edit::set_pdf_pages(d, &id, n));
-                    }
+                if self.unlock(&id, &pw) {
+                    // acceptAction (main.qml:160): exportDialog.password = password.
+                    self.export_password = pw.clone();
                     self.password = None;
                     self.open_unlocked(&ctx, &id, page, Some(pw));
                 } else if let Some(d) = self.password.as_mut() {
@@ -1651,6 +1778,7 @@ impl eframe::App for App {
         let folder = self.export_folder.lock().unwrap().take();
         if let Some(folder) = folder {
             match self.export_format.take() {
+                _ if folder.as_os_str().is_empty() => self.export_close(),
                 Some(f) => self.export_documents(f, &folder),
                 None => self.export_bundles(&folder),
             }
@@ -1943,6 +2071,60 @@ mod tests {
         app.document = None;
         app.open_document(&ctx, id, None);
         assert!(app.password.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn export_password_through_frames() {
+        crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-exportpw-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "55555555-5555-4555-8555-555555555555";
+        std::fs::write(dir.join(format!("{id}.metadata")), r#"{"visibleName":"Locked PDF","type":"DocumentType","parent":"","lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{id}.content")), r#"{"fileType":"pdf","formatVersion":1,"lockedByPassword":true,"originalPageCount":1,"pageCount":1,"pages":["l1"],"redirectionPageMap":[0]}"#).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pdf/locked-secret.pdf"), dir.join(format!("{id}.pdf"))).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        let key = |k: egui::Key| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        app.library.selection = vec![id.into()];
+        app.run(&ctx, A::Export);
+        assert_eq!(app.export_pw.len(), 1, "a locked document asks for its password first");
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("nope".into())]);
+        frame(&mut app, vec![key(egui::Key::Enter)]);
+        assert!(app.export_pw[0].invalid && app.export_password.is_empty());
+        frame(&mut app, vec![]);
+        frame(&mut app, (0..4).map(|_| key(egui::Key::Backspace)).collect());
+        frame(&mut app, vec![egui::Event::Text("secret".into())]);
+        frame(&mut app, vec![key(egui::Key::Enter)]);
+        assert!(app.export_pw.is_empty() && app.export_password == "secret", "Next with the right one");
+        assert_eq!(app.dialog, Some(Dialog::Export), "the export dialog stays");
+        // The export opens the PDF with it; Keep password protection keeps the file locked.
+        let e = app.entries.iter().find(|e| e.id == id).unwrap().clone();
+        let lib = app.library_dir.clone().unwrap();
+        let locked_out = |keep: bool| {
+            let mut a = App::new(tokio::sync::mpsc::unbounded_channel().0, std::sync::mpsc::channel().1, SharedFb::default(), true);
+            a.export_password = "secret".into();
+            a.export_dialog.1 = keep;
+            let f = dir.join(format!("out-{keep}.pdf"));
+            a.export_one(&lib, &e, crate::export::Format::Pdf, &f).unwrap();
+            crate::pdf::import_info(&std::fs::read(&f).unwrap(), None).is_err()
+        };
+        assert!(locked_out(true), "kept");
+        assert!(!locked_out(false), "removed");
+        // Escape on a fresh dialog closes the export dialog and forgets the password.
+        app.dialog = None;
+        app.export_close();
+        app.run(&ctx, A::Export);
+        frame(&mut app, vec![key(egui::Key::Escape)]);
+        assert!(app.dialog.is_none() && app.export_pw.is_empty() && app.export_ids.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
