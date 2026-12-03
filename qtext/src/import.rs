@@ -8,8 +8,9 @@
 // Lists are modelled as Qt keeps them: a list is a text object whose index a block format's
 // ObjectIndex names, and a block is in the list while its format names it (QTextBlockGroup).
 // A list whose last block leaves it is deleted (QTextBlockGroup::blockRemoved), and indices are
-// never reused (QTextFormatCollection::createObjectIndex). Tables and images return Unsupported:
-// layout doesn't handle them yet (docs/epub-port.md phases 3-4).
+// never reused (QTextFormatCollection::createObjectIndex). An image is an object character whose
+// format names a frame object (insertImage). Tables return Unsupported (docs/epub-port.md
+// phase 4).
 
 use crate::document::Block;
 use crate::format::{prop, Format, Value};
@@ -19,7 +20,6 @@ use crate::unicode::is_space;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unsupported {
     Table,
-    Image,
     /// A CSS construct the port doesn't model (css_glue).
     Css(String),
 }
@@ -222,10 +222,12 @@ impl<'p, 'r> Importer<'p, 'r> {
     /// separator before it carries it).
     fn cursor_char_format(&self) -> Format {
         let b = self.blocks.last().expect("block");
-        match b.frags.last() {
+        let mut f = match b.frags.last() {
             Some((_, f)) => f.clone(),
             None => b.char_format.clone(),
-        }
+        };
+        f.clear(prop::OBJECT_INDEX);
+        f
     }
     /// QTextDocumentPrivate::setBlockFormat on the cursor's block, with the group bookkeeping:
     /// a list the block leaves is deleted when no block is left in it.
@@ -543,7 +545,50 @@ impl<'p, 'r> Importer<'p, 'r> {
                 }
             }
             el::TABLE | el::TR => return Err(Unsupported::Table),
-            el::IMG => return Err(Unsupported::Image),
+            el::IMG => {
+                // QTextImageFormat(): ObjectType ImageObject (1).
+                let mut f = Format::char();
+                f.set_int(prop::OBJECT_TYPE, 1);
+                f.set_str(prop::IMAGE_NAME, &node.image_name);
+                if !node.text.is_empty() {
+                    f.set_str(prop::IMAGE_TITLE, &String::from_utf16_lossy(&node.text));
+                }
+                if !node.image_alt.is_empty() {
+                    f.set_str(prop::IMAGE_ALT_TEXT, &node.image_alt);
+                }
+                let cf = self.node_char_format(self.current).clone();
+                f.merge(&cf);
+                if node.image_width != -1.0 {
+                    f.set_double(prop::IMAGE_WIDTH, node.image_width);
+                }
+                if node.image_height != -1.0 {
+                    f.set_double(prop::IMAGE_HEIGHT, node.image_height);
+                }
+                // QTextCursor::insertImage(fmt, Position(cssFloat)): a frame object for the
+                // image, whose index the char format carries; inserted as is (no ObjectIndex
+                // clearing, unlike insertText).
+                let mut ff = Format { format_type: crate::format::format_type::FRAME, props: vec![] };
+                ff.set_int(prop::FRAME_BORDER_STYLE, 10);
+                ff.set(prop::FRAME_BORDER_BRUSH, Value::Other("QBrush".into()));
+                ff.set_int(prop::CSS_FLOAT, node.css_float);
+                let i = self.objects.len() as i32;
+                self.objects.push(Some(ff));
+                set_object_index(&mut f, i);
+                self.append_fragment(&[0xfffc], &f);
+                // mergeCharFormat(charFormat) over the object character: ObjectIndex cleared
+                // from the modifier, the rest merged into the fragment's format.
+                let mut m = cf;
+                m.clear(prop::OBJECT_INDEX);
+                if let Some((_, last)) = self.last().frags.last_mut() {
+                    last.merge(&m);
+                }
+                // That selection (movePosition with KeepAnchor, adjustCursor) calls frameAt, so
+                // the root frame exists from here on, with the index after the first image's.
+                self.root_frame();
+                self.compress = Ws::Collapse;
+                self.has_block = false;
+                return Ok(Next::NextNode);
+            }
             el::HR => {
                 let mut bf = node.block_format.clone();
                 bf.set_double(prop::BLOCK_TOP_MARGIN, self.p.top_margin(self.current) as f64);

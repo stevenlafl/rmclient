@@ -114,6 +114,7 @@ pub mod prop {
     pub const IMAGE_ALT_TEXT: u32 = 0x5002;
     pub const IMAGE_WIDTH: u32 = 0x5010;
     pub const IMAGE_HEIGHT: u32 = 0x5011;
+    pub const IMAGE_MAX_WIDTH: u32 = 0x5015;
     pub const OBJECT_TYPE: u32 = 0x2f00;
     pub const FRAME_BORDER: u32 = 0x4000;
     pub const FRAME_MARGIN: u32 = 0x4001;

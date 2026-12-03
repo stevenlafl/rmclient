@@ -17,7 +17,7 @@ use crate::fixed::{Fixed, FIXED_MAX};
 use crate::fontdb::{self, resolve_font, FontDb};
 use crate::format::{page_break, prop, Format};
 use crate::itemize::{itemize, Caps, Flags, ItemizeOptions};
-use crate::line::{self, Fonts, Item, TextOption, WrapMode};
+use crate::line::{self, Fonts, Item, ItemKind, TextOption, VAlign, WrapMode};
 use crate::shape::{self, shape_text};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -139,7 +139,12 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize) -> Resu
         let end = script_items.get(k + 1).map_or(s.len(), |n| n.position);
         match si.flags {
             Flags::Tab => return Err(Unsupported::Feature(index, "tab")),
-            Flags::Object => return Err(Unsupported::Feature(index, "inline object")),
+            Flags::Object => {
+                let f = b.ranges.iter().find(|(st, len, _)| si.position >= *st && si.position < st + len).map(|r| &r.2);
+                let prev_lc = items.last().and_then(|it: &Item| it.log_clusters.last().copied()).unwrap_or(0);
+                items.push(inline_object(doc, f, si.position, prev_lc).map_err(|w| Unsupported::Feature(index, w))?);
+                continue;
+            }
             _ => {}
         }
         // QTextEngine::format(si): the range holding the item's first position.
@@ -152,6 +157,49 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize) -> Resu
         items.push(shape_text(s, si, end - si.position, db.engine(e), e).map_err(Unsupported::Shape)?);
     }
     Ok((items, script_items.iter().map(|si| (si.position, si.script)).collect()))
+}
+
+/// QTextEngine::shape for an object item: QTextDocumentLayout::resizeInlineObject with the image
+/// handler's size. Only what an image with both width and height set needs (the app sets both on
+/// every img, epub.md 3.5): the image is never decoded, its size is (qRound(w), qRound(h)), and
+/// with the default vertical alignment its ascent is the height and its descent 0.
+fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_cluster: u16) -> Result<Item, &'static str> {
+    let f = f.ok_or("object without a format")?;
+    if f.int(prop::OBJECT_TYPE) != 1 {
+        return Err("object other than an image");
+    }
+    if !f.has(prop::IMAGE_WIDTH) || !f.has(prop::IMAGE_HEIGHT) {
+        return Err("image without width and height (needs decoding)");
+    }
+    if f.has(prop::IMAGE_MAX_WIDTH) {
+        return Err("image max-width");
+    }
+    // The frame insertImage made for it: a float is laid out as a frame, not inline.
+    if doc.object_for_format(f).is_some_and(|ff| ff.int(prop::CSS_FLOAT) != 0) {
+        return Err("floating image");
+    }
+    if f.int(prop::TEXT_VERTICAL_ALIGNMENT) != 0 {
+        return Err("image vertical alignment");
+    }
+    let w = crate::css::qstring::q_round(f.double(prop::IMAGE_WIDTH)) as f64;
+    let h = crate::css::qstring::q_round(f.double(prop::IMAGE_HEIGHT)) as f64;
+    Ok(Item {
+        position,
+        kind: ItemKind::Object,
+        font: 0,
+        ascent: Fixed::from_real(h),
+        descent: Fixed::ZERO,
+        // QScriptItem's constructor sets leading to QFixed(-1), and resizeInlineObject never
+        // writes it.
+        leading: Fixed::from_real(-1.0),
+        width: Fixed::from_real(w),
+        valign: VAlign::Normal,
+        glyphs: vec![],
+        advances: vec![],
+        dont_print: vec![],
+        cluster_start: vec![],
+        log_clusters: vec![prev_log_cluster],
+    })
 }
 
 /// QTextDocumentLayout::pageCount after the app's setup: the whole document laid out.
