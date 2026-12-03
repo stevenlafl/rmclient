@@ -13,6 +13,10 @@ stays clear. The Unicode data and conformance files are Unicode-3.0.
 - src/breaks.rs: grapheme, line and white-space attributes and script runs
   (qunicodetools.cpp). Not ported: word and sentence breaks (the text engine never asks for
   them) and the tailored Indic, Thai, Tibetan, Myanmar and Khmer passes.
+- src/fixed.rs: QFixed, 26.6 fixed point with Qt's rounding.
+- src/line.rs: QTextLayout::createLine and QTextLine::setLineWidth/setNumColumns with
+  layout_helper, over items that are already shaped. Fonts (bearings, default height, tab
+  width) come in through a trait.
 
 ## Regenerating the data
 data/ comes from Qt's generated tables:

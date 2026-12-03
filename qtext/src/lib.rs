@@ -4,4 +4,6 @@
 //! see LICENSES/.
 
 pub mod breaks;
+pub mod fixed;
+pub mod line;
 pub mod unicode;
