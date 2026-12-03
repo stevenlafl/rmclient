@@ -817,3 +817,71 @@ async fn sync_reports_follow_the_app() {
     assert!(dvf[1].1.starts_with("error:ChecksumError msg:Checksum error: "), "{dvf:?}");
     assert_eq!(r[2]["body"]["result"], "LibraryError");
 }
+
+/// The network task queue's limit (../cloud/docs/api/sync.md, Retries and rate limiting;
+/// docs/traces/sync-cloud.md row 11): a root reply's maxNetworkJobs sets how many transfers run
+/// at once, 16 by default; a rate-limited reply drops the session to 1 until a normal reply comes
+/// after the hold, and a later maxNetworkJobs overrides it, as the app's handler writes the same
+/// limit.
+#[tokio::test]
+async fn network_jobs_follow_the_root_reply() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-5", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-j", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("jobs-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let c = reqwest::Client::new();
+    let post = |path: &'static str, body: serde_json::Value| {
+        let (c, u) = (c.clone(), base.join(path).unwrap());
+        async move { assert!(c.post(u).json(&body).send().await.unwrap().status().is_success()) }
+    };
+    let peak = || {
+        let (c, u) = (c.clone(), base.join("/bench/v1/sync/peak").unwrap());
+        async move { c.get(u).send().await.unwrap().json::<serde_json::Value>().await.unwrap()["peak"].as_u64().unwrap() }
+    };
+    // Each new document: 12 files, 10 of them pages.
+    let mut docs = BTreeMap::new();
+    let add = |docs: &mut BTreeMap<String, Vec<(String, Vec<u8>)>>, n: u8| {
+        let doc = format!("{n}{n}{n}{n}{n}{n}{n}{n}-{n}{n}{n}{n}-4{n}{n}{n}-8{n}{n}{n}-{n}{n}{n}{n}{n}{n}{n}{n}{n}{n}{n}{n}");
+        let mut files = vec![(format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()), (format!("{doc}.metadata"), meta("Pages", "DocumentType", ""))];
+        files.extend((0..10).map(|i| (format!("{doc}/p{i}.rm"), format!("page {i} of {doc}").into_bytes())));
+        docs.insert(doc, files);
+    };
+    add(&mut docs, 5);
+    w.publish(&docs).await;
+    post("/bench/v1/sync/fault", serde_json::json!({"path": "/sync/v3/files/", "delayMs": 200, "times": 10000})).await;
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default() };
+
+    // No maxNetworkJobs: 16, so all 12 files of the entry at once.
+    syncer("a0").run(&user).await.unwrap();
+    assert_eq!(peak().await, 12);
+
+    // maxNetworkJobs 3: never more than 3 at once.
+    post("/bench/v1/sync/schema", serde_json::json!({"maxNetworkJobs": 3})).await;
+    syncer("a1").run(&user).await.unwrap();
+    assert_eq!(peak().await, 3);
+
+    // Session a, with the key gone again: a 429 on the root (retried after its 2 s floor) enters
+    // the rate-limited state, and the run's transfers go one at a time; so does the next run,
+    // inside the hold.
+    post("/bench/v1/sync/schema", serde_json::json!({"maxNetworkJobs": null})).await;
+    let mut a = syncer("a");
+    post("/bench/v1/sync/fault", serde_json::json!({"path": "/sync/v4/root", "status": 429, "retryAfter": 2})).await;
+    a.run(&user).await.unwrap();
+    assert_eq!(peak().await, 1);
+    add(&mut docs, 6);
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    assert_eq!(peak().await, 1);
+
+    // A root reply's maxNetworkJobs writes the limit even inside the hold.
+    post("/bench/v1/sync/schema", serde_json::json!({"maxNetworkJobs": 8})).await;
+    add(&mut docs, 7);
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    assert_eq!(peak().await, 8);
+    std::fs::remove_dir_all(&tmp).ok();
+}

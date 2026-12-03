@@ -128,10 +128,153 @@ pub fn goog_hash(body: &[u8]) -> String {
     format!("crc32c={}", STANDARD.encode(crc32c::crc32c(body).to_be_bytes()))
 }
 
+/// The Synchronizer's network settings that outlive a run (../cloud/docs/api/sync.md, Retries
+/// and rate limiting, and the root reply's keys; docs/traces/sync-cloud.md row 11): the network
+/// task queue's limit, HTTP/2 and the rate-limited state. The app has one Synchronizer per
+/// process, so the sync service and the logout run share session(); tests make their own.
+pub struct Session {
+    /// The queue's concurrency limit (queue+0x18): set by a root reply's maxNetworkJobs, 1 on
+    /// entering the rate-limited state, the settings value (16) on leaving it.
+    limit: std::sync::atomic::AtomicUsize,
+    /// Jobs running now, against the limit; woken when one ends or the limit changes.
+    running: std::sync::Mutex<usize>,
+    wake: tokio::sync::Notify,
+    /// disableHTTP2: set and cleared only by a root reply that sends the key.
+    http2_off: std::sync::atomic::AtomicBool,
+    /// The rate-limited state's deadline (sync+0x448, set while +0x450 is on).
+    limited_until: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// The process's Session.
+pub fn session() -> std::sync::Arc<Session> {
+    static S: std::sync::OnceLock<std::sync::Arc<Session>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default).clone()
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self { limit: DEFAULT_JOBS.into(), running: 0.into(), wake: tokio::sync::Notify::new(), http2_off: false.into(), limited_until: None.into() }
+    }
+}
+
+/// The settings value for the queue's limit (settings+0x14) and the cap on maxNetworkJobs.
+const DEFAULT_JOBS: usize = 16;
+const MAX_JOBS: usize = 64;
+/// How long the rate-limited state lasts after the last rate-limited reply (settings+0x3c0).
+const RATE_LIMIT_HOLD: Duration = Duration::from_secs(180);
+
+/// A running job's slot in the queue; frees it when dropped.
+pub struct Slot<'a>(&'a Session);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        *self.0.running.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.wake.notify_waiters();
+    }
+}
+
+impl Session {
+    /// The queue's limit now.
+    pub fn jobs(&self) -> usize {
+        self.limit.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set_limit(&self, n: usize) {
+        self.limit.store(n, std::sync::atomic::Ordering::Relaxed);
+        self.wake.notify_waiters();
+    }
+
+    /// Waits until fewer jobs run than the limit, as the dispatcher (FUN_140515ca0) starts a
+    /// queued task only then; a lower limit stops new starts but lets running jobs finish.
+    pub async fn slot(&self) -> Slot<'_> {
+        loop {
+            let woken = self.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            {
+                let mut n = self.running.lock().unwrap_or_else(|e| e.into_inner());
+                if *n < self.jobs().max(1) {
+                    *n += 1;
+                    return Slot(self);
+                }
+            }
+            woken.await;
+        }
+    }
+
+    /// The Synchronizer's rateLimited handler (FUN_1401cc390), run on every reply: a
+    /// rate-limited one enters the state (limit 1) or pushes its deadline out; a normal one past
+    /// the deadline leaves it and restores the settings value.
+    fn note_reply(&self, status: u16, headers: &reqwest::header::HeaderMap) {
+        let limited = rate_limited(status, headers);
+        let now = std::time::Instant::now();
+        let mut until = self.limited_until.lock().unwrap_or_else(|e| e.into_inner());
+        match (*until, limited) {
+            (None, true) => {
+                self.set_limit(1);
+                *until = Some(now + RATE_LIMIT_HOLD);
+                log::info!("Entering rate limited state");
+            }
+            (Some(_), true) => *until = Some(now + RATE_LIMIT_HOLD),
+            (Some(t), false) if now > t => {
+                self.set_limit(DEFAULT_JOBS);
+                *until = None;
+                log::info!("Exiting rate limited state");
+            }
+            _ => {}
+        }
+    }
+
+    /// The root reply's maxNetworkJobs (> 0, at most 64), written to the queue's limit even in
+    /// the rate-limited state, and disableHTTP2 (onServerRootHashAvailable FUN_140208330).
+    /// Returns whether the HTTP/2 setting changed.
+    fn apply_root_settings(&self, v: &Value) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(n) = v["maxNetworkJobs"].as_i64().filter(|n| *n > 0) {
+            let n = (n as usize).min(MAX_JOBS);
+            log::info!("Cloud requested max number of network jobs:{n}");
+            self.set_limit(n);
+        }
+        let Some(off) = v["disableHTTP2"].as_bool() else { return false };
+        log::info!("{}", if off { "Sever requested to disable HTTP/2" } else { "Sever requested to allow HTTP/2" });
+        let changed = self.http2_off.swap(off, Relaxed) != off;
+        if changed {
+            log::info!("HTTP client has changed HTTP version, clearing connection cache");
+        }
+        changed
+    }
+
+    /// The sync HTTP client: Qt's redirect policy off (handleRedirect does it, FUN_140329200),
+    /// idle connections kept 5 s (ConnectionCacheExpiryTimeoutSecondsAttribute on every
+    /// request), and HTTP/2 offered over TLS as Qt 6 does by default, unless the cloud said
+    /// disableHTTP2 (QNetworkRequest::Http2AllowedAttribute false).
+    fn http_client(&self) -> Result<reqwest::Client> {
+        let mut b = reqwest::Client::builder()
+            .user_agent(crate::api::user_agent())
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Duration::from_secs(5));
+        if self.http2_off.load(std::sync::atomic::Ordering::Relaxed) {
+            b = b.http1_only();
+        }
+        Ok(b.build()?)
+    }
+}
+
+/// FUN_1401f3430: a reply is rate limited on 429, or when x-ratelimit-remaining /
+/// x-ratelimit-limit is below 0.2.
+pub fn rate_limited(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
+    let num = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok());
+    status == 429 || matches!((num("x-ratelimit-remaining"), num("x-ratelimit-limit")), (Some(r), Some(l)) if l > 0.0 && r / l < 0.2)
+}
+
 /// Requests for one sync run: the common headers, redirect mode 2 and the retry rules.
 pub struct Transport {
     http: reqwest::Client,
     api: Api,
+    /// The Api whose user token send refreshes; behind a lock so requests can run at once.
+    auth: tokio::sync::Mutex<Api>,
+    /// The sync service's network settings.
+    pub session: std::sync::Arc<Session>,
     /// rm-sync-id: a fresh QUuid per run, WithoutBraces (setupBatch FUN_1401cb8f0 passes 1).
     pub sync_id: String,
     /// rm-batch-number: 0 for the first batch (setupBatch creates the id when it is 0).
@@ -139,13 +282,20 @@ pub struct Transport {
 }
 
 impl Transport {
+    /// A Transport with a fresh Session.
     pub fn new(api: Api) -> Result<Self> {
-        // Qt's own redirect policy is off; handleRedirect does it (FUN_140329200).
-        let http = reqwest::Client::builder()
-            .user_agent(crate::api::user_agent())
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        Ok(Self { http, api, sync_id: uuid::Uuid::new_v4().to_string(), batch: 0 })
+        Self::with_session(api, Default::default())
+    }
+
+    pub fn with_session(api: Api, session: std::sync::Arc<Session>) -> Result<Self> {
+        Ok(Self { http: session.http_client()?, auth: tokio::sync::Mutex::new(api.clone()), api, session, sync_id: uuid::Uuid::new_v4().to_string(), batch: 0 })
+    }
+
+    /// A new client after disableHTTP2 changed, which also drops the connection cache, as the
+    /// app clears it.
+    fn renew_http(&mut self) -> Result<()> {
+        self.http = self.session.http_client()?;
+        Ok(())
     }
 
     /// Bench mode follows redirects only to loopback hosts, so a bench can never send this
@@ -158,16 +308,17 @@ impl Transport {
         Ok(())
     }
 
-    pub async fn send(&mut self, method: Method, path: &str, filename: Option<&str>, extra: &[(&str, String)], body: Option<Vec<u8>>) -> Result<Reply> {
+    pub async fn send(&self, method: Method, path: &str, filename: Option<&str>, extra: &[(&str, String)], body: Option<Vec<u8>>) -> Result<Reply> {
         ensure!(path.starts_with('/'), "path must start with /");
         ensure!(method == Method::GET || writes_allowed(&self.api.cloud), "cloud writes are off (RMCLIENT_CLOUD_WRITES): refused {method} {path}");
-        let token = self.api.user_token().await?;
+        let token = self.auth.lock().await.user_token().await?;
         let mut base = self.api.gateway();
         base.set_path(path);
         self.api.check(&base)?;
         let mut attempt = 0;
         loop {
             let reply = self.send_once(&method, base.clone(), &token, filename, extra, body.as_deref()).await?;
+            self.session.note_reply(reply.status, &reply.headers);
             if RETRY_STATUS.contains(&reply.status) && attempt < MAX_RETRIES {
                 let after = reply.headers.get("retry-after").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
                 let wait = match after {
@@ -827,6 +978,198 @@ pub fn deleted_immutable_action(name: &str) -> Option<u8> {
     ["none", "failentry", "rollback", "redownload"].iter().position(|n| n.eq_ignore_ascii_case(name)).map(|i| i as u8)
 }
 
+/// Report messages a job raised, logged by the Syncer once the job is done.
+type Reports = Vec<(crate::sync_report::Kind, String, String)>;
+
+async fn fetch_schema(t: &Transport, hash: &str, filename: &str, rep: &mut Reports, mismatches: &mut Vec<String>) -> Result<Schema> {
+    let r = t.send(Method::GET, &format!("/sync/v3/files/{hash}"), Some(filename), &[], None).await?;
+    if !r.ok() {
+        return Err(r.error().into());
+    }
+    if let Err(e) = verify_goog_hash(&r.headers, &r.body) {
+        // blobFailedIntegrityCheck on a DownloadSchemaJob (build-server-tree.cpp:223), path
+        // the node id: the entry id, or "." for the root (the root's id in the hash tree,
+        // as the schema writer names it; inferred).
+        let node = filename.strip_suffix(".docSchema").map_or(filename, |n| if n == "root" { "." } else { n });
+        rep.push((
+            crate::sync_report::Kind::Error(crate::sync_report::error::DOWNLOAD_VERIFICATION_FAILURE),
+            (node).to_string(),
+            format!("error:ChecksumError msg:{}", checksum_text(&r.headers, &r.body)),
+        ));
+        return Err(e.into());
+    }
+    let text = String::from_utf8(r.body).context("schema is not UTF-8")?;
+    let s = parse_schema(&text).with_context(|| format!("parsing {filename}"))?;
+    let got = node_hash(&s, &text);
+    if got != hash {
+        log::warn!("{filename}: schema hashes to {got}, fetched as {hash}");
+        mismatches.push(filename.to_owned());
+    }
+    Ok(s)
+}
+
+/// Entry schemas by (hash, entry id), each holding a queue slot while it runs (Session::slot),
+/// results in the given order.
+async fn fetch_schemas(t: &Transport, wanted: Vec<(String, String)>) -> Vec<(Result<Schema>, Reports, Vec<String>)> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(wanted.into_iter().map(|(hash, name)| async move {
+        let (mut rep, mut mm) = (Reports::new(), Vec::new());
+        let _slot = t.session.slot().await;
+        let r = fetch_schema(t, &hash, &format!("{name}.docSchema"), &mut rep, &mut mm).await;
+        (r, rep, mm)
+    }))
+    .buffered(MAX_JOBS)
+    .collect()
+    .await
+}
+
+/// PUT /sync/v3/files/{hash} (UploadBlobJob, UploadSchemaJob): x-goog-hash over the body,
+/// and the content-type the request's body setter adds: a schema's text body
+/// `text/plain; charset=UTF-8` (FUN_1403048e0), a blob's file body
+/// `application/octet-stream` (FUN_140304aa0). A blob may carry rm-parent-hash (see
+/// parent_hash); the job adds it after rm-filename (FUN_1402e4180).
+async fn put_file(t: &Transport, hash: &str, name: &str, body: Vec<u8>, parent: Option<&str>, recovered: bool) -> Result<()> {
+    let ct = if name.ends_with(".docSchema") { "text/plain; charset=UTF-8" } else { "application/octet-stream" };
+    let mut extra = vec![("x-goog-hash", goog_hash(&body)), ("content-type", ct.to_owned())];
+    if let Some(p) = parent {
+        extra.push(("rm-parent-hash", p.to_owned()));
+    }
+    if recovered {
+        extra.push(("rm-recovered-missing-hash", "true".to_owned()));
+    }
+    let r = t.send(Method::PUT, &format!("/sync/v3/files/{hash}"), Some(name), &extra, Some(body)).await?;
+    if !r.ok() {
+        if String::from_utf8_lossy(&r.body).contains("invalid checksum") {
+            log::warn!("Cloud rejected upload of {name}: invalid checksum");
+        }
+        return Err(r.error().into());
+    }
+    Ok(())
+}
+
+
+/// One PUT: (hash, name, body, rm-parent-hash, recovered).
+type Put = (String, String, Vec<u8>, Option<String>, bool);
+
+/// PUTs, each holding a queue slot while it
+/// runs; the first error in order fails the batch.
+async fn put_files(t: &Transport, files: Vec<Put>) -> Result<()> {
+    use futures_util::StreamExt;
+    let results: Vec<Result<()>> = futures_util::stream::iter(
+        files.into_iter().map(|(hash, name, body, parent, recovered)| async move {
+            let _slot = t.session.slot().await;
+            put_file(t, &hash, &name, body, parent.as_deref(), recovered).await
+        }),
+    )
+    .buffered(MAX_JOBS)
+    .collect()
+    .await;
+    results.into_iter().collect()
+}
+
+/// Blobs, each holding a queue slot while it runs, results in the given order.
+async fn fetch_blobs(t: &Transport, cs: Vec<Child>) -> Vec<(Result<Vec<u8>>, Reports)> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(cs.into_iter().map(|c| async move {
+        let mut rep = Reports::new();
+        let _slot = t.session.slot().await;
+        let r = fetch_blob(t, &c, &mut rep).await;
+        (r, rep)
+    }))
+    .buffered(MAX_JOBS)
+    .collect()
+    .await
+}
+
+/// DownloadBlobJob: crc32c on the reply, sha256 of the file against its hash; a checksum
+/// mismatch is retried once, a hash mismatch once with rm-sha256-mismatch. A body that
+/// breaks off is resumed with `range: bytes=N-` (tryRangeDownload FUN_1402c6750) when the
+/// reply had `accept-ranges: bytes`, fewer than 5 attempts were made, fewer bytes than the
+/// schema size arrived, and at least 1024 more than at the last resume; the parts are
+/// appended to one file and x-goog-hash is checked over the whole (FUN_1402363a0 on the file).
+async fn fetch_blob(t: &Transport, c: &Child, rep: &mut Reports) -> Result<Vec<u8>> {
+    let path = format!("/sync/v3/files/{}", c.hash);
+    let mut mismatch: Option<String> = None;
+    let mut crc_retry = false;
+    loop {
+        let extra: Vec<(&str, String)> = mismatch.iter().map(|m| ("rm-sha256-mismatch", m.clone())).collect();
+        let mut r = t.send(Method::GET, &path, Some(&c.name), &extra, None).await?;
+        if !r.ok() {
+            return Err(r.error().into());
+        }
+        let mut data = std::mem::take(&mut r.body);
+        let (mut attempts, mut last) = (0u32, 0u64);
+        while r.incomplete {
+            let ranges = r.headers.get("accept-ranges").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("bytes"));
+            let got = data.len() as u64;
+            log::info!("Received {got}/{} bytes", c.size);
+            if !(ranges && attempts < 5 && got < c.size && last + 1024 <= got) {
+                // The failure path (FUN_1402c4840) reports a range attempt when bytes had
+                // arrived; the ErrorCode it names is inferred.
+                if got > 0 {
+                    range_report(rep, c, "DownloadError", attempts, got);
+                }
+                bail!("Incomplete response with no more retries");
+            }
+            last = got;
+            attempts += 1;
+            r = t.send(Method::GET, &path, Some(&c.name), &[("range", format!("bytes={got}-"))], None).await?;
+            if !r.ok() {
+                return Err(r.error().into());
+            }
+            data.append(&mut r.body);
+        }
+        if verify_goog_hash(&r.headers, &data).is_err() {
+            // DownloadBlobJob::requestSucceeded emits blobFailedIntegrityCheck(4) at each
+            // failed check (transfers-and-removal.cpp:775). Its "{:?}" is the checksum
+            // verifier's error; rmclient's own text stands in for it.
+            rep.push((
+                crate::sync_report::Kind::Error(crate::sync_report::error::DOWNLOAD_VERIFICATION_FAILURE),
+                c.name.clone(),
+                format!("error:ChecksumError msg:Checksum error: {:?} for {}", checksum_text(&r.headers, &data), c.name),
+            ));
+            if crc_retry {
+                return Err(SyncError::Checksum.into());
+            }
+            log::warn!("Payload checksum mismatch for {}, retries=0", c.name);
+            crc_retry = true;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        let got = hex::encode(Sha256::digest(&data));
+        if got != c.hash {
+            // validateHashAndClose: HashMismatchError, "expected={}, actual={}".
+            rep.push((
+                crate::sync_report::Kind::Error(crate::sync_report::error::DOWNLOAD_VERIFICATION_FAILURE),
+                c.name.clone(),
+                format!("error:HashMismatchError msg:expected={}, actual={got}", c.hash),
+            ));
+            if mismatch.is_some() {
+                log::warn!("Failed validating hash of {}: {got}", c.name);
+                return Err(SyncError::HashMismatch.into());
+            }
+            mismatch = Some(got);
+            continue;
+        }
+        // rangeRequestAttempted from requestSucceeded when the download was resumed.
+        if attempts > 0 {
+            range_report(rep, c, "success", attempts, data.len() as u64);
+        }
+        return Ok(data);
+    }
+}
+
+
+/// RangeRequestAttempted: "result:{}, attempts:{}, downloaded:{}, total:{}" (format_as
+/// FUN_1402c6980), path the file.
+fn range_report(rep: &mut Reports, c: &Child, result: &str, attempts: u32, downloaded: u64) {
+    rep.push((
+        crate::sync_report::Kind::Info(crate::sync_report::info::RANGE_REQUEST_ATTEMPTED),
+        c.name.clone(),
+        format!("result:{result}, attempts:{attempts}, downloaded:{downloaded}, total:{}", c.size),
+    ));
+}
+
 impl Syncer {
     async fn root(&mut self) -> Result<Option<(String, i64, u32, bool, Option<u8>)>> {
         let r = self.t.send(Method::GET, "/sync/v4/root", Some("roothash"), &[], None).await?;
@@ -849,122 +1192,30 @@ impl Syncer {
         let schema = v["schemaVersion"].as_u64().filter(|s| (1..=4).contains(s)).unwrap_or(3) as u32;
         let has_missing = v["hasMissingHashes"].as_bool().unwrap_or(false);
         let dia = v["deletedImmutableAction"].as_str().and_then(deleted_immutable_action);
+        if self.t.session.apply_root_settings(&v) {
+            self.t.renew_http()?;
+        }
         Ok(Some((hash, generation, schema, has_missing, dia)))
     }
 
     async fn schema(&mut self, hash: &str, filename: &str, out: &mut Outcome) -> Result<Schema> {
-        let r = self.t.send(Method::GET, &format!("/sync/v3/files/{hash}"), Some(filename), &[], None).await?;
-        if !r.ok() {
-            return Err(r.error().into());
-        }
-        if let Err(e) = verify_goog_hash(&r.headers, &r.body) {
-            // blobFailedIntegrityCheck on a DownloadSchemaJob (build-server-tree.cpp:223), path
-            // the node id: the entry id, or "." for the root (the root's id in the hash tree,
-            // as the schema writer names it; inferred).
-            let node = filename.strip_suffix(".docSchema").map_or(filename, |n| if n == "root" { "." } else { n });
-            self.reports.log(
-                crate::sync_report::Kind::Error(crate::sync_report::error::DOWNLOAD_VERIFICATION_FAILURE),
-                node,
-                format!("error:ChecksumError msg:{}", checksum_text(&r.headers, &r.body)),
-            );
-            return Err(e.into());
-        }
-        let text = String::from_utf8(r.body).context("schema is not UTF-8")?;
-        let s = parse_schema(&text).with_context(|| format!("parsing {filename}"))?;
-        let got = node_hash(&s, &text);
-        if got != hash {
-            log::warn!("{filename}: schema hashes to {got}, fetched as {hash}");
-            out.hash_mismatches.push(filename.to_owned());
-        }
-        Ok(s)
+        let mut rep = Reports::new();
+        let r = fetch_schema(&self.t, hash, filename, &mut rep, &mut out.hash_mismatches).await;
+        self.log_reports(rep);
+        r
     }
 
-    /// DownloadBlobJob: crc32c on the reply, sha256 of the file against its hash; a checksum
-    /// mismatch is retried once, a hash mismatch once with rm-sha256-mismatch. A body that
-    /// breaks off is resumed with `range: bytes=N-` (tryRangeDownload FUN_1402c6750) when the
-    /// reply had `accept-ranges: bytes`, fewer than 5 attempts were made, fewer bytes than the
-    /// schema size arrived, and at least 1024 more than at the last resume; the parts are
-    /// appended to one file and x-goog-hash is checked over the whole (FUN_1402363a0 on the file).
-    async fn blob(&mut self, c: &Child) -> Result<Vec<u8>> {
-        let path = format!("/sync/v3/files/{}", c.hash);
-        let mut mismatch: Option<String> = None;
-        let mut crc_retry = false;
-        loop {
-            let extra: Vec<(&str, String)> = mismatch.iter().map(|m| ("rm-sha256-mismatch", m.clone())).collect();
-            let mut r = self.t.send(Method::GET, &path, Some(&c.name), &extra, None).await?;
-            if !r.ok() {
-                return Err(r.error().into());
-            }
-            let mut data = std::mem::take(&mut r.body);
-            let (mut attempts, mut last) = (0u32, 0u64);
-            while r.incomplete {
-                let ranges = r.headers.get("accept-ranges").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("bytes"));
-                let got = data.len() as u64;
-                log::info!("Received {got}/{} bytes", c.size);
-                if !(ranges && attempts < 5 && got < c.size && last + 1024 <= got) {
-                    // The failure path (FUN_1402c4840) reports a range attempt when bytes had
-                    // arrived; the ErrorCode it names is inferred.
-                    if got > 0 {
-                        self.range_report(c, "DownloadError", attempts, got);
-                    }
-                    bail!("Incomplete response with no more retries");
-                }
-                last = got;
-                attempts += 1;
-                r = self.t.send(Method::GET, &path, Some(&c.name), &[("range", format!("bytes={got}-"))], None).await?;
-                if !r.ok() {
-                    return Err(r.error().into());
-                }
-                data.append(&mut r.body);
-            }
-            if verify_goog_hash(&r.headers, &data).is_err() {
-                // DownloadBlobJob::requestSucceeded emits blobFailedIntegrityCheck(4) at each
-                // failed check (transfers-and-removal.cpp:775). Its "{:?}" is the checksum
-                // verifier's error; rmclient's own text stands in for it.
-                self.reports.log(
-                    crate::sync_report::Kind::Error(crate::sync_report::error::DOWNLOAD_VERIFICATION_FAILURE),
-                    &c.name,
-                    format!("error:ChecksumError msg:Checksum error: {:?} for {}", checksum_text(&r.headers, &data), c.name),
-                );
-                if crc_retry {
-                    return Err(SyncError::Checksum.into());
-                }
-                log::warn!("Payload checksum mismatch for {}, retries=0", c.name);
-                crc_retry = true;
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-            let got = hex::encode(Sha256::digest(&data));
-            if got != c.hash {
-                // validateHashAndClose: HashMismatchError, "expected={}, actual={}".
-                self.reports.log(
-                    crate::sync_report::Kind::Error(crate::sync_report::error::DOWNLOAD_VERIFICATION_FAILURE),
-                    &c.name,
-                    format!("error:HashMismatchError msg:expected={}, actual={got}", c.hash),
-                );
-                if mismatch.is_some() {
-                    log::warn!("Failed validating hash of {}: {got}", c.name);
-                    return Err(SyncError::HashMismatch.into());
-                }
-                mismatch = Some(got);
-                continue;
-            }
-            // rangeRequestAttempted from requestSucceeded when the download was resumed.
-            if attempts > 0 {
-                self.range_report(c, "success", attempts, data.len() as u64);
-            }
-            return Ok(data);
-        }
+    /// A blob fetched ahead by fetch_blobs, its report messages logged now.
+    fn take_blob(&mut self, pre: &mut BTreeMap<String, (Result<Vec<u8>>, Reports)>, name: &str) -> Result<Vec<u8>> {
+        let (r, rep) = pre.remove(name).expect("prefetched with its entry");
+        self.log_reports(rep);
+        r
     }
 
-    /// RangeRequestAttempted: "result:{}, attempts:{}, downloaded:{}, total:{}" (format_as
-    /// FUN_1402c6980), path the file.
-    fn range_report(&mut self, c: &Child, result: &str, attempts: u32, downloaded: u64) {
-        self.reports.log(
-            crate::sync_report::Kind::Info(crate::sync_report::info::RANGE_REQUEST_ATTEMPTED),
-            &c.name,
-            format!("result:{result}, attempts:{attempts}, downloaded:{downloaded}, total:{}", c.size),
-        );
+    fn log_reports(&mut self, rep: Reports) {
+        for (k, p, d) in rep {
+            self.reports.log(k, &p, d);
+        }
     }
 
     /// The server tree: from the saved tree when the root has not moved, else the root index and
@@ -993,12 +1244,29 @@ impl Syncer {
         };
         for e in &index.children {
             uuid::Uuid::parse_str(&e.name).with_context(|| format!("root index entry {} is not a uuid", e.name))?;
+        }
+        // The entry schemas that changed, fetched up to the job limit at once (the network
+        // task queue's concurrency, maxNetworkJobs), then taken in index order.
+        let mut wanted: Vec<(String, String)> = Vec::new();
+        for e in &index.children {
+            if prev.entries.get(&e.name).is_none_or(|p| p.hash != e.hash) {
+                wanted.push((e.hash.clone(), e.name.clone()));
+            }
+        }
+        let results = fetch_schemas(&self.t, wanted.clone()).await;
+        let mut fetched: BTreeMap<String, Result<Schema>> = BTreeMap::new();
+        for ((_, name), (r, rep, mm)) in wanted.into_iter().zip(results) {
+            self.log_reports(rep);
+            out.hash_mismatches.extend(mm);
+            fetched.insert(name, r);
+        }
+        for e in &index.children {
             t.order.push(e.name.clone());
             if let Some(p) = prev.entries.get(&e.name).filter(|p| p.hash == e.hash) {
                 t.entries.insert(e.name.clone(), Entry { hints: e.hints, ..p.clone() });
                 continue;
             }
-            let s = self.schema(&e.hash, &format!("{}.docSchema", e.name), out).await?;
+            let s = fetched.remove(&e.name).expect("fetched above")?;
             let mut files = Vec::new();
             for f in &s.children {
                 safe_name(&f.name)?;
@@ -1353,6 +1621,15 @@ impl Syncer {
             let content_conflict = |i: &usize| res[*i].1 == Res::Conflict && res[*i].0.ends_with(".content");
             let mut order: Vec<usize> = (0..res.len()).filter(|i| !content_conflict(i)).collect();
             order.extend((0..res.len()).filter(content_conflict));
+            // The entry's downloads, fetched up to the job limit at once, then used in order. The
+            // app's queue spans the whole run; rmclient's spans one entry.
+            let need: Vec<Child> = order
+                .iter()
+                .filter(|&&i| matches!(res[i].1, Res::Download | Res::Conflict))
+                .filter_map(|&i| s.and_then(|e| e.get(&res[i].0)))
+                .map(|f| Child { hash: f.hash.clone(), hints: f.hints, name: f.name.clone(), subfiles: 0, size: f.size })
+                .collect();
+            let mut prefetched: BTreeMap<String, (Result<Vec<u8>>, Reports)> = need.iter().map(|c| c.name.clone()).zip(fetch_blobs(&self.t, need.clone()).await).collect();
             for i in order {
                 let (n, r) = &res[i];
                 let sf = s.and_then(|e| e.get(n));
@@ -1392,7 +1669,7 @@ impl Syncer {
                         let f = sf.cloned().unwrap();
                         log::warn!(" - resolve: conflict in file: {n}, taking the server's copy");
                         out.conflicts.push(n.clone());
-                        let data = self.blob(&Child { hash: f.hash.clone(), hints: f.hints, name: f.name.clone(), subfiles: 0, size: f.size }).await?;
+                        let data = self.take_blob(&mut prefetched, &f.name)?;
                         write_atomic(&self.library.join(n), &data)?;
                         cache.remove(n);
                         out.files_fetched += 1;
@@ -1402,7 +1679,7 @@ impl Syncer {
                     Res::Download => {
                         let f = sf.cloned().unwrap();
                         log::info!(" - resolve: download needed: {n}");
-                        let data = self.blob(&Child { hash: f.hash.clone(), hints: f.hints, name: f.name.clone(), subfiles: 0, size: f.size }).await?;
+                        let data = self.take_blob(&mut prefetched, &f.name)?;
                         write_atomic(&self.library.join(n), &data)?;
                         cache.remove(n);
                         out.files_fetched += 1;
@@ -1429,7 +1706,7 @@ impl Syncer {
                         // The app downloads their copy and runs the type's resolver with choice
                         // 2 preset: resolveContent for .content, the migration ID check for .rm
                         // (docs/app/content-merge.md).
-                        let theirs = self.blob(&Child { hash: f.hash.clone(), hints: f.hints, name: f.name.clone(), subfiles: 0, size: f.size }).await?;
+                        let theirs = self.take_blob(&mut prefetched, &f.name)?;
                         out.files_fetched += 1;
                         let ours = std::fs::read(self.library.join(n))?;
                         let r = if n.ends_with(".content") {
@@ -1563,20 +1840,21 @@ impl Syncer {
                 // Blobs, then entry schemas, then the root index, then the root (sync.md, the
                 // order a server can rely on). Entries with a conflict carry the server's hash
                 // for the file, so their schema is the server's own and needs no upload.
+                // Each phase runs up to the job limit at once (maxNetworkJobs).
+                let mut blobs = Vec::new();
                 for (f, parent, recovered) in &uploads {
                     let body = std::fs::read(self.library.join(&f.name))?;
                     // Edited since it was hashed: start over rather than send new bytes under
                     // the old hash.
                     ensure!(hex::encode(Sha256::digest(&body)) == f.hash, ChangedDuringSync(f.name.clone()));
-                    self.put_file(&f.hash, &f.name, body, parent.as_deref(), *recovered).await?;
+                    blobs.push((f.hash.clone(), f.name.clone(), body, parent.clone(), *recovered));
                 }
-                for (name, hash, text, recovered) in &schema_uploads {
-                    self.put_file(hash, name, text.clone().into_bytes(), None, *recovered).await?;
-                }
+                put_files(&self.t, blobs).await?;
+                put_files(&self.t, schema_uploads.iter().map(|(name, hash, text, recovered)| (hash.clone(), name.clone(), text.clone().into_bytes(), None, *recovered)).collect()).await?;
                 let root_version = client_version.max(server.root_version);
                 let root_lines: Vec<Child> = lines.iter().map(|c| Child { hints: if root_version >= 4 { c.hints } else { 0x8000_0000 }, ..c.clone() }).collect();
                 let (text, root_hash) = node(root_version, ".", server.root_hints, root_lines);
-                self.put_file(&root_hash, "root.docSchema", text.into_bytes(), None, false).await?;
+                put_file(&self.t, &root_hash, "root.docSchema", text.into_bytes(), None, false).await?;
                 let generation = self.put_root(&root_hash, server.generation).await?;
                 log::info!(" - uploaded new root hash {root_hash}, got generation {generation}");
                 for t in &tombstones {
@@ -1611,30 +1889,6 @@ impl Syncer {
         }
         self.reports.info.current_generation = out.generation;
         Ok(out)
-    }
-
-    /// PUT /sync/v3/files/{hash} (UploadBlobJob, UploadSchemaJob): x-goog-hash over the body,
-    /// and the content-type the request's body setter adds: a schema's text body
-    /// `text/plain; charset=UTF-8` (FUN_1403048e0), a blob's file body
-    /// `application/octet-stream` (FUN_140304aa0). A blob may carry rm-parent-hash (see
-    /// parent_hash); the job adds it after rm-filename (FUN_1402e4180).
-    async fn put_file(&mut self, hash: &str, name: &str, body: Vec<u8>, parent: Option<&str>, recovered: bool) -> Result<()> {
-        let ct = if name.ends_with(".docSchema") { "text/plain; charset=UTF-8" } else { "application/octet-stream" };
-        let mut extra = vec![("x-goog-hash", goog_hash(&body)), ("content-type", ct.to_owned())];
-        if let Some(p) = parent {
-            extra.push(("rm-parent-hash", p.to_owned()));
-        }
-        if recovered {
-            extra.push(("rm-recovered-missing-hash", "true".to_owned()));
-        }
-        let r = self.t.send(Method::PUT, &format!("/sync/v3/files/{hash}"), Some(name), &extra, Some(body)).await?;
-        if !r.ok() {
-            if String::from_utf8_lossy(&r.body).contains("invalid checksum") {
-                log::warn!("Cloud rejected upload of {name}: invalid checksum");
-            }
-            return Err(r.error().into());
-        }
-        Ok(())
     }
 
     /// PUT /sync/v3/root (UploadRootHashJob): compare-and-swap on the generation, broadcast on
@@ -1730,6 +1984,7 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
     let mut req = Request::default();
     // The Synchronizer's SyncReport lives for the session: one reporter for every run.
     let mut reports = crate::sync_report::Reporter::default();
+    let session = session();
     loop {
         if api.user_token().await.is_ok() && api.user.as_ref().map(crate::api::UserToken::protocol_flag) == Some(ProtocolFlag::None) {
             // requestProtocol (FUN_140120350) returns before building the helper: no runs and
@@ -1744,7 +1999,7 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
             api.user_token().await?;
             let user = api.user.as_ref().map(crate::api::UserToken::user_id).unwrap_or_default();
             ensure!(!user.is_empty(), "No user id set, aborting sync execute");
-            let mut d = Syncer { t: Transport::new(api.clone())?, library: dir.join("library"), tree_file: dir.join("tree.json"), reports: std::mem::take(&mut reports) };
+            let mut d = Syncer { t: Transport::with_session(api.clone(), session.clone())?, library: dir.join("library"), tree_file: dir.join("tree.json"), reports: std::mem::take(&mut reports) };
             let r = d.run_with(&user, &req).await;
             reports = d.reports;
             r
@@ -1830,6 +2085,77 @@ fn entry_files(library: &Path, id: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_limits_follow_the_app() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let s = Session::default();
+        assert_eq!(s.jobs(), 16);
+        assert!(!s.apply_root_settings(&serde_json::json!({"maxNetworkJobs": 0})));
+        assert_eq!(s.jobs(), 16, "0 is ignored");
+        s.apply_root_settings(&serde_json::json!({"maxNetworkJobs": -3}));
+        assert_eq!(s.jobs(), 16, "negative is ignored");
+        s.apply_root_settings(&serde_json::json!({"maxNetworkJobs": 500}));
+        assert_eq!(s.jobs(), 64, "clamped");
+        s.apply_root_settings(&serde_json::json!({"maxNetworkJobs": 5}));
+        assert_eq!(s.jobs(), 5);
+        s.apply_root_settings(&serde_json::json!({}));
+        assert_eq!(s.jobs(), 5, "kept when the key is absent");
+
+        // disableHTTP2: a change only when the value moves; absent keeps it.
+        assert!(s.apply_root_settings(&serde_json::json!({"disableHTTP2": true})));
+        assert!(!s.apply_root_settings(&serde_json::json!({"disableHTTP2": true})));
+        assert!(!s.apply_root_settings(&serde_json::json!({})));
+        assert!(s.apply_root_settings(&serde_json::json!({"disableHTTP2": false})));
+
+        // Rate limited: 429, or remaining/limit below 0.2.
+        let h = |r: &str, l: &str| {
+            let mut m = HeaderMap::new();
+            m.insert("x-ratelimit-remaining", HeaderValue::from_str(r).unwrap());
+            m.insert("x-ratelimit-limit", HeaderValue::from_str(l).unwrap());
+            m
+        };
+        assert!(rate_limited(429, &HeaderMap::new()));
+        assert!(!rate_limited(200, &HeaderMap::new()));
+        assert!(rate_limited(200, &h("19", "100")));
+        assert!(!rate_limited(200, &h("20", "100")));
+        assert!(!rate_limited(200, &h("5", "0")), "no limit, no ratio");
+
+        // Entering drops the limit to 1; a normal reply inside the hold keeps it; a root reply's
+        // maxNetworkJobs still writes it; the first normal reply past the deadline restores the
+        // settings value, not the cloud's.
+        s.note_reply(200, &h("1", "100"));
+        assert_eq!(s.jobs(), 1);
+        s.note_reply(200, &HeaderMap::new());
+        assert_eq!(s.jobs(), 1);
+        s.apply_root_settings(&serde_json::json!({"maxNetworkJobs": 4}));
+        assert_eq!(s.jobs(), 4);
+        s.note_reply(429, &HeaderMap::new());
+        assert_eq!(s.jobs(), 4, "already limited: only the deadline moves");
+        *s.limited_until.lock().unwrap() = Some(std::time::Instant::now() - Duration::from_millis(1));
+        assert_eq!(s.jobs(), 4, "no timer: a reply ends the state");
+        s.note_reply(200, &HeaderMap::new());
+        assert_eq!(s.jobs(), 16);
+        assert!(s.limited_until.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn slots_follow_the_limit() {
+        let s = Session::default();
+        s.apply_root_settings(&serde_json::json!({"maxNetworkJobs": 2}));
+        let (a, b) = (s.slot().await, s.slot().await);
+        let third = tokio::time::timeout(Duration::from_millis(50), s.slot()).await;
+        assert!(third.is_err(), "the limit holds the third");
+        drop(a);
+        let c = tokio::time::timeout(Duration::from_millis(50), s.slot()).await.expect("a freed slot");
+        // Raising the limit wakes a waiter without any job ending.
+        let waiter = s.slot();
+        tokio::pin!(waiter);
+        assert!(tokio::time::timeout(Duration::from_millis(20), waiter.as_mut()).await.is_err());
+        s.apply_root_settings(&serde_json::json!({"maxNetworkJobs": 3}));
+        tokio::time::timeout(Duration::from_millis(50), waiter).await.expect("woken by the new limit");
+        drop((b, c));
+    }
 
     fn h(s: &str) -> String {
         hex::encode(Sha256::digest(s.as_bytes()))
@@ -2076,8 +2402,8 @@ mod tests {
         let dir = std::env::temp_dir();
         let mut d = Syncer { t: Transport::new(api).unwrap(), library: dir.clone(), tree_file: dir.join("unused.json"), reports: Default::default() };
         rt.block_on(async {
-            d.put_file(&h("s"), "x.docSchema", b"3\n".to_vec(), None, false).await.unwrap();
-            d.put_file(&h("b"), "x/p.rm", b"bytes".to_vec(), Some(&h("e")), false).await.unwrap();
+            put_file(&d.t, &h("s"), "x.docSchema", b"3\n".to_vec(), None, false).await.unwrap();
+            put_file(&d.t, &h("b"), "x/p.rm", b"bytes".to_vec(), Some(&h("e")), false).await.unwrap();
             assert_eq!(d.put_root(&h("r"), 1).await.unwrap(), 2);
         });
         let seen = server.join().unwrap();
@@ -2124,7 +2450,7 @@ mod tests {
         // No token: if the guard did not come first, this would fail later on the token or
         // the network instead, with another message.
         let api = Api::new(Cloud::Production, "dev".into(), None).unwrap();
-        let mut t = Transport::new(api).unwrap();
+        let t = Transport::new(api).unwrap();
         let Err(e) = rt.block_on(t.send(Method::PUT, "/sync/v3/root", Some("roothash"), &[], Some(b"{}".to_vec()))) else { panic!("PUT went out") };
         assert!(format!("{e:#}").contains("cloud writes are off"), "{e:#}");
     }
