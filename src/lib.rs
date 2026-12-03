@@ -5,6 +5,7 @@ pub mod library;
 pub mod content;
 pub mod lines;
 pub mod pageconflict;
+pub mod recover;
 pub mod recovery;
 pub mod rfb;
 pub mod store;
