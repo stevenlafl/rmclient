@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Run the Qt rich text oracle (../scripts/qtext-oracle, docs/epub-port.md section 4.5): the
+# desktop app's own Qt 6.10.3 DLLs under Wine, as the reference for the Rust port of Qt's
+# EPUB pagination.
+#
+#   qtext-oracle.sh layout <html file> <A|B>   JSON: pageCount, blockCount, every line
+#   qtext-oracle.sh breaks <hex file> [opts]   JSON: QCharAttributes bytes per position; each
+#                                              input line is hex UTF-16 code units
+#   qtext-oracle.sh linebreaktest [N] [opts]   compare the first N (default all) cases of the
+#                                              UCD 17.0.0 LineBreakTest.txt with Qt's line breaks
+#
+# Mode A: every screen at 100%, devicePixelRatio 1, so DWrite full hinting (whole-pixel advances).
+# Mode B: a screen above 100%; QT_SCALE_FACTOR=1.25 gives devicePixelRatio 1.25 with the app's
+# PassThrough rounding, so design metrics in 26.6 fixed point. opts is the
+# QUnicodeTools::CharAttributeOptions mask, default 0x39 (what text layout passes).
+#
+# Needs wine, xvfb-run, the prefix ../wine-prefix and ../extracted/<version>/{app,qrc}
+# (../scripts/extract.sh); builds the exe with ../scripts/qtext-oracle/build.sh. Everything runs
+# under xvfb-run so no window or message box can reach the desktop. Fonts are read from the
+# extracted qrc and never copied. Output goes to stdout; scratch files live in a mktemp dir.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$here/.." && pwd)
+app=$(ls -1d "$root"/extracted/*/app 2>/dev/null | sort -V | tail -1)
+[[ -n $app ]] || { echo "no extracted app; run ../scripts/extract.sh first" >&2; exit 1; }
+qrc=$(dirname "$app")/qrc
+exe=$("$root/scripts/qtext-oracle/build.sh")
+work=$(mktemp -d)
+trap 'rm -rf -- "${work:?}"' EXIT
+winpath() { local p; p=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); echo "Z:${p//\//\\}"; }
+
+# Wine does not import QT_* variables from the Unix environment, so the oracle takes them as
+# QTEXT_ORACLE_* and sets the QT_ names itself. winedbg is disabled so a crash cannot open
+# Wine's crash dialog.
+run() {
+    (cd "$work" && WINEPREFIX=$root/wine-prefix WINEDEBUG=-all WINEDLLOVERRIDES=winedbg.exe=d \
+        WINEPATH="Z:${app//\//\\}" QTEXT_ORACLE_PLATFORMS="Z:${app//\//\\}\\platforms" \
+        QTEXT_ORACLE_SCALE_FACTOR=${scale:-} \
+        xvfb-run -a wine "$exe" "$@" 2>&1 | grep -v -e radv -e 'X connection to' -e wineusb >&2) || true
+}
+
+mode=${1:-}
+case $mode in
+layout)
+    [[ $# -eq 3 && -f $2 ]] || { echo "usage: $0 layout <html file> <A|B>" >&2; exit 2; }
+    case $3 in A) scale= ;; B) scale=1.25 ;; *) echo "mode is A or B" >&2; exit 2 ;; esac
+    cp -- "$2" "$work/in.html"
+    run layout "$(winpath "$qrc")" in.html out.json
+    [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
+    cat "$work/out.json"
+    ;;
+breaks)
+    [[ $# -ge 2 && -f $2 ]] || { echo "usage: $0 breaks <hex file> [options]" >&2; exit 2; }
+    cp -- "$2" "$work/in.hex"
+    run breaks in.hex out.json ${3:-0x39}
+    [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
+    cat "$work/out.json"
+    ;;
+linebreaktest)
+    # Fetched once into the gitignored build dir; Qt 6.10.3's tables are Unicode 17.0
+    # (corelib/text/qunicodetables_p.h:31), so the test file is pinned to 17.0.0.
+    ucd=$root/scripts/qtext-oracle/build/ucd/LineBreakTest.txt
+    if [[ ! -s $ucd ]]; then
+        mkdir -p "$(dirname "$ucd")"
+        curl -sSfL -o "$ucd" "https://www.unicode.org/Public/17.0.0/ucd/auxiliary/LineBreakTest.txt"
+    fi
+    python3 -I - "$ucd" "${2:-0}" "$work/in.hex" "$work/cases.json" <<'PY'
+import json, sys
+src, limit, hexout, casesout = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+cases = []
+for n, line in enumerate(open(src, encoding="utf-8"), 1):
+    body = line.split("#", 1)[0].split()
+    if not body:
+        continue
+    cps, brk = [], []
+    for tok in body:
+        if tok in ("×", "÷"):
+            brk.append(tok == "÷")
+        else:
+            cps.append(int(tok, 16))
+    units, starts = [], []
+    for cp in cps:
+        starts.append(len(units))
+        if cp > 0xFFFF:
+            cp -= 0x10000
+            units += [0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF)]
+        else:
+            units.append(cp)
+    starts.append(len(units))
+    cases.append({"line": n, "cps": cps, "breaks": brk, "starts": starts, "utf16": units})
+    if limit and len(cases) >= limit:
+        break
+with open(hexout, "w") as f:
+    for c in cases:
+        f.write(" ".join("%04x" % u for u in c["utf16"]) + "\n")
+json.dump(cases, open(casesout, "w"))
+PY
+    run breaks in.hex out.json ${3:-0x39}
+    [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
+    python3 -I - "$work/cases.json" "$work/out.json" <<'PY'
+import json, sys
+cases = json.load(open(sys.argv[1]))
+out = json.load(open(sys.argv[2]))["strings"]
+assert len(cases) == len(out), (len(cases), len(out))
+bad = 0
+for c, o in zip(cases, out):
+    a = o["attributes"]
+    # LineBreakTest marks sot as x and eot as a break; compare boundaries 1..n, where Qt's
+    # lineBreak bit (bit 3) on the unit that starts code point k means a break before it.
+    got = [bool(a[c["starts"][k]] & 0x08) for k in range(1, len(c["cps"]) + 1)]
+    if got != c["breaks"][1:]:
+        bad += 1
+        if bad <= 20:
+            show = lambda br: " ".join(("÷" if b else "×") + " %04X" % cp for b, cp in zip(br, c["cps"][1:] + [0]))[:-5]
+            print("line %d: %s" % (c["line"], " ".join("%04X" % cp for cp in c["cps"])))
+            print("  UCD %s" % show(c["breaks"][1:]))
+            print("  Qt  %s" % show(got))
+print("%d cases, %d match, %d differ" % (len(cases), len(cases) - bad, bad))
+PY
+    ;;
+*)
+    sed -n '2,16p' "$0" >&2
+    exit 2
+    ;;
+esac
