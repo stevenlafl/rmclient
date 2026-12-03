@@ -486,6 +486,25 @@ async fn local_edits_upload() {
     assert!(!m.library.join(&orphan).exists());
     docs.get_mut(doc).unwrap().retain(|(n, _)| *n != orphan);
 
+    // A file findFilesInEntry does not scan (not .rm or .json, not a resource): the first run
+    // downloads it, the next finds it missing from the local tree and drops it on the server,
+    // as the app does. The copy on disk stays.
+    let notes = format!("{doc}/notes.txt");
+    docs.get_mut(doc).unwrap().push((notes.clone(), b"notes".to_vec()));
+    w.publish(&docs).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_fetched, o.files_uploaded, o.entries_uploaded), (1, 0, 0), "{o:?}");
+    assert_eq!(read(&lib, &notes), b"notes");
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_fetched, o.files_uploaded, o.entries_uploaded), (0, 0, 1), "{o:?}");
+    assert_eq!(read(&lib, &notes), b"notes");
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_fetched, o.files_uploaded, o.entries_uploaded), (0, 0, 0), "{o:?}");
+    let mut n = syncer("n");
+    n.run(&user).await.unwrap();
+    assert!(!n.library.join(&notes).exists(), "the server no longer lists it");
+    docs.get_mut(doc).unwrap().retain(|(n, _)| *n != notes);
+
     // An emptied library (tree kept) is not a delete: no tombstones, so it all comes back and
     // the root does not move.
     let before = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json::<Vec<[String; 5]>>().await.unwrap().len();

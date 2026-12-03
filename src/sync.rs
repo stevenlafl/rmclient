@@ -924,6 +924,7 @@ impl Syncer {
             let p = prev.entries.get(id);
             // Names in schema order: the server's, then the previous tree's, then files the
             // entry has locally that neither lists.
+            let scanned = self.entry_files(id);
             let mut names: Vec<String> = Vec::new();
             for e in [s, p].into_iter().flatten() {
                 for f in &e.files {
@@ -932,13 +933,16 @@ impl Syncer {
                     }
                 }
             }
-            for extra in self.entry_files(id) {
-                if !names.contains(&extra) {
-                    names.push(extra);
+            for extra in &scanned {
+                if !names.contains(extra) {
+                    names.push(extra.clone());
                 }
             }
+            // The app's local tree holds only what findFilesInEntry finds, so a file outside the
+            // scan counts as absent locally even when it is on disk: once the previous tree has
+            // it, it is removed on the server, or downloaded again if it is a resource.
             let mut local: BTreeMap<String, (String, u64)> = BTreeMap::new();
-            for n in &names {
+            for n in names.iter().filter(|n| scanned.contains(n)) {
                 if let Some(h) = self.local_hash(&mut cache, n)? {
                     local.insert(n.clone(), h);
                 }
@@ -1356,9 +1360,12 @@ fn entry_files(library: &Path, id: &str) -> Vec<String> {
     // `<id>.textconversion`, `<id>.highlights` (the table at 0x141013620 without
     // .thumbnails), listed through FileSystem::hasAnyFileExtension with {".rm", ".json"}
     // (0x14101bc40). For a `.rm`, findResourcesForPage (FUN_1402d19b0) adds the files in
-    // resourceDirectoryPath, `<id>/<page id>` (entry-files.cpp, "{}/{}"). The listings'
-    // depth and that resource listing's filter were not traced: rmclient reads one level
-    // and leaves out its own temp files and tombstones.
+    // resourceDirectoryPath, `<id>/<page id>` (entry-files.cpp, "{}/{}"), through
+    // FUN_1408403c0 with no name filter. Both listings are FileSystem vtable +0xb8
+    // (FUN_1403c0010, a one-level directory_iterator) with flags 1: regular files only
+    // (FUN_1403c08d0; directories, symlinks and junctions are left out), and without flag 4
+    // a name starting with "." is skipped (FUN_1403bf110), which also hides rmclient's temp
+    // files. Tombstones are left out too: they never upload (../cloud/docs/api/sync.md).
     const FILES: [&str; 7] = [".content", ".pagedata", ".metadata", ".pdf", ".epub", ".crdt", ".template"];
     const DIRS: [&str; 3] = ["", ".textconversion", ".highlights"];
     let files_in = |rel: &str| -> Vec<String> {
@@ -1368,7 +1375,7 @@ fn entry_files(library: &Path, id: &str) -> Vec<String> {
             .flatten()
             .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
             .filter_map(|f| f.file_name().to_str().map(str::to_owned))
-            .filter(|n| !n.starts_with(".rmclient-") && !n.ends_with(".tombstone"))
+            .filter(|n| !n.starts_with('.') && !n.ends_with(".tombstone"))
             .collect();
         v.sort();
         v
@@ -1478,7 +1485,7 @@ mod tests {
         for f in [
             "e.metadata", "e.content", "e.local", "e.epubindex", "e.other",
             "e/p.rm", "e/p.rm.remote", "e/p.rm.tombstone", "e/q.json", "e/notes.txt",
-            "e/p/img.png", "e/x/stray.png", "e/p/deeper/a.png",
+            "e/p/img.png", "e/x/stray.png", "e/p/deeper/a.png", "e/.hidden.rm", "e/p/.img.png",
             "e.highlights/p.json", "e.highlights/p.json.remote", "e.textconversion/p.json",
             "e.thumbnails/p.png",
         ] {
