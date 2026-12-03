@@ -76,17 +76,29 @@ pub fn content_bounds(scene: &Scene) -> Option<(f64, f64, f64, f64)> {
     b
 }
 
-/// FUN_1408a8a70(scene, landscape) (section 6), then for a PDF-backed page in PNG and SVG the
-/// union with the PDF page; returned as toAlignedRect (x, y, w, h).
+/// The exported page's rect as toAlignedRect (x, y, w, h) (doExportDocument, _global.c:930883-
+/// 930910): FUN_1408a8a70(scene, landscape) (section 6) for a page with no source page; for a
+/// PDF-backed page the scene's bounding rect (scene +0x2c0 after FUN_1408ab350(scene, 1): the
+/// tree's bounds united with the root text's) united with the primary content rect, the PDF
+/// page. The paper rect plays no part there. rmclient has no root text bounds yet.
 pub fn page_rect(page: &Page, landscape: bool) -> (i64, i64, i64, i64) {
     rect_of(page.scene.as_ref(), page.pdf.as_ref(), landscape)
 }
 
 fn rect_of(scene: Option<&Scene>, pdf: Option<&crate::pdf::OpenPage>, landscape: bool) -> (i64, i64, i64, i64) {
+    let c = scene.and_then(content_bounds);
+    if let Some(pdf) = pdf {
+        let (pw, ph) = pdf.scene_size();
+        let (mut l0, mut t0, mut r0, mut b0): (f64, f64, f64, f64) = (-pw / 2.0, 0.0, pw / 2.0, ph);
+        if let Some(c) = c {
+            (l0, t0, r0, b0) = (l0.min(c.0), t0.min(c.1), r0.max(c.2), b0.max(c.3));
+        }
+        let (ax, ay) = (l0.floor() as i64, t0.floor() as i64);
+        return (ax, ay, r0.ceil() as i64 - ax, b0.ceil() as i64 - ay);
+    }
     let (sw, sh) = scene.map(|s| s.paper()).unwrap_or(crate::scene::DEFAULT_PAPER);
     let p = (-sw / 2.0, 0.0, sw, sh);
     let l = (-sh / 2.0, 0.0, sh, sw);
-    let c = scene.and_then(content_bounds);
     let (x, w, mut h);
     if landscape {
         (x, w, h) = (l.0, l.2, l.3);
@@ -100,13 +112,7 @@ fn rect_of(scene: Option<&Scene>, pdf: Option<&crate::pdf::OpenPage>, landscape:
     {
         h = c.3 + MARGIN;
     }
-    let (mut l0, mut t0, mut r0, mut b0): (f64, f64, f64, f64) = (x, 0.0, x + w, h);
-    if let Some(pdf) = pdf {
-        let (pw, ph) = pdf.scene_size();
-        let (pl, pt, pr, pb) = (-pw / 2.0, 0.0, pw / 2.0, ph);
-        // The primary content rect: the PDF page.
-        (l0, t0, r0, b0) = (l0.min(pl), t0.min(pt), r0.max(pr), b0.max(pb));
-    }
+    let (l0, t0, r0, b0): (f64, f64, f64, f64) = (x, 0.0, x + w, h);
     // QRectF::toAlignedRect: floor of the left/top, ceil of the right/bottom.
     let (ax, ay) = (l0.floor() as i64, t0.floor() as i64);
     (ax, ay, r0.ceil() as i64 - ax, b0.ceil() as i64 - ay)
@@ -900,6 +906,12 @@ mod tests {
         assert_eq!(page_rect(&blank, false), (-702, 0, 1404, 1872));
         assert_eq!(page_rect(&blank, true), (-936, 0, 1872, 1404));
         assert_eq!(page_path(Path::new("/x"), "Notes v1.2", 3, "png"), Path::new("/x/Notes v1_2 - page 3.png"));
+        // A PDF-backed page is its PDF page (100 x 200 pt) united with the content, not the
+        // paper: 315.27 x 630.55 scene units, centred on x = 0.
+        crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        let pdf = crate::pdf::OpenPage::open(std::sync::Arc::new(crate::pdf::tests::square_pdf()), 0, None).unwrap();
+        let page = Page { scene: None, pdf: Some(pdf), template: None };
+        assert_eq!(page_rect(&page, false), (-158, 0, 316, 631));
     }
 
     /// Page sizes and object counts of a PDF, through pdfium.

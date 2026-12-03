@@ -33,23 +33,69 @@ pub fn existing(dir: &Path, id: &str, index: usize, page_id: Option<&str>, epub:
     Some(f.join(format!("{index}.png"))).filter(|p| p.is_file())
 }
 
-/// Draws page `index` at the thumbnail width and writes it as `<pageId>.png` through
-/// `<pageId>.tmp.png` (doGenerateThumbnail). The page's rect (the paper, or the PDF page) is
-/// scaled to the width, then to 384 x 512, transposed for a landscape page; QImage::scaled
-/// with its default IgnoreAspectRatio is inferred from a skim of the branch, which was not read.
+/// QSize::scaled(target, mode) with integer arithmetic: KeepAspectRatio fits inside,
+/// KeepAspectRatioByExpanding covers the target.
+fn scaled(w: usize, h: usize, tw: usize, th: usize, expand: bool) -> (usize, usize) {
+    if w == 0 || h == 0 {
+        return (tw, th);
+    }
+    let rw = th * w / h;
+    let use_height = if expand { rw >= tw } else { rw <= tw };
+    if use_height { (rw.max(1), th) } else { (tw, (tw * h / w).max(1)) }
+}
+
+/// Draws page `index` and writes it as `<pageId>.png` through `<pageId>.tmp.png`
+/// (doGenerateThumbnail FUN_14055d170, document-open.md section 6). A page with a template name
+/// or content renders its scene at paper size (transposed for landscape) over its paper rect,
+/// or the PDF page when there is one, then scales smoothly with KeepAspectRatioByExpanding; any
+/// other page is the source page's raster fitted into the thumbnail size, or white. APPROX: the
+/// app renders the scene with antialiasing off and rmclient's ink renderer has only the
+/// antialiased path; the smooth scale is a box filter. Root text bounds do not count as content
+/// yet (no root text layout of its rect).
 pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
     let (pid, _) = doc.pages.get(index).with_context(|| format!("no page {index}"))?;
     let (page, err) = doc.page(index);
     if let Some(e) = err {
         log::debug!("thumbnail of {} page {index}: {e}", doc.id);
     }
-    let (x, y, w, h) = page.rect();
-    let (tw, th) = if w > h { (HEIGHT, WIDTH) } else { (WIDTH, HEIGHT) };
-    let s = tw as f64 / w;
-    let rh = ((h * s).round() as usize).max(1);
-    let mut c = Canvas::new(tw as usize, rh, 0xffffffff);
-    page.draw(&mut c, Xform { m11: s, m22: s, dx: -x * s, dy: -y * s })?;
-    let out = resize(&c, tw as usize, th as usize);
+    let template = doc.templates.get(index).map(|t| t.strip_suffix(" variant").unwrap_or(t)).unwrap_or("");
+    let content = page.scene.as_ref().and_then(crate::export::content_bounds).is_some();
+    let landscape = crate::export::is_landscape(&doc.dir, &doc.id);
+    let out = if !template.is_empty() || content {
+        let (pw, ph) = page.scene.as_ref().map(|s| s.paper()).unwrap_or(scene::DEFAULT_PAPER);
+        let (iw, ih) = if landscape { (ph, pw) } else { (pw, ph) };
+        // The render rect: the primary content override (the PDF page) when set, else the
+        // portrait paper for portrait (scene +0x334 read as the portrait flag, inferred), else
+        // the landscape note rect.
+        let (x, y, w) = match &page.pdf {
+            Some(p) => (-p.scene_size().0 / 2.0, 0.0, p.scene_size().0),
+            None if !landscape => (-pw / 2.0, 0.0, pw),
+            None => (-ph / 2.0, 0.0, ph),
+        };
+        let s = iw / w;
+        let mut c = Canvas::new(iw as usize, ih as usize, 0xffffffff);
+        page.draw(&mut c, Xform { m11: s, m22: s, dx: -x * s, dy: -y * s })?;
+        let (tw, th) = if iw > ih { (HEIGHT, WIDTH) } else { (WIDTH, HEIGHT) };
+        let (ow, oh) = scaled(c.w, c.h, tw as usize, th as usize, true);
+        resize(&c, ow, oh)
+    } else {
+        // The source page through renderToImage, or white (a notebook's renderer gives none).
+        match &page.pdf {
+            Some(p) => {
+                let (w, h) = p.scene_size();
+                let (tw, th) = if w > h { (HEIGHT, WIDTH) } else { (WIDTH, HEIGHT) };
+                let (ow, oh) = scaled(w.round() as usize, h.round() as usize, tw as usize, th as usize, false);
+                let mut c = Canvas::new(ow, oh, 0xffffffff);
+                let s = ow as f64 / w;
+                p.render_tile(&mut c, Xform { m11: s, m22: s, dx: w / 2.0 * s, dy: 0.0 })?;
+                c
+            }
+            None => {
+                let (tw, th) = if landscape { (HEIGHT, WIDTH) } else { (WIDTH, HEIGHT) };
+                Canvas::new(tw as usize, th as usize, 0xffffffff)
+            }
+        }
+    };
     let f = folder(&doc.dir, &doc.id);
     std::fs::create_dir_all(&f).with_context(|| format!("Failed to create thumbnail directory {} for page={index}", f.display()))?;
     let tmp = f.join(format!("{pid}.tmp.png"));
@@ -114,6 +160,14 @@ pub fn load(path: &Path) -> Result<(usize, usize, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qsize_scaled_modes() {
+        assert_eq!(scaled(1404, 1872, 384, 512, true), (384, 512));
+        // An A4 PDF page (1876 x 2653 scene units): expanding covers, fitting stays inside.
+        assert_eq!(scaled(1876, 2653, 384, 512, true), (384, 543));
+        assert_eq!(scaled(1876, 2653, 384, 512, false), (362, 512));
+    }
 
     #[test]
     fn a_notebook_page_thumbnail_is_384_by_512_and_found_by_page_id() {
