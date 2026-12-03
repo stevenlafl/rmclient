@@ -9,6 +9,20 @@ EXTRA = [
     "一二。「三」",
     "한국어 텍스트 ㄱㅏ",
     "line sep\nnl\r\ncrlf",
+    # Prose in each script Qt tailors (charAttributeFunction), with the ZWJ/ZWNJ cases its
+    # syllable rules single out.
+    "नमस्ते दुनिया, क्षत्रिय श्री हिन्दी।",
+    "আমি বাংলায় গান গাই। র\u200d্যাব অ্যা",
+    "ਪੰਜਾਬੀ ਭਾਸ਼ਾ ગુજરાતી ભાષા ଓଡ଼ିଆ ଭାଷା",
+    "தமிழ் மொழி கொ கோ கௌ",
+    "తెలుగు భాష ಕನ್ನಡ ಭಾಷೆ ರ\u200d್ಯ",
+    "മലയാളം ഭാഷ കു്",
+    "සිංහල භාෂාව ශ්\u200dරී ලංකා",
+    "ภาษาไทยเป็นภาษาที่ไม่มีการเว้นวรรคระหว่างคำ",
+    "བོད་ཀྱི་སྐད་ཡིག་ བསྒྲུབས",
+    "မြန်မာဘာသာစကား ကျွန်ုပ်",
+    "ភាសាខ្មែរ ស្ត្រី ក្រុម",
+    "a\u200cb ក\u200c្ក မ\u200d္",
 ]
 
 
@@ -54,19 +68,20 @@ def diff(qt_json, ours_jsonl, qt):
     ours = [json.loads(l) for l in open(ours_jsonl)]
     assert len(qts) == len(ours), (len(qts), len(ours))
     tid = tailored_scripts(qt)
-    bad, other = collections.Counter(), []
+    bad, other, tail = collections.Counter(), [], []
     for i, (q, o) in enumerate(zip(qts, ours)):
         sdiff = [list(x) for x in q["scripts"]] != o["scripts"]
         if not sdiff and q["attributes"] == o["attributes"]:
             continue
         where = "tailored" if any(s in tid for _, s in q["scripts"]) else "OTHER"
         bad[("scripts " if sdiff else "attributes ") + where] += 1
-        if where == "OTHER":
-            other.append((i, q, o))
+        (other if where == "OTHER" else tail).append((i, q, o))
+    hit = collections.Counter(s for q in qts for s in {s for _, s in q["scripts"]} if s in tid)
+    print(f"strings per tailored script (QChar::Script: count): {dict(sorted(hit.items()))}")
     print(f"{len(qts)} strings, {sum(bad.values())} differ: {dict(bad)}")
-    for i, q, o in other[:10]:
+    for i, q, o in (other or tail)[:10]:
         print(i, [hex(c) for c in q["utf16"]], "\n  qt  ", q["attributes"], q["scripts"], "\n  port", o["attributes"], o["scripts"])
-    sys.exit(1 if other else 0)
+    sys.exit(1 if bad else 0)
 
 
 if __name__ == "__main__":

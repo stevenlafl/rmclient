@@ -12,7 +12,11 @@ stays clear. The Unicode data and conformance files are Unicode-3.0.
 - src/unicode.rs: Qt's character property lookup (qunicodetables).
 - src/breaks.rs: grapheme, line and white-space attributes and script runs
   (qunicodetools.cpp). Not ported: word and sentence breaks (the text engine never asks for
-  them) and the tailored Indic, Thai, Tibetan, Myanmar and Khmer passes.
+  them).
+- src/tailored.rs: the Tailored pass initCharAttributes ends with, which regroups grapheme
+  clusters by syllable in Indic, Tibetan, Myanmar and Khmer runs (Myanmar also marks a line break
+  at each syllable). Thai goes through libthai, which Qt loads at run time; the Windows app has
+  no thai.dll, so Qt skips it and Thai keeps the default algorithm, as here.
 - src/itemize.rs: QTextEngine::itemize for left-to-right text. Text that would need the bidi
   algorithm, emoji segmentation or QFont::Capitalize returns Unsupported instead of a guess.
 - src/fixed.rs: QFixed, 26.6 fixed point with Qt's rounding.
@@ -27,12 +31,20 @@ data/ comes from Qt's generated tables:
 
 ## Tests
 `cargo test` runs the unit tests plus Unicode 17's LineBreakTest.txt and GraphemeBreakTest.txt,
-the same files and options Qt's tst_qtextboundaryfinder uses (default algorithm only). Qt passes
-every case; so does this.
+the same files and options Qt's tst_qtextboundaryfinder uses (default algorithm only, so
+breaks::default_char_attributes, without the Tailored pass). Qt passes every case; so does this.
 
 scripts/compare-breaks.sh checks against the app itself: it runs the same strings (every case of
-both files plus some prose) through the Wine oracle, the app's own Qt with the options text
-layout uses (0x39), and diffs the attribute bytes and script runs. Last run (2026-12-03): 20,110
-strings, script runs equal in all, attributes different in 614, every one of them a string
-containing a script Qt tailors (the passes not ported yet). The script exits nonzero if any
-other string differs.
+both files plus prose, some of it in each tailored script) through the Wine oracle, the app's own
+Qt with the options text layout uses (0x39) and the Tailored pass on, and diffs the attribute
+bytes and script runs. It exits nonzero if any string differs. Last run (2026-12-03): 20,122
+strings, 0 differ. Strings containing each tailored script:
+
+    Script                                        Strings
+    Thai                                            1,029
+    Myanmar                                           484
+    Devanagari                                        205
+    Khmer                                               5
+    Gujarati                                            2
+    Bengali, Gurmukhi, Oriya, Tamil, Telugu,
+    Kannada, Malayalam, Sinhala, Tibetan            1 each

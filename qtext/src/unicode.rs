@@ -79,6 +79,16 @@ pub mod script {
     pub const UNKNOWN: u8 = 0;
     pub const INHERITED: u8 = 1;
     pub const COMMON: u8 = 2;
+    pub const DEVANAGARI: u8 = 11;
+    pub const BENGALI: u8 = 12;
+    pub const TAMIL: u8 = 16;
+    pub const KANNADA: u8 = 18;
+    pub const MALAYALAM: u8 = 19;
+    pub const SINHALA: u8 = 20;
+    pub const THAI: u8 = 21;
+    pub const TIBETAN: u8 = 23;
+    pub const MYANMAR: u8 = 24;
+    pub const KHMER: u8 = 32;
 }
 
 /// QUnicodeTables::EastAsianWidth.
@@ -201,5 +211,10 @@ mod tests {
         assert_eq!(properties(0x10fffd).category, 12, "plane 16 private use");
         assert!(is_space(0x3000) && is_space(0xa0) && !is_space(0x200b));
         assert_eq!(surrogate_to_ucs4(0xd83d, 0xde00), 0x1f600);
+        let sc = |c| properties(c).script;
+        assert_eq!(
+            [sc(0x915), sc(0x995), sc(0xb95), sc(0xc95), sc(0xd15), sc(0xd9a), sc(0xe01), sc(0xf40), sc(0x1000), sc(0x1780)],
+            [script::DEVANAGARI, script::BENGALI, script::TAMIL, script::KANNADA, script::MALAYALAM, script::SINHALA, script::THAI, script::TIBETAN, script::MYANMAR, script::KHMER],
+        );
     }
 }

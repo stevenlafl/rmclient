@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Compare qtext's char attributes and script runs with the app's own Qt (the Wine oracle,
 # ../scripts/qtext-oracle.sh breaks) on every LineBreakTest and GraphemeBreakTest case plus a few
-# prose strings. Prints how many strings differ, split by whether they contain a script that
-# Qt tailors (charAttributeFunction: Indic, Thai, Tibetan, Myanmar, Khmer), which is not ported
-# yet. Anything under OTHER is a port bug. Needs wine and xvfb-run (see the oracle script).
+# prose strings (some in each script Qt tailors). Prints how many strings differ, split by whether
+# they contain a script with a Tailored pass (charAttributeFunction: Indic, Thai, Tibetan,
+# Myanmar, Khmer), and exits nonzero if any do. Needs wine and xvfb-run (see the oracle script).
 #   scripts/compare-breaks.sh [options, default 0x39]
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)

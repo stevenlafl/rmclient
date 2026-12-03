@@ -2,10 +2,11 @@
 // getLineBreaks, getWhiteSpaces, initCharAttributes and initScripts, line for line.
 // SPDX-License-Identifier: LGPL-3.0-only
 //
-// Not ported: word and sentence breaks (QTextEngine::attributes() does not ask for them) and the
-// Tailored attribute functions for Indic, Thai, Tibetan, Myanmar and Khmer runs
-// (charAttributeFunction). Text in those scripts gets the default algorithm only.
+// Not ported: word and sentence breaks (QTextEngine::attributes() does not ask for them). The
+// Tailored pass that initCharAttributes ends with (Indic, Thai, Tibetan, Myanmar and Khmer runs)
+// is in tailored.rs.
 
+use crate::tailored;
 use crate::unicode::{self as u, cat, eaw, gb, lb, properties, Properties};
 
 /// QCharAttributes. The buffer has one entry per UTF-16 unit plus one.
@@ -652,9 +653,10 @@ fn white_spaces(s: &[u16], a: &mut [CharAttributes]) {
     }
 }
 
-/// initCharAttributes with the default algorithm (no Tailored pass; see the file header).
+/// initCharAttributes with qt_initcharattributes_default_algorithm_only set, as
+/// tst_qtextboundaryfinder runs the Unicode conformance files: no Tailored pass.
 /// Returns s.len() + 1 entries. Empty input returns all-default entries, as Qt leaves them.
-pub fn char_attributes(s: &[u16], options: u32) -> Vec<CharAttributes> {
+pub fn default_char_attributes(s: &[u16], options: u32) -> Vec<CharAttributes> {
     let mut a = vec![CharAttributes::default(); s.len() + 1];
     if s.is_empty() {
         return a;
@@ -669,6 +671,22 @@ pub fn char_attributes(s: &[u16], options: u32) -> Vec<CharAttributes> {
         white_spaces(s, &mut a);
     }
     a
+}
+
+/// initCharAttributes: the default algorithm, then Tailored::getCharAttributes over `items`,
+/// (position, QChar::Script) runs. QTextEngine::attributes() passes its itemized items here.
+pub fn init_char_attributes(s: &[u16], items: &[(usize, u8)], options: u32) -> Vec<CharAttributes> {
+    let mut a = default_char_attributes(s, options);
+    if s.is_empty() || items.is_empty() {
+        return a;
+    }
+    tailored::get_char_attributes(s, items, &mut a);
+    a
+}
+
+/// initCharAttributes over the string's own initScripts runs.
+pub fn char_attributes(s: &[u16], options: u32) -> Vec<CharAttributes> {
+    init_char_attributes(s, &scripts(s), options)
 }
 
 /// initScripts: (position in UTF-16 units, QChar::Script) runs.
