@@ -776,13 +776,20 @@ pub mod edit {
     }
 
     /// importFromUrls (FUN_1404a0b30): each unsupported file logs "unsupported file type: {}"
-    /// and is skipped; each supported one is imported into `parent`. EPUB import is not built
-    /// (it needs the app's pagination). Returns one result per supported file.
+    /// and is skipped; each supported one is imported into `parent`, after the import job's
+    /// first check (FUN_14049f9f0, import.md): more than 512 MiB free on the library's volume
+    /// (that the path asked is the library folder is inferred). EPUB import is not built (it
+    /// needs the app's pagination). Returns one result per supported file.
     pub fn import_files(dir: &Path, files: &[std::path::PathBuf], parent: &str) -> Vec<Result<String>> {
         let mut out = Vec::new();
         for f in files {
             if !is_supported_format(f) {
                 log::warn!("unsupported file type: {}", f.display());
+                continue;
+            }
+            if !crate::pageedit::enough_space(dir) {
+                log::warn!("Not enough free space to download");
+                out.push(Err(anyhow::anyhow!("Not enough free space to download")));
                 continue;
             }
             let rmdoc = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmdoc"));

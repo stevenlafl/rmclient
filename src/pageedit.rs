@@ -28,6 +28,12 @@ fn safe(id: &str) -> Result<&str> {
     Ok(id)
 }
 
+/// FUN_140491790 and the importer's FUN_14049f9f0: more than 512 MiB free, and a volume whose
+/// free space cannot be read counts as full.
+pub(crate) fn enough_space(p: &Path) -> bool {
+    free_space(p).is_some_and(|f| f > MIN_FREE)
+}
+
 fn free_space(p: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
@@ -101,7 +107,7 @@ impl Open {
 /// addPageWithTemplateAndPaperSizeFromPage as addNoteAction calls it (page-edits.md 3.1):
 /// template Blank at `pos` (the page count when out of range). Returns the new current page.
 pub fn add(lib: &Library, id: &str, pos: usize) -> Result<usize> {
-    if free_space(lib.dir).is_some_and(|f| f <= MIN_FREE) {
+    if !enough_space(lib.dir) {
         bail!("Cannot add page, running out of disk space..");
     }
     let mut d = Open::new(lib, id).context("Cannot add page, unable to ensure correct format version")?;
@@ -186,7 +192,7 @@ fn copy_page_files(lib: &Library, src: &str, page: &str, dst: &str, new: &str) -
     ];
     let have: Vec<&(PathBuf, PathBuf)> = from.iter().filter(|(s, _)| s.exists()).collect();
     let size: u64 = have.iter().map(|(s, _)| tree_size(s)).sum();
-    if free_space(lib.dir).is_some_and(|f| f < size + COPY_MARGIN) {
+    if !free_space(lib.dir).is_some_and(|f| f >= size + COPY_MARGIN) {
         bail!("Not enough space to copy page {page} in document {src}");
     }
     let work = lib.dir.join(".workarea").join(safe(new)?);
@@ -237,7 +243,7 @@ fn copy_tree(s: &Path, t: &Path) -> Result<()> {
 /// another document: never redir. Returns the target's new current page and the source ids
 /// copied.
 pub fn copy(lib: &Library, src: &str, indexes: &[usize], dst: &str, position: usize, current: usize) -> Result<(usize, Vec<String>)> {
-    if free_space(lib.dir).is_some_and(|f| f <= MIN_FREE) {
+    if !enough_space(lib.dir) {
         bail!("Running low on disk space, not copying..");
     }
     log::info!("Copy pages {indexes:?} in {src} to {dst} at position {position}");
