@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use super::Error;
+use super::{DownloadError, Error};
 use super::trace::{self, DOWNLOAD, Level, PUBLIC_ACCESS, Tracer};
 use super::usb;
 
@@ -69,61 +69,70 @@ pub fn clear(dir: &Path) -> std::io::Result<usize> {
     Ok(n)
 }
 
-/// The host config's display name. The exe's only config is `Windows x86_64` (0x14062260d);
-/// this Linux one is rmclient's own, named the same way.
-pub fn host_display() -> String {
-    format!("Linux {}", std::env::consts::ARCH)
+/// `rm_recover/{} ({})` (pieces 0x1406b78c0, filled at 0x1402f907a from the callers' &version
+/// and &display name). The exe's only host config is `Windows x86_64` (0x14062260d), so it sends
+/// this on every bucket request; rmclient sends the same bytes, as the wire stays exact.
+pub fn user_agent() -> &'static str {
+    "rm_recover/1.14.1-runneradmin (Windows x86_64)"
 }
 
-/// `rm_recover/{} ({})` (pieces 0x1406b78c0): the version string and the host config's display
-/// name (FUN_1402f8f50 at 0x1402f907a, from the callers' &version and &display name), so the
-/// exe sends `rm_recover/1.14.1-runneradmin (Windows x86_64)`.
-pub fn user_agent() -> String {
-    format!("rm_recover/{VERSION} ({})", host_display())
+fn client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder().user_agent(user_agent()).build()
 }
 
-fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().user_agent(user_agent()).build()?)
+/// FUN_1402fe110: GET of a small text object, trimmed (`host/release-latest`,
+/// `device/release-latest`). A client that does not build is Reqwest (0x1402fe2e7); a failed
+/// request or body read is Anyhow holding the error's Display (0x140263390, at 0x1402fe72c and
+/// 0x1402ff1b9). The status is not checked.
+pub async fn text(path: &str) -> Result<String, DownloadError> {
+    let any = |e: reqwest::Error| DownloadError::Anyhow(e.to_string());
+    let r = client().map_err(DownloadError::Reqwest)?.get(format!("{}/{path}", bucket())).send().await.map_err(any)?;
+    Ok(r.text().await.map_err(any)?.trim().to_string())
 }
 
-/// GET of a small text object, trimmed (`host/release-latest`, `device/release-latest`).
-pub async fn text(path: &str) -> Result<String> {
-    let r = client()?.get(format!("{}/{path}", bucket())).send().await?.error_for_status()?;
-    Ok(r.text().await?.trim().to_string())
-}
-
-/// FUN_1402f8f50: GET an object into `dir`, named as the object. Nothing is reused: the GET
-/// comes first and the target is created (truncated) after it, every run
-/// (docs/traces/recovery-runtime.md Q5). Progress goes to stdout at most every 100 ms, then the
-/// `Downloaded:` line.
-pub async fn download(tracer: &Tracer, path: &str, dir: &Path) -> Result<PathBuf, Error> {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let dl = |e: &dyn std::fmt::Display| Error::Download(e.to_string());
-    let r = client().map_err(|e| dl(&e))?.get(format!("{}/{path}", bucket())).send().await.map_err(|e| dl(&e))?;
+/// FUN_1402f8f50: GET an object into the artifacts folder, named as the object. Nothing is
+/// reused: the GET comes first and the target is created (truncated) after it, every run
+/// (docs/traces/recovery-runtime.md Q5). The status is not checked, so an error page is saved
+/// like any object. Progress goes to stdout at most every 100 ms, then the `Downloaded:` line.
+/// Each failure builds the variant the exe does (docs/app/recovery-flash.md section 5).
+pub async fn download(tracer: &Tracer, path: &str) -> Result<PathBuf, Error> {
+    let dl = Error::Download;
+    // 0x1402f913a.
+    let c = client().map_err(|e| dl(DownloadError::Reqwest(e)))?;
+    // 0x1402f9709: the error's Debug (0x140263260) as text.
+    let r = c.get(format!("{}/{path}", bucket())).send().await.map_err(|e| dl(DownloadError::Anyhow(format!("{e:?}"))))?;
     // public_access.rs:248 and 239.
     tracer.event(Level::Debug, PUBLIC_ACCESS, &format!("Download object response: {r:?}"), &[]);
-    let mut r = r.error_for_status().map_err(|e| dl(&e))?;
-    let total = r.content_length().unwrap_or(0);
+    // Path::file_name (FUN_140433830), None is Other (0x1402f99d8).
+    let name = Path::new(path).file_name().ok_or(dl(DownloadError::Other))?.to_os_string();
+    // FUN_140349e30 with no folder given: FUN_14015e110's, else Destination.
+    let dir = artifacts_dir().map_err(|e| dl(DownloadError::Destination(e.to_string())))?;
+    let target = dir.join(&name);
+    // The body's exact size hint, else Other (0x1402fa490).
+    let total = r.content_length().ok_or(dl(DownloadError::Other))?;
+    let name = name.to_string_lossy();
     tracer.event(Level::Debug, PUBLIC_ACCESS, &format!("Need to download {}: {name}", size::Size::from_bytes(total)), &[]);
-    let target = dir.join(name);
-    let mut f = tokio::fs::File::create(&target).await.map_err(Error::Io)?;
+    let mut r = r;
+    let io = |e| dl(DownloadError::Io(e));
+    let mut f = tokio::fs::File::create(&target).await.map_err(io)?;
     let start = std::time::Instant::now();
     // The last print starts unset (nanos 1e9 at +0x58, FUN_140169b90), so the first chunk prints
     // at once; after that a tick needs more than 100 ms (0x140168fb7, `jbe` skips at exactly 100).
     let mut last: Option<std::time::Instant> = None;
     let mut got = 0u64;
     let mut avg = RunningAverage::new();
-    while let Some(chunk) = r.chunk().await.map_err(|e| dl(&e))? {
+    // A failed chunk is Stream, its error dropped (0x1402fb57a).
+    while let Some(chunk) = r.chunk().await.map_err(|_| dl(DownloadError::Stream))? {
         got += chunk.len() as u64;
         let now = std::time::Instant::now();
         avg.insert(now, chunk.len() as u64);
-        f.write_all(&chunk).await.map_err(Error::Io)?;
+        f.write_all(&chunk).await.map_err(io)?;
         if last.is_none_or(|l| now.duration_since(l) > std::time::Duration::from_millis(100)) {
             last = Some(now);
             trace::print(&progress_line(got, total.max(got), avg.rate(now)));
         }
     }
-    f.flush().await.map_err(Error::Io)?;
+    f.flush().await.map_err(io)?;
     drop(f);
     trace::print(&format!(
         "{}Downloaded: {} to {} in {:.1} seconds\n",
@@ -212,7 +221,7 @@ pub fn host_triple() -> String {
 /// A `--uuu` that does not exist falls back to the download (recovery-runtime.md Q5): the exe
 /// probes it with std::fs::metadata (FUN_1404360f0) and drops the error, so any path whose
 /// metadata reads, a directory included, counts.
-pub async fn uuu(tracer: &Tracer, over: Option<&str>, dir: &Path) -> Result<PathBuf, Error> {
+pub async fn uuu(tracer: &Tracer, over: Option<&str>) -> Result<PathBuf, Error> {
     if let Some(p) = over.filter(|p| std::fs::metadata(p).is_ok()) {
         tracer.event(Level::Debug, trace::RECOVERY, &format!("Will use uuu from override: {p}"), &[]);
         return Ok(PathBuf::from(p));
@@ -229,7 +238,7 @@ pub async fn uuu(tracer: &Tracer, over: Option<&str>, dir: &Path) -> Result<Path
         &format!("uuu to be downloaded from site: <{}> path: <{path}>", bucket()),
         &[],
     );
-    let p = download(tracer, &path, dir).await?;
+    let p = download(tracer, &path).await?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).map_err(Error::Io)?;
     Ok(p)
@@ -284,13 +293,14 @@ pub fn image_path(version: &str, product: &str, suffix: &str) -> String {
 /// imx-boot file. The exe takes the version from an Option first (future+0x618), but that is a
 /// Restore/Reset field the subcommand parser always fills with None (FUN_140150870), with no
 /// flag behind it, so the GET always happens.
-pub async fn images(tracer: &Tracer, reset: bool, usbpath: Option<&str>, dir: &Path) -> Result<(usb::Device, PathBuf, PathBuf), Error> {
+pub async fn images(tracer: &Tracer, reset: bool, usbpath: Option<&str>) -> Result<(usb::Device, PathBuf, PathBuf), Error> {
     let dev = usb::recovery_device(tracer, usbpath)?;
     let product = dev.family.and_then(usb::product).ok_or(Error::NoDeviceInRecovery)?;
-    let version = text("device/release-latest").await.map_err(|_| Error::BucketVersionNotFound)?;
+    // A failed GET is Download carrying FUN_1402fe110's variant (0x1402f618e).
+    let version = text("device/release-latest").await.map_err(Error::Download)?;
     let mut got = Vec::new();
     for suffix in image_files(reset) {
-        let p = download(tracer, &image_path(&version, product, suffix), dir).await;
+        let p = download(tracer, &image_path(&version, product, suffix)).await;
         if *suffix == ".wic.bmap" {
             trace::print(&format!("bmap-download, {:?}\n", p.as_ref().map(|_| ())));
         }

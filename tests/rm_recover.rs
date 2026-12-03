@@ -40,9 +40,17 @@ fn serve(dir: PathBuf, agents: PathBuf) -> String {
             }
             let path = line.split(' ').nth(1).unwrap_or("/").trim_start_matches('/').to_string();
             let mut s = s;
+            // `<object>.mode` bends the answer: `nolength` sends no Content-Length, `short` sends
+            // one byte past the body, `drop` closes without an answer.
+            let mode = std::fs::read_to_string(dir.join(format!("{path}.mode"))).unwrap_or_default();
             match std::fs::read(dir.join(&path)) {
+                _ if mode.trim() == "drop" => {}
                 Ok(b) if !path.contains("..") => {
-                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
+                    let _ = match mode.trim() {
+                        "nolength" => write!(s, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"),
+                        "short" => write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len() + 1),
+                        _ => write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len()),
+                    };
                     let _ = s.write_all(&b);
                 }
                 _ => {
@@ -179,9 +187,9 @@ fn restore_runs_the_tatsu_family_sequence_and_waits_for_restart() {
     assert!(ev.iter().any(|e| e["level"] == "INFO" && e["fields"]["message"].as_str().unwrap_or("").starts_with("uuu call failed")));
     let last = ev.last().unwrap();
     assert_eq!((&last["fields"]["status"], &last["fields"]["progress"]), (&"OK".into(), &100.0.into()));
-    // `rm_recover/{version} ({host display name})` on every request (pieces 0x1406b78c0).
+    // The exe's own user agent on every request (pieces 0x1406b78c0, 0x14062260d).
     let agents = std::fs::read_to_string(r.root.join("agents.log")).unwrap();
-    let ua = format!("rm_recover/1.14.1-rmclient (Linux {})", std::env::consts::ARCH);
+    let ua = "rm_recover/1.14.1-runneradmin (Windows x86_64)";
     assert!(agents.lines().count() == 3 && agents.lines().all(|l| l == ua), "{agents}");
     let _ = std::fs::remove_dir_all(&r.root);
 }
@@ -324,17 +332,77 @@ fn uuu_comes_from_the_exes_own_version() {
             .find(|v| v["fields"]["message"].as_str().is_some_and(|m| m.starts_with("No uuu in path")))
             .map(|v| v["level"].as_str().unwrap().to_string())
     };
-    let (ok, out) = r.run(&["--trace-json", "--delay", "0", "restore"], "");
-    assert!(!ok);
+    // The status is not checked, so the fetch fails here on the missing length (Other).
+    let b = r.root.join("bucket").join(format!("host/1.14.1/{}-unknown-linux-gnu-public/bin/uuu", std::env::consts::ARCH));
+    put(&b, b"");
+    let mode = b.with_file_name("uuu.mode");
+    put(&mode, b"nolength");
+    let (ok, out, err) = r.run_full(&["--trace-json", "--delay", "0", "restore"], "");
+    assert!(!ok && err == "Error: Download(Other)\n", "{err}");
     assert_eq!(level(&out).as_deref(), Some("INFO"), "{out}");
     // A --uuu path that does not exist falls back to the bucket (Q5).
     let (_, out) = r.run(&["--trace-json", "--delay", "0", "--uuu", "/nonexistent/uuu", "restore"], "");
     assert_eq!(level(&out).as_deref(), Some("INFO"), "{out}");
     let (_, out) = r.run(&["--trace-json", "--delay", "0", "reset"], "");
     assert_eq!(level(&out).as_deref(), Some("ERROR"), "{out}");
-    let b = r.root.join("bucket").join(format!("host/1.14.1/{}-unknown-linux-gnu-public/bin/uuu", std::env::consts::ARCH));
+    std::fs::remove_file(&mode).unwrap();
     put(&b, &std::fs::read(&r.uuu).unwrap());
     let (_, out) = r.run(&["--delay", "0", "restore"], "");
     assert!(!r.calls().is_empty(), "the fetched uuu ran: {out}");
     let _ = std::fs::remove_dir_all(&r.root);
+}
+
+/// Each failing step of the download builds the exe's variant (docs/app/recovery-flash.md
+/// section 5), printed as `Error: Download(<variant Debug>)`.
+#[test]
+fn download_failures_print_the_exes_variant() {
+    let r = rig("dlerr");
+    device(&r.sysfs, "3-1.4", "2edd", "0140");
+    let uuu = r.uuu.to_string_lossy().into_owned();
+    let args = ["--delay", "0", "--uuu", uuu.as_str(), "restore"];
+    let n = "remarkable-production-image-3.28.0.172-chiappa-public";
+    let obj = |suffix: &str| r.root.join("bucket").join(format!("device/3.28.0.172/public/chiappa/{n}/{n}{suffix}"));
+    let mode = |suffix: &str, m: &[u8]| put(&obj(&format!("{suffix}.mode")), m);
+
+    // A body that ends before its length: the chunk fails, Stream.
+    mode(".ext4.verity.gz", b"short");
+    let (ok, _, err) = r.run_full(&args, "");
+    assert!(!ok && err == "Error: Download(Stream)\n", "{err}");
+
+    // No answer: the request fails, Anyhow with the reqwest error's Debug.
+    mode(".ext4.verity.gz", b"drop");
+    let (ok, _, err) = r.run_full(&args, "");
+    let url = format!("{}/device/3.28.0.172/public/chiappa/{n}/{n}.ext4.verity.gz", r.bucket);
+    assert!(!ok && err.starts_with(&format!("Error: Download(Anyhow(\"reqwest::Error {{ kind: Request, url: \\\"{url}\\\"")), "{err}");
+    std::fs::remove_file(obj(".ext4.verity.gz.mode")).unwrap();
+
+    // A folder where the target goes: creating the file fails, Io.
+    let target = r.tmp.join("reMarkable/data").join(format!("{n}-imx-boot"));
+    std::fs::create_dir_all(&target).unwrap();
+    let (ok, _, err) = r.run_full(&args, "");
+    assert!(!ok && err == "Error: Download(Io(Os { code: 21, kind: IsADirectory, message: \"Is a directory\" }))\n", "{err}");
+    std::fs::remove_dir(&target).unwrap();
+
+    // A missing object is a 404, saved like any other (no status check), and the run goes on.
+    std::fs::remove_file(obj("-imx-boot")).unwrap();
+    let (ok, out, err) = r.run_full(&args, "");
+    assert!(ok, "{err}\n{out}");
+    assert_eq!(std::fs::metadata(&target).unwrap().len(), 0);
+    let _ = std::fs::remove_dir_all(&r.root);
+}
+
+/// check-version's GET failing: Download carrying FUN_1402fe110's Anyhow, the error's Display.
+#[test]
+fn check_version_without_a_bucket_is_download_anyhow() {
+    let _r = SPAWN.read().unwrap_or_else(|e| e.into_inner());
+    // Nothing listens on a port just bound and released.
+    let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_rm_recover"))
+        .arg("check-version")
+        .env("RM_RECOVER_BUCKET", format!("http://{addr}"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success());
+    assert_eq!(err, format!("Error: Download(Anyhow(\"error sending request for url (http://{addr}/host/release-latest)\"))\n"));
 }

@@ -54,9 +54,10 @@ fn version_debug(v: &str) -> Option<(String, (u64, u64, u64), bool)> {
     Some((format!("Version {{ major: {a}, minor: {b}, patch: {c}{pre_s} }}"), (a, b, c), pre.is_some()))
 }
 
-/// check-version, as captured from rm_recover.exe under Wine (2026-12-02).
+/// check-version, as captured from rm_recover.exe under Wine (2026-12-02). A failed GET is
+/// Download carrying FUN_1402fe110's variant (0x14030745e).
 async fn check_version() -> Result<(), Error> {
-    let latest = store::text("host/release-latest").await.map_err(|e| Error::Download(format!("{e:#}")))?;
+    let latest = store::text("host/release-latest").await.map_err(Error::Download)?;
     let (ours_s, ours, ours_pre) = version_debug(store::VERSION).expect("VERSION parses");
     let Some((latest_s, theirs, _)) = version_debug(&latest) else { return Err(Error::BucketVersionNotFound) };
     let verdict = match (ours.cmp(&theirs), ours_pre) {
@@ -135,7 +136,7 @@ async fn recover(t: &Tracer, cli: &Cli, op: Op) -> Result<(), Error> {
     let restore = op == Op::Restore;
     let dir = store::artifacts_dir().map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
     let prepared = match store::install_scripts(t, &dir) {
-        Ok(scripts) => store::uuu(t, cli.uuu.as_deref(), &dir).await.map(|u| (scripts, u)),
+        Ok(scripts) => store::uuu(t, cli.uuu.as_deref()).await.map(|u| (scripts, u)),
         Err(e) => Err(e),
     };
     let (scripts, uuu) = match prepared {
@@ -146,7 +147,7 @@ async fn recover(t: &Tracer, cli: &Cli, op: Op) -> Result<(), Error> {
             return Err(e);
         }
     };
-    let (dev, image, imx) = match store::images(t, !restore, cli.usbpath.as_deref(), &dir).await {
+    let (dev, image, imx) = match store::images(t, !restore, cli.usbpath.as_deref()).await {
         Ok(x) => x,
         Err(e) => {
             // recovery.rs:493 / 559: the message is the error's Display.

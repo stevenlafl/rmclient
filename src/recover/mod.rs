@@ -10,9 +10,9 @@ pub mod usb;
 
 /// rm_recover's Error (Debug names at 0x1406bf298, Display FUN_140158a60 through the jump table
 /// at 0x1406200c8). main returns it: stderr `Error: <Debug>`, exit 1. Io carries std::io::Error
-/// as the exe's does (Debug 0x140112980). The exe's Download payload is its own download error
-/// enum and USBError's a USB-tree error enum (docs/app/recovery-flash.md section 5); which
-/// variant each download failure builds is not fully traced, so rmclient carries the text.
+/// as the exe's does (Debug 0x140112980), and Download the download error enum below. USBError's
+/// payload is a USB-tree error enum in the exe (docs/app/recovery-flash.md section 5) that
+/// rmclient never raises, so it stays a String.
 #[derive(Debug)]
 pub enum Error {
     NoDeviceInRecovery,
@@ -22,7 +22,7 @@ pub enum Error {
     SudoExitError(String, i32),
     BucketVersionNotFound,
     Io(std::io::Error),
-    Download(String),
+    Download(DownloadError),
     Flash(flash::FlashError),
     FlashArg(String),
     USBError(String),
@@ -49,3 +49,20 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// The exe's download error enum (Debug 0x14034c530, jump table 0x1406bf470), in its order. Which
+/// step builds which variant is in docs/app/recovery-flash.md section 5: Reqwest only for a
+/// client that does not build, Anyhow for a failed request (its error's text), Destination when
+/// no artifacts folder can be made, Other for a missing file name or body length, Stream for a
+/// failed chunk, Io for the target file. ErrorParsingMarker is never built on these paths.
+#[derive(Debug)]
+pub enum DownloadError {
+    Io(std::io::Error),
+    Reqwest(reqwest::Error),
+    Stream,
+    Destination(String),
+    #[allow(dead_code)]
+    ErrorParsingMarker(String),
+    Other,
+    Anyhow(String),
+}
