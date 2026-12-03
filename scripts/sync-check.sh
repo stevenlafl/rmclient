@@ -49,7 +49,7 @@ code | "$W/rmapi-bin" ls >/dev/null
 "$W/rmapi-bin" put "$W/Sample.pdf" "/$FOLDER" >/dev/null
 
 # rmclient side, in its own config and data directories.
-export XDG_CONFIG_HOME="$W/cfg" XDG_DATA_HOME="$W/data"
+export RMCLIENT_CONFIG_HOME="$W/cfg" RMCLIENT_DATA_HOME="$W/data"
 "$HERE/target/release/rmclient" --bench "$BASE" pair "$(code)" >/dev/null
 "$HERE/target/release/rmclient" --bench "$BASE" sync | tee "$W/sync.out"
 grep -q 'schema hash mismatches \[\]' "$W/sync.out" || { echo "FAIL: schema hash mismatches" >&2; exit 1; }

@@ -16,7 +16,7 @@ fn config_dir() {
     ONCE.call_once(|| {
         let d = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("login-config");
         // SAFETY: set once, before any test thread reads the environment.
-        unsafe { std::env::set_var("XDG_CONFIG_HOME", d) };
+        unsafe { std::env::set_var("RMCLIENT_CONFIG_HOME", d) };
     });
 }
 

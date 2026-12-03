@@ -1,5 +1,8 @@
 //! Our device identity and device token, one file per cloud:
-//! $XDG_CONFIG_HOME/rmclient/<profile>.json (default ~/.config). The production profile holds a
+//! $XDG_CONFIG_HOME/rmclient/<profile>.json (default ~/.config).
+//! RMCLIENT_CONFIG_HOME and RMCLIENT_DATA_HOME, when set, replace the XDG base folders for
+//! rmclient alone: tests use them so the browser that xdg-open starts still sees the user's
+//! own XDG settings (a test XDG_CONFIG_HOME made it fall back to the system default browser). The production profile holds a
 //! real pairing with the user's account; bench profiles never mix with it.
 
 use std::path::PathBuf;
@@ -28,7 +31,8 @@ pub fn profile_name(cloud: &Cloud) -> String {
 }
 
 fn path(cloud: &Cloud) -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
+    let base = std::env::var_os("RMCLIENT_CONFIG_HOME")
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .context("no HOME or XDG_CONFIG_HOME")?;
@@ -63,7 +67,8 @@ pub fn save(cloud: &Cloud, p: &Profile) -> Result<()> {
 /// Per-cloud data: $XDG_DATA_HOME/rmclient/<profile>/ (default ~/.local/share), holding the
 /// synced library (xochitl's layout) and the sync tree.
 pub fn data_dir(cloud: &Cloud) -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_DATA_HOME")
+    let base = std::env::var_os("RMCLIENT_DATA_HOME")
+        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .context("no HOME or XDG_DATA_HOME")?;
