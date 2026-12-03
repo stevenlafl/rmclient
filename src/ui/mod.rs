@@ -734,7 +734,12 @@ impl App {
             }
             settings_out = settings.ui(ui, &values, paper, hwc)
         };
-        let outs = self.library.ui(ui, c, &self.entries, if open { Some(&mut draw) } else { None });
+        // A dialog or popup over the library (the tag popup, the delete confirmation, What's new)
+        // takes keyboard focus in the app, so the grid's Keys handler and Ctrl+F see nothing
+        // while one is up. Ctx.active stays as main.qml computes it for the actions.
+        let mut grid = c.clone();
+        grid.active &= self.dialog.is_none();
+        let outs = self.library.ui(ui, &grid, &self.entries, if open { Some(&mut draw) } else { None });
         for o in outs {
             match o {
                 library::Out::Action(a) => self.run(&ctx, a),
@@ -1149,6 +1154,40 @@ mod tests {
         assert!(!app.logged_in && !app.settings.open());
         assert!(app.entries.is_empty(), "the old user's library is gone");
         assert_eq!(app.wizard.page, login::Page::Intro);
+    }
+
+    /// A dialog over the library takes the keyboard: Enter under the delete confirmation does
+    /// not open the focused folder behind it, and does once the dialog is gone.
+    #[test]
+    fn grid_keys_are_inert_under_a_dialog() {
+        use crate::library::edit;
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let dir = std::env::temp_dir().join(format!("rmclient-gridkeys-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let a = edit::create_collection(&dir, "", "A").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.logged_in = true;
+        app.library.selection = vec![a.clone()];
+        app.library.focus = Some(a.clone());
+        let ctx = egui::Context::default();
+        let mut enter = |app: &mut App| {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            ctx.run_ui(input, |ui| {
+                let c = app.ctx();
+                app.library_screen(ui, &c);
+            })
+            .textures_delta
+            .clear();
+        };
+        app.dialog = Some(Dialog::ConfirmDelete("Delete item permanently?"));
+        enter(&mut app);
+        assert_eq!(app.library.dir, "", "Enter under the dialog opened nothing");
+        app.dialog = None;
+        enter(&mut app);
+        assert_eq!(app.library.dir, a, "without the dialog Enter opens the folder");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The library actions go through LibraryController's edits, follow the app's enable

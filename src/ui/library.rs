@@ -40,7 +40,7 @@ pub struct Library {
     first_selected: String,
     /// The tile with active focus (ContentEntriesBase forceActiveFocus); None while the grid
     /// itself has it.
-    focus: Option<String>,
+    pub(crate) focus: Option<String>,
     /// The ids being dragged (DropManager.startDrag), and the drop targets drawn this frame:
     /// folder tiles and breadcrumbs, with their rects.
     drag: Option<Vec<String>>,
