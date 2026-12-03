@@ -18,6 +18,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::content;
+
 use crate::api::{Api, Cloud};
 
 pub const ERROR_PREFIX: &str = "https://errors.cloud.remarkable.com/";
@@ -635,7 +637,9 @@ pub struct Outcome {
     pub entries_removed: usize,
     pub entries_uploaded: usize,
     pub files_uploaded: usize,
-    /// Files changed on both sides; left as they are locally and not uploaded.
+    /// Files changed on both sides. A .content is resolved as the app does (content.rs), any
+    /// other file but a .rm takes the server's copy, and a .rm (or a .content the merge leaves
+    /// unresolved) stays as it is locally and is not uploaded.
     pub conflicts: Vec<String>,
     /// Local changes that wait because cloud writes are off.
     pub writes_skipped: bool,
@@ -976,29 +980,37 @@ impl Syncer {
                 }
             }
 
-            let mut final_files = Vec::new();
-            // What the server holds after this run's downloads, for the tree when nothing is
-            // uploaded.
-            let mut server_files = Vec::new();
+            // One slot per file, in schema order, for the entry's files after this run and for
+            // what the server holds after this run's downloads (the tree when nothing is
+            // uploaded).
+            let mut final_slots: Vec<Option<FileRec>> = vec![None; res.len()];
+            let mut server_slots: Vec<Option<FileRec>> = vec![None; res.len()];
             let mut conflict = false;
-            for (n, r) in &res {
+            // Files left in conflict, which keep their previous record in the tree.
+            let mut unmerged: Vec<String> = Vec::new();
+            // A .content conflict is resolved after the entry's other files, so the page check
+            // sees this run's .rm downloads (inferred: the app's order was not traced).
+            let content_conflict = |i: &usize| res[*i].1 == Res::Conflict && res[*i].0.ends_with(".content");
+            let mut order: Vec<usize> = (0..res.len()).filter(|i| !content_conflict(i)).collect();
+            order.extend((0..res.len()).filter(content_conflict));
+            for i in order {
+                let (n, r) = &res[i];
                 let sf = s.and_then(|e| e.get(n));
                 let pf = p.and_then(|e| e.get(n));
                 let lf = local.get(n).map(|(h, size)| FileRec { name: n.clone(), hash: h.clone(), size: *size, hints: sf.or(pf).map_or(0, |f| f.hints) });
+                let (final_slot, server_slot) = (&mut final_slots[i], &mut server_slots[i]);
                 match r {
                     Res::Gone => {}
                     Res::Either => {
-                        final_files.push(sf.cloned().unwrap());
-                        server_files.push(sf.cloned().unwrap());
+                        *final_slot = sf.cloned();
+                        *server_slot = sf.cloned();
                     }
                     Res::Upload => {
                         let f = lf.clone().unwrap();
                         log::info!(" - resolve: upload needed: {n}");
                         uploads.push(f.clone());
-                        final_files.push(f);
-                        if let Some(sf) = sf {
-                            server_files.push(sf.clone());
-                        }
+                        *final_slot = Some(f);
+                        *server_slot = sf.cloned();
                     }
                     // A conflict on a file with no CRDT merge: the app downloads the server's copy
                     // as <file>.remote and resolves with choice 2, Theirs (onEntryUpdate
@@ -1013,8 +1025,8 @@ impl Syncer {
                         write_atomic(&self.library.join(n), &data)?;
                         cache.remove(n);
                         out.files_fetched += 1;
-                        final_files.push(f.clone());
-                        server_files.push(f);
+                        *final_slot = Some(f.clone());
+                        *server_slot = Some(f);
                     }
                     Res::Download => {
                         let f = sf.cloned().unwrap();
@@ -1023,8 +1035,8 @@ impl Syncer {
                         write_atomic(&self.library.join(n), &data)?;
                         cache.remove(n);
                         out.files_fetched += 1;
-                        final_files.push(f.clone());
-                        server_files.push(f);
+                        *final_slot = Some(f.clone());
+                        *server_slot = Some(f);
                     }
                     Res::RemoveLocally => {
                         log::info!(" - resolve: remove locally: {n}");
@@ -1033,26 +1045,69 @@ impl Syncer {
                     }
                     Res::RemoveOnServer => {
                         log::info!(" - resolve: remove on server: {n}");
-                        server_files.push(sf.cloned().unwrap());
+                        *server_slot = sf.cloned();
                     }
                     Res::Conflict => {
-                        // .rm and .content: the app merges the server's copy into ours with its
-                        // CRDT resolvers (crdtconflictresolver.cpp), not built. We leave the
-                        // local file alone, upload nothing for it and keep the previous hash, so
-                        // the conflict shows again next run.
                         log::warn!(" - resolve: conflict in file: {n}");
                         out.conflicts.push(n.clone());
-                        conflict = true;
-                        // With no previous record the file is left out of the tree, so the next
-                        // run sees (server, local, none) and a conflict again rather than an
-                        // upload over the server's copy.
-                        final_files.push(sf.cloned().unwrap());
-                        if let Some(pf) = pf {
-                            server_files.push(pf.clone());
+                        let f = sf.cloned().unwrap();
+                        let resolution = if n.ends_with(".content") {
+                            // The app downloads their copy and runs resolveContent with choice
+                            // 2 preset (docs/app/content-merge.md).
+                            let theirs = self.blob(&Child { hash: f.hash.clone(), hints: f.hints, name: f.name.clone(), subfiles: 0, size: f.size }).await?;
+                            out.files_fetched += 1;
+                            let ours = std::fs::read(self.library.join(n))?;
+                            let r = content::resolve(&ours, &theirs, &self.library.join(id), content::Preset::Theirs);
+                            Some((r, theirs))
+                        } else {
+                            None
+                        };
+                        match resolution {
+                            Some((content::Resolution::Theirs, theirs)) => {
+                                log::info!("Resolved choice=2 for {n}");
+                                write_atomic(&self.library.join(n), &theirs)?;
+                                cache.remove(n);
+                                *final_slot = Some(f.clone());
+                                *server_slot = Some(f);
+                            }
+                            Some((content::Resolution::Ours, _)) => {
+                                log::info!("Resolved choice=1 for {n}");
+                                let l = lf.clone().unwrap();
+                                uploads.push(l.clone());
+                                *final_slot = Some(l);
+                                *server_slot = Some(f);
+                            }
+                            Some((content::Resolution::Merged(m), _)) => {
+                                log::info!("Resolved choice=3 for {n}");
+                                write_atomic(&self.library.join(n), &m)?;
+                                cache.remove(n);
+                                let l = FileRec { name: n.clone(), hash: hex::encode(Sha256::digest(&m)), size: m.len() as u64, hints: f.hints };
+                                uploads.push(l.clone());
+                                *final_slot = Some(l);
+                                *server_slot = Some(f);
+                            }
+                            other => {
+                                // .rm (FUN_1400ff950, not built), and .content left unresolved
+                                // or needing the v1 to v2 conversion (not built). We leave the
+                                // local file alone, upload nothing for it and keep the previous
+                                // hash, so the conflict shows again next run.
+                                if let Some((r, _)) = other {
+                                    log::warn!(" - {n} not merged: {r:?}");
+                                }
+                                conflict = true;
+                                unmerged.push(n.clone());
+                                // With no previous record the file is left out of the tree, so
+                                // the next run sees (server, local, none) and a conflict again
+                                // rather than an upload over the server's copy.
+                                *final_slot = Some(f);
+                                *server_slot = pf.cloned();
+                            }
                         }
                     }
                 }
             }
+            let final_files: Vec<FileRec> = final_slots.into_iter().flatten().collect();
+            let server_files: Vec<FileRec> = server_slots.into_iter().flatten().collect();
             if s.is_some() && res.iter().any(|(_, r)| *r == Res::Download) {
                 out.entries_fetched += 1;
             }
@@ -1088,7 +1143,7 @@ impl Syncer {
                     .files
                     .into_iter()
                     .filter_map(|f| {
-                        if !(out.conflicts.contains(&f.name) && crdt_merged(&f.name)) {
+                        if !unmerged.contains(&f.name) {
                             return Some(f);
                         }
                         p.and_then(|p| p.get(&f.name)).cloned()

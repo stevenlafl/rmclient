@@ -382,6 +382,41 @@ async fn local_edits_upload() {
     std::fs::write(lib.join(format!("{doc}/p3.rm")), b"tablet p3").unwrap();
     assert!(a.run(&user).await.unwrap().conflicts.is_empty());
 
+    // A .content changed on both sides is merged as the app merges it (content.rs): the tablet
+    // sets a page's template while the desktop moves the page. The merged file keeps both, goes
+    // up, and the next run is clean.
+    let content = |template: (&str, &str), idx: (&str, &str)| {
+        serde_json::to_vec(&serde_json::json!({
+            "formatVersion": 2,
+            "fileType": "notebook",
+            "cPages": {
+                "uuids": [{"first": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "second": 1}, {"first": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "second": 2}],
+                "pages": [
+                    {"id": "p1", "idx": {"timestamp": idx.0, "value": idx.1}, "template": {"timestamp": template.0, "value": template.1}},
+                    {"id": "p3", "idx": {"timestamp": "1:2", "value": "bb"}},
+                ],
+            },
+        }))
+        .unwrap()
+    };
+    docs.get_mut(doc).unwrap()[0].1 = content(("1:3", "Blank"), ("1:1", "ba"));
+    w.publish(&docs).await;
+    assert!(a.run(&user).await.unwrap().conflicts.is_empty());
+    docs.get_mut(doc).unwrap()[0].1 = content(("1:10", "Grid"), ("1:1", "ba"));
+    w.publish(&docs).await;
+    std::fs::write(lib.join(format!("{doc}.content")), content(("1:3", "Blank"), ("2:11", "bc"))).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.conflicts.clone(), o.files_uploaded), (vec![format!("{doc}.content")], 1), "{o:?}");
+    let merged: serde_json::Value = serde_json::from_slice(&read(&lib, &format!("{doc}.content"))).unwrap();
+    let p1 = merged["cPages"]["pages"].as_array().unwrap().iter().find(|p| p["id"] == "p1").unwrap().clone();
+    assert_eq!((p1["template"]["value"].as_str(), p1["idx"]["value"].as_str()), (Some("Grid"), Some("bc")), "{merged}");
+    let o = a.run(&user).await.unwrap();
+    assert!(o.conflicts.is_empty() && o.files_uploaded == 0, "{o:?}");
+    let mut m = syncer("m");
+    m.run(&user).await.unwrap();
+    assert_eq!(read(&m.library, &format!("{doc}.content")), read(&lib, &format!("{doc}.content")));
+    docs.get_mut(doc).unwrap()[0].1 = read(&lib, &format!("{doc}.content"));
+
     // An emptied library (tree kept) is not a delete: no tombstones, so it all comes back and
     // the root does not move.
     let before = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json::<Vec<[String; 5]>>().await.unwrap().len();
