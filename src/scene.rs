@@ -53,7 +53,11 @@ impl Scene {
                 _ => {}
             }
         }
-        let children = by_parent.into_iter().map(|(p, items)| (p, crate::crdt::order(items))).collect();
+        // Author index to its UUID bytes as read (Uuid2Index); author 0 or a missing index is
+        // all zeros (FUN_140a977d0).
+        let uuids: HashMap<u16, [u8; 16]> = f.authors().map(|a| (a.index, a.uuid)).collect();
+        let uuid = |a: u16| uuids.get(&a).copied().unwrap_or([0; 16]);
+        let children = by_parent.into_iter().map(|(p, items)| (p, crate::crdt::order(items, &uuid))).collect();
         Scene { visible, children, background_visible, paper_size }
     }
 
