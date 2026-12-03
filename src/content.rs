@@ -140,6 +140,18 @@ pub fn pages(content: &[u8], pagedata: &str) -> Vec<(String, Option<i64>)> {
         .collect()
 }
 
+/// Each page's `template` register, in the order of `pages` ("" when absent, which draws
+/// nothing; templates.md section 1.1).
+pub fn page_templates(content: &[u8], pagedata: &str) -> Vec<String> {
+    let mut c = object(content).unwrap_or_default();
+    if format_version(&c) < 2 {
+        convert(&mut c, &templates(pagedata));
+    }
+    let mut pm = PageMap::new();
+    pm.load(c.get("cPages"));
+    pm.live().into_iter().map(|id| pm.pages[id].template.value.clone()).collect()
+}
+
 fn format_version(c: &Map<String, Value>) -> i64 {
     c.get("formatVersion").map_or(1, |v| json_int(v).max(1))
 }

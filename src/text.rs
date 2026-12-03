@@ -109,8 +109,92 @@ pub fn fonts() -> Option<&'static Fonts> {
     .as_ref()
 }
 
+/// A font file of the app's for drawing: shaping (harfrust) and outlines (ab_glyph) from the
+/// same bytes, so glyph ids agree.
+pub struct PaintFont {
+    face: Face,
+    outlines: ab_glyph::FontVec,
+}
+
+/// One shaped glyph: id, pen x and y offset from the run start, and its shaped advance, in
+/// pixels.
+pub struct Glyph {
+    pub id: u16,
+    pub x: f64,
+    pub y: f64,
+    pub adv: f64,
+}
+
+impl PaintFont {
+    /// The app's resource font `file` (e.g. "reMarkableSans-Bold.ttf"), loaded once.
+    pub fn get(file: &str) -> Option<&'static PaintFont> {
+        static CACHE: OnceLock<std::sync::Mutex<HashMap<String, Option<&'static PaintFont>>>> = OnceLock::new();
+        let mut m = CACHE.get_or_init(Default::default).lock().unwrap();
+        *m.entry(file.to_owned()).or_insert_with(|| {
+            let path = resources_dir()?.join(file);
+            let face = Face::load(&path)?;
+            let outlines = ab_glyph::FontVec::try_from_vec(std::fs::read(&path).ok()?).ok()?;
+            Some(Box::leak(Box::new(PaintFont { face, outlines })))
+        })
+    }
+
+    /// Shapes `s` at pixel size `px` (left to right, kerning on).
+    pub fn shape(&self, s: &str, px: f64) -> Vec<Glyph> {
+        let mut buf = Buffer::new();
+        buf.push_str(s);
+        buf.set_direction(Direction::LeftToRight);
+        buf.guess_segment_properties();
+        if shape(&ShaperFont::new(&self.face.font), &mut buf, ShapeOptions::new()).is_err() {
+            return Vec::new();
+        }
+        let k = px / self.face.upem;
+        let mut x = 0.0;
+        let mut out = Vec::new();
+        for (i, p) in buf.glyph_infos().iter().zip(buf.glyph_positions()) {
+            out.push(Glyph { id: i.glyph_id as u16, x: x + f64::from(p.x_offset) * k, y: -f64::from(p.y_offset) * k, adv: f64::from(p.x_advance) * k });
+            x += f64::from(p.x_advance) * k;
+        }
+        out
+    }
+
+    /// The glyph's ink extent in x (min, max) at pixel size `px`, None for a blank glyph.
+    pub fn bounds(&self, id: u16, px: f64) -> Option<(f64, f64)> {
+        use ab_glyph::Font as _;
+        let b = self.outlines.outline(ab_glyph::GlyphId(id))?.bounds;
+        let k = px / self.face.upem;
+        Some((f64::from(b.min.x) * k, f64::from(b.max.x) * k))
+    }
+
+    /// The glyph's nominal advance at pixel size `px` (hmtx).
+    pub fn advance(&self, id: u16, px: f64) -> f64 {
+        use ab_glyph::Font as _;
+        f64::from(self.outlines.h_advance_unscaled(ab_glyph::GlyphId(id))) * px / self.face.upem
+    }
+
+    /// The glyph's outline at pixel size `px`, y down, origin on the baseline: a list of
+    /// contours' segments (line or quadratic or cubic, as the font stores them).
+    pub fn outline(&self, id: u16, px: f64) -> Vec<ab_glyph::OutlineCurve> {
+        use ab_glyph::Font as _;
+        let k = (px / self.face.upem) as f32;
+        let scale = |p: ab_glyph::Point| ab_glyph::point(p.x * k, -p.y * k);
+        self.outlines
+            .outline(ab_glyph::GlyphId(id))
+            .map(|o| {
+                o.curves
+                    .into_iter()
+                    .map(|c| match c {
+                        ab_glyph::OutlineCurve::Line(a, b) => ab_glyph::OutlineCurve::Line(scale(a), scale(b)),
+                        ab_glyph::OutlineCurve::Quad(a, b, c) => ab_glyph::OutlineCurve::Quad(scale(a), scale(b), scale(c)),
+                        ab_glyph::OutlineCurve::Cubic(a, b, c, d) => ab_glyph::OutlineCurve::Cubic(scale(a), scale(b), scale(c), scale(d)),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
 /// RMCLIENT_APP_RESOURCES, else the newest extracted/<version>/qrc of this checkout.
-fn resources_dir() -> Option<PathBuf> {
+pub(crate) fn resources_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("RMCLIENT_APP_RESOURCES") {
         return Some(d.into());
     }

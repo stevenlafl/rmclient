@@ -2,7 +2,8 @@
 //! ExportType 0, 1 and 2. PNG and SVG are one file per page, `<visibleName> - page N.<ext>`, in
 //! the folder ExportTask made; PDF is one file.
 //!
-//! Not drawn yet, as in the viewer: templates, typed text and images, so a page shows less than
+//! Not drawn yet, as in the viewer: typed text and images, and templates on PDF export's note
+//! pages, so a page shows less than
 //! the app's. The vectorizer's raster tracing is the app's in outline (an aliased raster of the
 //! traced set, one even-odd polygon set per colour); its clustering and simplifier were not
 //! traced, so rmclient traces pixel edges and only drops collinear points (looks only).
@@ -483,11 +484,15 @@ pub fn svg_page(page: &Page, landscape: bool, name: &str) -> Result<String> {
     );
     let bg = page.scene.as_ref().is_none_or(|s| s.background_visible);
     if bg {
-        // lambda_3: the background without items (the PDF page; template and typed text not
-        // drawn yet), antialias off.
+        // lambda_3: the background without items (the PDF page and the template; typed text not
+        // drawn yet), antialias off (the template renderer sets its own, FUN_140a0cc70).
         let mut c = Canvas::new(w.max(1) as usize, h.max(1) as usize, 0xffffffff);
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: -x as f64, dy: -y as f64 };
         if let Some(p) = &page.pdf {
-            p.render_tile(&mut c, Xform { m11: 1.0, m22: 1.0, dx: -x as f64, dy: -y as f64 })?;
+            p.render_tile(&mut c, xf)?;
+        }
+        if let Some(t) = &page.template {
+            t.draw(&mut c, xf, page.scene.as_ref().map_or(crate::scene::DEFAULT_PAPER, |s| s.paper()));
         }
         let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes(&c)?);
         s += &format!("<image x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" xlink:href=\"data:image/png;base64,{b64}\"/>\n");
@@ -595,6 +600,7 @@ pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_pa
             (None, true) => anyhow::bail!("Failed to find {}.pdf", doc.id),
             _ => (None, b.FPDF_CreateNewDocument()),
         };
+        let mut fonts = std::collections::HashMap::new();
         let res = (|| -> Result<()> {
             for (k, &i) in list.iter().enumerate() {
                 anyhow::ensure!(i < doc.pages.len(), "invalid page while exporting.. {i}/{}", doc.pages.len());
@@ -650,6 +656,11 @@ pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_pa
                     _ => -rect.0,
                 };
                 let xf = PdfXf { dx, rot: if src.is_some() { b.FPDFPage_GetRotation(pg) } else { 0 }, bx: bxf };
+                // createNotePageInTarget: the template as vectors over R, before the ink.
+                if src.is_none() && bg && let Some(t) = &page.template {
+                    let paper = page.scene.as_ref().map_or(crate::scene::DEFAULT_PAPER, |s| s.paper());
+                    add_template(b, target, pg, &t.prims(rect, paper), &xf, &mut fonts);
+                }
                 if let Some(sc) = &page.scene {
                     // Grow the page boxes by 5 mm around ink that overflows (PDF pages only).
                     if src.is_some()
@@ -687,6 +698,9 @@ pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_pa
             anyhow::ensure!(b.FPDF_SaveAsCopy(target, &mut sink.fw, flags) != 0, "saving the PDF failed");
             Ok(sink.out)
         });
+        for f in fonts.into_values().flatten() {
+            b.FPDFFont_Close(f);
+        }
         b.FPDF_CloseDocument(target);
         if let Some(o) = orig {
             b.FPDF_CloseDocument(o);
@@ -696,6 +710,104 @@ pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_pa
 }
 
 /// The PDF painter (vtable 0x140ffde98): one path object per vectorizer path.
+/// A template drawn by QPainter into the note page's QPdfWriter (resolution 227, so one scene
+/// unit is K points). APPROX: Qt writes opaque non-cosmetic pens as PDF strokes but outlines
+/// cosmetic and translucent ones into fills; every stroke here is a PDF stroke of the same
+/// width and dash. Texts are TrueType text objects in the app's font, as QPdfWriter embeds it.
+unsafe fn add_template(
+    b: &dyn pdfium_render::prelude::PdfiumLibraryBindings,
+    doc: pdfium_render::prelude::FPDF_DOCUMENT,
+    pg: pdfium_render::prelude::FPDF_PAGE,
+    prims: &[crate::template::Prim],
+    xf: &PdfXf,
+    fonts: &mut std::collections::HashMap<&'static str, Option<pdfium_render::prelude::FPDF_FONT>>,
+) {
+    use crate::template::{Prim, Seg};
+    let k = PdfXf::K;
+    let rgba = |c: u32| ((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff, c >> 24);
+    // SAFETY: pg is a loaded page of doc; every object made here is handed to it.
+    unsafe {
+        let trace = |obj, segs: &[Seg]| {
+            for s in segs {
+                match *s {
+                    Seg::M(x, y) => {
+                        let (u, v) = xf.map(x, y);
+                        b.FPDFPath_MoveTo(obj, u as f32, v as f32);
+                    }
+                    Seg::L(x, y) => {
+                        let (u, v) = xf.map(x, y);
+                        b.FPDFPath_LineTo(obj, u as f32, v as f32);
+                    }
+                    Seg::C(x1, y1, x2, y2, x3, y3) => {
+                        let (p, q, r) = (xf.map(x1, y1), xf.map(x2, y2), xf.map(x3, y3));
+                        b.FPDFPath_BezierTo(obj, p.0 as f32, p.1 as f32, q.0 as f32, q.1 as f32, r.0 as f32, r.1 as f32);
+                    }
+                    Seg::Z => {
+                        b.FPDFPath_Close(obj);
+                    }
+                }
+            }
+        };
+        for p in prims {
+            match p {
+                Prim::Stroke { segs, color, width, dash, .. } => {
+                    let obj = b.FPDFPageObj_CreateNewPath(0.0, 0.0);
+                    if obj.is_null() {
+                        continue;
+                    }
+                    let (r, g, bl, a) = rgba(*color);
+                    b.FPDFPageObj_SetStrokeColor(obj, r, g, bl, a);
+                    b.FPDFPath_SetDrawMode(obj, 0, 1);
+                    // QPdf::Stroker: a zero width becomes 0.1 and its dashes grow tenfold.
+                    let w = if *width < 0.0001 { 0.1 } else { *width };
+                    b.FPDFPageObj_SetStrokeWidth(obj, (w * k) as f32);
+                    b.FPDFPageObj_SetLineCap(obj, 2);
+                    b.FPDFPageObj_SetLineJoin(obj, 2);
+                    if *dash {
+                        let d = [(13.0 * k) as f32, (17.0 * k) as f32];
+                        b.FPDFPageObj_SetDashArray(obj, d.as_ptr(), 2, 0.0);
+                    }
+                    trace(obj, segs);
+                    b.FPDFPage_InsertObject(pg, obj);
+                }
+                Prim::Fill { segs, color, .. } => {
+                    let obj = b.FPDFPageObj_CreateNewPath(0.0, 0.0);
+                    if obj.is_null() {
+                        continue;
+                    }
+                    let (r, g, bl, a) = rgba(*color);
+                    b.FPDFPageObj_SetFillColor(obj, r, g, bl, a);
+                    b.FPDFPath_SetDrawMode(obj, 1, 0);
+                    trace(obj, segs);
+                    b.FPDFPage_InsertObject(pg, obj);
+                }
+                Prim::Text { text, size, color, x, y, rot, bold, italic } => {
+                    let file = crate::template::font_file(*bold, *italic);
+                    let font = *fonts.entry(file).or_insert_with(|| {
+                        let bytes = std::fs::read(crate::text::resources_dir()?.join(file)).ok()?;
+                        // FPDF_FONT_TRUETYPE, CID font (the text is any Unicode).
+                        let f = b.FPDFText_LoadFont(doc, bytes.as_ptr(), bytes.len() as u32, 2, 1);
+                        (!f.is_null()).then_some(f)
+                    });
+                    let Some(font) = font else { continue };
+                    let obj = b.FPDFPageObj_CreateTextObj(doc, font, (f64::from(*size) * k) as f32);
+                    if obj.is_null() {
+                        continue;
+                    }
+                    b.FPDFText_SetText_str(obj, text);
+                    let (r, g, bl, a) = rgba(*color);
+                    b.FPDFPageObj_SetFillColor(obj, r, g, bl, a);
+                    // Clockwise in the scene (y down) is clockwise on the page (y up).
+                    let (sn, cs) = rot.to_radians().sin_cos();
+                    let (u, v) = xf.map(*x, *y);
+                    b.FPDFPageObj_Transform(obj, cs, -sn, sn, cs, u, v);
+                    b.FPDFPage_InsertObject(pg, obj);
+                }
+            }
+        }
+    }
+}
+
 unsafe fn add_path(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, pg: pdfium_render::prelude::FPDF_PAGE, p: &VPath, xf: &PdfXf) {
     // SAFETY: pg is a loaded page; the object is handed to it by InsertObject.
     unsafe {
@@ -784,7 +896,7 @@ mod tests {
 
     #[test]
     fn page_rect_follows_section_6() {
-        let blank = Page { scene: None, pdf: None };
+        let blank = Page { scene: None, pdf: None, template: None };
         assert_eq!(page_rect(&blank, false), (-702, 0, 1404, 1872));
         assert_eq!(page_rect(&blank, true), (-936, 0, 1872, 1404));
         assert_eq!(page_path(Path::new("/x"), "Notes v1.2", 3, "png"), Path::new("/x/Notes v1_2 - page 3.png"));
@@ -827,6 +939,16 @@ mod tests {
         assert!((pages[1].0 - 445.32).abs() < 0.01 && (pages[1].1 - 593.76).abs() < 0.01, "{pages:?}");
         assert!(pages[0].2 > 0, "ink paths on the first page");
         assert_eq!(pages[1].2, 0, "an empty page has no objects");
+        // With a template, the note page carries it as vectors and text (needs the app's
+        // resources).
+        if crate::text::resources_dir().is_some_and(|d| d.join("templates").is_dir()) {
+            std::fs::write(dir.join(format!("{nb}.pagedata")), "Blank\nP Week US\n").unwrap();
+            let out = pdf_document(&Doc::open(&dir, nb), false, None, false).unwrap();
+            std::fs::write(std::env::temp_dir().join(format!("rmclient-template-{}.pdf", std::process::id())), &out).ok();
+            let pages = inspect(&out);
+            assert!(pages[1].2 > 0, "the planner's lines and labels: {pages:?}");
+            std::fs::remove_file(dir.join(format!("{nb}.pagedata"))).unwrap();
+        }
         // A PDF: its page kept at its size, with the ink added; a page added on the tablet
         // (redirection -1) becomes a note page.
         std::fs::write(dir.join(format!("{pd}.pdf")), crate::pdf::tests::square_pdf()).unwrap();
@@ -892,7 +1014,7 @@ mod tests {
     fn svg_of_a_fixture_page() {
         let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Color_and_tool_v3.14.4.rm");
         let f = crate::lines::File::read(&std::fs::read(p).unwrap()).unwrap();
-        let page = Page { scene: Some(Scene::from_file(&f)), pdf: None };
+        let page = Page { scene: Some(Scene::from_file(&f)), pdf: None, template: None };
         let s = svg_page(&page, false, "A <b>").unwrap();
         assert!(s.starts_with("<svg width=\"1620\" height=\"2160\" viewBox=\"-810 0 1620 2160\" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"><title>A &lt;b&gt;</title>\\n<image x=\"-810\" y=\"0\""), "{}", &s[..300]);
         assert!(s.ends_with("\"/></g>\n</svg>"));
@@ -904,7 +1026,7 @@ mod tests {
         // round and round.
         let page = |f: &str| {
             let f = crate::lines::File::read(&std::fs::read(format!("{}/tests/data/rm/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
-            Page { scene: Some(Scene::from_file(&f)), pdf: None }
+            Page { scene: Some(Scene::from_file(&f)), pdf: None, template: None }
         };
         let s = svg_page(&page("More_color_highlight_shader_v3.15.4.2.rm"), false, "x").unwrap();
         assert!(s.contains("<g><path style=\"mix-blend-mode: darken\" fill=\"none\" stroke=\"#"), "highlighter");

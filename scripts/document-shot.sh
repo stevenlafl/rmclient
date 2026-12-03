@@ -4,7 +4,7 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release --bin rmclient --example import) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
 # whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
@@ -13,7 +13,9 @@
 # and password opens it, which shows the password dialog; imported runs the library's PDF
 # import (examples/import.rs) on the generated page, as "Report.pdf", before desk B syncs;
 # export opens the Export dialog on the notebook; limited-select selects a badged tile in Limited
-# mode, which shows "Cloud limit reached".
+# mode, which shows "Cloud limit reached"; templates opens a notebook of empty pages, one per
+# template kind (lines, grid, hexagons, calligraphy, a planner with text, Isometric), at page
+# $PAGE (0-based, default 0; needs the app's resources, scripts/extract.sh).
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -50,14 +52,16 @@ content() { # fileType, page ids...
   local t=$1; shift
   python3 -I -c 'import json,sys
 t,ids,u=sys.argv[1],sys.argv[3:],sys.argv[2]
-idx=["ba","bb","bc","bd"]
+idx=["ba","bb","bc","bd","be","bf"]
 pages=[{"id":p,"idx":{"timestamp":"1:2","value":idx[i]}} for i,p in enumerate(ids)]
+tpl=[t for t in __import__("os").environ.get("TEMPLATES","").split(",") if t]
+for p,t in zip(pages,tpl): p["template"]={"timestamp":"1:2","value":t}
 if t=="pdf":
     for i,p in enumerate(pages): p["redir"]={"timestamp":"1:2","value":i}
 print(json.dumps({"fileType":t,"formatVersion":2,"pageCount":len(ids),
   "cPages":{"pages":pages,"uuids":[{"first":u,"second":1}]}}))' "$t" "$U" "$@"
 }
-meta() { printf '{"visibleName":"%s","type":"DocumentType","parent":"","lastModified":"1700000000000","lastOpenedPage":0}' "$1"; }
+meta() { printf '{"visibleName":"%s","type":"DocumentType","parent":"","lastModified":"1700000000000","lastOpenedPage":%s}' "$1" "${2:-0}"; }
 meta "Colours and tools" >"$LIB/$NB.metadata"
 content notebook p1 p2 >"$LIB/$NB.content"
 mkdir -p "$LIB/$NB"
@@ -99,12 +103,17 @@ if [ "$WHICH" = locked ] || [ "$WHICH" = password ]; then
   printf '{"fileType":"pdf","formatVersion":1,"lockedByPassword":true,"originalPageCount":1,"pageCount":1,"pages":["l1"],"redirectionPageMap":[0]}' >"$LIB/$LOCK.content"
   mutool clean -E aes-128 -U secret -O owner "$LIB/$PDF.pdf" "$LIB/$LOCK.pdf"
 fi
+TPL=66666666-6666-4666-8666-666666666666
+if [ "$WHICH" = templates ]; then
+  meta "Templates" "${PAGE:-0}" >"$LIB/$TPL.metadata"
+  TEMPLATES="P Lines small,P Grid medium,P Hexagon small,P Calligraphy large,P Week US,Isometric" content notebook t1 t2 t3 t4 t5 t6 >"$LIB/$TPL.content"
+fi
 if [ "$WHICH" = imported ]; then
   cp "$LIB/$PDF.pdf" "$W/Report.pdf"
   "$C/target/release/examples/import" "$LIB" "$W/Report.pdf" >/dev/null
 fi
 prof b sync >/dev/null
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL
 kwin_wayland --virtual --socket wayland-rmdoc --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
 KP=$!
 trap 'kill $BP $KP 2>/dev/null; sleep 0.5; rm -rf "${W:?}"' EXIT

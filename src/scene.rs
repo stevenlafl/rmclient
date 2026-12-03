@@ -230,6 +230,7 @@ fn draw_line(r: &mut Renderer, l: &Line, tool: u32, color: u32) {
 pub struct Page {
     pub scene: Option<Scene>,
     pub pdf: Option<crate::pdf::OpenPage>,
+    pub template: Option<std::sync::Arc<crate::template::Template>>,
 }
 
 /// A document's files, opened once: its pages in order and, for a PDF, the file's bytes.
@@ -237,6 +238,8 @@ pub struct Doc {
     pub dir: std::path::PathBuf,
     pub id: String,
     pub pages: Vec<(String, Option<i64>)>,
+    /// Each page's template name (cPages `template`).
+    pub templates: Vec<String>,
     pub is_pdf: bool,
     pub pdf: Option<std::sync::Arc<Vec<u8>>>,
     /// The password a locked PDF was unlocked with (memory only, pdf-password.md 2).
@@ -248,13 +251,14 @@ impl Doc {
         let content = std::fs::read(dir.join(format!("{id}.content"))).unwrap_or_default();
         let pagedata = std::fs::read_to_string(dir.join(format!("{id}.pagedata"))).unwrap_or_default();
         let pages = crate::content::pages(&content, &pagedata);
+        let templates = crate::content::page_templates(&content, &pagedata);
         let read_type = serde_json::from_slice::<serde_json::Value>(&content)
             .ok()
             .and_then(|v| v["fileType"].as_str().map(String::from))
             .unwrap_or_default();
         let is_pdf = crate::library::file_type(dir, id, &read_type) == crate::library::FileType::Pdf;
         let pdf = if is_pdf { std::fs::read(dir.join(format!("{id}.pdf"))).ok().map(std::sync::Arc::new) } else { None };
-        Doc { dir: dir.into(), id: id.into(), pages, is_pdf, pdf, password: None }
+        Doc { dir: dir.into(), id: id.into(), pages, templates, is_pdf, pdf, password: None }
     }
 
     /// The source PDF page behind page `i`, if any. An unset redir is -1, a note page: the
@@ -295,7 +299,11 @@ impl Doc {
             },
             _ => None,
         };
-        (Page { scene, pdf }, err)
+        // The template is loaded once the page's paper size is known (FUN_140558ea0 sets the
+        // size, then FUN_140562980 loads the page and its template).
+        let paper = scene.as_ref().map(|s| s.paper()).unwrap_or(DEFAULT_PAPER);
+        let template = self.templates.get(i).and_then(|n| crate::template::for_page(n, paper));
+        (Page { scene, pdf, template }, err)
     }
 }
 
@@ -312,12 +320,16 @@ impl Page {
     }
 
     /// One tile, in the order of FUN_1408a98a0: the paper (white, or the PDF raster with white
-    /// around it), the template (not drawn yet), root text (not drawn yet), then the tree.
+    /// around it), the template, root text (not drawn yet), then the tree.
     pub fn draw(&self, tile: &mut Canvas, xf: Xform) -> anyhow::Result<()> {
         tile.px.fill(0xffffffff);
         let bg = self.scene.as_ref().is_none_or(|s| s.background_visible);
         if bg && let Some(p) = &self.pdf {
             p.render_tile(tile, xf)?;
+        }
+        if bg && let Some(t) = &self.template {
+            let paper = self.scene.as_ref().map(|s| s.paper()).unwrap_or(DEFAULT_PAPER);
+            t.draw(tile, xf, paper);
         }
         if let Some(s) = &self.scene {
             s.draw_tree(tile, xf);

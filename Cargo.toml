@@ -35,3 +35,6 @@ roxmltree = "0.21.2"
 clap = { version = "4.6.10", features = ["derive"] }
 size = "=0.5.0"
 harfrust = "0.15"
+# Already in the tree through eframe: path filling and stroking, and glyph outlines.
+tiny-skia = "0.11"
+ab_glyph = "0.2"
