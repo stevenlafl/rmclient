@@ -103,21 +103,20 @@ pub async fn text(path: &str) -> Result<String, DownloadError> {
 /// (docs/traces/recovery-runtime.md Q5). The status is not checked, so an error page is saved
 /// like any object. Progress goes to stdout at most every 100 ms, then the `Downloaded:` line.
 /// Each failure builds the variant the exe does (docs/app/recovery-flash.md section 5).
-pub async fn download(tracer: &Tracer, path: &str) -> Result<PathBuf, Error> {
-    let dl = Error::Download;
+pub async fn download(tracer: &Tracer, path: &str) -> Result<PathBuf, DownloadError> {
     // 0x1402f913a.
-    let c = client().map_err(|e| dl(DownloadError::Reqwest(e)))?;
+    let c = client().map_err(DownloadError::Reqwest)?;
     // 0x1402f9709: the error's Debug (0x140263260) as text.
-    let r = c.get(format!("{}/{path}", bucket())).send().await.map_err(|e| dl(DownloadError::Anyhow(format!("{e:?}"))))?;
+    let r = c.get(format!("{}/{path}", bucket())).send().await.map_err(|e| DownloadError::Anyhow(format!("{e:?}")))?;
     // public_access.rs:248 and 239.
     tracer.event(Level::Debug, PUBLIC_ACCESS, &format!("Download object response: {r:?}"), &[]);
     // Path::file_name (FUN_140433830), None is Other (0x1402f99d8).
-    let name = Path::new(path).file_name().ok_or(dl(DownloadError::Other))?.to_os_string();
+    let name = Path::new(path).file_name().ok_or(DownloadError::Other)?.to_os_string();
     // FUN_140349e30 with no folder given: FUN_14015e110's, else Destination.
-    let dir = destination()?;
+    let dir = artifacts_dir().map_err(|e| DownloadError::Destination(e.to_string()))?;
     let target = dir.join(&name);
     // The body's exact size hint, else Other (0x1402fa490).
-    let total = r.content_length().ok_or(dl(DownloadError::Other))?;
+    let total = r.content_length().ok_or(DownloadError::Other)?;
     let name = name.to_string_lossy();
     tracer.event(Level::Debug, PUBLIC_ACCESS, &format!("Need to download {}: {name}", size::Size::from_bytes(total)), &[]);
     let mut r = r;
@@ -143,7 +142,7 @@ pub async fn download(tracer: &Tracer, path: &str) -> Result<PathBuf, Error> {
         // short (docs/app/recovery-flash.md section 7). print_pending puts it there.
         Err(e) => {
             *PENDING.lock().unwrap() = Some(last);
-            return Err(dl(e));
+            return Err(e);
         }
     }
     Ok(target)
@@ -153,7 +152,7 @@ pub async fn download(tracer: &Tracer, path: &str) -> Result<PathBuf, Error> {
 static PENDING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Prints a failed download's final line, if one is waiting (after recovery.rs:473/539 or
-/// 493/559, as the exe's detached progress task lands).
+/// 493/559, or after `bmap-download`, as the exe's detached progress task lands).
 pub fn print_pending() {
     if let Some(l) = PENDING.lock().unwrap().take() {
         trace::print(&l);
@@ -278,7 +277,7 @@ pub async fn uuu(tracer: &Tracer, over: Option<&str>) -> Result<PathBuf, Error> 
         &format!("uuu to be downloaded from site: <{}> path: <{path}>", bucket()),
         &[],
     );
-    let p = download(tracer, &path).await?;
+    let p = download(tracer, &path).await.map_err(Error::Download)?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).map_err(Error::Io)?;
     Ok(p)
@@ -344,9 +343,16 @@ pub async fn images(tracer: &Tracer, reset: bool, usbpath: Option<&str>) -> Resu
     for suffix in image_files(reset) {
         let p = download(tracer, &image_path(&version, product, suffix)).await;
         if *suffix == ".wic.bmap" {
-            trace::print(&format!("bmap-download, {:?}\n", p.as_ref().map(|_| ())));
+            // 0x1402f6585 to 0x1402f6654: the exe prints the download's own Result with Debug
+            // (0x14030add0: `Ok(<path Debug>)` or `Err(<variant>)`) and drops it either way, so
+            // a failed block map is not an error and reset goes on to -imx-boot; uuu finds the
+            // file by its folder (-bmap). The final line of a failed one lands after this print,
+            // as it lands after the ERROR event elsewhere.
+            trace::print(&format!("bmap-download, {p:?}\n"));
+            print_pending();
+            continue;
         }
-        got.push(p?);
+        got.push(p.map_err(Error::Download)?);
     }
     let imx = got.pop().expect("-imx-boot is last");
     Ok((dev, got.swap_remove(0), imx))

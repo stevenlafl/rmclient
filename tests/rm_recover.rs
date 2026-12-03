@@ -219,9 +219,35 @@ fn reset_downloads_the_disk_image_and_a_failed_step_stops_the_run() {
     let calls = r.calls();
     assert_eq!(calls.len(), 4, "{calls:?}");
     assert!(calls[3].contains("-bmap -b") && calls[3].contains(".wic.zst/* -raw2sparse"));
-    assert!(out.contains("bmap-download, Ok(())"));
+    let n = "remarkable-production-image-3.28.0.172-chiappa-public";
+    let bmap = r.tmp.join(format!("reMarkable/data/{n}.wic.bmap"));
+    assert!(out.contains(&format!("bmap-download, Ok({bmap:?})\n")), "{out}");
     assert!(json_lines(&out).iter().any(|e| e["level"] == "ERROR"));
     assert!(!out.contains("Device has restarted"));
+    let _ = std::fs::remove_dir_all(&r.root);
+}
+
+/// The exe prints the block map's download result and drops it (0x1402f6585 to 0x1402f6654):
+/// a failed .wic.bmap is no error, its final line follows the print, and reset goes on to
+/// -imx-boot and the flash.
+#[test]
+fn a_failed_block_map_is_printed_and_dropped() {
+    let r = rig("bmapcut");
+    device(&r.sysfs, "3-1.4", "2edd", "0140");
+    let n = "remarkable-production-image-3.28.0.172-chiappa-public";
+    let dir = format!("device/3.28.0.172/public/chiappa/{n}");
+    put(&r.root.join(format!("bucket/{dir}/{n}.wic.bmap.mode")), b"short");
+    let uuu = r.uuu.to_string_lossy().into_owned();
+    let (ok, out) = r.run(&["--trace-json", "--delay", "0", "--uuu", &uuu, "reset"], "flash-all-sdps");
+    assert!(!ok, "{out}");
+    let data = r.tmp.join("reMarkable/data");
+    let print = out.find("bmap-download, Err(Stream)\n").expect(&out);
+    let last = out.find(&format!("Downloaded: 5 bytes to {}", data.join(format!("{n}.wic.bmap")).display())).expect(&out);
+    let boot = out.find(&format!("Downloaded: 4 bytes to {}", data.join(format!("{n}-imx-boot")).display())).expect(&out);
+    assert!(print < last && last < boot, "{out}");
+    let calls = r.calls();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert!(calls[3].contains("-bmap -b") && calls[3].contains(".wic.zst/* -raw2sparse"));
     let _ = std::fs::remove_dir_all(&r.root);
 }
 
