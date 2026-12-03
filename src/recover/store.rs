@@ -150,6 +150,8 @@ async fn body(r: &mut reqwest::Response, target: &Path, total: u64, got: &mut u6
     let mut avg = RunningAverage::new();
     while let Some(chunk) = r.chunk().await.map_err(|_| DownloadError::Stream)? {
         f.write_all(&chunk).await.map_err(DownloadError::Io)?;
+        // The watch value grows only once the whole chunk is written (send_modify at
+        // 0x1402fb2ad, after the write loop at 0x1402fb1c0), so a failed write is not counted.
         *got += chunk.len() as u64;
         let now = std::time::Instant::now();
         avg.insert(now, chunk.len() as u64);
