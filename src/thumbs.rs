@@ -16,10 +16,10 @@ pub fn folder(dir: &Path, id: &str) -> PathBuf {
 }
 
 /// The thumbnail to show for page `index` (FUN_1406696a0, pageThumbnailPath FUN_140841b60):
-/// `<pageId>.png`, else `<index>.png` ("Falled back to index-based thumbnail"; the app also
-/// checks a Document flag, FUN_14065fde0, not traced), and for an EPUB's first page
-/// `cover.png` when it exists.
-pub fn existing(dir: &Path, id: &str, index: usize, page_id: Option<&str>, epub: bool) -> Option<PathBuf> {
+/// `<pageId>.png`, else, when `index_fallback` (library::index_thumbnails), `<index>.png`
+/// ("Falled back to index-based thumbnail"), and for an EPUB's first page `cover.png` when it
+/// exists.
+pub fn existing(dir: &Path, id: &str, index: usize, page_id: Option<&str>, epub: bool, index_fallback: bool) -> Option<PathBuf> {
     let f = folder(dir, id);
     if epub && index == 0 {
         let c = f.join("cover.png");
@@ -30,12 +30,12 @@ pub fn existing(dir: &Path, id: &str, index: usize, page_id: Option<&str>, epub:
     if let Some(p) = page_id.map(|p| f.join(format!("{p}.png"))).filter(|p| p.is_file()) {
         return Some(p);
     }
-    Some(f.join(format!("{index}.png"))).filter(|p| p.is_file())
+    Some(f.join(format!("{index}.png"))).filter(|p| index_fallback && p.is_file())
 }
 
 /// QSize::scaled(target, mode) with integer arithmetic: KeepAspectRatio fits inside,
 /// KeepAspectRatioByExpanding covers the target.
-fn scaled(w: usize, h: usize, tw: usize, th: usize, expand: bool) -> (usize, usize) {
+pub(crate) fn scaled(w: usize, h: usize, tw: usize, th: usize, expand: bool) -> (usize, usize) {
     if w == 0 || h == 0 {
         return (tw, th);
     }
@@ -254,6 +254,25 @@ pub fn load(path: &Path) -> Result<(usize, usize, Vec<u8>)> {
 mod tests {
     use super::*;
 
+    /// The index fallback follows FUN_14065fde0: closed for a document whose `pages` list has
+    /// ids, open for one without (cPages only) or with an empty id.
+    #[test]
+    fn index_thumbnails_follow_the_pages_list() {
+        use crate::library::index_thumbnails;
+        use serde_json::json;
+        assert!(!index_thumbnails(&json!({"pages": ["a", "b"]})));
+        assert!(index_thumbnails(&json!({"cPages": {"pages": [{"id": "a"}]}})));
+        assert!(index_thumbnails(&json!({"pages": []})));
+        assert!(index_thumbnails(&json!({"pages": ["a", ""]})));
+        assert!(index_thumbnails(&json!({"pages": ["a", 3]})), "a number's toString is empty");
+        let dir = std::env::temp_dir().join(format!("rmclient-thumbs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(folder(&dir, "D")).unwrap();
+        std::fs::write(folder(&dir, "D").join("0.png"), b"x").unwrap();
+        assert!(existing(&dir, "D", 0, Some("p"), false, true).is_some());
+        assert!(existing(&dir, "D", 0, Some("p"), false, false).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn qsize_scaled_modes() {
         assert_eq!(scaled(1404, 1872, 384, 512, true), (384, 512));
@@ -286,14 +305,14 @@ mod tests {
         let doc = scene::Doc::open(&t, id);
         let p = generate(&doc, 0).unwrap();
         assert_eq!(p, folder(&t, id).join("cover.png"));
-        assert_eq!(existing(&t, id, 0, Some("p0"), true).as_deref(), Some(p.as_path()));
+        assert_eq!(existing(&t, id, 0, Some("p0"), true, true).as_deref(), Some(p.as_path()));
         let (w, h, px) = load(&p).unwrap();
         assert_eq!((w, h, &px[..4]), (600, 900, &[200, 10, 10, 255][..]));
         assert!(!folder(&t, id).join("cover.png.tmp").exists());
         // Page 1 has the "Blank" template the format 1 conversion gives, so the scene branch,
         // and no source page (no redirection map): white at the thumbnail size.
         let p1 = generate(&doc, 1).unwrap();
-        assert_eq!(existing(&t, id, 1, Some("p1"), true).as_deref(), Some(p1.as_path()));
+        assert_eq!(existing(&t, id, 1, Some("p1"), true, true).as_deref(), Some(p1.as_path()));
         let (w, h, px) = load(&p1).unwrap();
         assert_eq!((w, h), (384, 512));
         assert!(px.iter().all(|&b| b == 255));
@@ -312,9 +331,9 @@ mod tests {
         .unwrap();
         std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Color_and_tool_v3.14.4.rm"), t.join(id).join("p1.rm")).unwrap();
         let doc = scene::Doc::open(&t, id);
-        assert!(existing(&t, id, 0, Some("p1"), false).is_none());
+        assert!(existing(&t, id, 0, Some("p1"), false, true).is_none());
         let p = generate(&doc, 0).unwrap();
-        assert_eq!(existing(&t, id, 0, Some("p1"), false).as_deref(), Some(p.as_path()));
+        assert_eq!(existing(&t, id, 0, Some("p1"), false, true).as_deref(), Some(p.as_path()));
         let (w, h, px) = load(&p).unwrap();
         assert_eq!((w, h), (384, 512));
         assert!(px.chunks(4).any(|c| c[..3] != [255, 255, 255]), "ink drawn");

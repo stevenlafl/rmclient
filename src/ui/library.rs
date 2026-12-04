@@ -1720,7 +1720,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let e = |id: &str, name: &str, kind, parent: &str| Entry {
             id: id.into(), name: name.into(), kind, file_type: FileType::Notebook, parent: parent.into(), pinned: false,
-            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1, locked_by_password: false,
+            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), index_thumbnails: true, cover_page_number: -1, locked_by_password: false,
         };
         let all = vec![
             e("d", "Drafts", Kind::Collection, ""),
@@ -1866,7 +1866,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let e = |id: &str, kind, ft, parent: &str, pinned| Entry {
             id: id.into(), name: id.into(), kind, file_type: ft, parent: parent.into(), pinned,
-            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1, locked_by_password: false,
+            page_count: 1, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), index_thumbnails: true, cover_page_number: -1, locked_by_password: false,
         };
         let all = vec![
             e("dir", Kind::Collection, FileType::Undefined, "", true),
@@ -1897,7 +1897,7 @@ mod tests {
         use crate::library::{FileType, Kind};
         let dir = |id: &str, parent: &str, pinned| Entry {
             id: id.into(), name: id.to_uppercase(), kind: Kind::Collection, file_type: FileType::Undefined,
-            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1, locked_by_password: false,
+            parent: parent.into(), pinned, page_count: 0, last_opened_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), index_thumbnails: true, cover_page_number: -1, locked_by_password: false,
         };
         let mut all = vec![dir("a", "", false), dir("b", "a", true), dir("t", TRASH_ID, false)];
         let mut l = Library::default();

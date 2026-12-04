@@ -53,7 +53,7 @@ impl Covers {
         }
         let dir = self.dir.clone()?;
         let pid = e.page_ids.get(index).map(String::as_str);
-        let Some(path) = crate::thumbs::existing(&dir, &e.id, index, pid, e.file_type == FileType::Ebook) else {
+        let Some(path) = crate::thumbs::existing(&dir, &e.id, index, pid, e.file_type == FileType::Ebook, e.index_thumbnails) else {
             if index < e.page_ids.len().max(1) {
                 let scene = pid.and_then(|p| held.get(p).map(|b| (p.to_string(), b.clone())));
                 self.queue(ctx, &dir, &e.id, index, scene);
@@ -125,9 +125,42 @@ impl Covers {
 /// Draws a thumbnail into `r` the way PageThumbnail's Image does: PreserveAspectFit,
 /// vertically centred.
 pub fn paint(ui: &egui::Ui, r: egui::Rect, tex: &TextureHandle) {
+    let ppp = ui.ctx().pixels_per_point();
+    let req = ((r.width() * ppp).round() as usize, (r.height() * ppp).round() as usize);
     let [w, h] = tex.resolution();
-    let s = (r.width() / w as f32).min(r.height() / h as f32);
-    let size = egui::vec2(w as f32 * s, h as f32 * s);
+    let (cw, ch) = crop(w, h, req);
+    let s = (r.width() / cw as f32).min(r.height() / ch as f32);
+    let size = egui::vec2(cw as f32 * s, ch as f32 * s);
     let rect = egui::Rect::from_center_size(r.center(), size);
-    ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(cw as f32 / w as f32, ch as f32 / h as f32));
+    ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
+}
+
+/// ThumbnailImageProvider::requestImage (FUN_140603df0): with a requested size (the Image's
+/// sourceSize, its item size) and a portrait image (height > width), the requested size is
+/// fitted inside the image keeping its aspect (QSize::scaled, KeepAspectRatio) and the image
+/// is cut to that from the top-left (QImage::copy(0, 0, min, min)). Then it is scaled down
+/// smoothly, keeping the aspect, if still larger than the requested size, and the Image fits
+/// it (PreserveAspectFit, centred), which `paint` does. The mono branch (scaledToWidth, then
+/// Format_Mono with MonoOnly) is never taken on desktop: no QML sets `monochrome`.
+pub(crate) fn crop(w: usize, h: usize, req: (usize, usize)) -> (usize, usize) {
+    if req.0 == 0 || req.1 == 0 || h <= w {
+        return (w, h);
+    }
+    let (ow, oh) = crate::thumbs::scaled(req.0, req.1, w, h, false);
+    (w.min(ow), h.min(oh))
+}
+
+#[cfg(test)]
+mod tests {
+    /// requestImage's crop (FUN_140603df0): a square cell keeps the page's top square, a cell
+    /// narrower than the page keeps its left part, a landscape image or no size keeps all.
+    #[test]
+    fn portrait_thumbnails_crop_from_the_top_left() {
+        assert_eq!(super::crop(384, 512, (200, 200)), (384, 384));
+        assert_eq!(super::crop(384, 512, (300, 500)), (307, 512));
+        assert_eq!(super::crop(384, 512, (384, 512)), (384, 512));
+        assert_eq!(super::crop(512, 384, (200, 200)), (512, 384));
+        assert_eq!(super::crop(384, 512, (0, 200)), (384, 512));
+    }
 }

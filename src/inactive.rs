@@ -168,6 +168,7 @@ mod tests {
             tags: vec![],
             page_tags: vec![],
             page_ids: vec![],
+            index_thumbnails: true,
         }
     }
 

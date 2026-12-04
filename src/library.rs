@@ -71,6 +71,9 @@ pub struct Entry {
     pub page_tags: Vec<(String, String, i64)>,
     /// The visible pages' ids in order (see `page_ids`).
     pub page_ids: Vec<String>,
+    /// Whether a missing page thumbnail may fall back to `<index>.png`: FUN_14065fde0 is false
+    /// (see `index_thumbnails`).
+    pub index_thumbnails: bool,
 }
 
 /// FUN_1406651d0 through FUN_14083df70: a document's size when `.content` has no sizeInBytes.
@@ -117,7 +120,7 @@ pub fn parse_metadata(id: &str, text: &[u8]) -> Option<Entry> {
         pinned: v["pinned"].as_bool().unwrap_or(false),
         tags: Vec::new(),
         page_tags: Vec::new(),
-        page_ids: Vec::new(), cover_page_number: -1, locked_by_password: false,
+        page_ids: Vec::new(), index_thumbnails: true, cover_page_number: -1, locked_by_password: false,
     })
 }
 
@@ -152,6 +155,15 @@ pub fn content_page_tags(c: &Value) -> Vec<(String, String, i64)> {
 /// (Document +0x128, from `cPages`) when its id map holds any page, deleted ones included
 /// (+0x1f0 != 0, page-edits.md 1), its live pages by `idx`; else the v1 list (+0x398, from
 /// `pages`).
+/// The thumbnail index fallback's condition, !FUN_14065fde0: that function is true when the
+/// format 1 page set (Document +0x398, filled from `pages` only, each value's toString) is
+/// not empty (FUN_14087a900) and holds no "" (FUN_14087a850). So the fallback is open to a
+/// document without a `pages` list, such as one with only `cPages`.
+pub fn index_thumbnails(c: &Value) -> bool {
+    let pages = c["pages"].as_array().map(|a| a.iter().map(|p| p.as_str().unwrap_or("")).collect::<Vec<_>>()).unwrap_or_default();
+    pages.is_empty() || pages.contains(&"")
+}
+
 pub fn page_ids(c: &Value) -> Vec<String> {
     if let Some(a) = c["cPages"]["pages"].as_array().filter(|a| !a.is_empty()) {
         let mut v: Vec<(String, String)> = a
@@ -315,6 +327,7 @@ pub fn load(dir: &Path) -> Vec<Entry> {
                 e.tags = content_tags(&c);
                 e.page_tags = content_page_tags(&c);
                 e.page_ids = page_ids(&c);
+                e.index_thumbnails = index_thumbnails(&c);
                 e.cover_page_number = c.get("coverPageNumber").map_or(-1, qt_to_int_or_minus1);
                 e.locked_by_password = c.get("lockedByPassword").is_some();
                 out.push(e)
@@ -1424,7 +1437,7 @@ mod tests {
     use super::*;
 
     fn ent(id: &str, name: &str, kind: Kind, ft: FileType, parent: &str, lm: i64, pinned: bool) -> Entry {
-        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), cover_page_number: -1, locked_by_password: false }
+        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), index_thumbnails: true, cover_page_number: -1, locked_by_password: false }
     }
 
     #[test]
