@@ -171,7 +171,8 @@ pub async fn run(api: &mut Api, lang: &str, tasks: Vec<Task>, online: bool, mut 
             let fail = match &sent {
                 Sent::Reply(s, text) if (200..300).contains(s) => match serde_json::from_str(text) {
                     Ok(v) => break jiix_lines(&v),
-                    // A body that is not JSON: QJsonDocument gives an empty object, no lines.
+                    // A body that is not JSON: fromJson(body, nullptr) gives a null document and
+                    // nothing checks it, so no lines (FUN_1401a6940; traces/handwriting.md 4).
                     Err(_) => break Vec::new(),
                 },
                 other => convert_error(other),
