@@ -155,6 +155,19 @@ fn edge_t(d: f32, r: f32) -> f32 {
     }
 }
 
+/// FillBallpointAA's edge ramp (0x140b12c18-0x140b12c49): r3 = r - 0.75, then 0 below r3, 1
+/// above r, else (d - r3) / (r - r3), all in f32.
+fn edge_t_ballpoint(d: f32, r: f32) -> f32 {
+    let r3 = r - 0.75;
+    if r3 > d {
+        0.0
+    } else if d > r {
+        1.0
+    } else {
+        (d - r3) / (r - r3)
+    }
+}
+
 /// How a tool's line is drawn on desktop (section 2, antialiased 32-bit branch).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pipe {
@@ -382,13 +395,12 @@ enum Cap {
     Round,
 }
 
-/// A tessellated vertex: pixel position, the four varyings (section 3, "Varyings") and the
-/// half width r (FillBallpointAA keeps r_aa per point, rasteriser +0x704).
+/// A tessellated vertex: pixel position and the four varyings (section 3, "Varyings").
 #[derive(Clone, Copy, Debug)]
 struct V {
     x: f32,
     y: f32,
-    v: [f32; 5],
+    v: [f32; 4],
 }
 
 /// One fed point: pixel position, pixel width and the per-point values the fill reads.
@@ -401,12 +413,17 @@ struct P {
     a: [f32; 2],
 }
 
+/// The fill object's per-point state at the time a triangle is emitted: FillBallpointAA's lo,
+/// hi and r_aa (renderer +0x700, +0x6fc, +0x704), written by the pipeline before each fed point
+/// reaches the tessellator (0x140b333e9-0x140b333f9) and read by the span for every pixel.
+type Fill = [f32; 3];
+
 /// How the varyings are generated from (arc length, half width, side, point values).
 #[derive(Clone, Copy, PartialEq)]
 enum Vary {
-    /// VaryingGenerator_AA: (r, r side).
+    /// VaryingGenerator_AA (FUN_140b2cd30): (r, r side).
     Aa,
-    /// VaryingGenerator_WidthLength (0.01 / S, 1): (len 0.01 / S, r side), plus lo, hi.
+    /// VaryingGenerator_WidthLength (FUN_140b2cda0) with (0.01f / S, 1): (len (0.01f / S), r side).
     WidthLength,
     /// VaryingGenerator_ThresholdAndWidth (0.02, 1.5): (len 0.02, 1.5 r side, threshold, 1.5 r).
     ThresholdAndWidth,
@@ -416,33 +433,88 @@ enum Vary {
     Ants { f0: f32 },
 }
 
+type Pt = (f32, f32);
+
+/// A kept point as FUN_140b320f0 records it (tessellator +0x48, copied to +0x8c for the start
+/// cap): position, width, running length and the two varyings v+ = gen(len, r, +1) and
+/// v- = gen(len, r, -1).
+#[derive(Clone, Copy)]
+struct Rec {
+    x: f32,
+    y: f32,
+    w: f32,
+    vp: [f32; 4],
+    vm: [f32; 4],
+}
+
+/// FUN_140b320f0's state between fed points: +0x68 (0 none, 1 one point, 2 a segment), the
+/// previous kept point, the first one, the last segment's minus and plus edges (+0x6c, +0x7c),
+/// the first segment's (+0xb0, +0xc0), whether the start cap has run (+0xd0) and the running
+/// length (+0x44).
+struct Quill {
+    state: u8,
+    prev: Rec,
+    first: Rec,
+    minus: [Pt; 2],
+    plus: [Pt; 2],
+    first_minus: [Pt; 2],
+    first_plus: [Pt; 2],
+    start_done: bool,
+    len: f32,
+}
+
 struct Tess {
     vary: Vary,
     join: Join,
     cap: Cap,
     s: f32,
-    out: Vec<[V; 3]>,
+    /// Each triangle with the fill state it was emitted under.
+    out: Vec<([V; 3], Fill)>,
     /// A stroke ending on its first point gets a join there. The legacy finish's closing join
     /// (FUN_140b2c0f0) runs between the same edges and is exactly degenerate for one width, so
     /// the legacy painters leave it out.
     close: bool,
+    /// The stroke tessellator FUN_140b320f0 (renderer +0x478), shared by SolidAa, both
+    /// highlighters, Ballpoint and the ants: fed point by point in the app's order, with its own
+    /// segment, join and cap arithmetic. False for the tessellators not traced to that level
+    /// (Pencil's FUN_140b326a0, the legacy FUN_140b31390, the VaryingNoop FUN_140b32cc0 of
+    /// Shader and MaskedEraser, the legacy painters' stack tessellator).
+    quill: bool,
+    /// The current fill state (lo, hi, r_aa) and tessellator +4, the last fed point's width.
+    fill: Fill,
+    wcur: f32,
 }
 
 impl Tess {
-    fn vert(&self, x: f32, y: f32, len: f32, r: f32, side: f32, a: [f32; 2]) -> V {
+    fn new(vary: Vary, join: Join, cap: Cap, s: f32, quill: bool) -> Tess {
+        Tess { vary, join, cap, s, out: Vec::new(), close: true, quill, fill: [0.0; 3], wcur: 0.0 }
+    }
+
+    fn vary_of(&self, len: f32, r: f32, side: f32, a: [f32; 2]) -> [f32; 4] {
         let s = self.s;
-        let v = match self.vary {
-            Vary::Aa => [r, r * side, a[0], a[1], r],
-            Vary::WidthLength => [len * 0.01 / s, r * side, a[0], a[1], r],
-            Vary::ThresholdAndWidth => [len * 0.02, 1.5 * r * side, a[0], 1.5 * r, r],
-            Vary::Legacy => [len * 0.02 / s, 1.5 / s * r * side, a[0], 1.5 / s * r, r],
-            Vary::Ants { f0 } => [len * f0, 0.0, 0.0, 0.0, r],
-        };
-        V { x, y, v }
+        match self.vary {
+            Vary::Aa => [r, r * side, a[0], a[1]],
+            // The factory stores 0.01f / S (0x140b2b050-0x140b2b05c); the generator multiplies.
+            Vary::WidthLength => [len * (0.01 / s), r * side, 0.0, 0.0],
+            Vary::ThresholdAndWidth => [len * 0.02, 1.5 * r * side, a[0], 1.5 * r],
+            Vary::Legacy => [len * 0.02 / s, 1.5 / s * r * side, a[0], 1.5 / s * r],
+            Vary::Ants { f0 } => [len * f0, 0.0, 0.0, 0.0],
+        }
+    }
+
+    fn vert(&self, x: f32, y: f32, len: f32, r: f32, side: f32, a: [f32; 2]) -> V {
+        V { x, y, v: self.vary_of(len, r, side, a) }
+    }
+
+    fn emit(&mut self, t: [V; 3]) {
+        self.out.push((t, self.fill));
     }
 
     /// Triangles for a polyline (section 3). `len0` is S x starting length.
     fn run(&mut self, pts: &[P], len0: f32) {
+        if self.quill {
+            return self.run_quill(pts, len0);
+        }
         let mut p: Vec<P> = Vec::with_capacity(pts.len());
         for q in pts {
             if p.last().is_some_and(|l: &P| l.x == q.x && l.y == q.y) {
@@ -466,13 +538,12 @@ impl Tess {
             let l = dx.hypot(dy);
             let (ux, uy) = (-dy / l, dx / l);
             let (ra, rb) = (a.w / 2.0, b.w / 2.0);
-            // A segment carries its end point's values (FillBallpointAA is set before the add).
             let am = self.vert(a.x - ra * ux, a.y - ra * uy, lens[i - 1], ra, -1.0, b.a);
             let ap = self.vert(a.x + ra * ux, a.y + ra * uy, lens[i - 1], ra, 1.0, b.a);
             let bm = self.vert(b.x - rb * ux, b.y - rb * uy, lens[i], rb, -1.0, b.a);
             let bp = self.vert(b.x + rb * ux, b.y + rb * uy, lens[i], rb, 1.0, b.a);
-            self.out.push([am, bm, ap]);
-            self.out.push([ap, bm, bp]);
+            self.emit([am, bm, ap]);
+            self.emit([ap, bm, bp]);
             if i + 1 < p.len() {
                 self.join(a, b, p[i + 1], lens[i]);
             }
@@ -513,7 +584,7 @@ impl Tess {
             let t0 = base + turn * k as f32 / n as f32;
             let t1 = base + turn * (k + 1) as f32 / n as f32;
             let tri = [centre, rim(self, t0), rim(self, t1)];
-            self.out.push(tri);
+            self.emit(tri);
         }
     }
 
@@ -534,8 +605,8 @@ impl Tess {
                 let p = self.vert(end.x + r * ux, end.y + r * uy, len, r, 1.0, end.a);
                 let m2 = self.vert(end.x - r * ux + r * tx, end.y - r * uy + r * ty, len, r, -1.0, end.a);
                 let p2 = self.vert(end.x + r * ux + r * tx, end.y + r * uy + r * ty, len, r, 1.0, end.a);
-                self.out.push([m, m2, p]);
-                self.out.push([p, m2, p2]);
+                self.emit([m, m2, p]);
+                self.emit([p, m2, p2]);
             }
             Cap::Round => {
                 let n = ((r.ceil() as i32).min(30) / 2).max(1) * 2;
@@ -547,17 +618,190 @@ impl Tess {
                     let t1 = a0 - std::f32::consts::PI * (k + 1) as f32 / n as f32;
                     let rim = |t: f32| self.vert(end.x + r * t.cos(), end.y + r * t.sin(), len, r, 1.0, end.a);
                     let tri = [centre, rim(t0), rim(t1)];
-                    self.out.push(tri);
+                    self.emit(tri);
                 }
+            }
+            Cap::Butt => {}
+        }
+    }
+
+    /// The FUN_140b320f0 path (section 3), fed as the pipelines feed it (FUN_140b31300,
+    /// FUN_140b33210, FUN_140b33270): for every fed point, duplicates included, the fill state
+    /// and tessellator +4 are set, the point is added, then the start cap gets its chance
+    /// (FUN_140b2cb90). The finish is FUN_140b2c1d0. APPROX: atan2f, cosf and sinf are Rust's
+    /// (the platform libm), not the app's C runtime imports, so rim points can differ in the
+    /// last bit.
+    fn run_quill(&mut self, pts: &[P], len0: f32) {
+        let z = Rec { x: 0.0, y: 0.0, w: 0.0, vp: [0.0; 4], vm: [0.0; 4] };
+        let e = [(0.0, 0.0); 2];
+        let mut q = Quill { state: 0, prev: z, first: z, minus: e, plus: e, first_minus: e, first_plus: e, start_done: false, len: len0 };
+        for p in pts {
+            self.fill = [p.a[0], p.a[1], p.w * 0.5];
+            self.wcur = p.w;
+            self.add_quill(&mut q, p);
+            self.start_cap(&mut q);
+        }
+        if q.state != 2 {
+            return;
+        }
+        if q.prev.x == q.first.x && q.prev.y == q.first.y {
+            // Closed (0x140b2c1e6-0x140b2c262): the first point is added again and skipped as
+            // equal, then the join between the last segment's end edges and the first
+            // segment's start corners. The start cap has already been drawn; no end cap.
+            let (m, pl, nm, np) = (q.minus, q.plus, q.first_minus[0], q.first_plus[0]);
+            self.join_quill(q.prev, m, pl, nm, np);
+        } else {
+            self.start_cap(&mut q);
+            self.cap_quill(q.minus, q.plus, q.prev, false);
+        }
+    }
+
+    /// FUN_140b320f0, add point (0x140b32107-0x140b325fe).
+    fn add_quill(&mut self, q: &mut Quill, p: &P) {
+        let r1 = self.wcur * 0.5;
+        if q.state == 0 {
+            q.prev = Rec { x: p.x, y: p.y, w: self.wcur, vp: self.vary_of(q.len, r1, 1.0, p.a), vm: self.vary_of(q.len, r1, -1.0, p.a) };
+            q.first = q.prev;
+            q.state = 1;
+            return;
+        }
+        if q.prev.x == p.x && q.prev.y == p.y {
+            return;
+        }
+        let (x0, y0, x1, y1) = (q.prev.x, q.prev.y, p.x, p.y);
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let l = (dy * dy + dx * dx).sqrt();
+        let r0 = q.prev.w * 0.5;
+        let (ux, uy) = ((y0 - y1) / l, dx / l);
+        let m0 = (x0 - r0 * ux, y0 - r0 * uy);
+        let p0 = (x0 + r0 * ux, y0 + r0 * uy);
+        let m1 = (x1 - r1 * ux, y1 - r1 * uy);
+        let p1 = (x1 + r1 * ux, y1 + r1 * uy);
+        if q.state == 2 {
+            self.join_quill(q.prev, q.minus, q.plus, m0, p0);
+        }
+        q.len = l + q.len;
+        let (vp1, vm1) = (self.vary_of(q.len, r1, 1.0, p.a), self.vary_of(q.len, r1, -1.0, p.a));
+        // v+ (side +1.0, 0x140cfd4e0) on the minus corners P - r u, v- (-1.0, 0x140c88440) on
+        // the plus corners: v1 is minus the signed offset along u.
+        self.emit([vx(m0, q.prev.vp), vx(m1, vp1), vx(p0, q.prev.vm)]);
+        self.emit([vx(p0, q.prev.vm), vx(m1, vp1), vx(p1, vm1)]);
+        if q.state == 1 {
+            (q.first_minus, q.first_plus) = ([m0, m1], [p0, p1]);
+        }
+        (q.minus, q.plus) = ([m0, m1], [p0, p1]);
+        q.prev = Rec { x: x1, y: y1, w: self.wcur, vp: vp1, vm: vm1 };
+        q.state = 2;
+    }
+
+    /// FUN_140b2cb90: once, after the first segment, from the first point's record.
+    fn start_cap(&mut self, q: &mut Quill) {
+        if !q.start_done && q.state == 2 {
+            self.cap_quill(q.first_minus, q.first_plus, q.first, true);
+            q.start_done = true;
+        }
+    }
+
+    /// FUN_140b30170: the join at point c between the last segment's end edges (`minus`,
+    /// `plus`) and the new segment's start corners `nm`, `np`. Every vertex carries c's v+ (the
+    /// minus rim) or v-, and the radius is c's.
+    fn join_quill(&mut self, c: Rec, minus: [Pt; 2], plus: [Pt; 2], nm: Pt, np: Pt) {
+        use std::f64::consts::PI;
+        let v = [c.vp, c.vm, c.vp, c.vm];
+        if self.join == Join::Bevel {
+            // Byte +0 = 0 (0x140b30195-0x140b30223).
+            return self.quad([minus[1], nm], [plus[1], np], v, true);
+        }
+        let a1 = (minus[1].1 - c.y).atan2(minus[1].0 - c.x);
+        let a2 = (nm.1 - c.y).atan2(nm.0 - c.x);
+        let mut turn = a2 - a1;
+        if -PI > turn as f64 {
+            turn += std::f32::consts::TAU;
+        } else if turn as f64 > PI {
+            turn -= std::f32::consts::TAU;
+        }
+        // 0.1 pi as the double at 0x140e8ee58.
+        if f64::from_bits(0x3fd4_1b2f_769c_f0e0) > turn.abs() as f64 {
+            return self.quad([nm, minus[1]], [np, plus[1]], v, true);
+        }
+        let r = c.w * 0.5;
+        let n = ((((r * turn) as f64) / PI).abs().ceil() as i32).min(30);
+        let step = turn / n as f32;
+        let mut th = step + a1;
+        let (mut a, mut b) = (minus[1], plus[1]);
+        for _ in 0..n.max(0) {
+            let (cs, sn) = (th.cos() * r, th.sin() * r);
+            let (an, bn) = ((c.x + cs, sn + c.y), (c.x - cs, c.y - sn));
+            self.quad([a, an], [b, bn], v, true);
+            (a, b) = (an, bn);
+            th += step;
+        }
+    }
+
+    /// FUN_140b3ac90: the quad between edges a and b as (a0, a1, b0) and (b0, a1, b1), each
+    /// vertex with its own varying (va on a0, vc on a1, vb on b0, vd on b1). With `swap`, b's
+    /// ends (and their varyings) are exchanged first when (a1 - a0) . (b1 - b0) < 0.
+    fn quad(&mut self, a: [Pt; 2], b: [Pt; 2], [va, vb, vc, vd]: [[f32; 4]; 4], swap: bool) {
+        let (mut b0, mut b1, mut vb, mut vd) = (b[0], b[1], vb, vd);
+        if swap && 0.0 > (a[1].1 - a[0].1) * (b1.1 - b0.1) + (a[1].0 - a[0].0) * (b1.0 - b0.0) {
+            (b0, b1, vb, vd) = (b1, b0, vd, vb);
+        }
+        self.emit([vx(a[0], va), vx(a[1], vc), vx(b0, vb)]);
+        self.emit([vx(b0, vb), vx(a[1], vc), vx(b1, vd)]);
+    }
+
+    /// FUN_140b23b70: a cap from point record `rec` and the segment's minus and plus edges; at
+    /// the start (flag 0) the edges are reversed and swapped, so side 1 is the plus corner.
+    fn cap_quill(&mut self, minus: [Pt; 2], plus: [Pt; 2], rec: Rec, start: bool) {
+        use std::f64::consts::PI;
+        if 0.0 >= rec.w || self.cap == Cap::Butt {
+            return;
+        }
+        let (e1, e2) = if start { ([plus[1], plus[0]], [minus[1], minus[0]]) } else { (minus, plus) };
+        let (vp, vm) = (rec.vp, rec.vm);
+        match self.cap {
+            Cap::Round => {
+                // Chord strips: side 1 turns by +step from its corner, side 2 by -step from the
+                // opposite one, max(1, n / 2) times; for odd n the tip is left flat.
+                let alpha = (e1[1].1 - rec.y).atan2(e1[1].0 - rec.x);
+                let r = rec.w * 0.5;
+                let n = ((((r as f64 * PI) as f32 as f64) / PI).abs().ceil() as i32).min(30);
+                let steps = (n / 2).max(1);
+                let step = (PI / n as f64) as f32;
+                let (mut t1, mut t2) = (step + alpha, alpha + std::f32::consts::PI - step);
+                let (mut s1, mut s2) = (e1[1], e2[1]);
+                for _ in 0..steps {
+                    let s1n = (t1.cos() * r + rec.x, t1.sin() * r + rec.y);
+                    let s2n = (t2.cos() * r + rec.x, t2.sin() * r + rec.y);
+                    self.emit([vx(s1, vp), vx(s1n, vp), vx(s2, vm)]);
+                    self.emit([vx(s2, vm), vx(s1n, vp), vx(s2n, vm)]);
+                    (t1, t2, s1, s2) = (t1 + step, t2 - step, s1n, s2n);
+                }
+            }
+            Cap::Square => {
+                // Each edge pushed on along its own direction by half tessellator +4, the last
+                // fed point's width (0x140b23f3e-0x140b240aa).
+                let r = self.wcur * 0.5;
+                let push = |e: [Pt; 2]| {
+                    let (dx, dy) = (e[1].0 - e[0].0, e[1].1 - e[0].1);
+                    let l = (dy * dy + dx * dx).sqrt();
+                    (dx / l * r + e[1].0, dy / l * r + e[1].1)
+                };
+                let (p1, p2) = (push(e1), push(e2));
+                self.quad([e1[1], p1], [e2[1], p2], [vp, vm, vp, vm], false);
             }
             Cap::Butt => {}
         }
     }
 }
 
+fn vx(p: Pt, v: [f32; 4]) -> V {
+    V { x: p.0, y: p.1, v }
+}
+
 /// Scan-converts a triangle (FUN_140b1c520): rows at pixel centres, columns
 /// (int)(xl + 0.5) to (int)(xr - 0.5), varyings interpolated linearly. Calls `f(x, y, v)`.
-fn raster(t: &[V; 3], w: usize, h: usize, mut f: impl FnMut(usize, usize, [f32; 5])) {
+fn raster(t: &[V; 3], w: usize, h: usize, mut f: impl FnMut(usize, usize, [f32; 4])) {
     let det = (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y);
     if det == 0.0 || !det.is_finite() {
         return;
@@ -591,8 +835,8 @@ fn raster(t: &[V; 3], w: usize, h: usize, mut f: impl FnMut(usize, usize, [f32; 
                     let l1 = ((xc - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (yc - t[0].y)) / det;
                     let l2 = ((t[1].x - t[0].x) * (yc - t[0].y) - (xc - t[0].x) * (t[1].y - t[0].y)) / det;
                     let l0 = 1.0 - l1 - l2;
-                    let mut v = [0.0; 5];
-                    for k in 0..5 {
+                    let mut v = [0.0; 4];
+                    for k in 0..4 {
                         v[k] = l0 * t[0].v[k] + l1 * t[1].v[k] + l2 * t[2].v[k];
                     }
                     f(x as usize, yc as usize, v);
@@ -706,15 +950,19 @@ impl<'a> Renderer<'a> {
             Pipe::Markerv2 | Pipe::Paintbrushv2 => (Vary::Legacy, Join::Round, Cap::Round),
             _ => (Vary::Aa, Join::Round, Cap::Round),
         };
-        let mut t = Tess { vary, join, cap, s, out: Vec::new(), close: true };
+        // SolidAa, the highlighters and Ballpoint run on FUN_140b320f0 (section 3).
+        let quill = matches!(pipe, Pipe::SolidAa | Pipe::Highlighter { .. } | Pipe::Ballpoint);
+        let mut t = Tess::new(vary, join, cap, s, quill);
         t.run(&pts, s * line.starting_length.unwrap_or(0.0));
+        // The span's Y scale, 1.0f / S (renderer +0x708, factory 0x140b2b0ce-0x140b2b0d2).
+        let inv_s = 1.0 / s;
         let (w, h) = (self.canvas.w, self.canvas.h);
         let origin = self.xf.map(0.0, 0.0);
         match pipe {
             Pipe::Shader => {
                 // Accumulate the per-pixel max, composite at the stroke's end (section 4.5).
                 let mut acc: std::collections::HashMap<usize, u8> = Default::default();
-                for tri in &t.out {
+                for (tri, _) in &t.out {
                     raster(tri, w, h, |x, y, v| {
                         let m = (v[2].min(1.0) * 255.0) as i32 as u8;
                         let e = acc.entry(y * w + x).or_insert(0);
@@ -750,7 +998,7 @@ impl<'a> Renderer<'a> {
                 let px = &mut self.canvas.px;
                 let snapshot = self.snapshot.as_deref();
                 let cov = &mut self.cov;
-                for tri in &t.out {
+                for (tri, fill) in &t.out {
                     raster(tri, w, h, |x, y, v| {
                         let i = y * w + x;
                         match pipe {
@@ -770,10 +1018,12 @@ impl<'a> Renderer<'a> {
                                 px[i] = highlight(orig, col, c, color == 8);
                             }
                             Pipe::Ballpoint => {
-                                let n = noise(v[0], v[1] / s) as f32 / 255.0;
-                                let (lo, hi) = (v[2], v[3]);
-                                let t1 = if n < lo { 0.0 } else if n > hi { 1.0 } else { (n - lo) / (hi - lo) };
-                                let t2 = edge_t(v[1].abs(), v[4]);
+                                // lo, hi and r_aa are the fill object's when the triangle was
+                                // emitted, not varyings (span reads 0x140b12b9e-0x140b12c18).
+                                let n = noise(v[0], v[1] * inv_s) as f32 / 255.0;
+                                let [lo, hi, r_aa] = *fill;
+                                let t1 = if lo > n { 0.0 } else if n > hi { 1.0 } else { (n - lo) / (hi - lo) };
+                                let t2 = edge_t_ballpoint(v[1].abs(), r_aa);
                                 let c = ((1.0 - t2) * (1.0 - t1) * 255.0) as i32 as u32;
                                 srcover(&mut px[i], col, c);
                             }
@@ -857,11 +1107,12 @@ impl<'a> Renderer<'a> {
                 })
                 .collect();
             let cap = if first == 1 { Cap::Round } else { Cap::Butt };
-            let mut t = Tess { vary: Vary::Aa, join: Join::Bevel, cap, s, out: Vec::new(), close: false };
+            let mut t = Tess::new(Vary::Aa, Join::Bevel, cap, s, false);
+            t.close = false;
             t.run(&pts, 0.0);
             let grid = self.canvas.grid;
             let px = &mut self.canvas.px;
-            for tri in &t.out {
+            for (tri, _) in &t.out {
                 raster_legacy(tri, w, h, |x, y| {
                     let (gx, gy) = ((x as i64 + grid.0) & 63, (y as i64 + grid.1) & 63);
                     if !on || mask[(gy * 64 + gx) as usize] == 0 {
@@ -888,12 +1139,12 @@ impl<'a> Renderer<'a> {
                 P { x: x as f32, y: y as f32, w: (1.0 / s) * (q.width as f32 * 0.25 * s + 0.75), a: [0.0, 0.0] }
             })
             .collect();
-        let mut t = Tess { vary: Vary::Ants { f0 }, join: Join::Round, cap: Cap::Round, s, out: Vec::new(), close: true };
+        let mut t = Tess::new(Vary::Ants { f0 }, Join::Round, Cap::Round, s, true);
         t.run(&pts, s * line.starting_length.unwrap_or(0.0));
         let (w, h) = (self.canvas.w, self.canvas.h);
         let mut done = vec![false; w * h];
         let px = &mut self.canvas.px;
-        for tri in &t.out {
+        for (tri, _) in &t.out {
             raster_ants(tri, w, h, |x, y, v| {
                 let i = y * w + x;
                 if done[i] {
@@ -1126,7 +1377,8 @@ mod tests {
         let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
         let mut c = Canvas::new(200, 200, 0xffffffff);
         Renderer::new(&mut c, xf).line(&legacy(1, 0, None, &[(50.0, 100.0), (150.0, 60.0), (50.0, 100.0)], 255, 80), 1, 0);
-        let mut t = Tess { vary: Vary::Aa, join: Join::Bevel, cap: Cap::Butt, s: 1.0, out: Vec::new(), close: false };
+        let mut t = Tess::new(Vary::Aa, Join::Bevel, Cap::Butt, 1.0, false);
+        t.close = false;
         let p = |x, y| P { x, y, w: 20.0, a: [0.0, 0.0] };
         t.run(&[p(50.0, 100.0), p(150.0, 60.0), p(50.0, 100.0)], 0.0);
         let open = t.out.len();
@@ -1155,6 +1407,196 @@ mod tests {
                 assert_eq!(c.px[y * 200 + x], want, "({x}, {y})");
             }
         }
+    }
+
+    /// Rows 16 to 24 of one column of a Ballpointv2 (15) line (10, 20.25) -> (40, 20.25) at
+    /// S = 1, black on white: P0 pressure 0, P1 pressure 255 (lo, hi 0.9, 1.1), speed 0.
+    fn ballpoint_column(w: [u16; 2], col: usize) -> Vec<u32> {
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        let mut c = Canvas::new(60, 40, 0xffffffff);
+        let mut l = line(15, 0, &[(10.0, 20.25), (40.0, 20.25)]);
+        if let Some(Sub { v: Points::V2(p), .. }) = &mut l.points {
+            (p[0].width, p[0].pressure, p[0].speed) = (w[0], 0, 0);
+            (p[1].width, p[1].pressure, p[1].speed) = (w[1], 255, 0);
+        }
+        Renderer::new(&mut c, xf).line(&l, 15, 0);
+        (16..25).map(|y| c.px[y * 60 + col]).collect()
+    }
+
+    /// Ballpointv2 fills a segment with its end point's r_aa (FillBallpointAA +0x704, set before
+    /// the point is added, 0x140b333e9), not a radius interpolated along the segment. Column 20:
+    /// the trapezoid's half width is 3.675 there, the ramp runs 1.625 to 2.375 (r_aa of P1), and
+    /// every noise value is below lo 0.9, so the column depends on r_aa alone.
+    #[test]
+    fn ballpoint_segment_uses_end_point_r_aa() {
+        let col = ballpoint_column([32, 16], 20);
+        assert_eq!(
+            col,
+            [0xffffffff, 0xffffffff, 0xff2b2b2b, 0xff000000, 0xff000000, 0xff000000, 0xffd5d5d5, 0xffffffff, 0xffffffff],
+            "{col:x?}"
+        );
+    }
+
+    /// The mirror case: P1 is the wide one (r_aa 4.375, ramp from 3.625), so near P0 the
+    /// trapezoid's edge (half width 2.5417 at column 12) lies inside the ramp: full coverage up
+    /// to an aliased edge.
+    #[test]
+    fn ballpoint_wider_end_point_leaves_an_aliased_edge() {
+        let col = ballpoint_column([16, 32], 12);
+        assert_eq!(
+            col,
+            [0xffffffff, 0xffffffff, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xff000000, 0xffffffff, 0xffffffff],
+            "{col:x?}"
+        );
+    }
+
+    fn qp(x: f32, y: f32, w: f32, a: [f32; 2]) -> P {
+        P { x, y, w, a }
+    }
+
+    /// FUN_140b320f0's feed order: the segment b -> c and the join at b carry c's fill, the start
+    /// cap P1's (it runs right after the first segment), the end cap the last fed point's, here a
+    /// duplicate that the tessellator skips. Round joins and caps (r0 4: 2 cap steps; joint r 3,
+    /// a right angle: 2 join steps; end r 2: n = 3, 1 step).
+    #[test]
+    fn quill_fill_state_follows_the_feed_order() {
+        let mut t = Tess::new(Vary::WidthLength, Join::Round, Cap::Round, 1.0, true);
+        let pts = [
+            qp(10.0, 20.0, 8.0, [0.1, 0.2]),
+            qp(30.0, 20.0, 6.0, [0.3, 0.4]),
+            qp(30.0, 40.0, 4.0, [0.5, 0.6]),
+            qp(30.0, 40.0, 10.0, [0.7, 0.8]),
+        ];
+        t.run(&pts, 0.0);
+        let mut runs: Vec<(Fill, usize)> = Vec::new();
+        for (_, f) in &t.out {
+            match runs.last_mut() {
+                Some((g, n)) if g == f => *n += 1,
+                _ => runs.push((*f, 1)),
+            }
+        }
+        assert_eq!(runs, [([0.3, 0.4, 3.0], 2 + 4), ([0.5, 0.6, 2.0], 4 + 2), ([0.7, 0.8, 5.0], 2)]);
+        // The join's vertices carry P1's varyings: (len 20 x 0.01, +-r 3).
+        for (tri, _) in &t.out[6..10] {
+            for v in tri {
+                assert_eq!((v.v[0], v.v[1].abs()), (20.0 * 0.01f32, 3.0), "{tri:?}");
+            }
+        }
+    }
+
+    /// v1 is +r on the minus corner P - r u (v+ = gen(len, r, +1.0) at 0x140b324ce), and the
+    /// start cap gives v+ to the plus corner P0 + r0 u, the opposite of the segment.
+    #[test]
+    fn quill_v1_signs_follow_the_app() {
+        let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0, true);
+        t.run(&[qp(10.0, 20.0, 8.0, [0.0; 2]), qp(30.0, 20.0, 8.0, [0.0; 2])], 0.0);
+        // u = (0, 1): the minus corner of P0 is (10, 16).
+        let seg = t.out[0].0;
+        assert_eq!((seg[0].x, seg[0].y, seg[0].v[1]), (10.0, 16.0, 4.0));
+        assert_eq!((seg[2].x, seg[2].y, seg[2].v[1]), (10.0, 24.0, -4.0));
+        let cap = t.out[2].0;
+        assert_eq!((cap[0].x, cap[0].y, cap[0].v[1]), (10.0, 24.0, 4.0));
+        assert_eq!(cap[2].v[1], -4.0);
+        // r 4: n = 5, 2 steps; the cap sweeps backwards from P0, out to a flat tip.
+        let xs: Vec<f32> = t.out[2..6].iter().flat_map(|(t, _)| t.map(|v| v.x)).collect();
+        assert!(xs.iter().all(|&x| x <= 10.0 + 1e-4), "{xs:?}");
+        let tip = xs.iter().fold(f32::MAX, |a, &b| a.min(b));
+        assert!((tip - (10.0 - 4.0 * (2.0 * std::f32::consts::PI / 5.0).sin())).abs() < 1e-4, "{tip}");
+    }
+
+    /// The round join's steps are quads from rim to rim through the joint (FUN_140b3ac90 after
+    /// its swap): (A_j-1, A_j, B_j) with A on the circle at +r and B = 2 b - A at -r.
+    #[test]
+    fn quill_round_join_crosses_the_joint() {
+        let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Butt, 1.0, true);
+        t.run(&[qp(10.0, 20.0, 10.0, [0.0; 2]), qp(30.0, 20.0, 10.0, [0.0; 2]), qp(30.0, 40.0, 10.0, [0.0; 2])], 0.0);
+        // Segment, join (r 5, a right angle: n = ceil(2.5) = 3 steps of two), segment.
+        assert_eq!(t.out.len(), 2 + 6 + 2);
+        for (k, (tri, _)) in t.out[2..8].iter().enumerate() {
+            let (a, b) = if k % 2 == 0 { (tri[1], tri[2]) } else { (tri[1], tri[0]) };
+            assert!(((a.x - 30.0).hypot(a.y - 20.0) - 5.0).abs() < 1e-4, "{tri:?}");
+            assert!((a.x + b.x - 60.0).abs() < 1e-4 && (a.y + b.y - 40.0).abs() < 1e-4, "{tri:?}");
+            assert_eq!((a.v[1], b.v[1]), (5.0, -5.0));
+        }
+    }
+
+    /// FUN_140b23b70's round cap: n = ceil(f32(r pi) / pi) (so an exact r of 1 or 2 rounds up),
+    /// max(1, n / 2) steps of pi / n per side. n odd leaves a flat tip; n = 1 gives two
+    /// degenerate triangles.
+    #[test]
+    fn quill_round_cap_steps() {
+        let end_cap = |w: f32| {
+            let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0, true);
+            t.run(&[qp(10.0, 20.0, w, [0.0; 2]), qp(30.0, 20.0, w, [0.0; 2])], 0.0);
+            let n = t.out.len();
+            t.out[n - (n - 2) / 2..].iter().map(|(t, _)| *t).collect::<Vec<_>>()
+        };
+        let reach = |tris: &[[V; 3]]| tris.iter().flatten().map(|v| v.x).fold(f32::MIN, f32::max) - 30.0;
+        let area = |t: &[V; 3]| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y)).abs();
+        // r 0.75: n = 1, one step of pi.
+        let c = end_cap(1.5);
+        assert_eq!(c.len(), 2);
+        assert!(c.iter().all(|t| area(t) < 1e-5), "{c:?}");
+        // r 1: f32(pi) > pi, so n = 2: one step of pi / 2 reaching the tip.
+        let c = end_cap(2.0);
+        assert_eq!(c.len(), 2);
+        assert!((reach(&c) - 1.0).abs() < 1e-5);
+        // r 2: n = 3, one step of pi / 3: flat at r sin(pi / 3).
+        let c = end_cap(4.0);
+        assert_eq!(c.len(), 2);
+        assert!((reach(&c) - 2.0 * (std::f32::consts::PI / 3.0).sin()).abs() < 1e-5);
+        // r 4.375: n = 5, 2 steps.
+        assert_eq!(end_cap(8.75).len(), 4);
+    }
+
+    /// A stroke that ends on its first point still has the start cap (FUN_140b2cb90 runs after
+    /// the first segment); the finish adds the closing join instead of the end cap.
+    #[test]
+    fn quill_closed_stroke_keeps_its_start_cap() {
+        let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0, true);
+        let p = |x, y| qp(x, y, 8.0, [0.0; 2]);
+        t.run(&[p(10.0, 20.0), p(30.0, 20.0), p(20.0, 40.0), p(10.0, 20.0)], 0.0);
+        let cap = t.out[2].0;
+        assert_eq!((cap[0].x, cap[0].y), (10.0, 24.0), "the start cap follows the first segment");
+        let mut open = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0, true);
+        open.run(&[p(10.0, 20.0), p(30.0, 20.0), p(20.0, 40.0), p(10.0, 21.0)], 0.0);
+        assert_eq!(open.out[2].0[0].y, 24.0, "the same start cap");
+        // The closed stroke ends with the join at P0: rim-to-rim quads on its circle.
+        for v in &t.out.last().unwrap().0 {
+            assert!(((v.x - 10.0).hypot(v.y - 20.0) - 4.0).abs() < 1e-4, "{v:?}");
+        }
+        // The open one ends with its end cap at (10, 21).
+        for v in &open.out.last().unwrap().0 {
+            assert!((v.x - 10.0).hypot(v.y - 21.0) < 4.0 + 1e-4, "{v:?}");
+        }
+    }
+
+    /// Join byte +0 = 0 (the highlighters): one quad, A = (prev minus end, new minus start),
+    /// B = (prev plus end, new plus start); B pointing against A, the emitter swaps its ends.
+    #[test]
+    fn quill_bevel_join_is_one_crossing_quad() {
+        let mut t = Tess::new(Vary::Aa, Join::Bevel, Cap::Butt, 1.0, true);
+        t.run(&[qp(10.0, 20.0, 10.0, [0.0; 2]), qp(30.0, 20.0, 10.0, [0.0; 2]), qp(30.0, 40.0, 10.0, [0.0; 2])], 0.0);
+        assert_eq!(t.out.len(), 2 + 2 + 2);
+        let corners = |k: usize| t.out[k].0.map(|v| (v.x, v.y, v.v[1]));
+        assert_eq!(corners(2), [(30.0, 15.0, 5.0), (35.0, 20.0, 5.0), (25.0, 20.0, -5.0)]);
+        assert_eq!(corners(3), [(25.0, 20.0, -5.0), (35.0, 20.0, 5.0), (30.0, 25.0, -5.0)]);
+    }
+
+    /// The square cap (Highlighter 5) pushes each edge on by half tessellator +4, the last fed
+    /// point's width: P1's for the start cap, a trailing duplicate's for the end cap.
+    #[test]
+    fn quill_square_cap_takes_the_current_width() {
+        let mut t = Tess::new(Vary::Aa, Join::Bevel, Cap::Square, 1.0, true);
+        t.run(&[qp(10.0, 20.0, 4.0, [0.0; 2]), qp(30.0, 20.0, 4.0, [0.0; 2]), qp(30.0, 20.0, 10.0, [0.0; 2])], 0.0);
+        assert_eq!(t.out.len(), 2 + 2 + 2);
+        let corners = |k: usize| t.out[k].0.map(|v| (v.x, v.y, v.v[1]));
+        // Start: side 1 is the plus corner (10, 22), with v+.
+        assert_eq!(corners(2), [(10.0, 22.0, 2.0), (8.0, 22.0, 2.0), (10.0, 18.0, -2.0)]);
+        assert_eq!(corners(3), [(10.0, 18.0, -2.0), (8.0, 22.0, 2.0), (8.0, 18.0, -2.0)]);
+        // End: pushed by 10 / 2, the record's own width (4) only sets the varyings.
+        assert_eq!(corners(4), [(30.0, 18.0, 2.0), (35.0, 18.0, 2.0), (30.0, 22.0, -2.0)]);
+        assert_eq!(corners(5), [(30.0, 22.0, -2.0), (35.0, 18.0, 2.0), (35.0, 22.0, -2.0)]);
     }
 
     #[test]
