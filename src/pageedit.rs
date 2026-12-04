@@ -126,7 +126,7 @@ pub fn set_last_opened_page(lib: &Library, id: &str, page: usize) -> Result<()> 
 /// template Blank at `pos` (the page count when out of range), with the paper size of page
 /// `from` (doAddPage G:928839-928846: that page's scene size, stamped when it differs from
 /// 1404 x 1872; a page that does not load gives none). Returns the new current page.
-pub fn add(lib: &Library, id: &str, pos: usize, from: usize) -> Result<usize> {
+pub fn add(lib: &Library, id: &str, pos: usize, from: usize) -> Result<Added> {
     let paper = page_paper(lib, id, from).unwrap_or(DEFAULT_PAPER);
     add_sized(lib, id, pos, paper)
 }
@@ -142,7 +142,7 @@ fn page_paper(lib: &Library, id: &str, index: usize) -> Option<(u32, u32)> {
 
 /// addPageWithTemplateAndPageSize with template Blank and an explicit paper size, as
 /// createNewAction and the handwriting conversion call it (doAddPage, page-edits.md 3.1).
-pub fn add_sized(lib: &Library, id: &str, pos: usize, paper: (u32, u32)) -> Result<usize> {
+pub fn add_sized(lib: &Library, id: &str, pos: usize, paper: (u32, u32)) -> Result<Added> {
     add_page(lib, id, pos, &|author, mode| Ok(blank_page_layout(author, LAYER_1, paper, mode)))
 }
 
@@ -150,7 +150,7 @@ pub fn add_sized(lib: &Library, id: &str, pos: usize, paper: (u32, u32)) -> Resu
 /// whose `.rm` is the blank page with the converted root text already in it, since
 /// applyFormattedText runs on the in-memory scene before the store timer writes it
 /// (root-text-edit.md 4.3, inferred).
-pub fn add_converted(lib: &Library, id: &str, pos: usize, paper: (u32, u32), blocks: &[crate::hwc::Block]) -> Result<usize> {
+pub fn add_converted(lib: &Library, id: &str, pos: usize, paper: (u32, u32), blocks: &[crate::hwc::Block]) -> Result<Added> {
     add_page(lib, id, pos, &|author, mode| crate::hwc::apply::converted_page(author, LAYER_1, paper, mode, blocks))
 }
 
@@ -179,7 +179,16 @@ fn layout_mode(folder: &Path, before: Option<&str>) -> i32 {
 /// Worker config +0x10 (page-edits-open.md C).
 const WORKER_MODE: i32 = 1;
 
-fn add_page(lib: &Library, id: &str, pos: usize, rm: &dyn Fn(&[u8; 16], i32) -> Result<Vec<u8>>) -> Result<usize> {
+/// An added page: the new current page, and the page's id and scene bytes, which stay in
+/// memory until the worker's store set writes them (docs/traces/document-open.md 4).
+#[derive(Debug)]
+pub struct Added {
+    pub current: usize,
+    pub page: String,
+    pub bytes: Vec<u8>,
+}
+
+fn add_page(lib: &Library, id: &str, pos: usize, rm: &dyn Fn(&[u8; 16], i32) -> Result<Vec<u8>>) -> Result<Added> {
     if !enough_space(lib.dir) {
         bail!("Cannot add page, running out of disk space..");
     }
@@ -192,10 +201,40 @@ fn add_page(lib: &Library, id: &str, pos: usize, rm: &dyn Fn(&[u8; 16], i32) -> 
     log::info!("Adding page {page} to {id} at pos {pos}");
     d.edit.insert(pos, &page, "Blank", -1);
     std::fs::create_dir_all(&folder).with_context(|| format!("Could not create directory {}", folder.display()))?;
-    // The app's store timer writes the empty page about 10 s later (page-edits-open.md B);
-    // here it is written with the add.
-    crate::sync::write_atomic(&folder.join(format!("{page}.rm")), &rm(&lib.author, mode)?)?;
-    d.finish(lib, true, pos as i64)
+    // The scene is not written here: doAddPage defers it to the store set, so the add's own
+    // store and upload list a page with no `.rm` yet (page-edits-open.md B).
+    let bytes = rm(&lib.author, mode)?;
+    let current = d.finish(lib, true, pos as i64)?;
+    Ok(Added { current, page, bytes })
+}
+
+/// A flush of the store set: doStoreLinesForPage (FUN_14055f5c0) writes each page's `.rm`,
+/// then the Document's pageStored handler (FUN_1406606b0) sets lastModified and the page's
+/// `modifed` to now. That those two reach disk with the store is inferred (the app keeps them
+/// in memory until the entry's next store). Returns the bytes stored, for the lock manager.
+pub fn store_lines(lib: &Library, id: &str, pages: &[(String, Vec<u8>)]) -> Result<u64> {
+    if !enough_space(lib.dir) {
+        bail!("Disk full, not storing");
+    }
+    let mut d = Open::new(lib, id)?;
+    let folder = d.folder(lib);
+    std::fs::create_dir_all(&folder)?;
+    let mut size = 0;
+    for (page, bytes) in pages {
+        crate::sync::write_atomic(&folder.join(format!("{}.rm", safe(page)?)), bytes)?;
+        log::debug!("   page stored with size {}", bytes.len());
+        size += bytes.len() as u64;
+        let now = now_ms();
+        d.meta.insert("lastModified".into(), Value::String(now.to_string()));
+        d.edit.set_modified(page, now as i64);
+    }
+    let cp = lib.dir.join(format!("{id}.content"));
+    crate::sync::write_atomic(&cp, &d.edit.bytes())?;
+    let total = crate::library::disk_size(lib.dir, id);
+    d.edit.set("sizeInBytes", Value::String(total.to_string()));
+    crate::sync::write_atomic(&cp, &d.edit.bytes())?;
+    crate::library::edit::write_json(&lib.dir.join(format!("{id}.metadata")), &d.meta)?;
+    Ok(size)
 }
 
 /// deletePageFiles FUN_14083f0d0. The stale resource marker is not modelled (how it is stored
@@ -584,13 +623,11 @@ mod tests {
         // B has a wide (1152) root text; a page added after it is laid out wide too.
         let wide = crate::hwc::apply::converted_page(&author, "Layer 1", DEFAULT_PAPER, 2, &hello()).unwrap();
         std::fs::write(t.0.join("D").join("B.rm"), &wide).unwrap();
-        assert_eq!(add_converted(&lib, "D", 2, DEFAULT_PAPER, &hello()).unwrap(), 2);
-        let l = live(&t.0);
-        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[2]))).unwrap(), wide);
+        let a = add_converted(&lib, "D", 2, DEFAULT_PAPER, &hello()).unwrap();
+        assert_eq!((a.current, a.bytes), (2, wide));
         // After A, whose file has no root text, the worker's mode 1 holds.
-        assert_eq!(add(&lib, "D", 1, 0).unwrap(), 1);
-        let l = live(&t.0);
-        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[1]))).unwrap(), blank_page(&author, "Layer 1"));
+        let a = add(&lib, "D", 1, 0).unwrap();
+        assert_eq!((a.current, a.bytes), (1, blank_page(&author, "Layer 1")));
     }
 
     #[test]
@@ -599,13 +636,11 @@ mod tests {
         let lib = Library { dir: &t.0, author };
         // C is a 954 x 1696 page; adding with C as the reference stamps that size.
         std::fs::write(t.0.join("D").join("C.rm"), blank_page_sized(&author, "Layer 1", (954, 1696))).unwrap();
-        assert_eq!(add(&lib, "D", 3, 2).unwrap(), 3);
-        let l = live(&t.0);
-        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[3]))).unwrap(), blank_page_sized(&author, "Layer 1", (954, 1696)));
+        let a = add(&lib, "D", 3, 2).unwrap();
+        assert_eq!((a.current, a.bytes), (3, blank_page_sized(&author, "Layer 1", (954, 1696))));
         // A reference page that does not load gives no size.
-        assert_eq!(add(&lib, "D", 0, 0).unwrap(), 0);
-        let l = live(&t.0);
-        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[0]))).unwrap(), blank_page(&author, "Layer 1"));
+        let a = add(&lib, "D", 0, 0).unwrap();
+        assert_eq!((a.current, a.bytes), (0, blank_page(&author, "Layer 1")));
     }
 
     #[test]
@@ -613,8 +648,9 @@ mod tests {
         let (t, author) = library();
         let lib = Library { dir: &t.0, author };
         let before = live(&t.0);
-        let page = add_converted(&lib, "D", 2, DEFAULT_PAPER, &hello()).unwrap();
-        let new = live(&t.0)[page].clone();
+        let a = add_converted(&lib, "D", 2, DEFAULT_PAPER, &hello()).unwrap();
+        let (page, new) = (a.current, a.page.clone());
+        store_lines(&lib, "D", &[(a.page, a.bytes)]).unwrap();
         assert!(t.0.join("D").join(format!("{new}.rm")).exists());
         assert_eq!(delete(&lib, "D", &[page], page - 1).unwrap(), 1);
         assert_eq!(live(&t.0), before);
@@ -625,7 +661,8 @@ mod tests {
     fn add_upgrades_and_inserts() {
         let (t, author) = library();
         let lib = Library { dir: &t.0, author };
-        assert_eq!(add(&lib, "D", 1, 0).unwrap(), 1);
+        let a = add(&lib, "D", 1, 0).unwrap();
+        assert_eq!(a.current, 1);
         let c = content(&t.0);
         assert_eq!(c["formatVersion"], 2);
         assert_eq!(c["pageCount"], 4);
@@ -633,12 +670,36 @@ mod tests {
         let l = live(&t.0);
         assert_eq!((l[0].as_str(), l[2].as_str()), ("A", "B"));
         assert_eq!(c["cPages"]["lastOpened"]["value"], l[1].as_str());
-        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[1]))).unwrap(), blank_page(&author, "Layer 1"));
+        assert_eq!(l[1], a.page);
+        // The add writes no scene: its store and upload list the page without a file.
+        assert!(!t.0.join("D").join(format!("{}.rm", a.page)).exists());
+        assert_eq!(a.bytes, blank_page(&author, "Layer 1"));
         // .pagedata stays (page-edits.md 1.2).
         assert!(t.0.join("D.pagedata").exists());
         let m: Value = serde_json::from_slice(&std::fs::read(t.0.join("D.metadata")).unwrap()).unwrap();
         assert_eq!(m["lastOpenedPage"], 1);
         assert_ne!(m["lastModified"], "1");
+    }
+
+    /// The store set's flush: the scene goes to disk, then pageStored's lastModified and the
+    /// page's `modifed` (setModifiedTime) follow.
+    #[test]
+    fn a_store_writes_the_page_and_its_modified_time() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        let a = add(&lib, "D", 1, 0).unwrap();
+        let m0: Value = serde_json::from_slice(&std::fs::read(t.0.join("D.metadata")).unwrap()).unwrap();
+        assert!(content(&t.0)["cPages"]["pages"].as_array().unwrap().iter().all(|p| p.get("modifed").is_none()));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let n = store_lines(&lib, "D", &[(a.page.clone(), a.bytes.clone())]).unwrap();
+        assert_eq!(n, a.bytes.len() as u64);
+        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", a.page))).unwrap(), a.bytes);
+        let c = content(&t.0);
+        let p = c["cPages"]["pages"].as_array().unwrap().iter().find(|p| p["id"] == a.page.as_str()).unwrap().clone();
+        let m: Value = serde_json::from_slice(&std::fs::read(t.0.join("D.metadata")).unwrap()).unwrap();
+        assert_eq!(p["modifed"], m["lastModified"]);
+        assert!(m["lastModified"].as_str().unwrap().parse::<u64>().unwrap() > m0["lastModified"].as_str().unwrap().parse::<u64>().unwrap());
+        assert!(c["sizeInBytes"].as_str().unwrap().parse::<i64>().unwrap() > a.bytes.len() as i64);
     }
 
     #[test]

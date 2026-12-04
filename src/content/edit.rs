@@ -436,6 +436,18 @@ impl Edit {
         self.tags_changed = true;
     }
 
+    /// PageMap::setModifiedTime (FUN_140876eb0 -> FUN_140876e70, pagemap.cpp): the page's
+    /// `modifed` = `ms`, as the Document's pageStored handler sets it after a line store.
+    pub fn set_modified(&mut self, id: &str, ms: i64) {
+        match self.pm.pages.get_mut(id) {
+            Some(p) => {
+                p.modifed = ms;
+                self.dirty = true;
+            }
+            None => log::warn!("Unknown page id {id} when setting modified time"),
+        }
+    }
+
     /// Sets a top-level `.content` key (sizeInBytes at the store).
     pub fn set(&mut self, k: &str, v: Value) {
         self.c.insert(k.into(), v);

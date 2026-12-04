@@ -313,6 +313,9 @@ pub struct Doc {
     pub pdf: Option<std::sync::Arc<Vec<u8>>>,
     /// The password a locked PDF was unlocked with (memory only, pdf-password.md 2).
     pub password: Option<String>,
+    /// Scenes held in memory until the worker's store set writes them (an added or converted
+    /// page, document-open.md 4), by page id. A page here loads from these bytes.
+    pub pending: std::collections::HashMap<String, Vec<u8>>,
 }
 
 impl Doc {
@@ -329,7 +332,7 @@ impl Doc {
         let is_pdf = ft == crate::library::FileType::Pdf;
         let is_epub = ft == crate::library::FileType::Ebook;
         let pdf = if is_pdf { std::fs::read(dir.join(format!("{id}.pdf"))).ok().map(std::sync::Arc::new) } else { None };
-        Doc { dir: dir.into(), id: id.into(), pages, templates, is_pdf, is_epub, pdf, password: None }
+        Doc { dir: dir.into(), id: id.into(), pages, templates, is_pdf, is_epub, pdf, password: None, pending: Default::default() }
     }
 
     /// The source PDF page behind page `i`, if any. An unset redir is -1, a note page: the
@@ -351,7 +354,10 @@ impl Doc {
     pub fn page(&self, i: usize) -> (Page, Option<String>) {
         let mut err = None;
         let scene = self.pages.get(i).and_then(|(pid, _)| {
-            let bytes = std::fs::read(self.dir.join(&self.id).join(format!("{pid}.rm"))).ok()?;
+            let bytes = match self.pending.get(pid) {
+                Some(b) => b.clone(),
+                None => std::fs::read(self.dir.join(&self.id).join(format!("{pid}.rm"))).ok()?,
+            };
             match crate::lines::File::read(&bytes) {
                 Ok(f) => {
                     let mut s = Scene::from_file(&f);

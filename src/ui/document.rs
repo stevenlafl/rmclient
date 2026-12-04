@@ -41,6 +41,15 @@ pub struct DocumentView {
     /// was last restarted.
     pub deferred: Vec<String>,
     pub deferred_at: Option<f64>,
+    /// The worker's deferred line stores (worker +0x730): page ids, when the first one joined
+    /// (the set's QElapsedTimer) and when the timer fires.
+    pub stores: Vec<String>,
+    pub stores_first: Option<f64>,
+    pub stores_due: Option<f64>,
+    /// DocumentLockManager: the last stored size of each page stored while open (the map at
+    /// +0x50, never cleared by the timeout), and when its upload timer fires.
+    pub lock_pending: std::collections::HashMap<String, u64>,
+    pub lock_due: Option<f64>,
     /// scaleFactor (setZoom), 1 on open.
     pub scale_factor: f64,
     /// The scene point at the viewport's centre.
@@ -75,6 +84,11 @@ impl DocumentView {
             opened_page: 0,
             deferred: Vec::new(),
             deferred_at: None,
+            stores: Vec::new(),
+            stores_first: None,
+            stores_due: None,
+            lock_pending: Default::default(),
+            lock_due: None,
             scale_factor: 1.0,
             center: (0.0, 0.0),
             centred: false,
@@ -100,8 +114,12 @@ impl DocumentView {
     /// loaded scene and texture are dropped so the page is drawn from disk.
     pub fn reload(&mut self, current: usize) {
         let password = self.doc.password.take();
+        let mut pending = std::mem::take(&mut self.doc.pending);
         self.doc = scene::Doc::open(&self.doc.dir.clone(), &self.id);
         self.doc.password = password;
+        // A page deleted since keeps nothing in memory.
+        pending.retain(|p, _| self.doc.pages.iter().any(|(q, _)| q == p));
+        self.doc.pending = pending;
         self.current = current.min(self.doc.pages.len().saturating_sub(1));
         self.loaded = None;
         self.tex = None;

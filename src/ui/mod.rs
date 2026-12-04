@@ -83,6 +83,64 @@ struct PasswordDialog {
 /// as "a-b", joined by ", ".
 /// The worker's thumbnail deferral (DocumentWorker +0x6f8, 30000 ms, FUN_14056ff10).
 const DEFER_THUMBS: f64 = 30.0;
+/// The store set's max wait and short interval (worker +0x760, +0x764; FUN_14056ff10).
+const STORE_MAX_WAIT: f64 = 60.0;
+const STORE_SHORT: f64 = 3.0;
+
+/// qEnvironmentVariableIntValue (Qt 6.10 qtenvironmentvariables.cpp): base 0 (0x hex, 0b
+/// binary, a leading 0 octal), leading and trailing ASCII space allowed, 0 when unset, not a
+/// number or outside int.
+fn qt_env_int(name: &str) -> i32 {
+    std::env::var_os(name).map_or(0, |v| qt_int(v.as_encoded_bytes()))
+}
+
+fn qt_int(b: &[u8]) -> i32 {
+    let sp = |c: &u8| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+    let mut p = b.iter().position(|c| !sp(c)).unwrap_or(b.len());
+    let neg = b.get(p) == Some(&b'-');
+    if neg || b.get(p) == Some(&b'+') {
+        p += 1;
+    }
+    let mut base = 10;
+    if b.get(p) == Some(&b'0') {
+        match b.get(p + 1) {
+            Some(b'x' | b'X') => (base, p) = (16, p + 2),
+            Some(b'b' | b'B') => (base, p) = (2, p + 2),
+            _ => base = 8,
+        }
+    }
+    let digits = b[p.min(b.len())..].iter().take_while(|c| (**c as char).to_digit(base).is_some()).count();
+    if digits == 0 {
+        return 0;
+    }
+    let rest = &b[p + digits..];
+    let end = rest.iter().position(|c| *c == 0).unwrap_or(rest.len());
+    if !rest[..end].iter().all(sp) {
+        return 0;
+    }
+    let Ok(v) = i64::from_str_radix(std::str::from_utf8(&b[p..p + digits]).unwrap_or(""), base) else { return 0 };
+    i32::try_from(if neg { -v } else { v }).unwrap_or(0)
+}
+
+/// storeLinesTimeout (FUN_14056ff10's helper): XOCHITL_STORE_TIMEOUT in ms, 10000 when below 1.
+fn store_timeout() -> f64 {
+    match qt_env_int("XOCHITL_STORE_TIMEOUT") {
+        ms if ms >= 1 => ms as f64 / 1000.0,
+        _ => 10.0,
+    }
+}
+
+/// DocumentLockManager getTimeout (FUN_1406d28c0) and calculateUploadTimeout (FUN_1406d2460):
+/// DOCUMENT_UPLOAD_TIMEOUT in ms, or 180000 when below 1; with more than 1 MiB pending, times
+/// min(bytes / 5242880.0 + 1.0, 4.0), truncated to whole ms.
+fn upload_timeout(pending: u64) -> f64 {
+    let base = match qt_env_int("DOCUMENT_UPLOAD_TIMEOUT") {
+        ms if ms >= 1 => ms as i64,
+        _ => 180000,
+    };
+    let ms = if pending > 1 << 20 { (base as f64 * (pending as f64 / 5242880.0 + 1.0).min(4.0)) as i64 } else { base };
+    ms as f64 / 1000.0
+}
 
 fn page_selection_string(pages: &[usize]) -> String {
     let mut out = String::from("Page ");
@@ -201,6 +259,8 @@ impl ExportJob {
 }
 
 pub struct App {
+    /// The time of the current pass (egui's input time), for the worker's timers.
+    clock: f64,
     cmds: UnboundedSender<Cmd>,
     events: Receiver<Event>,
     requests: Option<UnboundedSender<Request>>,
@@ -388,6 +448,7 @@ impl App {
             page_clip: None,
             author: crate::pageedit::uuid_v5(&crate::pageedit::X500, b""),
             sync_kick: None,
+            clock: 0.0,
             writable: true,
             toast_pending: false,
             naming_text: String::new(),
@@ -1671,12 +1732,19 @@ impl App {
                     // onDeactivated: viewport.close(), LibraryController.setLastOpenedPage(id,
                     // currentPage); onClosed clears the library selection.
                     let (id, page) = (doc.id.clone(), doc.current);
-                    let deferred = self.take_deferred();
-                    self.document = None;
                     let author = self.author;
                     self.quiet_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, &id, page));
-                    // DocumentLockManagerTask's execute: requestDeferredCompleted draws the
-                    // deferred pages' thumbnails now; a page only viewed gets none.
+                    // clearDocumentAndWorker stops the upload timer and sets
+                    // linesStoredTriggersUpload back to true; DocumentLockManagerTask's execute
+                    // then completes the deferred work: the stores, whose pageStored handler
+                    // now requests the upload itself, and the thumbnails (a page only viewed
+                    // gets none).
+                    let deferred = self.take_deferred();
+                    let stored = self.flush_stores();
+                    self.document = None;
+                    if !stored.is_empty() {
+                        self.request_upload(&id);
+                    }
                     for i in deferred {
                         self.library.covers.get_mut().refresh(ui.ctx(), &id, i);
                     }
@@ -1782,7 +1850,10 @@ impl App {
         // is passed and the page is an unstamped 1404 x 1872 (docs/traces/handwriting.md 6).
         let paper = crate::scene::DEFAULT_PAPER;
         let paper = (paper.0.round() as u32, paper.1.round() as u32);
-        if self.page_op("addPage", |lib| crate::pageedit::add_converted(lib, &id, new_page, paper, &blocks)).is_some() {
+        if let Some(added) = self.page_op("addPage", |lib| crate::pageedit::add_converted(lib, &id, new_page, paper, &blocks)) {
+            // applyFormattedText writes into the new page's scene in memory; the store set
+            // writes it with the text (root-text-edit.md 4.3).
+            self.hold_scene(added);
             self.defer_page(new_page, now);
             // The overview selects the new page; otherwise hwcFullPage.newPage is set and the
             // view goes there.
@@ -1923,6 +1994,9 @@ impl App {
         // FUN_14056b2d0, FUN_14056ca50 call FUN_14056bc20), on the worker's queue ahead of the
         // edit, so a copied page takes a current thumbnail.
         if matches!(what, "deletePages" | "copyPages" | "movePages") {
+            let now = self.now();
+            let stored = self.flush_stores();
+            self.stored_while_open(stored, now);
             self.flush_deferred_now();
         }
         let author = self.author;
@@ -1960,8 +2034,9 @@ impl App {
         }
     }
 
-    /// FUN_140565180: page `index` of the open document joins the deferred set and the timer
-    /// restarts.
+    /// FUN_140565180: page `index` of the open document joins both deferred sets and their
+    /// timers restart (FUN_14056feb0: the store set's short interval once its first deferral
+    /// is more than the max wait old).
     fn defer_page(&mut self, index: usize, now: f64) {
         if let Some(d) = self.document.as_mut()
             && let Some((pid, _)) = d.doc.pages.get(index)
@@ -1970,6 +2045,92 @@ impl App {
                 d.deferred.push(pid.clone());
             }
             d.deferred_at = Some(now);
+            if !d.stores.contains(pid) {
+                d.stores.push(pid.clone());
+            }
+            let first = *d.stores_first.get_or_insert(now);
+            d.stores_due = Some(now + if now - first > STORE_MAX_WAIT { STORE_SHORT } else { store_timeout() });
+        }
+    }
+
+    fn now(&self) -> f64 {
+        self.clock
+    }
+
+    /// The open document's store set timer and DocumentLockManager's upload timer.
+    fn document_timers(&mut self, ctx: &egui::Context, now: f64) {
+        if self.document.as_ref().and_then(|d| d.stores_due).is_some_and(|t| now >= t) {
+            let stored = self.flush_stores();
+            self.stored_while_open(stored, now);
+        }
+        if let Some(d) = self.document.as_mut()
+            && d.lock_due.is_some_and(|t| now >= t)
+        {
+            // timeout (FUN_1406d31b0): Entry::requestUploadLater.
+            d.lock_due = None;
+            let id = d.id.clone();
+            self.request_upload(&id);
+        }
+        if let Some(d) = self.document.as_ref()
+            && let Some(t) = [d.stores_due, d.lock_due].into_iter().flatten().reduce(f64::min)
+        {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((t - now).max(0.0)));
+        }
+    }
+
+    /// doAddPage's new scene, held by the open view until the store set writes it.
+    fn hold_scene(&mut self, added: crate::pageedit::Added) {
+        if let Some(d) = self.document.as_mut() {
+            d.doc.pending.insert(added.page, added.bytes);
+        }
+    }
+
+    /// The store set flushed (FUN_1405641a0 on worker +0x730): the timer stops and each page
+    /// whose scene is held in memory (dirty) is written, then dropped from memory. Returns the
+    /// pages stored with their sizes. A refused store ("Disk full, not storing") keeps the
+    /// scene in memory, unstored.
+    fn flush_stores(&mut self) -> Vec<(String, u64)> {
+        let Some(dir) = self.library_dir.clone() else { return Vec::new() };
+        let author = self.author;
+        let Some(d) = self.document.as_mut() else { return Vec::new() };
+        d.stores_due = None;
+        d.stores_first = None;
+        let pages: Vec<(String, Vec<u8>)> = std::mem::take(&mut d.stores).into_iter().filter_map(|p| d.doc.pending.get(&p).map(|b| (p, b.clone()))).collect();
+        if pages.is_empty() || !self.writable {
+            return Vec::new();
+        }
+        let lib = crate::pageedit::Library { dir: &dir, author };
+        if let Err(e) = crate::pageedit::store_lines(&lib, &d.id, &pages) {
+            log::warn!("storeLines {}: {e:#}", d.id);
+            return Vec::new();
+        }
+        for (p, _) in &pages {
+            d.doc.pending.remove(p);
+        }
+        self.entries = crate::library::load(&dir);
+        self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
+        pages.into_iter().map(|(p, b)| (p, b.len() as u64)).collect()
+    }
+
+    /// A store while the document is open: DocumentLockManager.linesStored keeps each page's
+    /// size and restarts its upload timer; the Document's own handler requests no upload
+    /// because linesStoredTriggersUpload is false (document-open.md 4).
+    fn stored_while_open(&mut self, stored: Vec<(String, u64)>, now: f64) {
+        let Some(d) = self.document.as_mut() else { return };
+        if stored.is_empty() {
+            return;
+        }
+        for (p, n) in stored {
+            d.lock_pending.insert(p, n);
+        }
+        let sum = d.lock_pending.values().sum();
+        d.lock_due = Some(now + upload_timeout(sum));
+    }
+
+    /// Entry::requestUploadLater for `id`: an entry sync (requestEntrySync, as in edit()).
+    fn request_upload(&self, id: &str) {
+        if let Some(tx) = self.sync_kick.as_ref().and_then(|k| k.lock().unwrap().clone()) {
+            tx.send(crate::sync::Request { logout: false, entries: vec![id.to_string()] }).ok();
         }
     }
 
@@ -2001,8 +2162,10 @@ impl App {
         let pos = sel.last().map_or(count, |l| l + 1);
         // The paper size comes from the highest selected page, or the last page.
         let from = sel.iter().max().copied().unwrap_or(count.saturating_sub(1));
-        let Some(cur) = self.page_op("addPage", |lib| crate::pageedit::add(lib, &id, pos, from)) else { return };
-        // doAddPage defers the new page.
+        let Some(added) = self.page_op("addPage", |lib| crate::pageedit::add(lib, &id, pos, from)) else { return };
+        let cur = added.current;
+        // doAddPage keeps the new scene in memory and defers the page.
+        self.hold_scene(added);
         self.defer_page(cur, ctx.input(|i| i.time));
         if sel.is_empty() {
             // openPage(new, true): the overview hides and the document goes to the new page.
@@ -2488,6 +2651,8 @@ impl eframe::App for App {
         self.updater.start(ctx);
         // The helper's SYNC_REFRESH_INACTIVE_MS timer (Limited mode only).
         let now = ctx.input(|i| i.time);
+        self.clock = now;
+        self.document_timers(ctx, now);
         if let Some(wait) = self.inactivity.tick(&self.entries, now, crate::sync_report::now_ms()) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.max(1.0)));
         }
@@ -2929,6 +3094,25 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn qt_env_ints_parse_like_qt() {
+        for (s, v) in [("10", 10), (" 42 ", 42), ("0x10", 16), ("010", 8), ("0b11", 3), ("+5", 5), ("-3", -3), ("0", 0)] {
+            assert_eq!(qt_int(s.as_bytes()), v, "{s}");
+        }
+        for s in ["", "x", "0x", "12a", "1 2", "99999999999", "--1"] {
+            assert_eq!(qt_int(s.as_bytes()), 0, "{s}");
+        }
+    }
+
+    #[test]
+    fn upload_timeout_scales_past_one_mib() {
+        assert_eq!(upload_timeout(0), 180.0);
+        assert_eq!(upload_timeout(1 << 20), 180.0);
+        // 2 MiB: x (2 / 5 + 1) = 1.4, and 180000 x 1.4 is 251999.99.. in doubles, truncated.
+        assert_eq!(upload_timeout(2 << 20), 251.999);
+        assert_eq!(upload_timeout(100 << 20), 720.0);
+    }
+
     /// The worker's deferred thumbnails (DocumentWorker +0x6f8): an added page joins the set,
     /// a page request flushes it first and synchronously, and a document that was only viewed
     /// has nothing to flush at close.
@@ -2958,12 +3142,22 @@ mod tests {
         assert!(d.deferred_at.is_some());
         let thumb = dir.join(format!("{D}.thumbnails")).join(format!("{new}.png"));
         assert!(!thumb.exists(), "deferred, not drawn yet");
+        // The scene is held for the store set: the add's own store lists the page without a file.
+        let rm = dir.join(D).join(format!("{new}.rm"));
+        assert!(!rm.exists());
+        assert!(d.doc.pending.contains_key(&new) && d.stores == [new.clone()]);
+        assert_eq!(d.stores_due, Some(10.0), "XOCHITL_STORE_TIMEOUT's default");
         // The add went to the new page and closed the overview; open it again to delete.
         app.document.as_mut().unwrap().overview = Some(overview::PageOverview::open(0));
         app.page_delete(vec![0]);
         assert_eq!(app.document.as_ref().unwrap().doc.pages.len(), 2, "deleted");
         assert!(thumb.exists(), "the delete request completed the deferred thumbnail first");
-        assert!(app.document.as_ref().unwrap().deferred.is_empty());
+        assert!(rm.exists(), "and the deferred store");
+        let d = app.document.as_ref().unwrap();
+        assert!(d.deferred.is_empty() && d.stores.is_empty() && d.doc.pending.is_empty());
+        // The store while open arms DocumentLockManager's 180 s timer, not an upload.
+        assert_eq!(d.lock_due, Some(180.0));
+        assert_eq!(d.lock_pending.get(&new), Some(&(std::fs::metadata(&rm).unwrap().len())));
         // Each deferral restarts the one timer (FUN_1405701a0); a page joins the set once.
         app.defer_page(0, 5.0);
         app.defer_page(1, 20.0);
@@ -2971,6 +3165,24 @@ mod tests {
         let d = app.document.as_ref().unwrap();
         assert_eq!(d.deferred, [d.doc.pages[0].0.clone(), d.doc.pages[1].0.clone()]);
         assert_eq!(d.deferred_at, Some(25.0));
+        // The store set: 10 s after each restart, 3 s once its first deferral is over 60 s old.
+        assert_eq!(d.stores_due, Some(35.0));
+        app.defer_page(0, 66.0);
+        assert_eq!(app.document.as_ref().unwrap().stores_due, Some(69.0));
+        // Its timer firing stores nothing that is not held in memory (not dirty).
+        app.document_timers(&ctx, 70.0);
+        let d = app.document.as_ref().unwrap();
+        assert!(d.stores.is_empty() && d.stores_due.is_none() && d.stores_first.is_none());
+        assert_eq!(d.lock_due, Some(180.0), "no store, no restart");
+        // A held scene stored by the timer; then the lock manager's timeout fires.
+        app.document.as_mut().unwrap().overview = Some(overview::PageOverview::open(0));
+        app.page_add(&ctx);
+        let p = app.document.as_ref().unwrap().doc.pages[2].0.clone();
+        app.document_timers(&ctx, 100.0);
+        assert!(dir.join(D).join(format!("{p}.rm")).exists());
+        assert_eq!(app.document.as_ref().unwrap().lock_due, Some(280.0));
+        app.document_timers(&ctx, 280.0);
+        assert_eq!(app.document.as_ref().unwrap().lock_due, None);
         std::fs::remove_dir_all(&dir).ok();
     }
 
