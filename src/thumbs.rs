@@ -123,7 +123,9 @@ pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
 /// when `cover` exists; else the book is opened, its cover item decoded as QImage::fromData
 /// would, and saved as PNG at the image's own size through `<cover>.tmp` and a rename.
 /// APPROX: SVG, XBM and XPM covers, which the app decodes through qsvg and Qt's built-in
-/// readers, are not decoded here, so such a book's page 0 is drawn instead.
+/// readers, are not decoded here, so such a book's page 0 is drawn instead; and JPEG goes
+/// through the image crate's decoder, not Qt's libjpeg-turbo (Alice's cover: every channel
+/// within 4 levels).
 pub fn extract_cover(epub: &Path, cover: &Path) -> Result<()> {
     use crate::epub::book;
     if cover.exists() {
