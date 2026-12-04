@@ -162,6 +162,11 @@ impl Api {
         Ok(Self { http, cloud, device_id, device_token, user: None, webapp: None, shared: None, refresh: None })
     }
 
+    /// The client every Api request goes through (the app's user agent).
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     /// In bench mode, refuse anything but the bench's own host and port.
     pub fn check(&self, url: &Url) -> Result<()> {
         if let Cloud::Bench(base) = &self.cloud {
