@@ -292,7 +292,8 @@ Georgia then serif, an unknown family then Verdana, monospace and Courier New, a
 private-use characters going to Marlett and Wingdings (its plain, italic and bold paragraphs
 stay in EB Garamond, which has those arrows). styles.html sends characters EB Garamond lacks
 (box drawing, card suits, a smiley) through fallback from upright, italic, bold and bold
-italic text, has Hebrew and Arabic in Latin paragraphs, private-use characters that land on a
+italic text, has Hebrew and Arabic in Latin paragraphs (one pointed, so right-to-left marks
+carry shaping offsets), private-use characters that land on a
 different family upright and italic, italic Tahoma with and without a second CSS family (the
 style rule above), italic code, and em margins on Georgia paragraphs. single.html sets a long
 paragraph in each of six system fonts. The oracle's layout output names the family of every
@@ -305,8 +306,8 @@ Qt's writing systems. Last run (2026-12-03):
     fallback.html   B          12      19       1        0
     single.html     A           6      86       3       13
     single.html     B           6      87       3        0
-    styles.html     A          12      12       1       10
-    styles.html     B          12      12       1        0
+    styles.html     A          13      14       1       12
+    styles.html     B          13      14       1        0
 
 Every mode A difference is in a block where Qt used Wine's own Tahoma (single.html without its
 Tahoma paragraph: 5 blocks, 73 lines, 0 differ). That Tahoma has no hinting instructions,

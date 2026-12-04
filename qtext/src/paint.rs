@@ -6,8 +6,8 @@
 //!
 //! Covered: text items in left-to-right blocks, right-to-left runs inside them included,
 //! alignment left, right, centre and justify. Refused (Unsupported) rather than drawn wrong:
-//! right-to-left blocks, inline objects (images), tabs. Glyph offsets (HarfBuzz x and y offsets, mark positioning) are not kept by
-//! shaping yet, so marks sit at their advance position.
+//! right-to-left blocks, inline objects (images), tabs. Each glyph carries its shaping offset
+//! (mark positioning), as getGlyphPositions adds it.
 
 use crate::document::Document;
 use crate::fixed::Fixed;

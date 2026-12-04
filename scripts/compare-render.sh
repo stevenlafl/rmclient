@@ -7,7 +7,8 @@
 #   scripts/compare-render.sh [html ...]   (default: ../scripts/qtext-oracle/corpus/*.html)
 # QTEXT_ORACLE_RENDER_SIZE=<w>x<h> draws into that target as the app does for a thumbnail
 # (384x512) or a zoomed page; default the page size. Exits nonzero when a drawn page has more
-# than QTEXT_RENDER_CEILING percent (default 1.5) of its pixels off (render_compare.rs). Modes: QTEXT_MODES="B" by default. Keeps every image under a mktemp dir it prints, for a
+# of its pixels off than the file's ceiling in scripts/render-ceilings.tsv for that size (1.5
+# percent where it has none; QTEXT_RENDER_CEILING overrides both). Modes: QTEXT_MODES="B" by default. Keeps every image under a mktemp dir it prints, for a
 # second look; delete it when done.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -25,7 +26,10 @@ for f in "${files[@]}"; do
         QTEXT_ORACLE_RENDER=$work/$name "$here/scripts/qtext-oracle.sh" layout "$(realpath "$f")" "$m" ltr \
             >"$work/$name.json" 2>"$work/$name.err" || true
         echo "== $name"
-        "$here/target/release/examples/render_compare" "$f" "$work/$name" "$m" || failed+=("$name")
+        ceiling=$(awk -F'\t' -v s="${QTEXT_ORACLE_RENDER_SIZE:-page}" -v f="$(basename "$f" .html)" \
+            '$1 == s && $2 == f { print $3 }' "$here/scripts/render-ceilings.tsv")
+        QTEXT_RENDER_CEILING=${QTEXT_RENDER_CEILING:-${ceiling:-1.5}} \
+            "$here/target/release/examples/render_compare" "$f" "$work/$name" "$m" || failed+=("$name")
     done
 done
 if [[ ${#failed[@]} -gt 0 ]]; then
