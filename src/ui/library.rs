@@ -908,7 +908,7 @@ impl Library {
 
     /// The drag in flight: the count under the pointer, the hovered target darkened, a folder
     /// opened after 1500 ms of hovering (autoOpenDelay), and the drop on release. Dropping a
-    /// folder onto itself is refused (inferred: the app's DropArea rule for it was not traced).
+    /// folder onto itself is refused (DropManager.qml:31-34, docs/traces/library.md 1).
     fn drag_frame(&mut self, ui: &egui::Ui, out: &mut Vec<Out>) {
         let Some(ids) = self.drag.clone() else { return };
         let (pos, down, now) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.time));

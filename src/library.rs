@@ -462,7 +462,8 @@ fn descendants<'a>(all: &'a [Entry], dir: &str, out: &mut Vec<&'a Entry>) {
 
 /// LibraryNavigator::updateEntries (FUN_140bbe500): the current directory's children, or with
 /// ignoreParent everything under it, filtered and sorted. Trash is reached only as its own
-/// directory (open question 7 in library.md; inferred: "trash" is not a child of root).
+/// directory: DotFiles builds it as a standalone collection, not a child of root
+/// (docs/traces/library.md 6).
 pub fn view<'a>(all: &'a [Entry], dir: &str, f: u32, ignore_parent: bool, order: SortOrder) -> Vec<&'a Entry> {
     let mut v = Vec::new();
     if ignore_parent {
@@ -1180,8 +1181,8 @@ pub mod edit {
 
     /// setPageTags(id, pages, tags, keepTags) (FUN_1404e2750): setEntryTags' merge for each of
     /// the given pages (0-based, among the visible pages), on `.content` pageTags
-    /// (`{"name", "timestamp", "pageId"}`). Bumping lastModified as setEntryTags does is
-    /// inferred.
+    /// (`{"name", "timestamp", "pageId"}`), bumping lastModified on every call but the one
+    /// that changes nothing (FUN_140668730, docs/traces/library.md 9).
     pub fn set_page_tags(dir: &Path, id: &str, pages: &[usize], tags: &[String], keep: &[String]) -> Result<()> {
         let mut meta = read_meta(dir, id).with_context(|| format!("entry {id} does not exist"))?;
         let cp = dir.join(format!("{id}.content"));

@@ -1798,7 +1798,8 @@ impl Syncer {
             let mut final_slots: Vec<Option<FileRec>> = vec![None; res.len()];
             let mut server_slots: Vec<Option<FileRec>> = vec![None; res.len()];
             // A .content conflict is resolved after the entry's other files, so the page check
-            // sees this run's .rm downloads (inferred: the app's order was not traced).
+            // sees this run's .rm downloads (the app resolves conflicts once every transfer of
+            // the entry is in place, docs/traces/sync-cloud.md row 4).
             let content_conflict = |i: &usize| res[*i].1 == Res::Conflict && res[*i].0.ends_with(".content");
             let mut order: Vec<usize> = (0..res.len()).filter(|i| !content_conflict(i)).collect();
             order.extend((0..res.len()).filter(content_conflict));
