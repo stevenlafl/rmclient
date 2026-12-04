@@ -256,7 +256,12 @@ impl Api {
                 let status = r.status().as_u16();
                 match r.text().await {
                     Ok(t) => (Some(status), t, None),
-                    Err(e) => (Some(status), String::new(), Some(net_error(&e.into()))),
+                    // A failure after the status line is http::Error 5, and setNetworkError
+                    // drops the status (FUN_14030afb0, reply.cpp; sync-cloud.md row 13).
+                    Err(e) => {
+                        log::warn!("device token reply broke off after status {status}: {e:#}");
+                        (None, String::new(), Some(5))
+                    }
                 }
             }
             Err(e) => (None, String::new(), Some(net_error(&e.into()))),

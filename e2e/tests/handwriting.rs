@@ -101,6 +101,17 @@ async fn a_dropped_connection_is_retried() {
 }
 
 #[tokio::test]
+async fn a_reply_that_breaks_off_after_its_status_is_unknown_not_a_network_error() {
+    // The bench's drop sends a 200 status line, then fails the body: http::Error 5 with the
+    // status dropped, which the app's table gives Unknown after three tries.
+    let (b, mut api) = Bench::new().await;
+    b.post("/bench/v1/convert/fault", json!({"drop": true, "times": 3})).await;
+    let out = run(&mut api, "en_US", tasks(1), true, |_| {}).await.unwrap();
+    assert_eq!((out.status, out.error), (Status::Error, ConvertError::Unknown));
+    assert_eq!(b.log().await.len(), 3);
+}
+
+#[tokio::test]
 async fn no_tasks_and_no_text_are_errors() {
     let (b, mut api) = Bench::new().await;
     let out = run(&mut api, "en_US", Vec::new(), true, |_| {}).await.unwrap();

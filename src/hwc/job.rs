@@ -142,7 +142,12 @@ async fn send(api: &mut Api, lang: &str, strokes: &[Stroke]) -> Sent {
         }
         return match r.text().await {
             Ok(t) => Sent::Reply(status, t),
-            Err(e) => Sent::Transport(crate::api::net_error(&e.into())),
+            // After the status line any failure is http::Error 5, and setNetworkError drops
+            // the status (FUN_14030afb0), so this is a transport failure, not a 2xx.
+            Err(e) => {
+                log::warn!("handwriting reply broke off after status {status}: {e:#}");
+                Sent::Transport(5)
+            }
         };
     }
 }
