@@ -276,7 +276,7 @@ pub fn template_for_page(lib: &Library, id: &str, index: usize) -> String {
 
 /// hasContentsOnPage (FUN_14065fbf0, docs/traces/new-notebook.md 4): the page's `.rm` exists;
 /// else, with the view's scene held, the scene content test FUN_1408a6a30 (root text with
-/// items, or anything in the scene tree); else false. A page the open view never loaded
+/// items, or a scene tree whose bounding rect is not null, Scene::has_bounds); else false. A page the open view never loaded
 /// (status None, which the app counts as content) is not told apart here.
 pub fn has_contents_on_page(lib: &Library, id: &str, index: usize, held: &Held) -> bool {
     let Ok(d) = Open::new(lib, id) else { return false };
@@ -290,9 +290,7 @@ pub fn has_contents_on_page(lib: &Library, id: &str, index: usize, held: &Held) 
         crate::lines::BlockBody::RootText(rt) => !crate::text::Doc::from_root(rt, &|_| [0; 16]).is_empty(),
         _ => false,
     });
-    let mut items = 0;
-    crate::scene::Scene::from_file(&f).walk(&mut |_, _| items += 1);
-    text || items > 0
+    text || crate::scene::Scene::from_file(&f).has_bounds()
 }
 
 /// setTemplateForPage's task (SetPageTemplateTask, docs/traces/new-notebook.md 3): the worker's

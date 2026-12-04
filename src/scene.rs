@@ -188,6 +188,34 @@ impl Scene {
         }
     }
 
+    /// Whether the tree's bounding rect (FUN_1408c38d0) is not null, as the content test
+    /// FUN_1408a6a30 asks (`!QRectF::isNull()`). It unites every live child's rect through
+    /// vtable +0x18 with no visibility check, groups recursing (FUN_1408a4b50), and a union of
+    /// null rects stays null. A line's rect (FUN_140b3d760) is its points' box padded by half
+    /// the tool's width (FUN_140b3e5f0: a constant per tool, or thickness_scale times one for
+    /// tools 6 and 22), null with no points; a glyph range's is the union of its rects
+    /// (FUN_1405a4f50); an image's is its mapped rect, taken as not null, as is any other kind.
+    pub fn has_bounds(&self) -> bool {
+        self.group_has_bounds(ROOT)
+    }
+
+    fn group_has_bounds(&self, node: Id) -> bool {
+        let Some(items) = self.children.get(&node) else { return false };
+        items.iter().filter(|i| i.deleted_length.unwrap_or(0) == 0).any(|it| match value(it) {
+            Some(ItemValue::Group(g)) => g.node_id.is_some_and(|n| self.group_has_bounds(n)),
+            Some(ItemValue::Line(l)) => {
+                let pts = l.points.as_ref().map(|p| p.v.v2()).unwrap_or_default();
+                let Some(first) = pts.first() else { return false };
+                let spread = pts.iter().any(|q| q.x != first.x || q.y != first.y);
+                let padless = matches!(l.tool, Some(6 | 22)) && l.thickness_scale.unwrap_or(0.0) == 0.0;
+                spread || !padless
+            }
+            Some(ItemValue::Glyph(g)) => g.rects.as_ref().is_some_and(|r| r.v.0.iter().any(|&[_, _, w, h]| w != 0.0 || h != 0.0)),
+            Some(ItemValue::Raw { .. }) => true,
+            None => false,
+        })
+    }
+
     /// FUN_1408ccfe0 for one group.
     fn draw_group(&self, r: &mut Renderer, node: Id, keep: &dyn Fn(&ItemValue) -> bool) {
         if !self.visible.get(&node).copied().unwrap_or(true) {
@@ -464,6 +492,38 @@ fn epub_tile(e: &EpubPage, tile: &mut Canvas, xf: Xform) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The content test's rect (FUN_1408c38d0): hidden layers still count, and a line with
+    /// no points gives a null rect.
+    #[test]
+    fn bounds_ignore_visibility_and_need_points() {
+        use crate::lines::{BlockBody, File, ItemValue, Points};
+        let data = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rm/Lines_v2.rm")).unwrap();
+        let mut f = File::read(&data).unwrap();
+        assert!(Scene::from_file(&f).has_bounds());
+        for b in &mut f.blocks {
+            if let BlockBody::TreeNode(n) = &mut b.body {
+                if let Some(v) = n.visible.as_mut().and_then(|l| l.value.as_mut()) {
+                    *v = 0;
+                }
+            }
+        }
+        let hidden = Scene::from_file(&f);
+        let mut walked = 0;
+        hidden.walk(&mut |_, _| walked += 1);
+        assert_eq!(walked, 0, "the layers are hidden");
+        assert!(hidden.has_bounds(), "but their lines still give the tree a rect");
+        for b in &mut f.blocks {
+            if let BlockBody::Item(it) = &mut b.body {
+                if let Some(ItemValue::Line(l)) = it.value.as_mut().map(|v| &mut v.v) {
+                    if let Some(p) = l.points.as_mut() {
+                        p.v = Points::V2(vec![]);
+                    }
+                }
+            }
+        }
+        assert!(!Scene::from_file(&f).has_bounds());
+    }
 
     #[test]
     fn scene_info_paper_follows_the_readers_fallbacks() {
