@@ -389,7 +389,11 @@ pub fn shortcuts(a: A, c: &Ctx) -> Vec<KeyboardShortcut> {
         Bold => vec![ctrl(Key::B)],
         Italic => vec![ctrl(Key::I)],
         FullScreen => vec![plain(Key::F11)],
-        ZoomIn => vec![ctrl(Key::Plus), ctrl(Key::Equals)],
+        // StandardKey.ZoomIn is Ctrl++ on Windows. QShortcutMap matches the key's shifted
+        // layers too (QWindowsKeyMapper::possibleKeyCombinations) and retries a keypad key
+        // without KeypadModifier, so Ctrl+Shift+= on US, Ctrl+numpad + and an unshifted '+' all
+        // match, and Ctrl+= alone does not. egui's logical Key::Plus is the same set.
+        ZoomIn => vec![ctrl(Key::Plus)],
         ZoomOut => vec![ctrl(Key::Minus)],
         ZoomReset => vec![ctrl(Key::Num0)],
         Export => vec![ctrl(Key::E)],
