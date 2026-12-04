@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<()> {
     };
     // QTEXT_ORACLE_RENDER_TILE=<ox>,<oy>,<target height>, as the oracle reads it: that offset and
     // target instead of offset 0 and the image's own height.
-    let tile_env = std::env::var("QTEXT_ORACLE_RENDER_TILE").ok();
+    let tile_env = std::env::var("QTEXT_ORACLE_RENDER_TILE").ok().filter(|t| !t.is_empty());
     for p in 0..layout.page_count {
         let qt = ppm(&std::fs::read(format!("{prefix}-{p}.ppm"))?)?;
         let tile = match &tile_env {

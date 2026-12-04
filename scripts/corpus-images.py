@@ -45,6 +45,7 @@ def image(name, w, h):
 
 def main():
     out = Path(sys.argv[1])
+    out.mkdir(parents=True, exist_ok=True)
     sizes = {}
     for f in sys.argv[2:]:
         for tag in re.findall(r"<img\b[^>]*>", Path(f).read_text(encoding="utf-8")):

@@ -4,8 +4,8 @@
 //! the app's Qt, client/qtext/README.md); the pixels come from the same font files' hinted
 //! outlines through tiny-skia, so they are close to Qt's DirectWrite rendering, not identical.
 //!
-//! Drawn: text, in black, and images. Not yet: text colours and decorations, backgrounds, list
-//! markers, rules and table borders, right-to-left blocks, DirectWrite's oblique simulation.
+//! Drawn: text, in black, images and horizontal rules. Not yet: text colours and decorations,
+//! backgrounds, list markers, table borders, right-to-left blocks, DirectWrite's oblique simulation.
 //! Bold simulation is Wine's (embolden.rs). Lines qtext::paint refuses come back as an error.
 
 use anyhow::{Result, anyhow};
@@ -77,8 +77,186 @@ pub fn page_into(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32
         let img = images(&im.name).map_err(|e| anyhow!("page {page}: not drawn yet: {e:#}"))?.unwrap_or_else(missing_image);
         draw_image(&mut pm, &img, (x, y - top, w, h), k, offset);
     }
+    for r in &parts.rules {
+        draw_rule(&mut pm, (r.x1 * k - ox, (r.y - top) * k - oy), (r.x2 * k - ox, (r.y - top) * k - oy), k);
+    }
     rgb16(&mut pm);
     Ok(pm)
+}
+
+/// QPainter::drawLine(QLineF) with drawBlock's pen, QPen(colour): width 1, not cosmetic, square
+/// cap, in black. QRasterPaintEngine::drawLines (qpaintengine_raster.cpp:3246) takes the fast
+/// pen when 1 x txscale <= 1 (updatePen, :656-659): QCosmeticStroker's aliased line, one pixel
+/// thick, with coverage 255 x int(256 x txscale) >> 8 (setup, qcosmeticstroker.cpp:256-263).
+/// Above that it strokes through QPaintEngineEx to QRasterizer::rasterizeLine, an aliased
+/// k px band. `a` and `b` are in device pixels. A rule is always horizontal, so only those
+/// branches are ported.
+///
+/// APPROX: a coverage below 255 (scale under 1) is blended in 8 bits before the RGB16 rounding,
+/// not as Qt's RGB16 span blend does it.
+fn draw_rule(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), k: f64) {
+    if k <= 1.0 {
+        let opacity = ((256.0 * k) as i32).clamp(0, 256);
+        cosmetic_hline(pm, a, b, (255 * opacity) >> 8);
+    } else {
+        raster_hline(pm, a, b, k / ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt());
+    }
+}
+
+fn blend_black(pm: &mut Pixmap, x: i64, y: i64, coverage: i32) {
+    if x < 0 || y < 0 || x >= i64::from(pm.width()) || y >= i64::from(pm.height()) {
+        return;
+    }
+    let i = 4 * (y as usize * pm.width() as usize + x as usize);
+    let d = &mut pm.data_mut()[i..i + 3];
+    for c in d {
+        *c = ((u32::from(*c) * (255 - coverage as u32) + 127) / 255) as u8;
+    }
+}
+
+/// QCosmeticStroker::drawLine for one line from a fresh stroker (no previous pixel, both caps):
+/// the rough float clip to the device rect grown by 1 and 2, 26.6 truncation, capAdjust's half
+/// pixel at each end, and the horizontal branch of drawLine (qcosmeticstroker.cpp:709-907).
+fn cosmetic_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), coverage: i32) {
+    let (w, h) = (f64::from(pm.width()), f64::from(pm.height()));
+    if a == b {
+        // drawPoints: the pixel under the point.
+        blend_black(pm, a.0.floor() as i64, a.1.floor() as i64, coverage);
+        return;
+    }
+    let ((mut x1, mut y1), (mut x2, mut y2)) = (a, b);
+    if !clip_line(&mut x1, &mut y1, &mut x2, &mut y2, (-1.0, w + 1.0, -1.0, h + 1.0)) {
+        return;
+    }
+    let f26 = |v: f64| (v * 64.0) as i64;
+    let (mut x1, y1, mut x2, mut y2) = (f26(x1), f26(y1), f26(x2), f26(y2));
+    let (dx, dy) = ((x2 - x1).abs(), (y2 - y1).abs());
+    if dx < dy || dx == 0 {
+        return;
+    }
+    let mut y1 = y1;
+    if x1 > x2 {
+        std::mem::swap(&mut x1, &mut x2);
+        std::mem::swap(&mut y1, &mut y2);
+    }
+    let yinc = ((y2 - y1) << 16) / (x2 - x1);
+    let mut y = y1 << 10;
+    x1 -= 32;
+    y -= yinc >> 1;
+    x2 += 32;
+    let (mut x, xs) = ((x1 + 32) >> 6, (x2 + 32) >> 6);
+    let round = if yinc > 0 { 32 } else { 0 };
+    if x != xs {
+        y += (((x << 6) + round - x1) * yinc) >> 6;
+        loop {
+            blend_black(pm, x, y >> 16, coverage);
+            y += yinc;
+            x += 1;
+            if x >= xs {
+                break;
+            }
+        }
+    }
+}
+
+/// The rough clip both QCosmeticStroker::clipLine and qrasterizer.cpp's qClipLine do, on
+/// (xmin, xmax, ymin, ymax). False when the line is clipped away.
+fn clip_line(x1: &mut f64, y1: &mut f64, x2: &mut f64, y2: &mut f64, (xmin, xmax, ymin, ymax): (f64, f64, f64, f64)) -> bool {
+    if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()) {
+        return false;
+    }
+    if *x1 < xmin {
+        if *x2 <= xmin {
+            return false;
+        }
+        *y1 += (*y2 - *y1) / (*x2 - *x1) * (xmin - *x1);
+        *x1 = xmin;
+    } else if *x1 > xmax {
+        if *x2 >= xmax {
+            return false;
+        }
+        *y1 += (*y2 - *y1) / (*x2 - *x1) * (xmax - *x1);
+        *x1 = xmax;
+    }
+    if *x2 < xmin {
+        *y2 += (*y2 - *y1) / (*x2 - *x1) * (xmin - *x2);
+        *x2 = xmin;
+    } else if *x2 > xmax {
+        *y2 += (*y2 - *y1) / (*x2 - *x1) * (xmax - *x2);
+        *x2 = xmax;
+    }
+    if *y1 < ymin {
+        if *y2 <= ymin {
+            return false;
+        }
+        *x1 += (*x2 - *x1) / (*y2 - *y1) * (ymin - *y1);
+        *y1 = ymin;
+    } else if *y1 > ymax {
+        if *y2 >= ymax {
+            return false;
+        }
+        *x1 += (*x2 - *x1) / (*y2 - *y1) * (ymax - *y1);
+        *y1 = ymax;
+    }
+    if *y2 < ymin {
+        *x2 += (*x2 - *x1) / (*y2 - *y1) * (ymin - *y2);
+        *y2 = ymin;
+    } else if *y2 > ymax {
+        *x2 += (*x2 - *x1) / (*y2 - *y1) * (ymax - *y2);
+        *y2 = ymax;
+    }
+    true
+}
+
+/// QRasterizer::rasterizeLine (qrasterizer.cpp:768) for a horizontal line, aliased, square cap,
+/// `width` relative to the line's length, against the device rect.
+fn raster_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), mut width: f64) {
+    if a == b || !(width > 0.0) {
+        return;
+    }
+    let (cw, ch) = (f64::from(pm.width()), f64::from(pm.height()));
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (mut pa, mut pb) = ((a.0 - 0.5 * width * dx, a.1 - 0.5 * width * dy), (b.0 + 0.5 * width * dx, b.1 + 0.5 * width * dy));
+    let offs = (dy.abs() * width * 0.5, dx.abs() * width * 0.5);
+    if !clip_line(&mut pa.0, &mut pa.1, &mut pb.0, &mut pb.1, (-offs.0, cw + offs.0, -offs.1, ch + offs.1)) {
+        return;
+    }
+    let w0 = dx * dx + dy * dy;
+    let w = (pa.0 - pb.0).powi(2) + (pa.1 - pb.1).powi(2);
+    if w == 0.0 {
+        return;
+    }
+    width *= (w0 / w).sqrt();
+    let same = |p: f64, q: f64| ((q - p) * 64.0) as i64 == 0;
+    if !same(pa.1, pb.1) {
+        return; // not horizontal: not a rule
+    }
+    let x = (pa.0 + pb.0) * 0.5;
+    let half = (pb.0 - pa.0).abs() * 0.5;
+    let y = pa.1;
+    let d = width * half;
+    let (mut ta, mut tb) = ((x, y - d), (x, y + d));
+    let width = 1.0 / width;
+    if ta.1 > tb.1 {
+        std::mem::swap(&mut ta, &mut tb);
+    }
+    let half_w = 0.5 * width * (tb.1 - ta.1);
+    let left = (ta.0 - half_w).clamp(0.0, cw);
+    let right = (ta.0 + half_w).clamp(0.0, cw);
+    let top = ta.1.clamp(0.0, ch);
+    let bottom = tb.1.clamp(0.0, ch);
+    if same(left, right) || same(top, bottom) {
+        return;
+    }
+    let i_top = (top + 0.5) as i64;
+    let i_bottom = if bottom < 0.5 { -1 } else { (bottom - 0.5) as i64 };
+    let i_left = (left + 0.5) as i64;
+    let i_right = if right < 0.5 { -1 } else { (right - 0.5) as i64 };
+    for py in i_top..=i_bottom {
+        for px in i_left..=i_right {
+            blend_black(pm, px, py, 255);
+        }
+    }
 }
 
 /// What QTextImageHandler's getAs draws when the resource gives no image: Qt's

@@ -7,7 +7,7 @@
 //! Covered: text items in left-to-right blocks, right-to-left runs inside them included,
 //! alignment left, right, centre and justify, and where images go: inline ones at the rect
 //! QTextLine::draw_internal gives drawInlineObject, floats at their frame's rect, drawn by
-//! drawFlow after the frame's blocks. Refused (Unsupported) rather than drawn wrong:
+//! drawFlow after the frame's blocks, and horizontal rules as drawBlock places them. Refused (Unsupported) rather than drawn wrong:
 //! right-to-left blocks and tabs. Each glyph carries its shaping offset (mark positioning), as
 //! getGlyphPositions adds it.
 
@@ -43,6 +43,16 @@ pub struct Image {
     pub rect: (f64, f64, f64, f64),
 }
 
+/// A horizontal rule (`<hr>`): drawBlock's QLineF((x1, y), (x2, y)), in document coordinates,
+/// drawn with a width-1 pen in the palette's inactive WindowText (or the block's background
+/// colour, not kept here).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rule {
+    pub x1: f64,
+    pub x2: f64,
+    pub y: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unsupported {
     RightToLeft(usize),
@@ -55,6 +65,7 @@ pub enum Unsupported {
 pub struct Page {
     pub runs: Vec<Run>,
     pub images: Vec<Image>,
+    pub rules: Vec<Rule>,
 }
 
 pub fn page(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Page, Unsupported> {
@@ -69,6 +80,12 @@ pub fn page(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Page, 
             let (runs, images) = line_runs(doc, i, b, bl, line)?;
             out.runs.extend(runs);
             out.images.extend(images);
+        }
+        if b.format.has(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH)
+            && let Some(r) = rule(b, bl)
+            && !(r.2 < top || r.1 > bottom)
+        {
+            out.rules.push(r.0);
         }
     }
     // drawFlow draws every float of the frame, whatever the clip; the image's edge clips it.
@@ -85,6 +102,36 @@ pub fn page(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Page, 
         out.images.push(Image { name, rect: (f.x, f.y, f.width, f.height) });
     }
     Ok(out)
+}
+
+/// QTextDocumentLayoutPrivate::drawBlock's rule (qtextdocumentlayout.cpp:2080-2092) and the
+/// block rect it tests against the clip: r = QTextLayout::boundingRect (the lines' union, each
+/// line max(width, natural width) wide and its height rounded up) at the block's position; the
+/// rule is centred in r, QTextLength::value(r.width()) long, at r's bottom, or its middle for an
+/// empty block. Returns the rule with r's top and bottom.
+fn rule(b: &crate::document::Block, bl: &BlockLayout) -> Option<(Rule, f64, f64)> {
+    let first = bl.lines.first()?;
+    let (mut xmin, mut ymin) = (Fixed::from_real(first.x), Fixed::from_real(first.y - bl.y));
+    let (mut xmax, mut ymax) = (Fixed::ZERO, Fixed::ZERO);
+    for l in &bl.lines {
+        let (x, y) = (Fixed::from_real(l.x), Fixed::from_real(l.y - bl.y));
+        xmin = xmin.min(x);
+        ymin = ymin.min(y);
+        let w = Fixed::from_real(l.width).max(Fixed::from_real(l.natural_text_width));
+        xmax = xmax.max(x + w);
+        ymax = ymax.max(y + Fixed::from_real(l.height).ceil());
+    }
+    let (rx, ry) = (bl.rect.0 + xmin.to_real(), bl.rect.1 + ymin.to_real());
+    let (rw, rh) = ((xmax - xmin).to_real(), (ymax - ymin).to_real());
+    let (t, v) = b.format.length(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH);
+    let width = match t {
+        1 => v,
+        2 => v * rw / 100.0,
+        _ => rw,
+    };
+    let y = if b.text.is_empty() { ry + rh / 2.0 } else { ry + rh };
+    let mid = rx + rw / 2.0;
+    Some((Rule { x1: mid - width / 2.0, x2: mid + width / 2.0, y }, ry, ry + rh))
 }
 
 /// One line's runs and inline images (QTextLine::draw_internal for a left-to-right line).
