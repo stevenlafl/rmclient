@@ -177,6 +177,8 @@ pub struct Chapter<'a> {
     pub stylesheets: &'a [(String, String)],
     /// Archive paths of the @font-face fonts that loaded.
     pub fonts: &'a [String],
+    /// The fonts the chapter was laid out with, which drawing needs for the same engines.
+    pub db: &'a FontDb,
 }
 
 /// FUN_1406ea660 for a desktop import. `db` holds the app's fonts (FontDb::app_fonts); the
@@ -249,7 +251,7 @@ fn lay_out(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, book_css:
         let mut doc = qtext::app::build_document(&html, &res, &settings, Box::new(metrics)).map_err(|e| anyhow!("{href}: setHtml: {e:?}"))?;
         doc.image_sizes = image_sizes(&doc, book, &href, &loaded.svgs, page).map_err(|e| anyhow!("{href}: {e}"))?;
         let layout = qtext::layout::layout(&doc, &mut db);
-        observe(&Chapter { href: &href, html: &html, doc: &doc, layout: &layout, stylesheets: &styles.by_href, fonts: &styles.font_paths });
+        observe(&Chapter { href: &href, html: &html, doc: &doc, layout: &layout, stylesheets: &styles.by_href, fonts: &styles.font_paths, db: &db });
         let layout = layout.map_err(|e| anyhow!("{href}: layout: {e:?}"))?;
         let block_count = doc.blocks.len() as i32;
         let page_count = layout.page_count;

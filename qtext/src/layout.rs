@@ -46,6 +46,12 @@ pub struct Line {
     pub ascent: f64,
     pub descent: f64,
     pub leading: f64,
+    /// QTextLine::width: what setLineWidth gave the line. Paint (alignLine) reads it.
+    pub width: f64,
+    /// The line's length without trailing spaces (QScriptLine::length), for justify.
+    pub length: usize,
+    /// QScriptLine::textAdvance, for right and centre alignment.
+    pub text_advance: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +64,9 @@ pub struct BlockLayout {
     pub max_width: f64,
     /// blockBoundingRect's top left: the position plus every enclosing cell's position.
     pub rect: (f64, f64),
+    /// The block's shaped items as the last layout left them (positions in the block's text,
+    /// glyphs, advances, font engines), for drawing. Layout reads nothing from here.
+    pub items: Vec<crate::line::Item>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -274,7 +283,7 @@ impl Fonts for BlockFonts<'_> {
 /// QTextBlock::textDirection (qtextobject.cpp:1069-1110): the block format's direction, else
 /// the document's default text option (Auto here), else the first strong character's. Qt scans
 /// fragment by fragment, pairing surrogates only within one; the block text is scanned whole.
-fn text_direction(b: &Block) -> bool {
+pub(crate) fn text_direction(b: &Block) -> bool {
     match b.format.int(prop::LAYOUT_DIRECTION) {
         0 => return false,
         1 => return true,
@@ -331,6 +340,7 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize, rtl: bo
                     fl.block = index;
                 }
                 // layout_helper reads the object item's font engine too (its minRightBearing).
+                item.bidi_level = si.bidi_level;
                 item.font = db.multi_for(&resolve_font(f.unwrap_or(&b.char_format), &doc.default_font), si.script).map_err(Unsupported::Font)?;
                 item.cached_font = item.font;
                 items.push(item);
@@ -452,6 +462,8 @@ fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_c
         dont_print: vec![],
         cluster_start: vec![],
         log_clusters: vec![prev_log_cluster],
+        justification: vec![],
+        bidi_level: 0,
     };
     Ok((item, float))
 }
@@ -1663,7 +1675,7 @@ fn move_block(doc: &Document, b: &Block, previous: Option<&Format>, ls: &mut Lay
     if max_w > Fixed::ZERO {
         ls.maximum_width = if ls.maximum_width == FIXED_MAX { max_w } else { ls.maximum_width.max(max_w) };
     }
-    Some(BlockLayout { x: pos.0, y: pos.1, lines, min_width: old.min_width, max_width: old.max_width, rect: (0.0, 0.0) })
+    Some(BlockLayout { x: pos.0, y: pos.1, lines, min_width: old.min_width, max_width: old.max_width, rect: (0.0, 0.0), items: old.items.clone() })
 }
 
 fn layout_block(
@@ -1785,6 +1797,9 @@ fn layout_block(
             ascent: sl.ascent.to_real(),
             descent: sl.descent.to_real(),
             leading: sl.leading.to_real(),
+            width: sl.width.to_real(),
+            length: sl.length.max(0) as usize,
+            text_advance: sl.text_advance.to_real(),
         });
         bottom = ls.y + line_bottom;
         ls.y = ls.y + line_height;
@@ -1802,5 +1817,7 @@ fn layout_block(
     if max_w > Fixed::ZERO {
         ls.maximum_width = if ls.maximum_width == FIXED_MAX { max_w } else { ls.maximum_width.max(max_w) };
     }
-    Ok(BlockLayout { x: pos.0, y: pos.1, lines, min_width: e.min_width.to_real(), max_width: e.max_width.to_real(), rect: (0.0, 0.0) })
+    let (min_width, max_width) = (e.min_width.to_real(), e.max_width.to_real());
+    drop(e);
+    Ok(BlockLayout { x: pos.0, y: pos.1, lines, min_width, max_width, rect: (0.0, 0.0), items })
 }

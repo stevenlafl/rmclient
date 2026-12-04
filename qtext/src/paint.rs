@@ -1,0 +1,270 @@
+//! Where QTextDocumentLayout::draw puts each glyph: the paint-side geometry Qt keeps out of
+//! layout. For every line in a page band, QTextLine::draw_internal starts at the line's x plus
+//! QTextEngine::alignLine (qtextengine.cpp:3542), which runs justify (:2578) first, and steps
+//! each glyph by its effective advance (QGlyphLayout::effectiveAdvance: advance plus
+//! justification space, zero when not printed). Positions are in document coordinates (page p starts at y = p * page height).
+//!
+//! Covered: text items in left-to-right blocks, right-to-left runs inside them included,
+//! alignment left, right, centre and justify. Refused (Unsupported) rather than drawn wrong:
+//! right-to-left blocks, inline objects (images), tabs. Glyph offsets (HarfBuzz x and y offsets, mark positioning) are not kept by
+//! shaping yet, so marks sit at their advance position.
+
+use crate::document::Document;
+use crate::fixed::Fixed;
+use crate::format::prop;
+use crate::layout::{BlockLayout, DocumentLayout, Line};
+use crate::line::{Item, ItemKind};
+use crate::unicode as u;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glyph {
+    /// The glyph id as shaping left it: engine index in the top byte within the item's font.
+    pub id: u32,
+    /// Pen position of the glyph's origin, on the baseline.
+    pub x: f64,
+    pub y: f64,
+}
+
+/// One item's glyphs on one line, all in that item's font (a multi-engine index).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub block: usize,
+    pub font: usize,
+    pub glyphs: Vec<Glyph>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unsupported {
+    RightToLeft(usize),
+    Object(usize),
+    Tab(usize),
+}
+
+/// The glyph runs of every line that intersects page `page`'s band, in block and line order.
+pub fn page_runs(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Vec<Run>, Unsupported> {
+    let (top, bottom) = (page as f64 * doc.page_height, (page + 1) as f64 * doc.page_height);
+    let mut runs = Vec::new();
+    for (i, (b, bl)) in doc.blocks.iter().zip(&layout.blocks).enumerate() {
+        for line in &bl.lines {
+            let y = bl.rect.1 + (line.y - bl.y);
+            if y + line.height <= top || y >= bottom {
+                continue;
+            }
+            runs.extend(line_runs(doc, i, b, bl, line)?);
+        }
+    }
+    Ok(runs)
+}
+
+/// One line's runs (QTextLine::draw_internal for a left-to-right line).
+pub fn line_runs(_doc: &Document, index: usize, b: &crate::document::Block, bl: &BlockLayout, line: &Line) -> Result<Vec<Run>, Unsupported> {
+    if crate::layout::text_direction(b) {
+        return Err(Unsupported::RightToLeft(index));
+    }
+    let items = &bl.items;
+    let from = line.text_start;
+    // Trailing spaces draw nothing, and QTextLine::glyphRuns leaves them out.
+    let end = from + line.length;
+    let space = justify(b, items, line);
+    let mut x = Fixed::from_real(bl.rect.0 + line.x) + align(b, line, space.is_some());
+    let baseline = bl.rect.1 + (line.y - bl.y) + line.ascent;
+    let mut runs = Vec::new();
+    if line.length == 0 {
+        return Ok(runs);
+    }
+    // QTextLineItemIterator: the items from the line's first to the one holding its last
+    // character (trailing spaces excluded), in visual order.
+    let first = find_item(items, from);
+    let last = find_item(items, end - 1);
+    let levels: Vec<u8> = items[first..=last].iter().map(|it| it.bidi_level).collect();
+    for v in visual_order(&levels) {
+        let k = first + v;
+        let it = &items[k];
+        let len = items.get(k + 1).map_or(b.text.len(), |n| n.position) - it.position;
+        let (s, e) = (it.position.max(from), (it.position + len).min(end));
+        match it.kind {
+            ItemKind::Object => return Err(Unsupported::Object(index)),
+            ItemKind::Tab => return Err(Unsupported::Tab(index)),
+            ItemKind::LineOrParagraphSeparator | ItemKind::Text => {}
+        }
+        if s >= e {
+            continue;
+        }
+        let (gs, ge) = glyph_range(it, len, s - it.position, e - it.position);
+        // QTextLineItemIterator::next: a soft hyphen that ends the line is shown (shaping gave
+        // it the hyphen's glyph and advance, qtextengine.cpp:1335).
+        let shown = (it.position + len >= end && b.text[end - 1] == 0xad && ge > gs).then_some(ge - 1);
+        let printed = |g: usize| !it.dont_print[g] || shown == Some(g);
+        let just = |g: usize| space.as_ref().map_or(Fixed::ZERO, |v| v[k].get(g).copied().unwrap_or(Fixed::ZERO));
+        let mut glyphs = Vec::with_capacity(ge - gs);
+        if it.bidi_level % 2 == 1 {
+            // QFontEngine::getGlyphPositions with RightToLeft (qfontengine.cpp:279-341): glyphs
+            // are stored in logical order; start from the run's whole width (advances and
+            // justification), step back by a glyph's advance, place it, then step back by its
+            // justification, so a glyph's own justification space lands on its left.
+            let total = (gs..ge).filter(|&g| printed(g)).fold(Fixed::ZERO, |w, g| w + it.advances[g] + just(g));
+            let mut xpos = x + total;
+            for g in (gs..ge).filter(|&g| printed(g)) {
+                xpos = xpos - it.advances[g];
+                glyphs.push(Glyph { id: it.glyphs[g], x: xpos.to_real(), y: baseline });
+                xpos = xpos - just(g);
+            }
+            x = x + total;
+        } else {
+            for g in (gs..ge).filter(|&g| printed(g)) {
+                glyphs.push(Glyph { id: it.glyphs[g], x: x.to_real(), y: baseline });
+                x = x + it.advances[g] + just(g);
+            }
+        }
+        if it.kind == ItemKind::Text && !glyphs.is_empty() {
+            runs.push(Run { block: index, font: it.font, glyphs });
+        }
+    }
+    Ok(runs)
+}
+
+/// The glyphs of characters [s, e) of an item (logClusters; a cluster belongs to the character
+/// that starts it).
+fn glyph_range(it: &Item, len: usize, s: usize, e: usize) -> (usize, usize) {
+    let gs = it.log_clusters.get(s).map_or(it.glyphs.len(), |&g| g as usize);
+    let ge = if e >= len { it.glyphs.len() } else { it.log_clusters[e] as usize };
+    (gs, ge.max(gs))
+}
+
+/// QTextEngine::alignLine for a left-to-right line: nothing once justify has run, else the
+/// visual alignment's offset. The option's alignment is the block format's
+/// (QTextDocumentLayout::layoutBlock via visualAlignment, a no-op for left to right).
+fn align(b: &crate::document::Block, line: &Line, justified: bool) -> Fixed {
+    if justified {
+        return Fixed::ZERO;
+    }
+    let a = match b.format.int(prop::BLOCK_ALIGNMENT) {
+        0 => 1,
+        a => a,
+    };
+    let (w, adv) = (Fixed::from_real(line.width), Fixed::from_real(line.text_advance));
+    if a & 2 != 0 {
+        w - adv
+    } else if a & 4 != 0 {
+        (w - adv).div_int(2)
+    } else {
+        Fixed::ZERO
+    }
+}
+
+/// QTextEngine::justify (qtextengine.cpp:2578-2766) for a left-to-right line with no kashida
+/// points: per item, the extra space (space_18d6) each glyph gets. None when the line is not
+/// justified (another alignment, the end of the paragraph, a line ended by a separator, or
+/// nothing to justify), which leaves alignLine to align it; Some (possibly all zero) once it is,
+/// which makes alignLine return 0.
+fn justify(b: &crate::document::Block, items: &[Item], line: &Line) -> Option<Vec<Vec<Fixed>>> {
+    let a = match b.format.int(prop::BLOCK_ALIGNMENT) {
+        0 => 1,
+        a => a,
+    };
+    if a & 0xf != 8 {
+        return None;
+    }
+    let from = line.text_start;
+    let end = from + line.text_length;
+    if end == b.text.len() {
+        return None;
+    }
+    if end > 0 && items[find_item(items, end - 1)].kind == ItemKind::LineOrParagraphSeparator {
+        return None;
+    }
+    // Trailing white space off, then one more character: no justification after the last.
+    let mut line_length = line.length as isize;
+    while line_length > 0 && u::is_space(b.text[from + line_length as usize - 1] as u32) {
+        line_length -= 1;
+    }
+    line_length -= 1;
+    if line_length <= 0 {
+        return None;
+    }
+    let line_length = line_length as usize;
+    let first = find_item(items, from);
+    let last = find_item(items, from + line_length - 1);
+    let mut points: Vec<(usize, usize, u8)> = Vec::new();
+    let mut max_justify = 0u8;
+    for k in first..=last {
+        let it = &items[k];
+        let len = items.get(k + 1).map_or(b.text.len(), |n| n.position) - it.position;
+        let s = from.saturating_sub(it.position);
+        let e = (from + line_length).saturating_sub(it.position).min(len);
+        if it.glyphs.is_empty() {
+            continue;
+        }
+        let gs = it.log_clusters[s] as usize;
+        let ge = if e == len { it.glyphs.len() } else { it.log_clusters[e] as usize };
+        for g in gs..ge {
+            let j = it.justification.get(g).copied().unwrap_or(0);
+            if j != 0 {
+                points.push((k, g, j));
+                max_justify = max_justify.max(j);
+            }
+        }
+    }
+    let mut space: Vec<Vec<Fixed>> = items.iter().map(|it| vec![Fixed::ZERO; it.glyphs.len()]).collect();
+    // leadingSpaceWidth is 0 for a left-to-right line.
+    let mut need = Fixed::from_real(line.width) - Fixed::from_real(line.natural_text_width);
+    if need < Fixed::ZERO {
+        return Some(space);
+    }
+    let mut ty = max_justify.min(4);
+    while need != Fixed::ZERO && ty > 0 {
+        let mut n = points.iter().filter(|p| p.2 == ty).count() as i32;
+        if n > 0 {
+            for &(k, g, j) in &points {
+                if j == ty {
+                    let add = need.div_int(n);
+                    space[k][g] = add;
+                    need = need - add;
+                    n -= 1;
+                }
+            }
+        }
+        ty -= 1;
+    }
+    Some(space)
+}
+
+/// QTextEngine::bidiReorder (qtextengine.cpp:1141): rule L2 over the items' levels. Element v
+/// of the result is the logical index of the v-th item from the left.
+fn visual_order(levels: &[u8]) -> Vec<usize> {
+    let n = levels.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    if n == 0 {
+        return order;
+    }
+    let mut high = *levels.iter().max().unwrap();
+    let mut low = *levels.iter().min().unwrap();
+    if low % 2 == 0 {
+        low += 1;
+    }
+    let count = n - 1;
+    while high >= low {
+        let mut i = 0;
+        while i < count {
+            while i < count && levels[i] < high {
+                i += 1;
+            }
+            let start = i;
+            while i <= count && levels[i] >= high {
+                i += 1;
+            }
+            let end = i - 1;
+            if start != end {
+                order[start..=end].reverse();
+            }
+            i += 1;
+        }
+        high -= 1;
+    }
+    order
+}
+
+/// QTextEngine::findItem: the last item starting at or before `pos`.
+fn find_item(items: &[Item], pos: usize) -> usize {
+    items.iter().rposition(|it| it.position <= pos).unwrap_or(0)
+}

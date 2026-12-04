@@ -81,6 +81,12 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   width) come in through a trait. FontEngineCache replays QTextEngine::fontEngine's one-entry
   cache, whose hits give a small caps item the application font's small caps engine for its
   bearings.
+- src/paint.rs: where drawing puts each glyph (QTextLine::draw_internal and glyphRuns): the
+  line's x plus alignLine, justify with the glyph justification classes shapeText marks, items
+  in bidiReorder's visual order, right-to-left items placed as getGlyphPositions places them,
+  trailing spaces left out and a soft hyphen at a line break shown. Layout keeps each block's
+  shaped items for it and reads nothing back. Right-to-left blocks, inline objects and tabs
+  return Unsupported; glyph offsets from shaping are not kept yet.
 - src/css/: QCss (qcssscanner.cpp, qcssparser.cpp), the CSS engine qtexthtmlparser uses: the
   scanner, the parser with @import, @media and @page, StyleSheet and its indexes, selector
   matching and the cascade (StyleSelectorState with a StyleSelector trait for the node tree),
@@ -266,6 +272,12 @@ and in the layout:
     caps.html       A           8      35       1        0
     caps.html       B           8      35       1        0
 
+With QTEXT_ORACLE_GLYPHS=1 the oracle also dumps every glyph's id and position from
+QTextLine::glyphRuns, and compare_import checks src/paint.rs against them line by line (as sets
+of positioned glyphs, since Qt lists a right-to-left run's glyphs in logical order). Last run
+(2026-12-03), left to right, both modes: every line of every corpus file identical, apart from
+the 13 lines in images.html and floats.html that hold an image, which paint.rs refuses.
+
 scripts/compare-fallback.sh runs compare-import.sh on ../../scripts/qtext-oracle/fonts/ with a
 known set of Windows system fonts: the oracle gets its own Wine prefix whose system fonts are
 Wine's plus those of ../../scripts/windows-fonts.sh (QTEXT_ORACLE_FONTS), and qtext registers the
@@ -312,3 +324,14 @@ every chapter's model and layout identical:
 The Reticulum Manual is the Reticulum network stack's own EPUB; the U+2713 it uses is in
 none of the fonts that set has, so it runs with FontDb::complete, as the font set is all the
 oracle's Wine has too.
+
+With QTEXT_EPUB_DISPLAY=1 (the layout a drawn page comes from, no book stylesheets or fonts)
+and QTEXT_ORACLE_GLYPHS=1, the same run also checks every glyph position. Last run
+(2026-12-03), mode B: every text chapter's model, layout and glyphs identical; one image-only
+chapter per book (Elements of Style has none) has its one line refused.
+
+    Book                    Chapters   Pages Qt   Pages qtext
+    Alice in Wonderland           15         86            86
+    The Elements of Style          3         53            53
+    Frankenstein                  32        184           184
+    The Waste Land                10         30            30

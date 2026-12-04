@@ -29,7 +29,7 @@ pub enum VAlign {
 }
 
 /// QScriptItem plus its slice of the shaped glyph layout and log clusters.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     /// Start in the string, in UTF-16 units.
     pub position: usize,
@@ -53,6 +53,11 @@ pub struct Item {
     pub cluster_start: Vec<bool>,
     /// logClusters for this item's characters: glyph index (within the item) per UTF-16 unit.
     pub log_clusters: Vec<u16>,
+    /// QGlyphAttributes::justification per glyph (qt_getJustificationOpportunities): 0
+    /// Prohibited, 1 Arabic_Space, 2 Character, 4 Space. Only drawing (justify) reads it.
+    pub justification: Vec<u8>,
+    /// QScriptAnalysis::bidiLevel. Only drawing (the line's visual order) reads it.
+    pub bidi_level: u8,
 }
 
 /// QTextOption::WrapMode.
@@ -699,6 +704,8 @@ mod tests {
             dont_print: vec![false; n],
             cluster_start: vec![true; n],
             log_clusters: (0..n as u16).collect(),
+            justification: vec![0; n],
+            bidi_level: 0,
         }
     }
 

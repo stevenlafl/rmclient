@@ -117,7 +117,7 @@ fn chapter(c: &rebuild::Chapter, n: usize, b: &book::Book, images: &[(String, Ve
     let bad = oracle::diff_model(&qt, c.doc);
     println!("model: {} blocks, {bad} differ", qt.blocks.len());
     let (layout_ok, port_pages) = match c.layout {
-        Ok(l) => (oracle::diff_layout(&j, l), l.page_count as i64),
+        Ok(l) => (oracle::diff_layout(&j, l) & oracle::diff_glyphs(&j, c.doc, l).unwrap_or(true), l.page_count as i64),
         Err(e) => {
             println!("port refused the layout: {e:?}");
             (false, 0)

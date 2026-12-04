@@ -278,3 +278,61 @@ pub fn diff_model(qt: &Document, port: &Document) -> usize {
     }
     bad
 }
+
+/// Each line's glyphs (id, x, y) as QTextLine::glyphRuns gives them, in dumps made with
+/// QTEXT_ORACLE_GLYPHS=1, against qtext::paint. Qt's positions are in the layout's coordinates
+/// (no QTextLayout::position), so the port's are taken relative to the block's bounding rect.
+/// Both sides are compared as sets of positioned glyphs.
+/// Lines the port refuses to draw are counted apart. None when the dump has no glyphs.
+pub fn diff_glyphs(j: &J, doc: &Document, l: &DocumentLayout) -> Option<bool> {
+    let blocks = j["blocks"].as_array().unwrap();
+    let (mut lines, mut bad, mut refused) = (0, 0, 0);
+    for (i, ((q, b), bl)) in blocks.iter().zip(&doc.blocks).zip(&l.blocks).enumerate() {
+        for (k, (ql, pl)) in q["lines"].as_array().unwrap().iter().zip(&bl.lines).enumerate() {
+            let mut qg: Vec<(u32, f64, f64)> = vec![];
+            for r in ql["runs"].as_array().unwrap() {
+                for g in r.get("g")?.as_array().unwrap() {
+                    let g = g.as_array().unwrap();
+                    qg.push((g[0].as_u64().unwrap() as u32, g[1].as_f64().unwrap(), g[2].as_f64().unwrap()));
+                }
+            }
+            lines += 1;
+            let runs = match qtext::paint::line_runs(doc, i, b, bl, pl) {
+                Ok(r) => r,
+                Err(_) => {
+                    refused += 1;
+                    continue;
+                }
+            };
+            let pg: Vec<(u32, f64, f64)> =
+                runs.iter().flat_map(|r| r.glyphs.iter()).map(|g| (g.id & 0xff_ffff, g.x - bl.rect.0, g.y - bl.rect.1)).collect();
+            // Drawing needs where each glyph lands, not the order Qt lists runs in (a
+            // right-to-left run lists its glyphs logically, with falling x).
+            let key = |a: &(u32, f64, f64), b: &(u32, f64, f64)| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)).then(a.0.cmp(&b.0));
+            let (mut pg, mut qg) = (pg, qg);
+            pg.sort_by(key);
+            qg.sort_by(key);
+            if std::env::var("QTEXT_GLYPH_LINE").is_ok_and(|v| v == format!("{i}:{k}")) {
+                println!("text {:?}", String::from_utf16_lossy(&b.text[pl.text_start..pl.text_start + pl.text_length]));
+                for n in 0..pg.len().max(qg.len()) {
+                    println!("  {n:3} qt {:?} port {:?}", qg.get(n), pg.get(n));
+                }
+            }
+            if pg != qg {
+                bad += 1;
+                if bad <= 8 {
+                    let at = pg.iter().zip(&qg).position(|(a, b)| a != b).unwrap_or(pg.len().min(qg.len()));
+                    println!(
+                        "block {i} line {k}: {} glyphs qt, {} port; first difference at {at}: qt {:?}, port {:?}",
+                        qg.len(),
+                        pg.len(),
+                        qg.get(at),
+                        pg.get(at)
+                    );
+                }
+            }
+        }
+    }
+    println!("glyphs: {lines} lines, {refused} not drawn, {bad} differ");
+    Some(bad == 0)
+}

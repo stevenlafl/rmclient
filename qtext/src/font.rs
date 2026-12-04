@@ -132,6 +132,11 @@ impl Face {
         FontRef::from_index(&self.data, self.index).expect("parsed in new")
     }
 
+    /// The face's index in its collection (0 for a single font).
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
     pub fn data(&self) -> &[u8] {
         &self.data
     }

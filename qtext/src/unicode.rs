@@ -202,6 +202,14 @@ pub fn to_lower(ucs4: u32) -> u32 {
     convert_case(ucs4, 0)
 }
 
+/// QChar::isLetterOrNumber: categories Number_DecimalDigit to Number_Other (3 to 5) and
+/// Letter_Uppercase to Letter_Other (14 to 18).
+pub fn is_letter_or_number(ucs4: u32) -> bool {
+    (0x41..=0x7a).contains(&ucs4) && (ucs4 >= 0x61 || ucs4 <= 0x5a)
+        || (0x30..=0x39).contains(&ucs4)
+        || (ucs4 > 127 && ucs4 <= 0x10ffff && matches!(properties(ucs4).category, 3..=5 | 14..=18))
+}
+
 /// QChar::isSpace.
 pub fn is_space(ucs4: u32) -> bool {
     const MAX_SEPARATOR_CODEPOINT: u32 = 0x3000;

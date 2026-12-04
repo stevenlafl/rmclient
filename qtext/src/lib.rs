@@ -19,6 +19,7 @@ pub mod font;
 pub mod fixed;
 pub mod itemize;
 pub mod line;
+pub mod paint;
 pub mod script_tags;
 pub mod shape;
 pub mod tailored;

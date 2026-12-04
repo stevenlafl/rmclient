@@ -5,6 +5,7 @@
 pub mod book;
 pub mod css;
 pub mod dom;
+pub mod draw;
 pub mod imagesize;
 pub mod index;
 pub mod load;

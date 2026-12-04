@@ -214,6 +214,7 @@ pub fn shape_text(s: &[u16], si: &ScriptItem, len: usize, db: &mut FontDb, multi
         let engine = db.engine(db.multi_engine(multi, x).expect("loaded"));
         shape_run(s, si, start, run_start, run_end, engine, x, spacing.letter != Fixed::ZERO, &mut glyphs, &mut advances, &mut cluster_start, &mut dont_print, &mut log_clusters)?;
     }
+    let justification = justification_classes(s, si, start, len, advances.len(), &cluster_start, &log_clusters);
     apply_spacing(s, si, start, len, spacing, &mut advances, &cluster_start, &log_clusters);
     let width = advances.iter().zip(&dont_print).fold(Fixed::ZERO, |w, (a, d)| if *d { w } else { w + *a });
     Ok(Item {
@@ -231,7 +232,52 @@ pub fn shape_text(s: &[u16], si: &ScriptItem, len: usize, db: &mut FontDb, multi
         dont_print,
         cluster_start,
         log_clusters,
+        justification,
+        bidi_level: si.bidi_level,
     })
+}
+
+/// qt_getJustificationOpportunities (qtextengine.cpp:1206-1287): every glyph Prohibited, then
+/// the last glyph of each cluster Character (2) after a letter or number, or the script's space
+/// class after a space: Arabic_Space (1) for Arabic-like scripts, Character for Tibetan, Kana,
+/// Bopomofo and Han, else Space (4). The cluster's first code point decides. The Arabic kashida
+/// classes are never set on this path.
+fn justification_classes(s: &[u16], si: &ScriptItem, start: usize, len: usize, n: usize, cluster_start: &[bool], log_clusters: &[u16]) -> Vec<u8> {
+    let mut j = vec![0u8; n];
+    if n == 0 || len == 0 {
+        return j;
+    }
+    // QChar::Script values: Arabic 8, Syriac 9, Mongolian 33, PhagsPa 65, Nko 66, Mandaic 95,
+    // Manichaean 112, PsalterPahlavi 121; Tibetan 23, Hiragana 34 to Han 37.
+    let space_as = match si.script {
+        8 | 9 | 33 | 65 | 66 | 95 | 112 | 121 => 1,
+        23 | 34..=37 => 2,
+        _ => 4,
+    };
+    let mut str_pos = 0;
+    while str_pos < len {
+        let mut glyph_pos = log_clusters[str_pos] as usize;
+        let (c, _) = code_point(&s[..start + len], start + str_pos);
+        loop {
+            str_pos += 1;
+            if str_pos >= len || log_clusters[str_pos] as usize != glyph_pos {
+                break;
+            }
+        }
+        loop {
+            glyph_pos += 1;
+            if glyph_pos >= n || cluster_start[glyph_pos] {
+                break;
+            }
+        }
+        glyph_pos -= 1;
+        if u::is_letter_or_number(c) {
+            j[glyph_pos] = 2;
+        } else if u::is_space(c) {
+            j[glyph_pos] = space_as;
+        }
+    }
+    j
 }
 
 /// One engine's part of shapeTextWithHarfbuzzNG: s[run_start..run_end] with up to five

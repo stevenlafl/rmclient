@@ -65,5 +65,6 @@ fn main() {
         }
     };
     let layout_ok = oracle::diff_layout(&j, &l);
-    std::process::exit(if model_ok && layout_ok && families_ok { 0 } else { 1 });
+    let glyphs_ok = oracle::diff_glyphs(&j, &port, &l).unwrap_or(true);
+    std::process::exit(if model_ok && layout_ok && families_ok && glyphs_ok { 0 } else { 1 });
 }
