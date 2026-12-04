@@ -69,7 +69,7 @@ fn root_frame(s: &Settings, background: Option<Value>) -> Format {
     // QTextFrameFormat(): border style Outset (10), then a dark gray border brush.
     let mut f = Format { format_type: format_type::FRAME, props: vec![] };
     f.set_int(prop::FRAME_BORDER_STYLE, 10);
-    f.set(prop::FRAME_BORDER_BRUSH, Value::Other("QBrush".into()));
+    f.set(prop::FRAME_BORDER_BRUSH, Value::Brush(crate::css_glue::DARK_GRAY));
     for id in [prop::FRAME_MARGIN, prop::FRAME_TOP_MARGIN, prop::FRAME_BOTTOM_MARGIN, prop::FRAME_LEFT_MARGIN, prop::FRAME_RIGHT_MARGIN] {
         f.set_double(id, 0.0);
     }

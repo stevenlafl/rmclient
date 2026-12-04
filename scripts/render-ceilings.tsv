@@ -5,7 +5,8 @@
 # emboldening or decoration fails. Lower one when a fix lands. Images are served by
 # corpus-images.py. A light background (#eee) is under the threshold, so it needs its own check
 # (docs/epub-port.md section 7).
-# size (page, <w>x<h>, or <w>x<h>@<tile> for QTEXT_ORACLE_RENDER_TILE)  file  ceiling
+# size (page, <w>x<h>, or <w>x<h>@<tile> for QTEXT_ORACLE_RENDER_TILE; /rtl for QTEXT_DIRECTION=rtl)
+#   file  ceiling
 page	bidi	0.01
 page	blocks	0.01
 page	caps	0.051
@@ -60,3 +61,57 @@ page	tables	0.01
 1024x1024@300.3,700.7,2808	table-pages	0.052
 1024x1024@300.3,700.7,2808	table-spans	0.051
 1024x1024@300.3,700.7,2808	tables	0.051
+page/rtl	bidi	0.01
+page/rtl	blocks	0.01
+page/rtl	caps	0.051
+page/rtl	colors	0.177
+page/rtl	css	0.051
+page/rtl	floats	0.01
+page/rtl	headings	0.051
+page/rtl	hyphens	0.01
+page/rtl	images	0.053
+page/rtl	lazy	0.01
+page/rtl	lists	0.01
+page/rtl	marks	0.01
+page/rtl	mixed	0.01
+page/rtl	spacing	0.01
+page/rtl	table-edges	0.01
+page/rtl	table-pages	0.01
+page/rtl	table-spans	0.01
+page/rtl	tables	0.01
+384x512/rtl	bidi	0.01
+384x512/rtl	blocks	0.01
+384x512/rtl	caps	0.01
+384x512/rtl	colors	0.583
+384x512/rtl	css	0.051
+384x512/rtl	floats	0.01
+384x512/rtl	headings	0.051
+384x512/rtl	hyphens	0.01
+384x512/rtl	images	0.085
+384x512/rtl	lazy	0.01
+384x512/rtl	lists	0.01
+384x512/rtl	marks	0.01
+384x512/rtl	mixed	0.01
+384x512/rtl	spacing	0.058
+384x512/rtl	table-edges	0.01
+384x512/rtl	table-pages	0.01
+384x512/rtl	table-spans	0.01
+384x512/rtl	tables	0.01
+1024x1024@300.3,700.7,2808/rtl	bidi	0.052
+1024x1024@300.3,700.7,2808/rtl	blocks	0.051
+1024x1024@300.3,700.7,2808/rtl	caps	0.01
+1024x1024@300.3,700.7,2808/rtl	colors	0.208
+1024x1024@300.3,700.7,2808/rtl	css	0.052
+1024x1024@300.3,700.7,2808/rtl	floats	0.052
+1024x1024@300.3,700.7,2808/rtl	headings	0.052
+1024x1024@300.3,700.7,2808/rtl	hyphens	0.052
+1024x1024@300.3,700.7,2808/rtl	images	0.01
+1024x1024@300.3,700.7,2808/rtl	lazy	0.01
+1024x1024@300.3,700.7,2808/rtl	lists	0.052
+1024x1024@300.3,700.7,2808/rtl	marks	0.01
+1024x1024@300.3,700.7,2808/rtl	mixed	0.053
+1024x1024@300.3,700.7,2808/rtl	spacing	0.052
+1024x1024@300.3,700.7,2808/rtl	table-edges	0.052
+1024x1024@300.3,700.7,2808/rtl	table-pages	0.052
+1024x1024@300.3,700.7,2808/rtl	table-spans	0.051
+1024x1024@300.3,700.7,2808/rtl	tables	0.051

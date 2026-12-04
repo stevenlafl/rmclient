@@ -2007,7 +2007,8 @@ fn list_marker(doc: &Document, index: usize, b: &Block, db: &mut FontDb) -> Resu
         let text: Vec<u16> = item_text(list, style, item, text_direction(b)).encode_utf16().collect();
         let len = text.len();
         let fake = Block { text, format: Format::block(), char_format: b.char_format.clone(), ranges: vec![(0, len, b.char_format.clone())], sep: crate::document::PARAGRAPH };
-        let (items, _, _) = shape_block(doc, &fake, db, index, false)?;
+        // drawListItem lays the text out in the block's direction (QTextOption::setTextDirection).
+        let (items, _, _) = shape_block(doc, &fake, db, index, text_direction(b))?;
         let mut w = Fixed::ZERO;
         for it in &items {
             for g in 0..it.glyphs.len() {

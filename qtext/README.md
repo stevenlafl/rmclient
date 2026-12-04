@@ -88,7 +88,8 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   rounds it), trailing spaces left out and a soft hyphen at a line break shown, and each
   image's rect: an inline one where draw_internal hands it to drawInlineObject, a float at its
   frame's rect (layout's DocumentLayout::floats), as drawFlow draws it. Layout keeps each
-  block's shaped items for it and reads nothing back. Right-to-left blocks and tabs return
+  block's shaped items for it and reads nothing back. Right-to-left blocks are placed as
+  visualAlignment, alignLine and justify's leadingSpaceWidth place them; tabs return
   Unsupported.
 - src/css/: QCss (qcssscanner.cpp, qcssparser.cpp), the CSS engine qtexthtmlparser uses: the
   scanner, the parser with @import, @media and @page, StyleSheet and its indexes, selector

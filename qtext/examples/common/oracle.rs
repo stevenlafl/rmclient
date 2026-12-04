@@ -17,8 +17,26 @@ pub fn value(v: &J) -> Value {
         J::Array(a) if a.iter().all(|x| x.is_string()) => Value::StrList(a.iter().map(|x| x.as_str().unwrap().to_string()).collect()),
         J::Array(a) => Value::Lengths(a.iter().map(|x| (x["lengthType"].as_i64().unwrap() as i32, x["value"].as_f64().unwrap())).collect()),
         J::Object(o) if o.contains_key("lengthType") => Value::Length(o["lengthType"].as_i64().unwrap() as i32, o["value"].as_f64().unwrap()),
+        J::Object(o) if o.contains_key("argb") => color(o),
         J::Object(o) => Value::Other(o.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string()),
         J::Null => Value::Other(String::new()),
+    }
+}
+
+/// A QBrush or QColor as the oracle dumps it, the way the importer stores one: a solid brush or a
+/// colour with an RGB spec is Value::Brush of its QRgb (each channel qt_div_257, as QColor::red
+/// reads it); an invalid colour is INVALID_COLOR; anything else keeps its type name.
+fn color(o: &serde_json::Map<String, J>) -> Value {
+    let ty = o["type"].as_str().unwrap_or("");
+    let (style, spec) = (o["style"].as_i64().unwrap_or(-1), o["spec"].as_i64().unwrap_or(-1));
+    let ch: Vec<u32> = o["argb"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+    let div257 = |x: u32| (x - (x >> 8) + 0x80) >> 8;
+    let rgb = || Value::Brush(div257(ch[0]) << 24 | div257(ch[1]) << 16 | div257(ch[2]) << 8 | div257(ch[3]));
+    match (ty, style, spec) {
+        ("QBrush", 1, 1) => rgb(),
+        ("QColor", _, 1) => rgb(),
+        ("QColor", _, 0) => Value::Other(qtext::css_glue::INVALID_COLOR.into()),
+        _ => Value::Other(ty.to_string()),
     }
 }
 

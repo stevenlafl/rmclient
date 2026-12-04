@@ -2,7 +2,7 @@
 //! does, draws every page with src/epub/draw.rs, and compares each with the page the oracle
 //! drew (QTEXT_ORACLE_RENDER=<prefix>: <prefix>-<page>.ppm). Pixels only need to be close
 //! (glyph placement is checked exactly by the glyph compare), so this reports, per page, the
-//! share of pixels whose grey level differs by more than 64 of 255, and the mean difference.
+//! share of pixels with any colour channel more than 64 of 255 off, and the mean difference.
 //! Writes <prefix>-<page>-port.png and <prefix>-<page>-diff.png (red where only Qt inked,
 //! blue where only the port did).
 //!   render_compare <html> <qt prefix> <A|B> [ltr|rtl]

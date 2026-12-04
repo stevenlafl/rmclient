@@ -4,12 +4,13 @@
 //! each glyph by its effective advance (QGlyphLayout::effectiveAdvance: advance plus
 //! justification space, zero when not printed). Positions are in document coordinates (page p starts at y = p * page height).
 //!
-//! Covered: text items in left-to-right blocks, right-to-left runs inside them included,
-//! alignment left, right, centre and justify, and where images go: inline ones at the rect
+//! Covered: text items in blocks of either direction, with their bidi runs, alignment left,
+//! right, centre and justify (visualAlignment's swap for a right-to-left block), and where
+//! images go: inline ones at the rect
 //! QTextLine::draw_internal gives drawInlineObject, floats at their frame's rect, drawn by
 //! drawFlow after the frame's blocks, and horizontal rules and list markers as drawBlock places
 //! them. Refused (Unsupported) rather than drawn wrong:
-//! right-to-left blocks and tabs. Each glyph carries its shaping offset (mark positioning), as
+//! tabs. Each glyph carries its shaping offset (mark positioning), as
 //! getGlyphPositions adds it.
 
 use crate::document::Document;
@@ -257,7 +258,6 @@ pub struct Fill {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unsupported {
-    RightToLeft(usize),
     Tab(usize),
     /// A table decoration not ported, at this table index.
     Table(usize, &'static str),
@@ -1072,34 +1072,49 @@ fn qround(d: f64) -> f64 {
 /// its own layout at (r.left, pos.y), so its baseline is pos.y plus that line's ascent.
 fn marker(index: usize, b: &crate::document::Block, bl: &BlockLayout, m: &crate::layout::ListMarker, out: &mut Page) -> Result<(), Unsupported> {
     use crate::html::list_style as ls;
-    if crate::layout::text_direction(b) {
-        return Err(Unsupported::RightToLeft(index));
-    }
+    let rtl = crate::layout::text_direction(b);
     let Some(line) = bl.lines.first() else { return Ok(()) };
     let space = justify(b, &bl.items, line);
     let tx = (Fixed::from_real(line.x) + align(b, line, space.is_some())).to_real();
     let ty = line.y - bl.y;
-    let pos = (qround(bl.rect.0) + qround(tx), qround(bl.rect.1) + qround(ty));
+    let mut pos = (qround(bl.rect.0) + qround(tx), qround(bl.rect.1) + qround(ty));
+    // Right to left the marker goes right of the first line's natural text rect.
+    if rtl {
+        pos.0 += line.natural_text_width;
+    }
     let (w, h) = if m.style <= ls::DECIMAL { (f64::from(m.text_width), f64::from(m.height)) } else {
         let w = f64::from(m.line_spacing / 3);
         (w, w)
     };
-    let x = pos.0 - f64::from(m.space) - w;
+    let x = if rtl { pos.0 + f64::from(m.space) } else { pos.0 - f64::from(m.space) - w };
     let y = pos.1 + f64::from(m.height / 2) - h / 2.0;
     match m.style {
         ls::SQUARE => out.bullet(Bullet::Square(x, y, w, h)),
         ls::CIRCLE => out.bullet(Bullet::Circle(x + 0.5, y + 0.5, w, h)),
         ls::DISC => out.bullet(Bullet::Disc(x, y, w, h)),
         _ => {
+            // Its own QTextLayout with AlignLeft | AlignAbsolute in the block's direction: items
+            // in visual order from r.left, a right-to-left item's glyphs placed from its right.
             let baseline = pos.1 + m.ascent.to_real();
             let mut px = Fixed::from_real(x);
-            for it in &m.items {
+            let levels: Vec<u8> = m.items.iter().map(|it| it.bidi_level).collect();
+            for v in visual_order(&levels) {
+                let it = &m.items[v];
                 if it.kind != ItemKind::Text {
                     continue;
                 }
                 let mut glyphs = Vec::new();
-                for g in 0..it.glyphs.len() {
-                    if !it.dont_print[g] {
+                let shown: Vec<usize> = (0..it.glyphs.len()).filter(|&g| !it.dont_print[g]).collect();
+                if it.bidi_level % 2 == 1 {
+                    let total = shown.iter().fold(Fixed::ZERO, |w, &g| w + it.advances[g]);
+                    let mut xpos = px + total;
+                    for &g in &shown {
+                        xpos = xpos - it.advances[g];
+                        glyphs.push(placed(it, g, xpos, baseline));
+                    }
+                    px = px + total;
+                } else {
+                    for &g in &shown {
                         glyphs.push(placed(it, g, px, baseline));
                         px = px + it.advances[g];
                     }
@@ -1117,9 +1132,6 @@ fn marker(index: usize, b: &crate::document::Block, bl: &BlockLayout, m: &crate:
 /// (fillRect of the item's x and width by the line's top and height, toAlignedRect), then the
 /// items, glyph runs and inline images, then the decorations.
 pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &BlockLayout, line: &Line) -> Result<Page, Unsupported> {
-    if crate::layout::text_direction(b) {
-        return Err(Unsupported::RightToLeft(index));
-    }
     let items = &bl.items;
     let from = line.text_start;
     // Trailing spaces draw nothing, and QTextLine::glyphRuns leaves them out.
@@ -1271,17 +1283,35 @@ fn glyph_range(it: &Item, len: usize, s: usize, e: usize) -> (usize, usize) {
     (gs, ge.max(gs))
 }
 
-/// QTextEngine::alignLine for a left-to-right line: nothing once justify has run, else the
-/// visual alignment's offset. The option's alignment is the block format's
-/// (QTextDocumentLayout::layoutBlock via visualAlignment, a no-op for left to right).
+/// The option's alignment layoutBlock sets: the block format's (Qt::AlignLeft when it has none,
+/// the document's default option), through QGuiApplicationPrivate::visualAlignment, which
+/// swaps left and right for a right-to-left block unless it is absolute and marks it absolute
+/// (qtextdocumentlayout.cpp:3464-3468, qguiapplication_p.h:176-186).
+fn visual_alignment(b: &crate::document::Block) -> i32 {
+    let mut a = if b.format.has(prop::BLOCK_ALIGNMENT) { b.format.int(prop::BLOCK_ALIGNMENT) } else { 1 };
+    if a & 0x1f == 0 {
+        a |= 1;
+    }
+    if a & 0x10 == 0 && a & 3 != 0 {
+        if crate::layout::text_direction(b) {
+            a ^= 3;
+        }
+        a |= 0x10;
+    }
+    a
+}
+
+/// QTextEngine::alignLine (qtextengine.cpp:3542-3557): nothing once justify has run, else the
+/// visual alignment's offset; a justified block's unjustified line aligns right when the block
+/// is right to left.
 fn align(b: &crate::document::Block, line: &Line, justified: bool) -> Fixed {
     if justified {
         return Fixed::ZERO;
     }
-    let a = match b.format.int(prop::BLOCK_ALIGNMENT) {
-        0 => 1,
-        a => a,
-    };
+    let mut a = visual_alignment(b);
+    if a & 8 != 0 && crate::layout::text_direction(b) {
+        a = 2;
+    }
     let (w, adv) = (Fixed::from_real(line.width), Fixed::from_real(line.text_advance));
     if a & 2 != 0 {
         w - adv
@@ -1292,17 +1322,12 @@ fn align(b: &crate::document::Block, line: &Line, justified: bool) -> Fixed {
     }
 }
 
-/// QTextEngine::justify (qtextengine.cpp:2578-2766) for a left-to-right line with no kashida
-/// points: per item, the extra space (space_18d6) each glyph gets. None when the line is not
+/// QTextEngine::justify (qtextengine.cpp:2578-2766) for a line with no kashida points: per item, the extra space (space_18d6) each glyph gets. None when the line is not
 /// justified (another alignment, the end of the paragraph, a line ended by a separator, or
 /// nothing to justify), which leaves alignLine to align it; Some (possibly all zero) once it is,
 /// which makes alignLine return 0.
 fn justify(b: &crate::document::Block, items: &[Item], line: &Line) -> Option<Vec<Vec<Fixed>>> {
-    let a = match b.format.int(prop::BLOCK_ALIGNMENT) {
-        0 => 1,
-        a => a,
-    };
-    if a & 0xf != 8 {
+    if visual_alignment(b) & 0x1f != 8 {
         return None;
     }
     let from = line.text_start;
@@ -1346,8 +1371,29 @@ fn justify(b: &crate::document::Block, items: &[Item], line: &Line) -> Option<Ve
         }
     }
     let mut space: Vec<Vec<Fixed>> = items.iter().map(|it| vec![Fixed::ZERO; it.glyphs.len()]).collect();
-    // leadingSpaceWidth is 0 for a left-to-right line.
-    let mut need = Fixed::from_real(line.width) - Fixed::from_real(line.natural_text_width);
+    // leadingSpaceWidth (qtextengine.cpp:3532-3540): a right-to-left line's trailing spaces,
+    // QTextEngine::width of them (printed advances).
+    let mut leading = Fixed::ZERO;
+    if crate::layout::text_direction(b) && line.text_length > line.length {
+        let (ts, te) = (from + line.length, from + line.text_length);
+        for k in find_item(items, ts)..=find_item(items, te - 1) {
+            let it = &items[k];
+            let len = items.get(k + 1).map_or(b.text.len(), |n| n.position) - it.position;
+            match it.kind {
+                ItemKind::Object => leading = leading + it.width,
+                ItemKind::Tab => return None,
+                _ => {
+                    let (gs, ge) = glyph_range(it, len, ts.max(it.position) - it.position, te.min(it.position + len) - it.position);
+                    for g in gs..ge {
+                        if !it.dont_print[g] {
+                            leading = leading + it.advances[g];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut need = Fixed::from_real(line.width) - Fixed::from_real(line.natural_text_width) - leading;
     if need < Fixed::ZERO {
         return Some(space);
     }

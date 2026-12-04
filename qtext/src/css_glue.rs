@@ -396,6 +396,9 @@ pub fn underline_color(c: &crate::css::Color) -> Value {
 
 pub const INVALID_COLOR: &str = "QColor(invalid)";
 
+/// Qt::darkGray (#808080), the border brush QTextFrameFormat's constructor sets.
+pub const DARK_GRAY: u32 = 0xff80_8080;
+
 /// QBrush::style() != Qt::NoBrush for a stored brush. Only brushes with a style are stored.
 pub fn brush_is_visible(v: &Value) -> bool {
     matches!(v, Value::Brush(_)) || matches!(v, Value::Other(t) if t == "QBrush")

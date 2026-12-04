@@ -664,7 +664,7 @@ impl<'p, 'r> Importer<'p, 'r> {
                 // clearing, unlike insertText).
                 let mut ff = Format { format_type: crate::format::format_type::FRAME, props: vec![] };
                 ff.set_int(prop::FRAME_BORDER_STYLE, 10);
-                ff.set(prop::FRAME_BORDER_BRUSH, Value::Other("QBrush".into()));
+                ff.set(prop::FRAME_BORDER_BRUSH, Value::Brush(crate::css_glue::DARK_GRAY));
                 ff.set_int(prop::CSS_FLOAT, node.css_float);
                 let i = self.objects.len() as i32;
                 self.objects.push(Some(ff));
@@ -1058,7 +1058,7 @@ impl<'p, 'r> Importer<'p, 'r> {
         // QTextTableFormat(): QTextFrameFormat's border style and brush, then its own defaults.
         let mut fmt = Format { format_type: crate::format::format_type::FRAME, props: vec![] };
         fmt.set_int(prop::FRAME_BORDER_STYLE, 10);
-        fmt.set(prop::FRAME_BORDER_BRUSH, Value::Other("QBrush".into()));
+        fmt.set(prop::FRAME_BORDER_BRUSH, Value::Brush(crate::css_glue::DARK_GRAY));
         fmt.set_int(prop::OBJECT_TYPE, 2);
         fmt.set_double(prop::TABLE_CELL_PADDING, 4.0);
         fmt.set_bool(prop::TABLE_BORDER_COLLAPSE, true);
