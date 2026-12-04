@@ -185,9 +185,9 @@ pub(crate) async fn exchange(http: &reqwest::Client, manager: &Manager, build: i
 
 /// The app's http::Manager state that outlives a request: the per-host entries (Manager +0x140,
 /// keyed by QUrl::host alone) and the retry delays. Device, room, handwriting, discovery and
-/// sync requests all go through http::Client::send (FUN_14030f700) into a Manager; that the app
-/// builds a single Manager for them is inferred from XoApp's dependency wrapper
-/// (FUN_14009c3c0), not traced.
+/// sync requests all go through http::Client::send (FUN_14030f700) into a Manager. The app
+/// builds two (docs/traces/sync-cloud.md row 13): XoApp's, shared by everything, and
+/// screenshare::ClientFacade's for the room broker (engine.rs `share`).
 pub struct Manager {
     holds: std::sync::Mutex<std::collections::HashMap<String, Hold>>,
     retry_base_ms: [u64; 4],

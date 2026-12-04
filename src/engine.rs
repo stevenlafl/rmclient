@@ -113,6 +113,8 @@ const PING_LIMIT: Duration = Duration::from_millis(19_999);
 
 struct Engine {
     api: Api,
+    /// The room broker's Api: same tokens, its own http::Manager (screenshare::ClientFacade's).
+    share: Api,
     fb: SharedFb,
     events: UnboundedSender<Event>,
     state: State,
@@ -173,8 +175,13 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
     let notifier = tokio::spawn(notifications(api.clone(), ntx));
     let (peer_tx, mut prx) = unbounded_channel();
     let (joins, mut jrx) = unbounded_channel();
+    // FUN_140039210 builds a second http::Manager (FUN_14010b500, with a
+    // ProxyAuthenticationProvider) for screenshare::ClientFacade (FUN_1400543d0), so the room
+    // broker's retries and host holds are apart from the rest (sync-cloud.md row 13).
+    let share = api.clone().with_manager(std::sync::Arc::new(crate::api::Manager::default()));
     let mut e = Engine {
         api,
+        share,
         fb,
         events,
         state: State::Stopped,
@@ -283,7 +290,7 @@ impl Engine {
     async fn reinit_broker(&mut self) {
         if let Some(room) = self.room.take() {
             log::info!("Deleting room {room}");
-            let mut api = self.api.clone();
+            let mut api = self.share.clone();
             tokio::spawn(async move {
                 if let Err(err) = api.delete_room(&room).await {
                     log::warn!("delete room failed: {err:#}");
@@ -295,7 +302,7 @@ impl Engine {
     /// RestBroker::joinActiveRoom(loud): the request runs as a task; its reply comes back
     /// through `joins` to `joined`.
     async fn join(&mut self, loud: bool) {
-        let (mut api, joins) = (self.api.clone(), self.joins.clone());
+        let (mut api, joins) = (self.share.clone(), self.joins.clone());
         tokio::spawn(async move {
             joins.send((loud, api.join_active().await)).ok();
         });
@@ -346,7 +353,7 @@ impl Engine {
         self.negotiation_timer = Some(timer());
         self.last_signal = Some(Instant::now());
         self.signal_room = Some(room.id.clone());
-        let (mut api, id) = (self.api.clone(), room.id.clone());
+        let (mut api, id) = (self.share.clone(), room.id.clone());
         tokio::spawn(async move {
             if let Err(err) = api.broadcast(&id, json!({"type": "request-offer"})).await {
                 log::warn!("request-offer failed: {err:#}");
@@ -447,7 +454,7 @@ impl Engine {
             // app's normal session. The room id itself is still cleared as the app does.
             PeerEvent::Signal(p) => match self.room.clone().or_else(|| self.signal_room.clone()) {
                 Some(room) => {
-                    let mut api = self.api.clone();
+                    let mut api = self.share.clone();
                     tokio::spawn(async move {
                         if let Err(err) = api.direct(&room, &id, json!({"type": "webtrc", "payload": p})).await {
                             log::warn!("direct message failed: {err:#}");
