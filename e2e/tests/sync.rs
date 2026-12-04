@@ -805,6 +805,50 @@ async fn a_stale_resource_marker_rolls_the_entry_back() {
     std::fs::remove_dir_all(&tmp).ok();
 }
 
+/// onEntrySchemaMissing (docs/app/sync-reports.md, SchemaMissing): a 404 on an
+/// entry schema reports SchemaMissing; with a previous record the entry goes up whole as a local
+/// one (SchemaReupload) and the run goes on, without one the run fails.
+#[tokio::test]
+async fn a_missing_entry_schema_reuploads_or_fails() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-M", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-m", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("missing-schema-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let doc = "88888888-8888-4888-8888-888888888888";
+    let files = |name: &str| vec![(format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()), (format!("{doc}.metadata"), meta(name, "DocumentType", ""))];
+    let entry_hash = |f: &[(String, Vec<u8>)]| sha(&f.iter().flat_map(|(_, b)| hex::decode(sha(b)).unwrap()).collect::<Vec<u8>>());
+    let mut docs = BTreeMap::new();
+    docs.insert(doc.to_owned(), files("Notes"));
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+
+    // The tablet renames it, and its new schema answers 404.
+    docs.insert(doc.to_owned(), files("Renamed"));
+    w.publish(&docs).await;
+    let c = reqwest::Client::new();
+    let fault = |f: Value| c.post(base.join("/bench/v1/sync/fault").unwrap()).json(&f).send();
+    fault(json!({"path": format!("/sync/v3/files/{}", entry_hash(&files("Renamed"))), "status": 404})).await.unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.entries_uploaded, 1, "the local entry goes up whole: {o:?}");
+    let reports: Vec<Value> = c.get(base.join("/bench/v1/sync/reports").unwrap()).send().await.unwrap().json().await.unwrap();
+    let text = serde_json::to_string(&reports).unwrap();
+    assert!(text.contains("syncerror:SchemaMissing") && text.contains("Forced reupload of schema (previous="), "{text}");
+
+    // A new entry with no previous record: the run fails.
+    let other = "99999999-9999-4999-8999-999999999999";
+    let of = vec![(format!("{other}.metadata"), meta("Other", "DocumentType", ""))];
+    docs.insert(other.to_owned(), of.clone());
+    w.publish(&docs).await;
+    fault(json!({"path": format!("/sync/v3/files/{}", entry_hash(&of)), "status": 404})).await.unwrap();
+    assert!(a.run(&user).await.is_err());
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
 /// beginEntry's page-folder tombstones (../cloud/docs/api/sync.md, Tombstones): they stay out
 /// of the tree; one for a resource the server lacks is deleted, one for a resource the server
 /// has stays until that resource is removed.

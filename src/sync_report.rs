@@ -28,6 +28,7 @@ pub mod error {
     pub const UNABLE_TO_LOAD_TREE: u8 = 13;
     pub const UNABLE_TO_SAVE_TREE: u8 = 14;
     pub const SCHEMA_DOWNGRADE: u8 = 15;
+    pub const SCHEMA_MISSING: u8 = 17;
 }
 
 pub mod info {
@@ -36,6 +37,7 @@ pub mod info {
     pub const RANGE_REQUEST_ATTEMPTED: u8 = 4;
     pub const MISSING_TREE_FILE: u8 = 5;
     pub const STALE_RESOURCE_MARKER: u8 = 6;
+    pub const SCHEMA_REUPLOAD: u8 = 7;
     pub const UNDELETE_REMOVAL_WITHOUT_TOMBSTONE: u8 = 8;
 }
 

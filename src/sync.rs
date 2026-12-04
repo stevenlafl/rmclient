@@ -1218,6 +1218,10 @@ struct ServerTree {
     has_missing: bool,
     /// The root reply's deletedImmutableAction, when it carries one.
     deleted_immutable_action: Option<u8>,
+    /// Entries whose schema got 404 with a previous record: onEntrySchemaMissing reset their
+    /// previous and server hashes, so they are neither in `order` nor taken from the previous
+    /// tree, and go up whole as local entries.
+    forced: BTreeSet<String>,
 }
 
 /// deletedImmutableAction by name, case-insensitive (root reply parser FUN_1402b2020, table
@@ -1489,12 +1493,12 @@ impl Syncer {
     async fn server_tree(&mut self, prev: &Tree, out: &mut Outcome) -> Result<ServerTree> {
         let Some((root, generation, schema, has_missing, dia)) = self.root().await? else {
             log::info!("new account: no root yet");
-            return Ok(ServerTree { generation: 0, root: None, schema: 3, root_version: 3, root_hints: 0, order: Vec::new(), entries: BTreeMap::new(), has_missing: false, deleted_immutable_action: None });
+            return Ok(ServerTree { generation: 0, root: None, schema: 3, root_version: 3, root_hints: 0, order: Vec::new(), entries: BTreeMap::new(), has_missing: false, deleted_immutable_action: None, forced: BTreeSet::new() });
         };
         out.generation = generation;
         out.root = Some(root.clone());
         if prev.root.as_deref() == Some(&root) && prev.entries.values().all(|e| !e.hash.is_empty()) {
-            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries: prev.entries.clone(), has_missing, deleted_immutable_action: dia });
+            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries: prev.entries.clone(), has_missing, deleted_immutable_action: dia, forced: BTreeSet::new() });
         }
         let index = self.schema(&root, "root.docSchema", out).await?;
         let mut t = ServerTree {
@@ -1507,6 +1511,7 @@ impl Syncer {
             entries: BTreeMap::new(),
             has_missing,
             deleted_immutable_action: dia,
+            forced: BTreeSet::new(),
         };
         for e in &index.children {
             uuid::Uuid::parse_str(&e.name).with_context(|| format!("root index entry {} is not a uuid", e.name))?;
@@ -1527,12 +1532,40 @@ impl Syncer {
             fetched.insert(name, r);
         }
         for e in &index.children {
-            t.order.push(e.name.clone());
             if let Some(p) = prev.entries.get(&e.name).filter(|p| p.hash == e.hash) {
+                t.order.push(e.name.clone());
                 t.entries.insert(e.name.clone(), Entry { hints: e.hints, inactive: false, ..p.clone() });
                 continue;
             }
-            let s = fetched.remove(&e.name).expect("fetched above")?;
+            let s = match fetched.remove(&e.name).expect("fetched above") {
+                Ok(s) => s,
+                // onEntrySchemaFailed (FUN_1402469a0): MissingFileError (7, a 404) goes to
+                // onEntrySchemaMissing (FUN_140246450), which reports SchemaMissing with
+                // "previous={}, server={}". With a previous record (and no IgnorePreviousHash,
+                // which rmclient never sets) it clears the entry's and its files' previous and
+                // server hashes, reports SchemaReupload "Forced reupload of schema (...)", and
+                // the run goes on; without one it logs the rollback and fails the run through
+                // onNetworkJobFailed, as every other schema error does.
+                Err(err) if matches!(err.downcast_ref::<SyncError>(), Some(SyncError::MissingFile)) => {
+                    use crate::sync_report::{Kind, error, info};
+                    log::warn!("Missing schema for {}", e.name);
+                    let pv = prev.entries.get(&e.name).map(|p| p.hash.clone()).filter(|h| !h.is_empty());
+                    // An unset previous hash prints as "" (inferred: the formatter's output for
+                    // an unset hash was not read).
+                    let detail = format!("previous={}, server={}", pv.as_deref().unwrap_or(""), e.hash);
+                    self.reports.log(Kind::Error(error::SCHEMA_MISSING), &e.name, detail.clone());
+                    if pv.is_none() {
+                        log::warn!("Schema not found for {}, but node does NOT exist in previous. Rollback", e.name);
+                        return Err(err);
+                    }
+                    log::info!("Schema not found for {}, reset prev && server hash to force upload", e.name);
+                    self.reports.log(Kind::Info(info::SCHEMA_REUPLOAD), &e.name, format!("Forced reupload of schema ({detail})"));
+                    t.forced.insert(e.name.clone());
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            t.order.push(e.name.clone());
             let mut files = Vec::new();
             for f in &s.children {
                 safe_name(&f.name)?;
@@ -1767,7 +1800,7 @@ impl Syncer {
         let mut est_down: BTreeMap<String, u64> = BTreeMap::new();
         let mut est_up = 0u64;
         for id in &ids {
-            let (s, p) = (server.entries.get(id), prev.entries.get(id));
+            let (s, p) = (server.entries.get(id), if server.forced.contains(id) { None } else { prev.entries.get(id) });
             let server_moved = s.map(|e| e.hash.as_str()) != p.map(|e| e.hash.as_str());
             let mut local: BTreeMap<String, (String, u64)> = BTreeMap::new();
             for n in self.entry_files(id) {
@@ -1802,7 +1835,7 @@ impl Syncer {
         for id in &ids {
             let uploads_before = uploads.len();
             let s = server.entries.get(id);
-            let p = prev.entries.get(id);
+            let p = if server.forced.contains(id) { None } else { prev.entries.get(id) };
             // Names in schema order: the server's, then the previous tree's, then files the
             // entry has locally that neither lists.
             let scanned = self.entry_files(id);
