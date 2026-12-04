@@ -29,7 +29,7 @@ pub enum Unsupported {
     Font(fontdb::Unsupported),
     Shape(shape::Unsupported),
     Itemize(crate::itemize::Unsupported),
-    /// A block in a list, a tab or an inline object, at this block.
+    /// A tab, an inline object or a list item's checkbox marker, at this block.
     Feature(usize, &'static str),
 }
 
@@ -66,6 +66,25 @@ pub struct BlockLayout {
     pub rect: (f64, f64),
     /// The block's shaped items as the last layout left them (positions in the block's text,
     /// glyphs, advances, font engines), for drawing. Layout reads nothing from here.
+    pub items: Vec<crate::line::Item>,
+    /// What drawListItem needs for a block in a list, measured with the block's char format
+    /// font. Layout reads nothing from here.
+    pub marker: Option<ListMarker>,
+}
+
+/// QTextDocumentLayoutPrivate::drawListItem's inputs (qtextdocumentlayout.cpp:2099-2235):
+/// the list style, the block char format font's QFontMetrics (each an int: height,
+/// lineSpacing, horizontalAdvance(' ')), and for a numbered style the item text as its own
+/// QTextLayout shapes it, with that text's horizontalAdvance and its one line's ascent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListMarker {
+    /// QTextListFormat::Style (html::list_style).
+    pub style: i32,
+    pub height: i32,
+    pub line_spacing: i32,
+    pub space: i32,
+    pub text_width: i32,
+    pub ascent: Fixed,
     pub items: Vec<crate::line::Item>,
 }
 
@@ -1705,7 +1724,7 @@ fn move_block(doc: &Document, b: &Block, previous: Option<&Format>, ls: &mut Lay
     if max_w > Fixed::ZERO {
         ls.maximum_width = if ls.maximum_width == FIXED_MAX { max_w } else { ls.maximum_width.max(max_w) };
     }
-    Some(BlockLayout { x: pos.0, y: pos.1, lines, min_width: old.min_width, max_width: old.max_width, rect: (0.0, 0.0), items: old.items.clone() })
+    Some(BlockLayout { x: pos.0, y: pos.1, lines, min_width: old.min_width, max_width: old.max_width, rect: (0.0, 0.0), items: old.items.clone(), marker: old.marker.clone() })
 }
 
 fn layout_block(
@@ -1849,5 +1868,93 @@ fn layout_block(
     }
     let (min_width, max_width) = (e.min_width.to_real(), e.max_width.to_real());
     drop(e);
-    Ok(BlockLayout { x: pos.0, y: pos.1, lines, min_width, max_width, rect: (0.0, 0.0), items })
+    let marker = list_marker(doc, index, b, db)?;
+    Ok(BlockLayout { x: pos.0, y: pos.1, lines, min_width, max_width, rect: (0.0, 0.0), items, marker })
+}
+
+/// drawBlock calls drawListItem when the block's object is a list whose style is defined; the
+/// block format's own ListStyle overrides the list's. Square, circle and disc need only the
+/// metrics; the numbered styles get QTextList::itemText laid out in the char format's font.
+fn list_marker(doc: &Document, index: usize, b: &Block, db: &mut FontDb) -> Result<Option<ListMarker>, Unsupported> {
+    use crate::html::list_style as ls;
+    let Some(list) = doc.object_for_format(&b.format) else { return Ok(None) };
+    if list.format_type != crate::format::format_type::LIST || list.int(prop::LIST_STYLE) == ls::UNDEFINED {
+        return Ok(None);
+    }
+    let style = if b.format.has(prop::LIST_STYLE) { b.format.int(prop::LIST_STYLE) } else { list.int(prop::LIST_STYLE) };
+    if !(ls::UPPER_ROMAN..=ls::DISC).contains(&style) {
+        return Ok(None);
+    }
+    if b.format.int(prop::BLOCK_MARKER) != 0 {
+        return Err(Unsupported::Feature(index, "checkbox list marker"));
+    }
+    let engine = db.block_font(doc, &b.char_format).map_err(Unsupported::Font)?;
+    let e = db.engine(engine);
+    let height = e.ascent().to_int() + e.descent().to_int();
+    let line_spacing = e.leading().to_int() + height;
+    let space = e.advance(e.glyph_index(0x20)).to_int();
+    let mut marker = ListMarker { style, height, line_spacing, space, text_width: 0, ascent: Fixed::ZERO, items: Vec::new() };
+    if style <= ls::DECIMAL {
+        let object = b.format.int(prop::OBJECT_INDEX);
+        let item = doc.blocks[..index].iter().filter(|o| o.format.has(prop::OBJECT_INDEX) && o.format.int(prop::OBJECT_INDEX) == object).count() as i32 + 1;
+        let text: Vec<u16> = item_text(list, style, item, text_direction(b)).encode_utf16().collect();
+        let len = text.len();
+        let fake = Block { text, format: Format::block(), char_format: b.char_format.clone(), ranges: vec![(0, len, b.char_format.clone())], sep: crate::document::PARAGRAPH };
+        let (items, _, _) = shape_block(doc, &fake, db, index, false)?;
+        let mut w = Fixed::ZERO;
+        for it in &items {
+            for g in 0..it.glyphs.len() {
+                if !it.dont_print[g] {
+                    w = w + it.advances[g];
+                }
+            }
+            marker.ascent = marker.ascent.max(it.ascent);
+        }
+        marker.text_width = w.to_int();
+        marker.items = items;
+    }
+    Ok(Some(marker))
+}
+
+/// QTextList::itemText (qtextlist.cpp:134-238).
+fn item_text(list: &Format, style: i32, item: i32, rtl: bool) -> String {
+    use crate::html::list_style as ls;
+    let n = item + list.int(prop::LIST_START) - 1;
+    let prefix = if list.has(prop::LIST_NUMBER_PREFIX) { list.string(prop::LIST_NUMBER_PREFIX) } else { String::new() };
+    let suffix = if list.has(prop::LIST_NUMBER_SUFFIX) { list.string(prop::LIST_NUMBER_SUFFIX) } else { ".".to_string() };
+    let result = match style {
+        ls::LOWER_ALPHA | ls::UPPER_ALPHA if n >= 1 => {
+            let base = if style == ls::UPPER_ALPHA { b'A' } else { b'a' };
+            let mut r = Vec::new();
+            let mut c = n;
+            while c > 0 {
+                c -= 1;
+                r.insert(0, (base + (c % 26) as u8) as char);
+                c /= 26;
+            }
+            r.into_iter().collect()
+        }
+        ls::LOWER_ROMAN | ls::UPPER_ROMAN if n >= 1 => {
+            if n < 5000 {
+                let sym: Vec<char> = if style == ls::LOWER_ROMAN { "iiivixxxlxcccdcmmmm" } else { "IIIVIXXXLXCCCDCMMMM" }.chars().collect();
+                let c = [1, 4, 5, 9, 10, 40, 50, 90, 100, 400, 500, 900, 1000];
+                let mut out = String::new();
+                let mut m = n;
+                for i in (0..13).rev() {
+                    let q = m / c[i];
+                    if q > 0 {
+                        let start = i + (i + 3) / 4;
+                        let digits = if i % 4 != 0 { if (i as i32 - 2) % 4 != 0 { 2 } else { 1 } } else { q as usize };
+                        out.extend(&sym[start..start + digits]);
+                    }
+                    m %= c[i];
+                }
+                out
+            } else {
+                "?".to_string()
+            }
+        }
+        _ => n.to_string(),
+    };
+    if rtl { format!("{suffix}{result}{prefix}") } else { format!("{prefix}{result}{suffix}") }
 }

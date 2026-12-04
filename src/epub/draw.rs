@@ -4,8 +4,8 @@
 //! the app's Qt, client/qtext/README.md); the pixels come from the same font files' hinted
 //! outlines through tiny-skia, so they are close to Qt's DirectWrite rendering, not identical.
 //!
-//! Drawn: text, in black, images and horizontal rules. Not yet: text colours and decorations,
-//! backgrounds, list markers, table borders, right-to-left blocks, DirectWrite's oblique simulation.
+//! Drawn: text, in black, images, horizontal rules and list markers. Not yet: text colours and
+//! decorations, backgrounds, table borders, right-to-left blocks, DirectWrite's oblique simulation.
 //! Bold simulation is Wine's (embolden.rs). Lines qtext::paint refuses come back as an error.
 
 use anyhow::{Result, anyhow};
@@ -77,11 +77,49 @@ pub fn page_into(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32
         let img = images(&im.name).map_err(|e| anyhow!("page {page}: not drawn yet: {e:#}"))?.unwrap_or_else(missing_image);
         draw_image(&mut pm, &img, (x, y - top, w, h), k, offset);
     }
+    for bullet in &parts.bullets {
+        draw_bullet(&mut pm, bullet, k, (ox, oy), top);
+    }
     for r in &parts.rules {
         draw_rule(&mut pm, (r.x1 * k - ox, (r.y - top) * k - oy), (r.x2 * k - ox, (r.y - top) * k - oy), k);
     }
     rgb16(&mut pm);
     Ok(pm)
+}
+
+/// drawListItem's bullets on a painter with Antialiasing set, in black: fillRect for a square,
+/// drawEllipse with a cosmetic pen and no brush for a circle, drawEllipse with the pen's brush
+/// and no pen for a disc. APPROX: tiny-skia's antialiased fill and hairline stand in for Qt's
+/// gray rasterizer and antialiased cosmetic stroker, and its oval for Qt's four-curve ellipse,
+/// so edge pixels are close, not identical.
+fn draw_bullet(pm: &mut Pixmap, b: &qtext::paint::Bullet, k: f64, (ox, oy): (f64, f64), top: f64) {
+    use qtext::paint::Bullet;
+    let (r, fill) = match *b {
+        Bullet::Square(x, y, w, h) => ((x, y, w, h), Some(false)),
+        Bullet::Circle(x, y, w, h) => ((x, y, w, h), None),
+        Bullet::Disc(x, y, w, h) => ((x, y, w, h), Some(true)),
+    };
+    let dev = |x: f64, y: f64| ((x * k - ox) as f32, ((y - top) * k - oy) as f32);
+    let (x0, y0) = dev(r.0, r.1);
+    let (x1, y1) = dev(r.0 + r.2, r.1 + r.3);
+    let Some(rect) = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1) else { return };
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(0, 0, 0, 255);
+    paint.anti_alias = true;
+    match fill {
+        Some(false) => pm.fill_rect(rect, &paint, Transform::identity(), None),
+        Some(true) => {
+            if let Some(p) = PathBuilder::from_oval(rect) {
+                pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        None => {
+            if let Some(p) = PathBuilder::from_oval(rect) {
+                let stroke = tiny_skia::Stroke { width: 0.0, ..Default::default() };
+                pm.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+            }
+        }
+    }
 }
 
 /// QPainter::drawLine(QLineF) with drawBlock's pen, QPen(colour): width 1, not cosmetic, square

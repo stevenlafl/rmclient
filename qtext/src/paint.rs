@@ -7,7 +7,8 @@
 //! Covered: text items in left-to-right blocks, right-to-left runs inside them included,
 //! alignment left, right, centre and justify, and where images go: inline ones at the rect
 //! QTextLine::draw_internal gives drawInlineObject, floats at their frame's rect, drawn by
-//! drawFlow after the frame's blocks, and horizontal rules as drawBlock places them. Refused (Unsupported) rather than drawn wrong:
+//! drawFlow after the frame's blocks, and horizontal rules and list markers as drawBlock places
+//! them. Refused (Unsupported) rather than drawn wrong:
 //! right-to-left blocks and tabs. Each glyph carries its shaping offset (mark positioning), as
 //! getGlyphPositions adds it.
 
@@ -53,6 +54,16 @@ pub struct Rule {
     pub y: f64,
 }
 
+/// A list bullet (drawListItem, qtextdocumentlayout.cpp:2220-2232) in document coordinates:
+/// a square filled, a circle stroked with a cosmetic pen (its rect moved by half a pixel), a
+/// disc filled, all antialiased. Numbered markers come out as glyph runs instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bullet {
+    Square(f64, f64, f64, f64),
+    Circle(f64, f64, f64, f64),
+    Disc(f64, f64, f64, f64),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unsupported {
     RightToLeft(usize),
@@ -66,6 +77,7 @@ pub struct Page {
     pub runs: Vec<Run>,
     pub images: Vec<Image>,
     pub rules: Vec<Rule>,
+    pub bullets: Vec<Bullet>,
 }
 
 pub fn page(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Page, Unsupported> {
@@ -81,11 +93,17 @@ pub fn page(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Page, 
             out.runs.extend(runs);
             out.images.extend(images);
         }
-        if b.format.has(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH)
-            && let Some(r) = rule(b, bl)
-            && !(r.2 < top || r.1 > bottom)
-        {
-            out.rules.push(r.0);
+        // drawBlock returns before anything when the block's rect misses the clip; otherwise the
+        // list marker comes first (drawListItem), then the text, then the rule.
+        let Some(r) = bounding_rect(bl) else { continue };
+        if r.1 + r.3 < top || r.1 > bottom {
+            continue;
+        }
+        if let Some(m) = &bl.marker {
+            marker(i, b, bl, m, &mut out)?;
+        }
+        if b.format.has(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH) {
+            out.rules.push(rule(b, r));
         }
     }
     // drawFlow draws every float of the frame, whatever the clip; the image's edge clips it.
@@ -104,12 +122,10 @@ pub fn page(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Page, 
     Ok(out)
 }
 
-/// QTextDocumentLayoutPrivate::drawBlock's rule (qtextdocumentlayout.cpp:2080-2092) and the
-/// block rect it tests against the clip: r = QTextLayout::boundingRect (the lines' union, each
-/// line max(width, natural width) wide and its height rounded up) at the block's position; the
-/// rule is centred in r, QTextLength::value(r.width()) long, at r's bottom, or its middle for an
-/// empty block. Returns the rule with r's top and bottom.
-fn rule(b: &crate::document::Block, bl: &BlockLayout) -> Option<(Rule, f64, f64)> {
+/// The block rect drawBlock tests against the clip: QTextLayout::boundingRect (the lines'
+/// union, each line max(width, natural width) wide and its height rounded up) at the block's
+/// position, as (x, y, width, height). None for a block with no lines.
+fn bounding_rect(bl: &BlockLayout) -> Option<(f64, f64, f64, f64)> {
     let first = bl.lines.first()?;
     let (mut xmin, mut ymin) = (Fixed::from_real(first.x), Fixed::from_real(first.y - bl.y));
     let (mut xmax, mut ymax) = (Fixed::ZERO, Fixed::ZERO);
@@ -121,8 +137,13 @@ fn rule(b: &crate::document::Block, bl: &BlockLayout) -> Option<(Rule, f64, f64)
         xmax = xmax.max(x + w);
         ymax = ymax.max(y + Fixed::from_real(l.height).ceil());
     }
-    let (rx, ry) = (bl.rect.0 + xmin.to_real(), bl.rect.1 + ymin.to_real());
-    let (rw, rh) = ((xmax - xmin).to_real(), (ymax - ymin).to_real());
+    Some((bl.rect.0 + xmin.to_real(), bl.rect.1 + ymin.to_real(), (xmax - xmin).to_real(), (ymax - ymin).to_real()))
+}
+
+/// QTextDocumentLayoutPrivate::drawBlock's rule (qtextdocumentlayout.cpp:2080-2092): centred in
+/// the block rect, QTextLength::value(r.width()) long, at r's bottom, or its middle for an empty
+/// block.
+fn rule(b: &crate::document::Block, (rx, ry, rw, rh): (f64, f64, f64, f64)) -> Rule {
     let (t, v) = b.format.length(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH);
     let width = match t {
         1 => v,
@@ -131,7 +152,60 @@ fn rule(b: &crate::document::Block, bl: &BlockLayout) -> Option<(Rule, f64, f64)
     };
     let y = if b.text.is_empty() { ry + rh / 2.0 } else { ry + rh };
     let mid = rx + rw / 2.0;
-    Some((Rule { x1: mid - width / 2.0, x2: mid + width / 2.0, y }, ry, ry + rh))
+    Rule { x1: mid - width / 2.0, x2: mid + width / 2.0, y }
+}
+
+/// qRound(double), as QPointF::toPoint uses it.
+fn qround(d: f64) -> f64 {
+    if d >= 0.0 { (d + 0.5).trunc() } else { (d - 0.5).trunc() }
+}
+
+/// drawListItem (qtextdocumentlayout.cpp:2099-2235) for a left-to-right block: pos is the
+/// block's position rounded to whole pixels plus the first line's naturalTextRect top left,
+/// also rounded; the marker is `size` wide, one space plus its width left of pos, centred on
+/// the font height (integer halves where Qt has ints). A numbered marker's text is drawn with
+/// its own layout at (r.left, pos.y), so its baseline is pos.y plus that line's ascent.
+fn marker(index: usize, b: &crate::document::Block, bl: &BlockLayout, m: &crate::layout::ListMarker, out: &mut Page) -> Result<(), Unsupported> {
+    use crate::html::list_style as ls;
+    if crate::layout::text_direction(b) {
+        return Err(Unsupported::RightToLeft(index));
+    }
+    let Some(line) = bl.lines.first() else { return Ok(()) };
+    let space = justify(b, &bl.items, line);
+    let tx = (Fixed::from_real(line.x) + align(b, line, space.is_some())).to_real();
+    let ty = line.y - bl.y;
+    let pos = (qround(bl.rect.0) + qround(tx), qround(bl.rect.1) + qround(ty));
+    let (w, h) = if m.style <= ls::DECIMAL { (f64::from(m.text_width), f64::from(m.height)) } else {
+        let w = f64::from(m.line_spacing / 3);
+        (w, w)
+    };
+    let x = pos.0 - f64::from(m.space) - w;
+    let y = pos.1 + f64::from(m.height / 2) - h / 2.0;
+    match m.style {
+        ls::SQUARE => out.bullets.push(Bullet::Square(x, y, w, h)),
+        ls::CIRCLE => out.bullets.push(Bullet::Circle(x + 0.5, y + 0.5, w, h)),
+        ls::DISC => out.bullets.push(Bullet::Disc(x, y, w, h)),
+        _ => {
+            let baseline = pos.1 + m.ascent.to_real();
+            let mut px = Fixed::from_real(x);
+            for it in &m.items {
+                if it.kind != ItemKind::Text {
+                    continue;
+                }
+                let mut glyphs = Vec::new();
+                for g in 0..it.glyphs.len() {
+                    if !it.dont_print[g] {
+                        glyphs.push(placed(it, g, px, baseline));
+                        px = px + it.advances[g];
+                    }
+                }
+                if !glyphs.is_empty() {
+                    out.runs.push(Run { block: index, font: it.font, glyphs });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One line's runs and inline images (QTextLine::draw_internal for a left-to-right line).
