@@ -409,8 +409,9 @@ impl Page {
         (-pw / 2.0, 0.0, pw, ph)
     }
 
-    /// One tile, in the order of FUN_1408a98a0: the paper (white, or the PDF raster with white
-    /// around it), the template, root text (not drawn yet), then the tree.
+    /// One tile, in the order of FUN_1408a98a0: the paper (white, a TileRequest's default base
+    /// colour, document-open.md Tiles; or the PDF raster with white around it), the template,
+    /// root text (not drawn yet), then the tree.
     pub fn draw(&self, tile: &mut Canvas, xf: Xform) -> anyhow::Result<()> {
         tile.px.fill(0xffffffff);
         if self.background_visible() && let Some(p) = &self.pdf {
