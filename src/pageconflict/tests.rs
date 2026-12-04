@@ -120,3 +120,22 @@ fn header_version_reads_like_atoi() {
     assert_eq!(h("-3"), None);
     assert_eq!(h("abc"), None);
 }
+
+/// Field 3 ("migrated legacy") is read but never decides: FUN_140a263e0's tie branch writes
+/// [1, t, 0, t], which the choice mapping in FUN_1400ff950 turns into no resolution.
+#[test]
+fn field_3_never_changes_the_outcome() {
+    let with3 = |author, counter, dev, f3| {
+        let mut f = File::read(&page(author, counter, dev)).unwrap();
+        for b in &mut f.blocks {
+            if let BlockBody::Conversion(c) = &mut b.body {
+                c.field3 = Some(f3);
+            }
+        }
+        f.write()
+    };
+    assert_eq!(r(&with3(A, 1, 1, 1), &with3(B, 1, 1, 0)), Resolution::Unresolved);
+    assert_eq!(r(&with3(A, 1, 1, 0), &with3(B, 1, 1, 1)), Resolution::Unresolved);
+    assert_eq!(r(&with3(A, 1, 1, 1), &with3(B, 2, 1, 0)), Resolution::Theirs);
+    assert_eq!(r(&with3(A, 3, 1, 0), &with3(B, 2, 1, 1)), Resolution::Ours);
+}
