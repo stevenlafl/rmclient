@@ -3403,7 +3403,7 @@ mod tests {
         std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
         std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
         let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_sync_kick(Arc::new(Mutex::new(Some(ktx))));
-        let mut uploads = |krx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::sync::Request>| {
+        let uploads = |krx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::sync::Request>| {
             let mut n = 0;
             while let Ok(r) = krx.try_recv() {
                 assert_eq!(r.entries, [D]);
@@ -3470,7 +3470,7 @@ mod tests {
         let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_sync_kick(Arc::new(Mutex::new(Some(ktx))));
         app.paper = (1404, 1872);
         app.client_edit = true;
-        let mut uploads = |krx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::sync::Request>| {
+        let uploads = |krx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::sync::Request>| {
             let mut n = 0;
             while let Ok(r) = krx.try_recv() {
                 assert_eq!(r.entries.len(), 1);
@@ -3558,7 +3558,7 @@ mod tests {
         let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_sync_kick(Arc::new(Mutex::new(Some(ktx))));
         app.paper = (954, 1696);
         app.client_edit = true;
-        let mut uploads = |krx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::sync::Request>| {
+        let uploads = |krx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::sync::Request>| {
             let mut n = 0;
             while krx.try_recv().is_ok() {
                 n += 1;
