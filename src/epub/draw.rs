@@ -4,8 +4,8 @@
 //! the app's Qt, client/qtext/README.md); the pixels come from the same font files' hinted
 //! outlines through tiny-skia, so they are close to Qt's DirectWrite rendering, not identical.
 //!
-//! Drawn: text, in black. Not yet: text colours and decorations, backgrounds, list markers,
-//! rules and table borders, images, right-to-left blocks, DirectWrite's bold and oblique
+//! Drawn: text, in black, and images. Not yet: text colours and decorations, backgrounds, list
+//! markers, rules and table borders, right-to-left blocks, DirectWrite's bold and oblique
 //! simulations. Lines qtext::paint refuses come back as an error.
 
 use anyhow::{Result, anyhow};
@@ -15,19 +15,24 @@ use qtext::layout::DocumentLayout;
 use std::collections::HashMap;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
+/// The image an `<img>` names, decoded, as QTextImageHandler gets it from the document's
+/// loadResource: None when nothing loads (Qt then draws its file icon), Err for a resource the
+/// port cannot draw yet, which fails the page.
+pub type Images<'a> = &'a dyn Fn(&str) -> Result<Option<image::RgbaImage>>;
+
 /// Page `page` of the chapter, as an RGBA pixmap of the page size.
-pub fn page(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32) -> Result<Pixmap> {
-    page_at(doc, layout, db, page, (doc.page_width.round() as u32, doc.page_height.round() as u32))
+pub fn page(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, images: Images) -> Result<Pixmap> {
+    page_at(doc, layout, db, page, (doc.page_width.round() as u32, doc.page_height.round() as u32), images)
 }
 
 /// Page `page` drawn into an image of `size`, as FUN_140715d50 does for a target size: the
 /// painter scaled by size.height / pageHeight about the page's top left (no offset; the
 /// thumbnail and a fitted page pass none).
-pub fn page_at(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, size: (u32, u32)) -> Result<Pixmap> {
+pub fn page_at(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, size: (u32, u32), images: Images) -> Result<Pixmap> {
     let (w, h) = size;
     let mut pm = Pixmap::new(w, h).ok_or_else(|| anyhow!("page size {w}x{h}"))?;
     pm.fill(tiny_skia::Color::WHITE);
-    let runs = qtext::paint::page_runs(doc, layout, page).map_err(|e| anyhow!("page {page}: not drawn yet: {e:?}"))?;
+    let parts = qtext::paint::page(doc, layout, page).map_err(|e| anyhow!("page {page}: not drawn yet: {e:?}"))?;
     let top = page as f64 * doc.page_height;
     let k = f64::from(h) / doc.page_height;
     let mut paint = Paint::default();
@@ -35,7 +40,7 @@ pub fn page_at(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, 
     paint.anti_alias = true;
     // Per engine: the face's outlines and a hinting instance at the engine's pixel size.
     let mut faces: HashMap<usize, Option<Outlines>> = HashMap::new();
-    for run in &runs {
+    for run in &parts.runs {
         for g in &run.glyphs {
             let Some(e) = db.multi_engine(run.font, (g.id >> 24) as usize) else { continue };
             let engine = db.engine(e);
@@ -58,8 +63,76 @@ pub fn page_at(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, 
             pm.fill_path(&path, &paint, FillRule::Winding, t, None);
         }
     }
+    for im in &parts.images {
+        let (x, y, w, h) = im.rect;
+        let img = images(&im.name).map_err(|e| anyhow!("page {page}: not drawn yet: {e:#}"))?.unwrap_or_else(missing_image);
+        draw_image(&mut pm, &img, (x, y - top, w, h), k);
+    }
     rgb16(&mut pm);
     Ok(pm)
+}
+
+/// What QTextImageHandler's getAs draws when the resource gives no image: Qt's
+/// `:/qt-project.org/styles/commonstyle/images/file-16.png`, which Qt6Widgets.dll carries and the
+/// app loads (client/assets/qt/README.md).
+fn missing_image() -> image::RgbaImage {
+    image::load_from_memory(include_bytes!("../../assets/qt/file-16.png")).expect("Qt's file-16.png").to_rgba8()
+}
+
+/// QPainter::drawImage(rect, image, image.rect()) on the app's page painter, which has no
+/// SmoothPixmapTransform and no Antialiasing (FUN_140715d50 sets no render hint): an empty rect
+/// draws nothing; otherwise QRasterPaintEngine::drawImage (qpaintengine_raster.cpp:2196) fills
+/// the device rect with its edges rounded (fillRect_normalized under a scale, the aliased
+/// rasterizer under a translation) from a nearest-neighbour texture, source over.
+/// fetchTransformed_fetcher (qdrawhelper.cpp) samples it in 16.16 fixed point: per row, from the
+/// span's first pixel centre, fx = int((m11 * cx + dx) * 65536) stepped by int(m11 * 65536),
+/// the source pixel fx >> 16 clamped to the image; the matrix is the inverse of
+/// translate(1/65536) * painter matrix * translate(rect) * scale(rect / image) (setupMatrix,
+/// qpaintengine_raster.cpp:4638). `r` is the rect in document units relative to the page top,
+/// `k` the painter's scale.
+///
+/// APPROX: a source with alpha goes through qt_scale_image_argb32_on_rgb16, whose sampling and
+/// RGB16 blend are not copied (the blend here is 8-bit, before the RGB16 rounding).
+fn draw_image(pm: &mut Pixmap, img: &image::RgbaImage, r: (f64, f64, f64, f64), k: f64) {
+    let (rx, ry, rw, rh) = r;
+    if rw <= 0.0 || rh <= 0.0 || img.width() == 0 || img.height() == 0 {
+        return;
+    }
+    let (iw, ih) = (img.width() as i64, img.height() as i64);
+    // The device rect, edges rounded (qRound).
+    let round = |v: f64| (v + 0.5).floor() as i64;
+    let (x1, y1, x2, y2) = (round(rx * k), round(ry * k), round((rx + rw) * k), round((ry + rh) * k));
+    // QTransform arithmetic as Qt does it: the painter's scale(k) and translate, then
+    // translate(rect) (m31 += x * m11) and scale(rect / image), then the 1/65536 delta product
+    // and the TxScale inverse.
+    let (m11, m22) = (k * (rw / iw as f64), k * (rh / ih as f64));
+    let (dx, dy) = (rx * k, ry * k);
+    let (dx, dy) = ((1.0 / 65536.0) * m11 + dx, (1.0 / 65536.0) * m22 + dy);
+    let (i11, i22) = (1.0 / m11, 1.0 / m22);
+    let (idx, idy) = (-dx * i11, -dy * i22);
+    let (pw, ph) = (i64::from(pm.width()), i64::from(pm.height()));
+    let (sx0, sx1) = (x1.max(0), x2.min(pw));
+    if sx0 >= sx1 {
+        return;
+    }
+    let fdx = (i11 * 65536.0) as i32;
+    let stride = pm.width() as usize;
+    let data = pm.data_mut();
+    for py in y1.max(0)..y2.min(ph) {
+        let fy = ((i22 * (py as f64 + 0.5) + idy) * 65536.0) as i32;
+        let sy = i64::from(fy >> 16).clamp(0, ih - 1) as u32;
+        let mut fx = ((i11 * (sx0 as f64 + 0.5) + idx) * 65536.0) as i32;
+        for px in sx0..sx1 {
+            let sx = i64::from(fx >> 16).clamp(0, iw - 1) as u32;
+            fx = fx.wrapping_add(fdx);
+            let s = img.get_pixel(sx, sy).0;
+            let d = &mut data[4 * (py as usize * stride + px as usize)..][..4];
+            let a = u32::from(s[3]);
+            for c in 0..3 {
+                d[c] = ((u32::from(s[c]) * a + u32::from(d[c]) * (255 - a) + 127) / 255) as u8;
+            }
+        }
+    }
 }
 
 /// QRasterPaintEngine::shouldDrawCachedGlyphs for a DirectWrite engine: the font database
@@ -160,5 +233,28 @@ fn rgb16(pm: &mut Pixmap) {
         px[1] = (g << 2) | (g >> 4);
         px[2] = (b << 3) | (b >> 2);
         px[3] = 255;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_is_point_sampled_in_16_16_fixed_point_over_its_rounded_rect() {
+        // Three source columns stretched over 10 pixels starting at x = 0.4 (rounded to 0):
+        // fx starts at int((0.3 * 0.5 - (0.4 + 1/65536 * 10/3) * 0.3) * 65536) and steps by
+        // int(0.3 * 65536).
+        let img = image::RgbaImage::from_fn(3, 1, |x, _| image::Rgba([[255, 0, 0], [0, 255, 0], [0, 0, 255]][x as usize].map(|c| c as u8).into_iter().chain([255]).collect::<Vec<_>>().try_into().unwrap()));
+        let mut pm = Pixmap::new(12, 2).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        draw_image(&mut pm, &img, (0.4, 0.0, 10.0, 1.0), 1.0);
+        let row: Vec<u8> = (0..12).map(|x| pm.pixel(x, 0).unwrap()).map(|p| if p.red() == 255 && p.green() == 255 { 9 } else if p.red() == 255 { 0 } else if p.green() == 255 { 1 } else { 2 }).collect();
+        assert_eq!(row, [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 9, 9]);
+        assert!((0..12).all(|x| pm.pixel(x, 1).unwrap().red() == 255 && pm.pixel(x, 1).unwrap().blue() == 255));
+        // An empty rect draws nothing.
+        let mut empty = Pixmap::new(4, 4).unwrap();
+        draw_image(&mut empty, &img, (0.0, 0.0, 0.0, 4.0), 1.0);
+        assert!(empty.data().iter().all(|&b| b == 0));
     }
 }

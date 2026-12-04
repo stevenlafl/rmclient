@@ -74,6 +74,9 @@ pub struct DocumentLayout {
     pub blocks: Vec<BlockLayout>,
     /// Each table's frameBoundingRect, in document order.
     pub frames: Vec<FrameRect>,
+    /// The root frame's floating images (QTextFrameData::floats, in the order positionFloat
+    /// added them), each at its frameBoundingRect.
+    pub floats: Vec<FloatRect>,
     /// The root frame's height.
     pub height: f64,
     pub page_count: i32,
@@ -1506,6 +1509,18 @@ pub struct FrameRect {
     pub height: f64,
 }
 
+/// A floating image: the block holding its object character, its object index, and its
+/// frame's rect in document coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FloatRect {
+    pub block: usize,
+    pub object: i32,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 /// QTextDocumentLayout::pageCount after the app's setup: the whole document laid out.
 pub fn layout(doc: &Document, db: &mut FontDb) -> Result<DocumentLayout, Unsupported> {
     let (root_items, tables, owners) = frame_tree(doc)?;
@@ -1594,7 +1609,21 @@ pub fn layout(doc: &Document, db: &mut FontDb) -> Result<DocumentLayout, Unsuppo
             FrameRect { object: lo.tables[t].object, x, y, width: size.0.to_real(), height: size.1.to_real() }
         })
         .collect();
-    Ok(DocumentLayout { blocks, frames, height: height.to_real(), page_count })
+    // Floats are refused inside table cells, so every one is the root frame's, whose position
+    // is (0, 0).
+    let floats = ls
+        .floats
+        .iter()
+        .map(|f| FloatRect {
+            block: f.info.block,
+            object: f.info.object,
+            x: f.x.to_real(),
+            y: f.y.to_real(),
+            width: f.info.width.to_real(),
+            height: f.info.height.to_real(),
+        })
+        .collect();
+    Ok(DocumentLayout { blocks, frames, floats, height: height.to_real(), page_count })
 }
 
 /// getLineHeightParams: (lineAdjustment, lineBreakHeight, lineHeight, lineBottom).

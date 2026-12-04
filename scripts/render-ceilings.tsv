@@ -1,7 +1,7 @@
 # Per-file render ceilings for compare-render.sh: the share of pixels (percent) a page may have
 # off by more than 64 grey levels. Each is the worst page of the run on 2026-12-03 plus 0.05
 # (0.01 where the run was exact), so a regression in placement or hinting fails. Lower one
-# when a fix lands; floats and images are not drawn yet and have none.
+# when a fix lands. Images are served by corpus-images.py.
 # size (page or <w>x<h>)  file  ceiling
 page	bidi	0.074
 page	blocks	0.399
@@ -33,3 +33,7 @@ page	tables	0.45
 384x512	table-pages	0.173
 384x512	table-spans	0.01
 384x512	tables	0.527
+page	images	0.163
+page	floats	0.01
+384x512	images	0.21
+384x512	floats	0.01

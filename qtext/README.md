@@ -85,9 +85,11 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   line's x plus alignLine, justify with the glyph justification classes shapeText marks, items
   in bidiReorder's visual order, right-to-left items placed as getGlyphPositions places them,
   each glyph moved by its shaping offset (mark positioning; x rounded in mode A as shapeText
-  rounds it), trailing spaces left out and a soft hyphen at a line break shown. Layout keeps
-  each block's shaped items for it and reads nothing back. Right-to-left blocks, inline objects
-  and tabs return Unsupported.
+  rounds it), trailing spaces left out and a soft hyphen at a line break shown, and each
+  image's rect: an inline one where draw_internal hands it to drawInlineObject, a float at its
+  frame's rect (layout's DocumentLayout::floats), as drawFlow draws it. Layout keeps each
+  block's shaped items for it and reads nothing back. Right-to-left blocks and tabs return
+  Unsupported.
 - src/css/: QCss (qcssscanner.cpp, qcssparser.cpp), the CSS engine qtexthtmlparser uses: the
   scanner, the parser with @import, @media and @page, StyleSheet and its indexes, selector
   matching and the cascade (StyleSelectorState with a StyleSelector trait for the node tree),
@@ -279,8 +281,8 @@ and in the layout:
 With QTEXT_ORACLE_GLYPHS=1 the oracle also dumps every glyph's id and position from
 QTextLine::glyphRuns, and compare_import checks src/paint.rs against them line by line (as sets
 of positioned glyphs, since Qt lists a right-to-left run's glyphs in logical order). Last run
-(2026-12-03), left to right, both modes: every line of every corpus file identical, apart from
-the lines that hold an image (13 in images.html and 13 in floats.html), which paint.rs refuses.
+(2026-12-03), left to right, both modes: every line of every corpus file identical, the lines
+beside and after inline and floating images included (images.html 29, floats.html 102).
 marks.html is the one corpus file with nonzero glyph offsets; without them its first line
 differs from the macron on.
 
@@ -334,8 +336,9 @@ oracle's Wine has too.
 
 With QTEXT_EPUB_DISPLAY=1 (the layout a drawn page comes from, no book stylesheets or fonts)
 and QTEXT_ORACLE_GLYPHS=1, the same run also checks every glyph position. Last run
-(2026-12-03), mode B: every text chapter's model, layout and glyphs identical; one image-only
-chapter per book (Elements of Style has none) has its one line refused.
+(2026-12-03), mode B: every text chapter's model, layout and glyphs identical. One image-only
+chapter per book (Elements of Style has none) had its one line refused then; paint.rs now
+places images, and that run has not been repeated.
 
     Book                    Chapters   Pages Qt   Pages qtext
     Alice in Wonderland           15         86            86

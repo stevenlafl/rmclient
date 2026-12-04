@@ -40,9 +40,19 @@ fn main() -> anyhow::Result<()> {
     // emboldened yet, leave on the corpus. A page not drawn yet is reported and does not count.
     let ceiling: f64 = std::env::var("QTEXT_RENDER_CEILING").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5);
     let mut over = Vec::new();
+    // QTEXT_RENDER_IMAGES=<dir>: an image named n is <dir>/n, as the oracle's resources serve it;
+    // a missing file loads nothing.
+    let dir = std::env::var("QTEXT_RENDER_IMAGES").ok();
+    let images = |name: &str| -> anyhow::Result<Option<image::RgbaImage>> {
+        let Some(d) = &dir else { return Ok(None) };
+        match std::fs::read(Path::new(d).join(name)) {
+            Ok(b) => Ok(Some(image::load_from_memory(&b)?.to_rgba8())),
+            Err(_) => Ok(None),
+        }
+    };
     for p in 0..layout.page_count {
         let qt = ppm(&std::fs::read(format!("{prefix}-{p}.ppm"))?)?;
-        let port = match draw::page_at(&doc, &layout, &db, p, qt.dimensions()) {
+        let port = match draw::page_at(&doc, &layout, &db, p, qt.dimensions(), &images) {
             Ok(pm) => pm,
             Err(e) => {
                 println!("page {p}: {e}");

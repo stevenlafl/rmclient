@@ -165,6 +165,26 @@ fn image_sizes(doc: &qtext::document::Document, book: &Book, href: &str, svgs: &
     Ok(out)
 }
 
+/// The image QTextImageHandler draws for `name` in chapter `href`: loadResource's bytes, read the
+/// way QImage::loadFromData reads them. Ok(None) when the book has no such file or QImage could
+/// not read its header (Qt draws its file icon then). Err for what the port does not draw yet:
+/// an `svgcache:` cut-out, a `data:` URL, an SVG or ICO file, and an image whose header reads but
+/// that the image crate cannot decode.
+pub fn chapter_image(book: &Book, href: &str, name: &str) -> Result<Option<image::RgbaImage>> {
+    if name.starts_with("svgcache:") || name.starts_with("data:") {
+        return Err(anyhow!("img {name:.40}: not drawn yet"));
+    }
+    let Some(b) = book.archive.open(&super::url::resource_path(href, name)) else { return Ok(None) };
+    let head = b.iter().copied().skip_while(u8::is_ascii_whitespace).take(5).collect::<Vec<u8>>();
+    if head.starts_with(b"<") || b.starts_with(b"\x1f\x8b") || b.starts_with(&[0, 0, 1, 0]) {
+        return Err(anyhow!("img {name}: an SVG or ICO file"));
+    }
+    if super::imagesize::qimage_size(b) == super::imagesize::INVALID {
+        return Ok(None);
+    }
+    Ok(Some(image::load_from_memory(b).with_context(|| format!("img {name}"))?.to_rgba8()))
+}
+
 /// One spine item as rebuild handed it to qtext, for comparing against the app's Qt
 /// (examples/epub_compare.rs).
 pub struct Chapter<'a> {

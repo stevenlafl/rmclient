@@ -5,9 +5,11 @@
 //! justification space, zero when not printed). Positions are in document coordinates (page p starts at y = p * page height).
 //!
 //! Covered: text items in left-to-right blocks, right-to-left runs inside them included,
-//! alignment left, right, centre and justify. Refused (Unsupported) rather than drawn wrong:
-//! right-to-left blocks, inline objects (images), tabs. Each glyph carries its shaping offset
-//! (mark positioning), as getGlyphPositions adds it.
+//! alignment left, right, centre and justify, and where images go: inline ones at the rect
+//! QTextLine::draw_internal gives drawInlineObject, floats at their frame's rect, drawn by
+//! drawFlow after the frame's blocks. Refused (Unsupported) rather than drawn wrong:
+//! right-to-left blocks and tabs. Each glyph carries its shaping offset (mark positioning), as
+//! getGlyphPositions adds it.
 
 use crate::document::Document;
 use crate::fixed::Fixed;
@@ -33,31 +35,60 @@ pub struct Run {
     pub glyphs: Vec<Glyph>,
 }
 
+/// An image to draw: QTextImageFormat::name (the resource it loads) stretched over the rect,
+/// in document coordinates (x, y, width, height).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Image {
+    pub name: String,
+    pub rect: (f64, f64, f64, f64),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unsupported {
     RightToLeft(usize),
-    Object(usize),
     Tab(usize),
 }
 
-/// The glyph runs of every line that intersects page `page`'s band, in block and line order.
-pub fn page_runs(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Vec<Run>, Unsupported> {
+/// What page `page`'s band shows: the glyph runs of every line that intersects it, in block and
+/// line order, and its images, inline ones in line order and then the floats.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Page {
+    pub runs: Vec<Run>,
+    pub images: Vec<Image>,
+}
+
+pub fn page(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Page, Unsupported> {
     let (top, bottom) = (page as f64 * doc.page_height, (page + 1) as f64 * doc.page_height);
-    let mut runs = Vec::new();
+    let mut out = Page::default();
     for (i, (b, bl)) in doc.blocks.iter().zip(&layout.blocks).enumerate() {
         for line in &bl.lines {
             let y = bl.rect.1 + (line.y - bl.y);
             if y + line.height <= top || y >= bottom {
                 continue;
             }
-            runs.extend(line_runs(doc, i, b, bl, line)?);
+            let (runs, images) = line_runs(doc, i, b, bl, line)?;
+            out.runs.extend(runs);
+            out.images.extend(images);
         }
     }
-    Ok(runs)
+    // drawFlow draws every float of the frame, whatever the clip; the image's edge clips it.
+    for f in &layout.floats {
+        if f.y + f.height <= top || f.y >= bottom {
+            continue;
+        }
+        let name = doc.blocks[f.block]
+            .ranges
+            .iter()
+            .find(|r| r.2.int(prop::OBJECT_TYPE) == 1 && r.2.int(prop::OBJECT_INDEX) == f.object)
+            .map(|r| r.2.string(prop::IMAGE_NAME))
+            .unwrap_or_default();
+        out.images.push(Image { name, rect: (f.x, f.y, f.width, f.height) });
+    }
+    Ok(out)
 }
 
-/// One line's runs (QTextLine::draw_internal for a left-to-right line).
-pub fn line_runs(_doc: &Document, index: usize, b: &crate::document::Block, bl: &BlockLayout, line: &Line) -> Result<Vec<Run>, Unsupported> {
+/// One line's runs and inline images (QTextLine::draw_internal for a left-to-right line).
+pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &BlockLayout, line: &Line) -> Result<(Vec<Run>, Vec<Image>), Unsupported> {
     if crate::layout::text_direction(b) {
         return Err(Unsupported::RightToLeft(index));
     }
@@ -69,8 +100,9 @@ pub fn line_runs(_doc: &Document, index: usize, b: &crate::document::Block, bl: 
     let mut x = Fixed::from_real(bl.rect.0 + line.x) + align(b, line, space.is_some());
     let baseline = bl.rect.1 + (line.y - bl.y) + line.ascent;
     let mut runs = Vec::new();
+    let mut images = Vec::new();
     if line.length == 0 {
-        return Ok(runs);
+        return Ok((runs, images));
     }
     // QTextLineItemIterator: the items from the line's first to the one holding its last
     // character (trailing spaces excluded), in visual order.
@@ -83,7 +115,19 @@ pub fn line_runs(_doc: &Document, index: usize, b: &crate::document::Block, bl: 
         let len = items.get(k + 1).map_or(b.text.len(), |n| n.position) - it.position;
         let (s, e) = (it.position.max(from), (it.position + len).min(end));
         match it.kind {
-            ItemKind::Object => return Err(Unsupported::Object(index)),
+            ItemKind::Object => {
+                // QTextLineItemIterator::next gives an object its width; draw_internal puts it at
+                // (x, baseline - ascent) with the item's height (only the default vertical
+                // alignment gets through layout). drawInlineObject skips a float's character.
+                let f = b.ranges.iter().find(|(st, len, _)| it.position >= *st && it.position < st + len).map(|r| &r.2);
+                let float = f.and_then(|f| doc.object_for_format(f)).is_some_and(|ff| ff.int(prop::CSS_FLOAT) != 0);
+                if !float && let Some(f) = f {
+                    let rect = (x.to_real(), baseline - it.ascent.to_real(), it.width.to_real(), (it.ascent + it.descent).to_real());
+                    images.push(Image { name: f.string(prop::IMAGE_NAME), rect });
+                }
+                x = x + it.width;
+                continue;
+            }
             ItemKind::Tab => return Err(Unsupported::Tab(index)),
             ItemKind::LineOrParagraphSeparator | ItemKind::Text => {}
         }
@@ -120,7 +164,7 @@ pub fn line_runs(_doc: &Document, index: usize, b: &crate::document::Block, bl: 
             runs.push(Run { block: index, font: it.font, glyphs });
         }
     }
-    Ok(runs)
+    Ok((runs, images))
 }
 
 /// A glyph at pen position x on the baseline, moved by its shaping offset (getGlyphPositions:
