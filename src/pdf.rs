@@ -39,7 +39,7 @@ static PDFIUM: OnceLock<std::result::Result<Pdfium, String>> = OnceLock::new();
 /// broken file was then taken for a locked one ("incorrect password") and imported.
 static LOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn load_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn load_lock() -> std::sync::MutexGuard<'static, ()> {
     LOAD.lock().unwrap_or_else(|e| e.into_inner())
 }
 

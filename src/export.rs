@@ -630,8 +630,12 @@ pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_pa
         let src_bytes = doc.pdf.clone();
         let (orig, target) = match (&src_bytes, doc.is_pdf) {
             (Some(bytes), true) => {
-                let o = b.FPDF_LoadMemDocument(bytes, pw);
-                let t = b.FPDF_LoadMemDocument(bytes, pw);
+                // Every load sets pdfium's process-wide last error, so it takes the load lock
+                // even though this one does not read it (pdf.rs load_lock).
+                let (o, t) = {
+                    let _guard = crate::pdf::load_lock();
+                    (b.FPDF_LoadMemDocument(bytes, pw), b.FPDF_LoadMemDocument(bytes, pw))
+                };
                 if o.is_null() || t.is_null() {
                     if !o.is_null() {
                         b.FPDF_CloseDocument(o);
@@ -1030,7 +1034,7 @@ mod tests {
     fn inspect(bytes: &[u8]) -> Vec<(f32, f32, i32)> {
         let b = crate::pdf::pdfium().unwrap().bindings();
         unsafe {
-            let d = b.FPDF_LoadMemDocument(bytes, None);
+            let d = { let _g = crate::pdf::load_lock(); b.FPDF_LoadMemDocument(bytes, None) };
             assert!(!d.is_null());
             let v = (0..b.FPDF_GetPageCount(d))
                 .map(|i| {
@@ -1084,7 +1088,7 @@ mod tests {
         assert_eq!(inspect(&out)[0].2, 1);
         let b = crate::pdf::pdfium().unwrap().bindings();
         unsafe {
-            let d = b.FPDF_LoadMemDocument(&out, None);
+            let d = { let _g = crate::pdf::load_lock(); b.FPDF_LoadMemDocument(&out, None) };
             let p = b.FPDF_LoadPage(d, 0);
             let o = b.FPDFPage_GetObject(p, 0);
             assert_eq!(b.FPDFPageObj_GetType(o), 3, "image object");
