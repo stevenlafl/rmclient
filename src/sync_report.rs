@@ -29,6 +29,7 @@ pub mod error {
     pub const UNABLE_TO_SAVE_TREE: u8 = 14;
     pub const SCHEMA_DOWNGRADE: u8 = 15;
     pub const SCHEMA_MISSING: u8 = 17;
+    pub const SCHEMA_MISMATCH_SIZE: u8 = 19;
 }
 
 pub mod info {

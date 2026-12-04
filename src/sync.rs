@@ -2130,6 +2130,30 @@ impl Syncer {
                         }
                         *final_slot = sf.cloned();
                         *server_slot = sf.cloned();
+                        // handleResolution (FUN_1402b9210, gate FUN_1402b9160): for Either the
+                        // final record is the local one; when its hash equals the server's but
+                        // the sizes differ, the size on disk wins (the server's when it reads
+                        // 0), the file is marked 0x8010 and so its entry's schema goes up with
+                        // that size. The file itself is not sent.
+                        if let (Some(f), Some(l)) = (sf, &lf)
+                            && l.hash == f.hash
+                            && l.size != f.size
+                        {
+                            let disk = std::fs::metadata(self.library.join(n)).map_or(0, |m| m.len());
+                            let forced = if disk == 0 {
+                                log::warn!("Cannot retrieve local file size for file {n:?}. Using serverHash value");
+                                f.size
+                            } else {
+                                disk
+                            };
+                            log::warn!("File {n}, final={}=={}==server={} (resolution=3), but file size differs! Size set to {forced}", l.hash, l.hash, f.hash);
+                            self.reports.log(
+                                crate::sync_report::Kind::Error(crate::sync_report::error::SCHEMA_MISMATCH_SIZE),
+                                n,
+                                format!("finalHash size differs from local/server for same hash (sizes: final={}, local={}, server={}, forced={forced}; hash={})", l.size, l.size, f.size, f.hash),
+                            );
+                            *final_slot = Some(FileRec { size: forced, ..l.clone() });
+                        }
                     }
                     Res::Upload => {
                         let f = lf.clone().unwrap();

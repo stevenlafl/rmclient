@@ -45,6 +45,12 @@ impl Writer {
 
     /// As publish, with the root line of `bad_size` one byte too large.
     async fn publish_with(&mut self, docs: &BTreeMap<String, Vec<(String, Vec<u8>)>>, bad_size: Option<&str>) -> String {
+        self.publish_skewed(docs, bad_size, None).await
+    }
+
+    /// `bad_file`: that file's size in its entry schema is one byte too many, and so is the
+    /// entry's size in the root, so only the per-file record is off.
+    async fn publish_skewed(&mut self, docs: &BTreeMap<String, Vec<(String, Vec<u8>)>>, bad_size: Option<&str>, bad_file: Option<&str>) -> String {
         // Someone else (rmclient) may have moved the root since.
         let cur = self.c.get(format!("{}/sync/v4/root", self.base)).bearer_auth(&self.token).send().await.unwrap();
         if cur.status().is_success() {
@@ -59,9 +65,10 @@ impl Writer {
             for (name, body) in files {
                 let h = sha(body);
                 self.put(&h, name, body).await;
-                schema.push_str(&format!("{h}:80000000:{name}:0:{}\n", body.len()));
+                let len = body.len() + usize::from(bad_file == Some(name.as_str()));
+                schema.push_str(&format!("{h}:80000000:{name}:0:{len}\n"));
                 raw.extend(hex::decode(&h).unwrap());
-                size += body.len();
+                size += len;
             }
             let eh = sha(&raw);
             self.put(&eh, &format!("{id}.docSchema"), schema.as_bytes()).await;
@@ -913,6 +920,50 @@ async fn a_size_mismatch_forces_a_schema_upload() {
     let size = meta("Sized", "DocumentType", "").len();
     assert!(index.lines().any(|l| l.contains(doc) && l.ends_with(&format!(":{size}"))), "{index}");
     // And it settles: the next run sends nothing.
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.entries_uploaded, 0, "{o:?}");
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
+/// handleResolution's size fix-up (FUN_1402b9210): a file whose hash matches the server's but
+/// whose recorded size does not takes the size on disk, with SchemaMismatchSize, and its entry's
+/// schema goes up again; the file does not.
+#[tokio::test]
+async fn a_file_size_mismatch_is_fixed_in_the_schema() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-F", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-f", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("fsize-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (doc, other) = ("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "dddddddd-dddd-4ddd-8ddd-dddddddddddd");
+    let file = format!("{doc}.metadata");
+    let body = meta("Sized", "DocumentType", "");
+    let mut docs = BTreeMap::new();
+    docs.insert(doc.to_owned(), vec![(file.clone(), body.clone())]);
+    docs.insert(other.to_owned(), vec![(format!("{other}.metadata"), meta("Other", "DocumentType", ""))]);
+    // Run 1 downloads the file: resolution Download, no fix.
+    w.publish_skewed(&docs, None, Some(&file)).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.entries_uploaded, 0, "{o:?}");
+    // Run 2: another entry moves the root; the file is Either with sizes that differ.
+    docs.insert(other.to_owned(), vec![(format!("{other}.metadata"), meta("Other 2", "DocumentType", ""))]);
+    w.publish_skewed(&docs, None, Some(&file)).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.entries_uploaded, o.files_uploaded), (1, 0), "the schema goes up, the file does not: {o:?}");
+    let c = reqwest::Client::new();
+    let reports: Vec<Value> = c.get(base.join("/bench/v1/sync/reports").unwrap()).send().await.unwrap().json().await.unwrap();
+    let text = serde_json::to_string(&reports).unwrap();
+    assert!(text.contains("SchemaMismatchSize") && text.contains(&format!("forced={}", body.len())), "{text}");
+    let root: Value = c.get(base.join("/sync/v4/root").unwrap()).bearer_auth(w.token.as_str()).send().await.unwrap().json().await.unwrap();
+    let index = c.get(base.join(&format!("/sync/v3/files/{}", root["hash"].as_str().unwrap())).unwrap()).bearer_auth(w.token.as_str()).send().await.unwrap().text().await.unwrap();
+    let line = index.lines().find(|l| l.contains(doc)).unwrap().to_owned();
+    let schema = c.get(base.join(&format!("/sync/v3/files/{}", line.split(':').next().unwrap())).unwrap()).bearer_auth(w.token.as_str()).send().await.unwrap().text().await.unwrap();
+    assert!(schema.lines().any(|l| l.ends_with(&format!("{file}:0:{}", body.len()))), "{schema}");
+    // And it settles.
     let o = a.run(&user).await.unwrap();
     assert_eq!(o.entries_uploaded, 0, "{o:?}");
     std::fs::remove_dir_all(&tmp).ok();
