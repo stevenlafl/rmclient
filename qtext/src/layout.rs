@@ -96,9 +96,55 @@ pub struct DocumentLayout {
     /// The root frame's floating images (QTextFrameData::floats, in the order positionFloat
     /// added them), each at its frameBoundingRect.
     pub floats: Vec<FloatRect>,
+    /// What drawFrame and drawTableCell read of each table, in document order.
+    pub tables: Vec<TableDraw>,
+    /// Each block's (table, cell), None in the root frame.
+    pub owners: Vec<Option<(usize, usize)>>,
     /// The root frame's height.
     pub height: f64,
     pub page_count: i32,
+}
+
+/// A table as drawFrame sees it (QTextFrameData and QTextTableData, qtextdocumentlayout.cpp),
+/// lengths in the table's own coordinates. Layout reads nothing from here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableDraw {
+    pub object: i32,
+    /// The (table index, cell index) whose flow holds it; None in the root frame.
+    pub parent: Option<(usize, usize)>,
+    pub format: Format,
+    /// QTextFrameData::position, relative to the parent's flow, and size.
+    pub position: (f64, f64),
+    pub size: (f64, f64),
+    pub top_margin: f64,
+    pub bottom_margin: f64,
+    pub left_margin: f64,
+    pub right_margin: f64,
+    pub border: f64,
+    pub effective_top_margin: f64,
+    pub effective_bottom_margin: f64,
+    pub cell_spacing: f64,
+    pub border_collapse: bool,
+    pub header_height: f64,
+    pub rows: i32,
+    pub row_positions: Vec<f64>,
+    /// Every cell once, in document order.
+    pub cells: Vec<CellDraw>,
+}
+
+/// One cell: QTextTableData::cellRect, the paddings drawTableCell adds before drawing its flow,
+/// and the cell's format.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CellDraw {
+    pub row: i32,
+    pub col: i32,
+    pub row_span: i32,
+    pub col_span: i32,
+    pub rect: (f64, f64, f64, f64),
+    pub left_padding: f64,
+    pub top_padding: f64,
+    pub vertical_offset: f64,
+    pub format: Format,
 }
 
 /// QTextLayoutStruct.
@@ -644,6 +690,8 @@ struct TableData {
     border_cell: Fixed,
     border_collapse: bool,
     draw_grid: bool,
+    /// QTextTableData::headerHeight: what repeated header rows take at a page's top.
+    header_height: Fixed,
 }
 
 // QCss::Edge, and where each edge's property sits in format.rs's top, bottom, left, right arrays.
@@ -1337,6 +1385,7 @@ impl Layouter<'_> {
             page_height = FIXED_MAX;
         }
         let mut height_to_distribute = vec![Fixed::ZERO; n];
+        self.td[t].header_height = Fixed::ZERO;
         let header_row_count = fmt.int(prop::TABLE_HEADER_ROW_COUNT).min(rows - 1);
         let original_top_margin = self.td[t].fd.effective_top_margin;
         let mut has_dropped_table = false;
@@ -1443,6 +1492,7 @@ impl Layouter<'_> {
             if r == header_row_count - 1 {
                 let mut header_height = td.row_positions[ru] + td.heights[ru] - td.row_positions[0] + td.cell_spacing + td.border_cell.mul_int(2);
                 header_height -= header_height.mul_int((header_height / page_height).truncate());
+                td.header_height = header_height;
                 td.fd.effective_top_margin += header_height;
             }
             r += 1;
@@ -1642,7 +1692,56 @@ pub fn layout(doc: &Document, db: &mut FontDb) -> Result<DocumentLayout, Unsuppo
             height: f.info.height.to_real(),
         })
         .collect();
-    Ok(DocumentLayout { blocks, frames, floats, height: height.to_real(), page_count })
+    let tables = (0..n)
+        .map(|t| {
+            let (tb, td) = (&lo.tables[t], &lo.td[t]);
+            let cells = tb
+                .cells
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let (r, col, rs, cs) = (c.row as usize, c.col as usize, c.row_span as usize, c.col_span as usize);
+                    let x = td.column_positions[col];
+                    let y = td.row_positions[r];
+                    let w = td.column_positions[col + cs - 1] + td.widths[col + cs - 1] - x;
+                    let h = td.row_positions[r + rs - 1] + td.heights[r + rs - 1] - y;
+                    CellDraw {
+                        row: c.row,
+                        col: c.col,
+                        row_span: c.row_span,
+                        col_span: c.col_span,
+                        rect: (x.to_real(), y.to_real(), w.to_real(), h.to_real()),
+                        left_padding: lo.padding(t, i, LEFT).to_real(),
+                        top_padding: lo.padding(t, i, TOP).to_real(),
+                        vertical_offset: td.cell_vertical_offsets[col + r * td.widths.len()].to_real(),
+                        format: c.format.clone(),
+                    }
+                })
+                .collect();
+            let fd = &td.fd;
+            TableDraw {
+                object: tb.object,
+                parent: tb.parent,
+                format: tb.format.clone(),
+                position: (fd.position.0.to_real(), fd.position.1.to_real()),
+                size: (fd.size.0.to_real(), fd.size.1.to_real()),
+                top_margin: fd.top_margin.to_real(),
+                bottom_margin: fd.bottom_margin.to_real(),
+                left_margin: fd.left_margin.to_real(),
+                right_margin: fd.right_margin.to_real(),
+                border: fd.border.to_real(),
+                effective_top_margin: fd.effective_top_margin.to_real(),
+                effective_bottom_margin: fd.effective_bottom_margin.to_real(),
+                cell_spacing: td.cell_spacing.to_real(),
+                border_collapse: td.border_collapse,
+                header_height: td.header_height.to_real(),
+                rows: tb.rows,
+                row_positions: td.row_positions.iter().map(|v| v.to_real()).collect(),
+                cells,
+            }
+        })
+        .collect();
+    Ok(DocumentLayout { blocks, frames, floats, tables, owners, height: height.to_real(), page_count })
 }
 
 /// getLineHeightParams: (lineAdjustment, lineBreakHeight, lineHeight, lineBottom).

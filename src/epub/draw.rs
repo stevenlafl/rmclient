@@ -4,8 +4,9 @@
 //! the app's Qt, client/qtext/README.md); the pixels come from the same font files' hinted
 //! outlines through tiny-skia, so they are close to Qt's DirectWrite rendering, not identical.
 //!
-//! Drawn: text, in black, images, horizontal rules and list markers. Not yet: text colours and
-//! decorations, backgrounds, table borders, right-to-left blocks, DirectWrite's oblique simulation.
+//! Drawn: text, in black, images, horizontal rules, list markers and table borders (solid,
+//! inset and outset, without border-collapse). Not yet: text colours and decorations,
+//! backgrounds, collapsed and per-cell table borders, right-to-left blocks, DirectWrite's oblique simulation.
 //! Bold simulation is Wine's (embolden.rs). Lines qtext::paint refuses come back as an error.
 
 use anyhow::{Result, anyhow};
@@ -44,6 +45,13 @@ pub fn page_into(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32
     let top = page as f64 * doc.page_height;
     let k = target_h / doc.page_height;
     let (ox, oy) = offset;
+    for f in &parts.fills {
+        // QRasterPaintEngine::drawRects (qpaintengine_raster.cpp:1490-1513): the rect as a line
+        // from the middle of its left edge to the middle of its right edge, width h / w of it.
+        let (x, y, w, h) = f.rect;
+        let map = |px: f64, py: f64| (px * k - ox, (py - top) * k - oy);
+        fill_rect(&mut pm, map(x, y + h * 0.5), map(x + w, y + h * 0.5), h / w, f.color);
+    }
     let mut paint = Paint::default();
     paint.set_color_rgba8(0, 0, 0, 255);
     paint.anti_alias = true;
@@ -138,6 +146,115 @@ fn draw_rule(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), k: f64) {
         cosmetic_hline(pm, a, b, (255 * opacity) >> 8);
     } else {
         raster_hline(pm, a, b, k / ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt());
+    }
+}
+
+/// QRasterizer::rasterizeLine (qrasterizer.cpp:703-865) without a square cap, antialiased, for
+/// a horizontal line, which is how drawRects hands it a rect: clipped to the device grown by
+/// half the band, turned into a vertical band, and spans whose coverage comes from the 16.16
+/// fractional pixel widths and row heights. Each span is blended as blend_color_generic does on
+/// RGB16 (rgb16_span).
+fn fill_rect(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), mut width: f64, color: u32) {
+    if a == b || !(width > 0.0) {
+        return;
+    }
+    let (cw, ch) = (f64::from(pm.width()), f64::from(pm.height()));
+    let (mut pa, mut pb) = (a, b);
+    let offs = ((b.1 - a.1).abs() * width * 0.5, (b.0 - a.0).abs() * width * 0.5);
+    if !clip_line(&mut pa.0, &mut pa.1, &mut pb.0, &mut pb.1, (-offs.0, cw + offs.0, -offs.1, ch + offs.1)) {
+        return;
+    }
+    let w0 = (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2);
+    let w = (pa.0 - pb.0).powi(2) + (pa.1 - pb.1).powi(2);
+    if w == 0.0 {
+        return;
+    }
+    width *= (w0 / w).sqrt();
+    let same = |p: f64, q: f64| ((q - p) * 64.0) as i64 == 0;
+    if !same(pa.1, pb.1) {
+        return; // only rects reach here, so the line is horizontal
+    }
+    let x = (pa.0 + pb.0) * 0.5;
+    let dy = width * (pb.0 - pa.0).abs() * 0.5;
+    let (y, width) = (pa.1, 1.0 / width);
+    let (mut pa, mut pb) = ((x, y - dy), (x, y + dy));
+    if pa.1 > pb.1 {
+        std::mem::swap(&mut pa, &mut pb);
+    }
+    let half = 0.5 * width * (pb.1 - pa.1);
+    let left = (pa.0 - half).clamp(0.0, cw);
+    let right = (pa.0 + half).clamp(0.0, cw);
+    pa.1 = pa.1.clamp(0.0, ch);
+    pb.1 = pb.1.clamp(0.0, ch);
+    if same(left, right) || same(pa.1, pb.1) {
+        return;
+    }
+    const ONE: i64 = 65536;
+    let fixed = |v: f64| (v * 65536.0) as i64;
+    let (il, ir) = (left as i64, right as i64);
+    let lw = (il + 1) * ONE - fixed(left);
+    let rw = fixed(right) - ir * ONE;
+    // (x, len, coverage in 16.16 of 255)
+    let mut spans: Vec<(i64, i64, i64)> = Vec::with_capacity(3);
+    if il == ir {
+        spans.push((il, 1, if lw == ONE { rw * 255 } else { (rw + lw - ONE) * 255 }));
+    } else {
+        spans.push((il, if lw == ONE { ir - il } else { 1 }, lw * 255));
+        if lw != ONE && ir - il > 1 {
+            spans.push((il + 1, ir - il - 1, 255 * ONE));
+        }
+        if rw != 0 {
+            spans.push((ir, 1, rw * 255));
+        }
+    }
+    let (y_pa, y_pb) = (fixed(pa.1), fixed(pb.1));
+    let mut y_fp = (pa.1 as i64) * ONE;
+    let bottom_fp = (pb.1 as i64) * ONE;
+    while y_fp <= bottom_fp {
+        let row = (y_fp + ONE).min(y_pb) - y_fp.max(y_pa);
+        let py = y_fp >> 16;
+        if py > i64::from(pm.height()) - 1 {
+            break;
+        }
+        for &(sx, len, cov) in &spans {
+            let c = ((row * cov) >> 16) >> 16;
+            if c > 0 && len > 0 {
+                for px in sx..sx + len {
+                    rgb16_span(pm, px, py, color, c.min(255) as u32);
+                }
+            }
+        }
+        y_fp += ONE;
+    }
+}
+
+/// blend_color_generic on Format_RGB16 for an opaque colour (qdrawhelper.cpp:3993-4025): the
+/// pixel read as ARGB32 (the widened 5-6-5 bits), comp_func_solid_Source's
+/// BYTE_MUL(color, coverage) + BYTE_MUL(dest, 255 - coverage), stored back truncated to 5-6-5.
+/// The pixmap keeps the widened value, as reading it back would give.
+fn rgb16_span(pm: &mut Pixmap, x: i64, y: i64, color: u32, coverage: u32) {
+    if x < 0 || y < 0 || x >= i64::from(pm.width()) || y >= i64::from(pm.height()) {
+        return;
+    }
+    let i = 4 * (y as usize * pm.width() as usize + x as usize);
+    let d = &mut pm.data_mut()[i..i + 3];
+    let byte_mul = |v: u32, a: u32| {
+        let t = v * a;
+        (t + (t >> 8) + 0x80) >> 8
+    };
+    let src = [(color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff];
+    for (k, c) in d.iter_mut().enumerate() {
+        let v = if coverage == 255 { src[k] } else { byte_mul(src[k], coverage) + byte_mul(u32::from(*c), 255 - coverage) };
+        *c = match k {
+            1 => {
+                let g6 = v >> 2;
+                ((g6 << 2) | (g6 >> 4)) as u8
+            }
+            _ => {
+                let c5 = v >> 3;
+                ((c5 << 3) | (c5 >> 2)) as u8
+            }
+        };
     }
 }
 

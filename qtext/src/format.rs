@@ -16,6 +16,9 @@ pub enum Value {
     Lengths(Vec<(i32, f64)>),
     /// Colors, brushes, pens: layout never reads them.
     Other(String),
+    /// A solid brush's colour as QRgb (0xAARRGGBB), kept where drawing needs it: the table
+    /// border brush.
+    Brush(u32),
 }
 
 impl Value {

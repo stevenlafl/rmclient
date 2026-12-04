@@ -64,10 +64,21 @@ pub enum Bullet {
     Disc(f64, f64, f64, f64),
 }
 
+/// A rectangle drawBorder fills through qDrawEdge, `QPainter::drawRect` with no pen and a
+/// solid brush on a painter with Antialiasing set: (x, y, width, height) in document
+/// coordinates and the colour as QRgb.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fill {
+    pub rect: (f64, f64, f64, f64),
+    pub color: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unsupported {
     RightToLeft(usize),
     Tab(usize),
+    /// A table decoration not ported, at this table index.
+    Table(usize, &'static str),
 }
 
 /// What page `page`'s band shows: the glyph runs of every line that intersects it, in block and
@@ -78,33 +89,17 @@ pub struct Page {
     pub images: Vec<Image>,
     pub rules: Vec<Rule>,
     pub bullets: Vec<Bullet>,
+    /// Table borders, in drawing order. drawFrame paints a table's decoration and each cell's
+    /// border before the cell's text; nothing else on the page overlaps them, so they go first.
+    pub fills: Vec<Fill>,
 }
 
 pub fn page(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Page, Unsupported> {
     let (top, bottom) = (page as f64 * doc.page_height, (page + 1) as f64 * doc.page_height);
     let mut out = Page::default();
-    for (i, (b, bl)) in doc.blocks.iter().zip(&layout.blocks).enumerate() {
-        for line in &bl.lines {
-            let y = bl.rect.1 + (line.y - bl.y);
-            if y + line.height <= top || y >= bottom {
-                continue;
-            }
-            let (runs, images) = line_runs(doc, i, b, bl, line)?;
-            out.runs.extend(runs);
-            out.images.extend(images);
-        }
-        // drawBlock returns before anything when the block's rect misses the clip; otherwise the
-        // list marker comes first (drawListItem), then the text, then the rule.
-        let Some(r) = bounding_rect(bl) else { continue };
-        if r.1 + r.3 < top || r.1 > bottom {
-            continue;
-        }
-        if let Some(m) = &bl.marker {
-            marker(i, b, bl, m, &mut out)?;
-        }
-        if b.format.has(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH) {
-            out.rules.push(rule(b, r));
-        }
+    table_borders(doc, layout, top, bottom, &mut out)?;
+    for i in 0..doc.blocks.len() {
+        block(doc, layout, i, 0.0, top, bottom, &mut out)?;
     }
     // drawFlow draws every float of the frame, whatever the clip; the image's edge clips it.
     for f in &layout.floats {
@@ -153,6 +148,249 @@ fn rule(b: &crate::document::Block, (rx, ry, rw, rh): (f64, f64, f64, f64)) -> R
     let y = if b.text.is_empty() { ry + rh / 2.0 } else { ry + rh };
     let mid = rx + rw / 2.0;
     Rule { x1: mid - width / 2.0, x2: mid + width / 2.0, y }
+}
+
+/// Block `index` as drawBlock draws it, moved down by `dy` (a repeated header row's shift): the
+/// glyph runs and inline images of its lines that meet the band, then, when its rect meets the
+/// band, its list marker and rule.
+fn block(doc: &Document, layout: &DocumentLayout, i: usize, dy: f64, top: f64, bottom: f64, out: &mut Page) -> Result<(), Unsupported> {
+    let (b, bl) = (&doc.blocks[i], &layout.blocks[i]);
+    let mut part = Page::default();
+    for line in &bl.lines {
+        let y = bl.rect.1 + (line.y - bl.y) + dy;
+        if y + line.height <= top || y >= bottom {
+            continue;
+        }
+        let (runs, images) = line_runs(doc, i, b, bl, line)?;
+        part.runs.extend(runs);
+        part.images.extend(images);
+    }
+    // drawBlock returns before anything when the block's rect misses the clip; otherwise the
+    // list marker comes first (drawListItem), then the text, then the rule.
+    if let Some(r) = bounding_rect(bl)
+        && !(r.1 + dy + r.3 < top || r.1 + dy > bottom)
+    {
+        if let Some(m) = &bl.marker {
+            marker(i, b, bl, m, &mut part)?;
+        }
+        if b.format.has(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH) {
+            part.rules.push(rule(b, r));
+        }
+    }
+    if dy != 0.0 {
+        for r in &mut part.runs {
+            for g in &mut r.glyphs {
+                g.y += dy;
+            }
+        }
+        for im in &mut part.images {
+            im.rect.1 += dy;
+        }
+        for r in &mut part.rules {
+            r.y += dy;
+        }
+        for bu in &mut part.bullets {
+            let (Bullet::Square(_, y, _, _) | Bullet::Circle(_, y, _, _) | Bullet::Disc(_, y, _, _)) = bu;
+            *y += dy;
+        }
+    }
+    out.runs.extend(part.runs);
+    out.images.extend(part.images);
+    out.rules.extend(part.rules);
+    out.bullets.extend(part.bullets);
+    Ok(())
+}
+
+/// drawFrame's offset for each table: `off = (offset + position).toPoint()`, offset being the
+/// root frame's (0, 0) or, for a nested table, drawTableCell's cellPos in its parent
+/// (qtextdocumentlayout.cpp:1056, 1904-1906). Parents come before children in document order.
+fn table_offsets(layout: &DocumentLayout) -> Vec<(f64, f64)> {
+    let mut off: Vec<(f64, f64)> = Vec::with_capacity(layout.tables.len());
+    for t in &layout.tables {
+        let base = match t.parent {
+            None => (0.0, 0.0),
+            Some((pt, ci)) => {
+                let c = &layout.tables[pt].cells[ci];
+                let o = off[pt];
+                (c.rect.0 + o.0 + c.left_padding, c.rect.1 + o.1 + c.top_padding + c.vertical_offset)
+            }
+        };
+        off.push((qround(base.0 + t.position.0), qround(base.1 + t.position.1)));
+    }
+    off
+}
+
+/// QRectF::toRect (qrect.h): x and y rounded, the size rounded so the far edge moves least.
+fn to_rect((x, y, w, h): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let (nx, ny) = (qround(x), qround(y));
+    (nx, ny, qround(w + (x - nx) / 2.0), qround(h + (y - ny) / 2.0))
+}
+
+/// QColor::lighter(150) for a grey (r = g = b), by its 16-bit HSV value: v * 150 / 100, capped,
+/// with the saturation (0) unchanged, then back to 8 bits (qcolor.cpp lighter, toHsv, toRgb).
+/// Other colours go through Qt's float HSV conversion, not ported.
+fn lighter(color: u32) -> Option<u32> {
+    let (r, g, b) = ((color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
+    if r != g || g != b {
+        return None;
+    }
+    let v = (r * 0x101 * 150 / 100).min(0xffff);
+    let c = (v - (v >> 8) + 0x80) >> 8;
+    Some((color & 0xff00_0000) | (c << 16) | (c << 8) | c)
+}
+
+/// QTextDocumentLayoutPrivate::drawBorder (qtextdocumentlayout.cpp:860-933): per page the rect
+/// covers (BorderPaginator, clipped to that page's margins when it spans pages), qDrawEdge for
+/// the left, top, right and bottom edges, `border` thick. qDrawEdge (qcssutil.cpp:149-195) with
+/// no corner widths fills each edge's rect; inset and outset lighten the bottom and right, or
+/// the top and left, edges. `style` is QTextFrameFormat::BorderStyle.
+#[allow(clippy::too_many_arguments)]
+fn draw_border(doc: &Document, t: usize, rect: (f64, f64, f64, f64), top_margin: f64, bottom_margin: f64, border: f64, color: u32, style: i32, out: &mut Vec<Fill>) -> Result<(), Unsupported> {
+    const NONE: i32 = 0;
+    const SOLID: i32 = 3;
+    const INSET: i32 = 9;
+    const OUTSET: i32 = 10;
+    if style == NONE {
+        return Ok(());
+    }
+    if !matches!(style, SOLID | INSET | OUTSET) {
+        return Err(Unsupported::Table(t, "a border style other than solid, inset and outset"));
+    }
+    let ph = doc.page_height;
+    let (top_page, bottom_page) = if ph > 0.0 { ((rect.1 / ph) as i32, ((rect.1 + rect.3 + border) / ph) as i32) } else { (0, 0) };
+    for page in top_page..=bottom_page {
+        let (x, mut y, w, mut h) = to_rect(rect);
+        if top_page != bottom_page {
+            let (mut t0, mut b0) = (y, y + h);
+            t0 = t0.max(page as f64 * ph + top_margin - border);
+            b0 = b0.min((page + 1) as f64 * ph - bottom_margin);
+            if b0 <= t0 {
+                continue;
+            }
+            (y, h) = (t0, b0 - t0);
+        }
+        if !(w > 0.0 && h > 0.0) {
+            continue;
+        }
+        let (l, tp, r, bt) = (x, y, x + w, y + h);
+        // (edge, x1, y1, x2, y2), edge 0 left, 1 top, 2 right, 3 bottom.
+        for (edge, x1, y1, x2, y2) in [(0, l, tp, l + border, bt + border), (1, l + border, tp, r + border, tp + border), (2, r, tp + border, r + border, bt), (3, l + border, bt, r + border, bt + border)] {
+            let light = (style == OUTSET && (edge == 0 || edge == 1)) || (style == INSET && (edge == 2 || edge == 3));
+            let c = if light { lighter(color).ok_or(Unsupported::Table(t, "an inset or outset border that is not grey"))? } else { color };
+            let (rx, ry, rw, rh) = (x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs());
+            if rw > 0.0 && rh > 0.0 {
+                out.push(Fill { rect: (rx, ry, rw, rh), color: c });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The borders drawFrame and drawTableCell paint for the tables that meet the band [top,
+/// bottom): for a table without border-collapse, drawFrameDecoration's border around the frame
+/// (margins inside, `border` thick) and, when the table has a border and the cell sets none of
+/// its own, a 1 px border round each cell in the opposite style (inset for outset, ridge for
+/// groove), both in the table's border brush (qtextdocumentlayout.cpp:935-978, 1793-1853). Cells
+/// that miss the clip once grown by the border are skipped (cellClipTest). Header rows are
+/// drawn again, borders and text, at the top of each later page the table reaches
+/// (qtextdocumentlayout.cpp:1117-1138). Refused: collapsed borders, cell borders, a border brush
+/// without a colour, and repeated headers of a nested table.
+fn table_borders(doc: &Document, layout: &DocumentLayout, top: f64, bottom: f64, page: &mut Page) -> Result<(), Unsupported> {
+    let offsets = table_offsets(layout);
+    let ph = if doc.page_height > 0.0 { doc.page_height } else { f64::MAX };
+    for (ti, (t, off)) in layout.tables.iter().zip(&offsets).enumerate() {
+        if off.1 > bottom || off.1 + t.size.1 < top {
+            continue;
+        }
+        let configured = |f: &crate::format::Format| prop::TABLE_CELL_BORDER_TBLR.iter().any(|&p| f.has(p));
+        if t.border_collapse && (t.border != 0.0 || t.cells.iter().any(|c| configured(&c.format))) {
+            return Err(Unsupported::Table(ti, "collapsed borders"));
+        }
+        if t.cells.iter().any(|c| configured(&c.format)) {
+            return Err(Unsupported::Table(ti, "cell borders"));
+        }
+        let color = match t.format.get(prop::FRAME_BORDER_BRUSH) {
+            Some(crate::format::Value::Brush(c)) => *c,
+            _ if t.border == 0.0 => 0,
+            _ => return Err(Unsupported::Table(ti, "a border brush without a colour")),
+        };
+        let style = t.format.int(prop::FRAME_BORDER_STYLE);
+        // Absolute y of the table's own frame data (absYPos), for the page range.
+        let abs_y = {
+            let mut y = t.position.1;
+            let mut p = t.parent;
+            while let Some((pt, _)) = p {
+                y += layout.tables[pt].position.1;
+                p = layout.tables[pt].parent;
+            }
+            y
+        };
+        let header_rows = t.format.int(prop::TABLE_HEADER_ROW_COUNT).min(t.rows - 1);
+        let (start_page, end_page) = ((abs_y / ph) as i32, ((abs_y + t.size.1) / ph) as i32);
+        let border = t.border;
+        // drawFrameDecoration.
+        if border != 0.0 {
+            let (lm, rm, tm, bm) = (t.left_margin, t.right_margin, t.top_margin, t.bottom_margin);
+            let w = t.size.0 - 2.0 * border - lm - rm;
+            let h = t.size.1 - 2.0 * border - tm - bm;
+            draw_border(doc, ti, (off.0 + lm, off.1 + tm, w + border, h + border), t.effective_top_margin, t.effective_bottom_margin, border, color, style, &mut page.fills)?;
+        }
+        // drawTableCell's default cell border.
+        let cell_style = match style {
+            9 => 10,
+            10 => 9,
+            7 => 8,
+            8 => 7,
+            s => s,
+        };
+        let bottom_margin = t.effective_bottom_margin + t.cell_spacing + border;
+        let mut cells: Vec<(usize, &crate::layout::CellDraw)> = t.cells.iter().enumerate().collect();
+        cells.sort_by_key(|(_, c)| (c.row, c.col));
+        // cellClipTest: the rect grown by the border must meet the clip (x from 0 to the page
+        // width, y the band).
+        let visible = |(x, y, w, h): (f64, f64, f64, f64)| x - border < doc.page_width && x + w + border > 0.0 && y - border < bottom && y + h + border > top;
+        // drawTableCell's default border, and its top margin after a page break.
+        let cell_border = |c: &crate::layout::CellDraw, (x, y, w, h): (f64, f64, f64, f64), out: &mut Vec<Fill>| {
+            if border == 0.0 {
+                return Ok(());
+            }
+            let mut top_margin = t.effective_top_margin + t.cell_spacing + border;
+            if c.row >= header_rows {
+                top_margin += t.header_height;
+            }
+            draw_border(doc, ti, (x - 1.0, y - 1.0, w + 1.0, h + 1.0), top_margin, bottom_margin, 1.0, color, cell_style, out)
+        };
+        // The repeated header rows, on the page being drawn when it is a later page of the table.
+        let here = (top / ph).round() as i32;
+        if header_rows > 0 && here > start_page && here <= end_page {
+            if t.parent.is_some() {
+                return Err(Unsupported::Table(ti, "repeated header rows of a nested table"));
+            }
+            let page_top = f64::from(here) * ph + t.effective_top_margin + t.cell_spacing + border;
+            let header_offset = page_top - t.row_positions[0];
+            for &(ci, c) in cells.iter().filter(|(_, c)| c.row < header_rows) {
+                let r = (c.rect.0 + off.0, c.rect.1 + header_offset, c.rect.2, c.rect.3);
+                if !visible(r) {
+                    continue;
+                }
+                cell_border(c, r, &mut page.fills)?;
+                if layout.tables.iter().any(|n| n.parent == Some((ti, ci))) {
+                    return Err(Unsupported::Table(ti, "a table inside a repeated header cell"));
+                }
+                let dy = header_offset - off.1;
+                for b in (0..doc.blocks.len()).filter(|&b| layout.owners[b] == Some((ti, ci))) {
+                    block(doc, layout, b, dy, top, bottom, page)?;
+                }
+            }
+        }
+        for &(_, c) in &cells {
+            let r = (c.rect.0 + off.0, c.rect.1 + off.1, c.rect.2, c.rect.3);
+            if visible(r) {
+                cell_border(c, r, &mut page.fills)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// qRound(double), as QPointF::toPoint uses it.

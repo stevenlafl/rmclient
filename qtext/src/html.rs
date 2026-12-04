@@ -226,6 +226,8 @@ pub struct Node {
     pub width: (i32, f64),
     pub height: (i32, f64),
     pub table_border: f64,
+    /// QTextHtmlParserNode::borderBrush's colour (Qt::darkGray by default).
+    pub border_brush: crate::css::Color,
     pub table_cell_row_span: i32,
     pub table_cell_col_span: i32,
     pub table_cell_spacing: f64,
@@ -277,6 +279,7 @@ impl Default for Node {
             width: (0, 0.0),
             height: (0, 0.0),
             table_border: 0.0,
+            border_brush: crate::css::Color::from_rgb(128, 128, 128, 255),
             table_cell_row_span: 1,
             table_cell_col_span: 1,
             table_cell_spacing: 2.0,
@@ -997,6 +1000,9 @@ impl<'r> Parser<'r> {
                         }
                     } else if key == "bgcolor" {
                         node.char_format.set(prop::BACKGROUND_BRUSH, crate::css_glue::color_brush_from_string(&value));
+                    } else if key == "bordercolor" {
+                        let v: Vec<u16> = value.encode_utf16().collect();
+                        node.border_brush = crate::css::Color::from_string(&v);
                     } else if key == "cellspacing" {
                         if let Some(v) = qt_to_double(&value) {
                             node.table_cell_spacing = v;

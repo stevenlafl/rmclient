@@ -457,14 +457,14 @@ pub fn apply_css_declarations(p: &mut Parser, n: usize, decls: &[Declaration]) {
         let mut radii: [crate::css::Size; 4] = Default::default();
         let hit = extractor.extract_border(&mut borders, &mut brushes, &mut styles, &mut radii);
         let widths = borders.map(|b| b as f64);
-        (hit, widths, styles.map(frame_border_style), brushes.map(|b| b.style != BrushStyle::NoBrush))
+        (hit, widths, styles.map(frame_border_style), brushes)
     };
     if node.id == el::TD || node.id == el::TH {
         let (hit, w, st, br) = border_values(&mut extractor);
         if hit.is_err() {
             refused = Some("table cell border brush");
         }
-        (node.table_cell_border, node.table_cell_border_style, node.table_cell_border_brush) = (w, st, br);
+        (node.table_cell_border, node.table_cell_border_style, node.table_cell_border_brush) = (w, st, br.map(|b| b.style != BrushStyle::NoBrush));
     }
 
     for decl in decls {
@@ -655,8 +655,14 @@ pub fn apply_css_declarations(p: &mut Parser, n: usize, decls: &[Declaration]) {
                 let l = extractor.text_length(decl);
                 node.char_format.set(prop::IMAGE_MAX_WIDTH, Value::Length(l.type_ as i32, l.value));
             }
-            // The table's border brush only reaches the format as a QBrush, which is always set.
-            Property::BorderColor => {}
+            Property::BorderColor => {
+                let mut c: [Brush; 4] = Default::default();
+                match decl.brush_values(&mut c, &css.palette) {
+                    Ok(()) if c[0].color.is_valid() => node.border_brush = c[0].color,
+                    Ok(()) => {}
+                    Err(_) => refused = Some("border-color"),
+                }
+            }
             Property::BorderStyles => {
                 let st = decl.style_value();
                 if st != crate::css::BorderStyle::BorderStyle_Unknown && st != crate::css::BorderStyle::BorderStyle_Native {
@@ -669,11 +675,16 @@ pub fn apply_css_declarations(p: &mut Parser, n: usize, decls: &[Declaration]) {
                 node.table_border = borders[0] as f64;
             }
             Property::Border => {
-                let (hit, w, st, _) = border_values(&mut extractor);
+                let (hit, w, st, br) = border_values(&mut extractor);
                 match hit {
                     Ok(true) => {
                         node.table_border = w[0];
-                        node.border_style = st[0];
+                        if br[0].color.is_valid() {
+                            node.border_brush = br[0].color;
+                        }
+                        if st[0] != -1 {
+                            node.border_style = st[0];
+                        }
                     }
                     Ok(false) => {}
                     Err(_) => refused = Some("table border brush"),

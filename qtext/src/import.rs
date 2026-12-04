@@ -1083,7 +1083,9 @@ impl<'p, 'r> Importer<'p, 'r> {
             fmt.set_double(prop::FRAME_MARGIN, left);
         }
         fmt.set_int(prop::FRAME_BORDER_STYLE, node.border_style);
-        fmt.set(prop::FRAME_BORDER_BRUSH, Value::Other("QBrush".into()));
+        // QBrush(borderBrush): drawing needs its colour; a spec whose rgba() is not ported keeps
+        // the bare brush, which drawing refuses.
+        fmt.set(prop::FRAME_BORDER_BRUSH, node.border_brush.rgba8().map_or(Value::Other("QBrush".into()), Value::Brush));
         fmt.set_double(prop::FRAME_BORDER, node.table_border);
         fmt.set(prop::FRAME_WIDTH, Value::Length(node.width.0, node.width.1));
         fmt.set(prop::FRAME_HEIGHT, Value::Length(node.height.0, node.height.1));

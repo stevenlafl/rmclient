@@ -114,6 +114,15 @@ impl Color {
         Color::default()
     }
 
+    /// QColor::rgba() for an Rgb colour, or an invalid one (its fields read as opaque black).
+    /// None for the other specs, whose toRgb is not ported.
+    pub fn rgba8(&self) -> Option<u32> {
+        match self.spec {
+            Spec::Rgb | Spec::Invalid => Some((div_257(self.ct[0]) << 24) | (div_257(self.ct[1]) << 16) | (div_257(self.ct[2]) << 8) | div_257(self.ct[3])),
+            _ => None,
+        }
+    }
+
     /// QColor::alpha().
     pub fn alpha(&self) -> u32 {
         div_257(self.ct[0])
