@@ -1,7 +1,5 @@
-//! The app's per-element rewrites of a spine item between QXmlStreamReader and QXmlStreamWriter,
-//! EPubFragmentDocument::load FUN_140712990 (docs/traces/epub.md section 3.3 step 1). So far the
-//! table structure check; the img sizing, inline SVG and span-to-div rewrites need the CSS
-//! matcher trace.
+//! The table structure check of EPubFragmentDocument::load FUN_140712990 (docs/traces/epub.md
+//! section 3.3 step 1); load.rs runs it with the other rewrites.
 
 /// What the load loop does with a start element the check looked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

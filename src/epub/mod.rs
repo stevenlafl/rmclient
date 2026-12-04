@@ -3,7 +3,9 @@
 //! before Qt's QTextDocument lays them out, and client/qtext ports that Qt side.
 
 pub mod css;
+pub mod imagesize;
 pub mod index;
+pub mod load;
 pub mod matcher;
 pub mod path;
 pub mod url;

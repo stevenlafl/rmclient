@@ -49,3 +49,5 @@ ab_glyph = "0.2"
 libc = "0.2"
 sha1 = "0.10"
 pcre2 = "0.2"
+# The Qt 6.10.3 port for EPUB pages (LGPL-3.0-only, its own crate: docs/epub-port.md section 5).
+qtext = { path = "qtext" }
