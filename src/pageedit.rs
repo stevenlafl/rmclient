@@ -99,9 +99,27 @@ impl Open {
             self.edit.set("sizeInBytes", Value::String(size.to_string()));
             crate::sync::write_atomic(&cp, &self.edit.bytes())?;
         }
-        crate::library::edit::write_json(&lib.dir.join(format!("{}.metadata", self.id)), &self.meta)?;
+        if changed || self.edit.tags_changed || moved || self.edit.dirty {
+            crate::library::edit::write_json(&lib.dir.join(format!("{}.metadata", self.id)), &self.meta)?;
+        }
         Ok(page)
     }
+}
+
+/// LibraryController.setLastOpenedPage (FUN_1404e21d0 -> Document::setLastOpenedPage
+/// FUN_140667db0, docs/traces/document-open.md 4): on formatVersion 2 content the cPages
+/// `lastOpened` register takes the page's id, its timestamp our author with the register's own
+/// counter + 1 (FUN_140876db0 -> FUN_140876bf0), together with `.metadata` lastOpenedPage and
+/// lastModified; nothing is written when neither differs. Format 1 content has no register and
+/// is not upgraded here, so only `.metadata` changes.
+pub fn set_last_opened_page(lib: &Library, id: &str, page: usize) -> Result<()> {
+    safe(id)?;
+    let content = std::fs::read(lib.dir.join(format!("{id}.content"))).unwrap_or_default();
+    let v2 = serde_json::from_slice::<Value>(&content).is_ok_and(|c| c.get("formatVersion").and_then(Value::as_i64) == Some(2));
+    if !v2 {
+        return crate::library::edit::set_last_opened_page(lib.dir, id, page);
+    }
+    Open::new(lib, id)?.finish(lib, false, page as i64).map(|_| ())
 }
 
 /// addPageWithTemplateAndPaperSizeFromPage as addNoteAction calls it (page-edits.md 3.1):
@@ -531,6 +549,32 @@ mod tests {
     fn hello() -> Vec<crate::hwc::Block> {
         let w = crate::hwc::Word { rect: crate::hwc::Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, text: "Hello".into(), brk: false };
         vec![crate::hwc::Block { kind: crate::hwc::Kind::Paragraph, lines: vec![vec![w]] }]
+    }
+
+    #[test]
+    fn last_opened_page_sets_the_register_only_on_format_2() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        let before = std::fs::read(t.0.join("D.content")).unwrap();
+        set_last_opened_page(&lib, "D", 2).unwrap();
+        // Format 1: .metadata only, the content is not upgraded.
+        assert_eq!(std::fs::read(t.0.join("D.content")).unwrap(), before);
+        let meta: Value = serde_json::from_slice(&std::fs::read(t.0.join("D.metadata")).unwrap()).unwrap();
+        assert_eq!(meta["lastOpenedPage"], 2);
+        // A page edit upgrades it; then the register follows the page, its counter + 1.
+        add(&lib, "D", 3, 2).unwrap();
+        let reg = |c: &Value| (c["cPages"]["lastOpened"]["value"].clone(), c["cPages"]["lastOpened"]["timestamp"].as_str().unwrap().to_owned());
+        let (_, ts) = reg(&content(&t.0));
+        let (a, n) = ts.split_once(':').unwrap();
+        set_last_opened_page(&lib, "D", 0).unwrap();
+        let (v, ts2) = reg(&content(&t.0));
+        assert_eq!(v, json!(live(&t.0)[0]));
+        assert_eq!(ts2, format!("{a}:{}", n.parse::<u64>().unwrap() + 1));
+        // The same page again changes nothing.
+        let (c, m) = (std::fs::read(t.0.join("D.content")).unwrap(), std::fs::read(t.0.join("D.metadata")).unwrap());
+        set_last_opened_page(&lib, "D", 0).unwrap();
+        assert_eq!(std::fs::read(t.0.join("D.content")).unwrap(), c);
+        assert_eq!(std::fs::read(t.0.join("D.metadata")).unwrap(), m);
     }
 
     #[test]

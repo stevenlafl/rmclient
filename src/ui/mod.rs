@@ -1533,7 +1533,8 @@ impl App {
         let Some(dir) = self.library_dir.clone() else { return };
         let mut last = e.last_opened_page;
         if let Some(p) = page {
-            self.quiet_edit("setLastOpenedPage", |d| crate::library::edit::set_last_opened_page(d, id, p));
+            let author = self.author;
+            self.quiet_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, id, p));
             last = p as i64;
         }
         self.quiet_edit("updateLastOpened", |d| crate::library::edit::document_opened(d, id));
@@ -1657,7 +1658,8 @@ impl App {
                     // currentPage); onClosed clears the library selection.
                     let (id, page) = (doc.id.clone(), doc.current);
                     self.document = None;
-                    self.quiet_edit("setLastOpenedPage", |d| crate::library::edit::set_last_opened_page(d, &id, page));
+                    let author = self.author;
+                    self.quiet_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, &id, page));
                     // requestDeferredCompleted: the page's thumbnail is drawn again.
                     self.library.covers.get_mut().refresh(ui.ctx(), &id, page);
                     self.library.selection.clear();

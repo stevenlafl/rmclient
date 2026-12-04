@@ -1224,8 +1224,8 @@ pub mod edit {
     /// setLastOpenedPage(docId, page) (FUN_1404e21d0 to Document::setLastOpenedPage
     /// FUN_140667db0, docs/traces/document-open.md section 4): the page is clamped to
     /// 0..pageCount-1 and nothing happens when it is unchanged; otherwise `.metadata`
-    /// lastOpenedPage and lastModified = now (ms). Not done: the cPages `lastOpened` register on
-    /// format 2 content (FUN_140876db0, timestamp rule not traced; ISSUES.md).
+    /// lastOpenedPage and lastModified = now (ms). The `.metadata` half only: format 2 content's
+    /// `lastOpened` register goes through crate::pageedit::set_last_opened_page.
     pub fn set_last_opened_page(dir: &Path, id: &str, page: usize) -> Result<()> {
         let mut meta = read_meta(dir, id).with_context(|| format!("entry {id} does not exist"))?;
         let content = std::fs::read(dir.join(format!("{id}.content"))).unwrap_or_default();
