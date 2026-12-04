@@ -37,7 +37,7 @@ pub struct DocumentView {
     /// lastOpenedPage when the document was opened, to tell whether close changes it.
     pub opened_page: usize,
     /// The worker's deferred thumbnail set (DocumentWorker +0x6f8): ids of pages added since
-    /// the last flush (FUN_140565180 from doAddPage and onModified), and when its 30 s timer
+    /// the last flush (FUN_140565180 from doAddPage and onModifiedPageNumber), and when its 30 s timer
     /// was last restarted.
     pub deferred: Vec<String>,
     pub deferred_at: Option<f64>,

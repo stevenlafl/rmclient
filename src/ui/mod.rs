@@ -2143,7 +2143,9 @@ impl App {
 
     /// FUN_140565180: page `index` of the open document joins both deferred sets and their
     /// timers restart (FUN_14056feb0: the store set's short interval once its first deferral
-    /// is more than the max wait old).
+    /// is more than the max wait old). It then emits modified(true), which stops
+    /// DocumentLockManager's upload timer if it is running (FUN_1406d2b10); only the next
+    /// linesStored arms it again.
     fn defer_page(&mut self, index: usize, now: f64) {
         if let Some(d) = self.document.as_mut()
             && let Some((pid, _)) = d.doc.pages.get(index)
@@ -2157,6 +2159,7 @@ impl App {
             }
             let first = *d.stores_first.get_or_insert(now);
             d.stores_due = Some(now + if now - first > STORE_MAX_WAIT { STORE_SHORT } else { store_timeout() });
+            d.lock_due = None;
         }
     }
 
@@ -2258,7 +2261,7 @@ impl App {
             log::warn!("setTemplateForPage: stamping paper size {paper:?} on a loaded page is not built");
         }
         if changed {
-            // doSetPageTemplate's modified -> onModified -> FUN_140565180.
+            // doSetPageTemplate's templateChanged -> onModifiedPageNumber -> FUN_140565180.
             let now = ctx.input(|i| i.time);
             self.defer_page(index, now);
         }
@@ -3663,7 +3666,9 @@ mod tests {
         assert_eq!(d.lock_due, Some(180.0));
         assert_eq!(d.lock_pending.get(&new), Some(&(std::fs::metadata(&rm).unwrap().len())));
         // Each deferral restarts the one timer (FUN_1405701a0); a page joins the set once.
+        // modified(true) stops the lock manager's timer (FUN_1406d2b10).
         app.defer_page(0, 5.0);
+        assert_eq!(app.document.as_ref().unwrap().lock_due, None);
         app.defer_page(1, 20.0);
         app.defer_page(0, 25.0);
         let d = app.document.as_ref().unwrap();
@@ -3677,7 +3682,7 @@ mod tests {
         app.document_timers(&ctx, 70.0);
         let d = app.document.as_ref().unwrap();
         assert!(d.stores.is_empty() && d.stores_due.is_none() && d.stores_first.is_none());
-        assert_eq!(d.lock_due, Some(180.0), "no store, no restart");
+        assert_eq!(d.lock_due, None, "no store, no restart");
         // A held scene stored by the timer; then the lock manager's timeout fires.
         app.document.as_mut().unwrap().overview = Some(overview::PageOverview::open(0));
         app.page_add(&ctx);
