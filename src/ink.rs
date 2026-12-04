@@ -151,9 +151,8 @@ pub enum Pipe {
     Eraser,
     /// Paintbrush (0) with a color other than 1: QPainter segments (FUN_140b2cdf0).
     PaintbrushQt,
-    /// Legacy painters for Pencil (1), Ballpoint (2, 24), Marker (3) and SharpPencil (7), not
-    /// traced. APPROX: drawn as SolidAa.
-    LegacyUntraced,
+    /// Legacy painters (section 4.8): Pencil (1), Ballpoint (2, 24), Marker (3), SharpPencil (7).
+    Legacy(Legacy),
     /// AntsPipeline (8, 10, 11): FillAnts not traced. APPROX: not drawn.
     Ants,
     /// ClearPage (9) and 25 and above: "unhandled tool".
@@ -175,8 +174,122 @@ pub fn pipe(tool: u32, color: u32) -> Pipe {
         16 => Pipe::Markerv2,
         22 => Pipe::MaskedEraser,
         23 => Pipe::Shader,
-        1 | 2 | 3 | 7 | 24 => Pipe::LegacyUntraced,
+        1 => Pipe::Legacy(Legacy::Pencil),
+        2 | 24 => Pipe::Legacy(Legacy::Ballpoint),
+        3 => Pipe::Legacy(Legacy::Marker),
+        7 => Pipe::Legacy(Legacy::SharpPencil),
         _ => Pipe::None,
+    }
+}
+
+/// The four legacy painters FUN_140b38240 dispatches to (section 4.8).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Legacy {
+    /// renderPencil FUN_140b08d60.
+    Pencil,
+    /// renderBallPoint FUN_140b08130 (tools 2 and 24).
+    Ballpoint,
+    /// renderMarker FUN_140b08910.
+    Marker,
+    /// renderSharpPencil FUN_140b08540.
+    SharpPencil,
+}
+
+/// The 16 legacy masks (FUN_140b2d940): `:/images/marker%d.png`, `pencil%d-light.png`,
+/// `pencil%d.png`, `pencil%d-hard.png`, each 64 x 64 Grayscale8; a stroke paints where the byte
+/// is 0. Read from the app's extracted resources; None without them.
+fn legacy_masks() -> Option<&'static [[Vec<u8>; 4]; 4]> {
+    static M: std::sync::OnceLock<Option<[[Vec<u8>; 4]; 4]>> = std::sync::OnceLock::new();
+    M.get_or_init(|| {
+        let dir = crate::text::resources_dir()?.join("images");
+        let load = |name: String| -> Option<Vec<u8>> {
+            let img = image::open(dir.join(&name)).map_err(|e| log::warn!("legacy mask {name}: {e}")).ok()?.into_luma8();
+            (img.width() == 64 && img.height() == 64).then(|| img.into_raw())
+        };
+        let set = |f: &dyn Fn(usize) -> String| -> Option<[Vec<u8>; 4]> { Some([load(f(0))?, load(f(1))?, load(f(2))?, load(f(3))?]) };
+        Some([
+            set(&|k| format!("marker{k}.png"))?,
+            set(&|k| format!("pencil{k}-light.png"))?,
+            set(&|k| format!("pencil{k}.png"))?,
+            set(&|k| format!("pencil{k}-hard.png"))?,
+        ])
+    })
+    .as_ref()
+}
+
+/// Mask sets in legacy_masks.
+const MARKER: usize = 0;
+const PENCIL_LIGHT: usize = 1;
+const PENCIL: usize = 2;
+const PENCIL_HARD: usize = 3;
+
+/// Which of the four masks a point uses: qHash((float)x + (float)y + 0.0f) & 3, seed 0, on the
+/// point's scene coordinates (disassembly 0x140b08294-0x140b082e2; Qt 6.10 qhashfunctions.h).
+fn mask_pick(x: f32, y: f32) -> usize {
+    let f = x + y + 0.0;
+    let mut k = f.to_bits() as u64;
+    k ^= k >> 32;
+    k = k.wrapping_mul(0xd6e8feb86659fd93);
+    k ^= k >> 32;
+    k = k.wrapping_mul(0xd6e8feb86659fd93);
+    k ^= k >> 32;
+    (k & 3) as usize
+}
+
+/// The legacy rasteriser FUN_140b1f130 (section 4.8): vertices sorted by y, rows from
+/// floor(y0) + 0.5 (or 1.5 when the fraction is above 0.5), edges stepped per row in f32 with
+/// +0.5 folded in, columns [(int)xl, (int)xr). Calls `f(x, y)`.
+fn raster_legacy(t: &[V; 3], w: usize, h: usize, mut f: impl FnMut(usize, usize)) {
+    let mut v = [(t[0].x, t[0].y), (t[1].x, t[1].y), (t[2].x, t[2].y)];
+    // FUN_140b3a400: swap on strictly greater.
+    if v[0].1 > v[1].1 {
+        v.swap(0, 1);
+    }
+    if v[1].1 > v[2].1 {
+        v.swap(1, 2);
+    }
+    if v[0].1 > v[1].1 {
+        v.swap(0, 1);
+    }
+    let [(x0, y0), (x1, y1), (x2, y2)] = v;
+    if !(x0.is_finite() && x1.is_finite() && x2.is_finite() && y0.is_finite() && y2.is_finite()) {
+        return;
+    }
+    let mut y = y0.floor() + if y0 - y0.floor() <= 0.5 { 0.5 } else { 1.5 };
+    let mut span = |y: &mut f32, end: f32, mut xl: f32, mut xr: f32, sl: f32, sr: f32| {
+        while *y < end {
+            let c0 = xl as i32;
+            let n = xr as i32 - c0;
+            if n > 0 && *y >= 0.0 && (*y as usize) < h {
+                for c in c0.max(0)..(c0 + n).min(w as i32) {
+                    f(c as usize, *y as usize);
+                }
+            }
+            xl += sl;
+            xr += sr;
+            *y += 1.0;
+        }
+    };
+    let long = (x2 - x0) / (y2 - y0);
+    if y0 != y1 {
+        let short = (x1 - x0) / (y1 - y0);
+        let xs = (y - y0) * short + x0 + 0.5;
+        let xg = (y - y0) * long + x0 + 0.5;
+        if long < short {
+            span(&mut y, y1, xg, xs, long, short);
+        } else {
+            span(&mut y, y1, xs, xg, short, long);
+        }
+    }
+    if y1 != y2 {
+        let short = (x2 - x1) / (y2 - y1);
+        let xs = x2 - (y2 - y) * short + 0.5;
+        let xg = x2 - (y2 - y) * long + 0.5;
+        if xg < xs {
+            span(&mut y, y2, xg, xs, long, short);
+        } else {
+            span(&mut y, y2, xs, xg, short, long);
+        }
     }
 }
 
@@ -448,7 +561,11 @@ impl<'a> Renderer<'a> {
     /// each scene rect drawn with drawRects. The grey-to-black/white pass under each rect runs
     /// only with render context +0xe0, RenderConfig +0x58, which the constructor zeroes
     /// (FUN_1403f7390) and no desktop writer was found for. APPROX: pixels whose centre lies
-    /// in the rect, no edge antialiasing (the tile painter's hints were not read).
+    /// The tile painter has Qt's default hints here (no Antialiasing: the renderer's painter is
+    /// made without hints, FUN_140b2d820), so Qt's aliased drawRects keeps columns
+    /// int(left + 0.5) ..= int(right - 0.5) (none when right < 0.5) and rows the same, and skips
+    /// rects under 1/64 px (qpaintengine_raster.cpp, qrasterizer.cpp rasterizeLine). APPROX: Qt
+    /// rebuilds the edges from the mapped mid-line, which can differ in the last float bit.
     pub fn glyph(&mut self, rects: &[[f64; 4]], color: u32, argb: u32) {
         self.flush();
         let col = premul(line_color(18, if color == 0 { 3 } else { color }, argb));
@@ -457,10 +574,16 @@ impl<'a> Renderer<'a> {
             let (x1, y1) = self.xf.map(x + w, y + h);
             let (x0, x1) = (x0.min(x1), x0.max(x1));
             let (y0, y1) = (y0.min(y1), y0.max(y1));
-            let cx0 = (x0 - 0.5).ceil().max(0.0) as usize;
-            let cy0 = (y0 - 0.5).ceil().max(0.0) as usize;
-            let cx1 = ((x1 - 0.5).ceil().max(0.0) as usize).min(self.canvas.w);
-            let cy1 = ((y1 - 0.5).ceil().max(0.0) as usize).min(self.canvas.h);
+            if x1 - x0 < 1.0 / 64.0 || y1 - y0 < 1.0 / 64.0 {
+                continue;
+            }
+            let span = |a: f64, b: f64, n: usize| -> (usize, usize) {
+                let lo = ((a + 0.5) as i64).max(0) as usize;
+                let hi = if b < 0.5 { 0 } else { (((b - 0.5) as i64) + 1).clamp(0, n as i64) as usize };
+                (lo, hi)
+            };
+            let (cx0, cx1) = span(x0, x1, self.canvas.w);
+            let (cy0, cy1) = span(y0, y1, self.canvas.h);
             for py in cy0..cy1 {
                 for px in cx0..cx1 {
                     let i = py * self.canvas.w + px;
@@ -479,6 +602,9 @@ impl<'a> Renderer<'a> {
         let pipe = pipe(tool, color);
         if matches!(pipe, Pipe::None | Pipe::Ants) {
             return;
+        }
+        if let Pipe::Legacy(kind) = pipe {
+            return self.legacy_line(&points, kind, line_color(tool, color, line.argb.unwrap_or(0xff000000)));
         }
         let col = premul(line_color(tool, color, line.argb.unwrap_or(0xff000000)));
         let s = self.xf.s() as f32;
@@ -539,7 +665,7 @@ impl<'a> Renderer<'a> {
                     raster(tri, w, h, |x, y, v| {
                         let i = y * w + x;
                         match pipe {
-                            Pipe::SolidAa | Pipe::LegacyUntraced | Pipe::PaintbrushQt => {
+                            Pipe::SolidAa | Pipe::PaintbrushQt => {
                                 let c = ((1.0 - edge_t(v[1].abs(), v[0])) * 255.0) as i32 as u32;
                                 srcover(&mut px[i], col, c);
                             }
@@ -596,10 +722,61 @@ impl<'a> Renderer<'a> {
                             Pipe::Eraser => {
                                 px[i] = snapshot.map(|s| s[i]).unwrap_or(0xffffffff);
                             }
-                            Pipe::Shader | Pipe::Ants | Pipe::None => {}
+                            Pipe::Shader | Pipe::Ants | Pipe::Legacy(_) | Pipe::None => {}
                         }
                     });
                 }
+            }
+        }
+    }
+
+    /// A legacy painter (section 4.8). Each sub-stroke has one width, width_u16 x 0.25 x S with
+    /// no +0.75, and one mask: Ballpoint and SharpPencil draw a capsule (round caps) per segment
+    /// P[i-1] -> P[i]; Pencil and Marker draw P[i-2] -> P[i-1] -> P[i] (bevel join, no caps) for
+    /// i from 2, so inner segments are drawn twice. Pixels are overwritten with the raw ARGB
+    /// colour, no antialiasing and no premultiply, where the mask (tile pixel (x & 63, y & 63))
+    /// is 0 or the mask is off. Without the app's masks nothing is drawn (no stand-ins).
+    fn legacy_line(&mut self, points: &[Point], kind: Legacy, col: u32) {
+        let Some(masks) = legacy_masks() else {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| log::warn!("no app images (run scripts/extract.sh or set RMCLIENT_APP_RESOURCES): legacy pen strokes are not drawn"));
+            return;
+        };
+        let s = self.xf.s() as f32;
+        let (w, h) = (self.canvas.w, self.canvas.h);
+        // x S + dx in f32 (0x140b08319-0x140b0832d): the full map for the view's uniform scale.
+        let (dx, dy) = (self.xf.dx as f32, self.xf.dy as f32);
+        let map = |q: &Point| (q.x * s + dx, q.y * s + dy);
+        let first = if matches!(kind, Legacy::Pencil | Legacy::Marker) { 2 } else { 1 };
+        for i in first..points.len() {
+            let q = &points[i];
+            let p = q.pressure as f32 / 255.0;
+            let k = mask_pick(q.x, q.y);
+            let (set, on) = match kind {
+                Legacy::Ballpoint => (MARKER, p < 0.8),
+                Legacy::SharpPencil => (PENCIL_HARD, true),
+                Legacy::Marker => (MARKER, q.speed as f32 * 0.25 > 10.0 || p < 0.9),
+                Legacy::Pencil => (if p < 0.75 { PENCIL_LIGHT } else if p < 0.9 { PENCIL } else { PENCIL_HARD }, true),
+            };
+            let mask = &masks[set][k];
+            let width = q.width as f32 * 0.25 * s;
+            let pts: Vec<P> = points[i - first..=i]
+                .iter()
+                .map(|q| {
+                    let (x, y) = map(q);
+                    P { x, y, w: width, a: [0.0, 0.0] }
+                })
+                .collect();
+            let cap = if first == 1 { Cap::Round } else { Cap::Butt };
+            let mut t = Tess { vary: Vary::Aa, join: Join::Bevel, cap, s, out: Vec::new() };
+            t.run(&pts, 0.0);
+            let px = &mut self.canvas.px;
+            for tri in &t.out {
+                raster_legacy(tri, w, h, |x, y| {
+                    if !on || mask[(y & 63) * 64 + (x & 63)] == 0 {
+                        px[y * w + x] = col;
+                    }
+                });
             }
         }
     }
@@ -685,6 +862,85 @@ mod tests {
             move_id: None,
             argb: None,
             source_id: None,
+        }
+    }
+
+    fn legacy(tool: u32, color: u32, argb: Option<u32>, pts: &[(f32, f32)], pressure: u8, width: u16) -> Line {
+        let mut l = line(tool, color, pts);
+        l.argb = argb;
+        if let Some(Sub { v: Points::V2(p), .. }) = &mut l.points {
+            for q in p {
+                q.pressure = pressure;
+                q.width = width;
+            }
+        }
+        l
+    }
+
+    /// Aliased drawRects keeps pixel centres in (x0, x1]: 10.5..20.5 gives columns 11 to 20.
+    #[test]
+    fn glyph_rects_take_aliased_edges() {
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        let mut c = Canvas::new(40, 40, 0xffffffff);
+        Renderer::new(&mut c, xf).glyph(&[[10.5, 10.5, 10.0, 10.0]], 3, 0);
+        let row: Vec<bool> = (0..40).map(|x| c.px[15 * 40 + x] != 0xffffffff).collect();
+        assert_eq!(row.iter().position(|&b| b), Some(11));
+        assert_eq!(row.iter().rposition(|&b| b), Some(20));
+        let col: Vec<bool> = (0..40).map(|y| c.px[y * 40 + 15] != 0xffffffff).collect();
+        assert_eq!((col.iter().position(|&b| b), col.iter().rposition(|&b| b)), (Some(11), Some(20)));
+    }
+
+    #[test]
+    fn mask_pick_is_qhash_of_x_plus_y() {
+        assert_eq!(mask_pick(100.0, 200.0), 1);
+        assert_eq!(mask_pick(0.0, 0.0), 0);
+        assert_eq!(mask_pick(512.25, 700.5), 0);
+        assert_eq!(mask_pick(-3.0, 3.0), 0);
+    }
+
+    /// Ballpoint (2) at full pressure (mask off): a capsule of the end point's width, 40 x 0.25
+    /// = 10 px, no +0.75 and no grey edge; Pencil (1) needs three points; the colour is written
+    /// as is. Skips without the app's images.
+    #[test]
+    fn legacy_painters_follow_the_app() {
+        if legacy_masks().is_none() {
+            eprintln!("skipping: no app images");
+            return;
+        }
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        let mut c = Canvas::new(100, 100, 0xffffffff);
+        Renderer::new(&mut c, xf).line(&legacy(2, 0, None, &[(10.0, 50.0), (90.0, 50.0)], 255, 40), 2, 0);
+        let col: Vec<u32> = (40..60).map(|y| c.px[y * 100 + 50]).collect();
+        assert!(col[5..15].iter().all(|&p| p == 0xff000000), "{col:x?}");
+        assert!(col[..5].iter().chain(&col[15..]).all(|&p| p == 0xffffffff), "{col:x?}");
+        assert!((91..96).any(|x| c.px[50 * 100 + x] == 0xff000000), "round cap past the end");
+
+        let mut c = Canvas::new(100, 100, 0xffffffff);
+        Renderer::new(&mut c, xf).line(&legacy(1, 0, None, &[(10.0, 50.0), (90.0, 50.0)], 255, 40), 1, 0);
+        assert!(c.px.iter().all(|&p| p == 0xffffffff));
+
+        let mut c = Canvas::new(100, 100, 0xffffffff);
+        Renderer::new(&mut c, xf).line(&legacy(2, 9, Some(0x80ff0000), &[(10.0, 50.0), (90.0, 50.0)], 255, 40), 2, 9);
+        assert_eq!(c.px[50 * 100 + 50], 0x80ff0000);
+    }
+
+    /// Pencil (1) at pressure 0 paints exactly where pencil<k>-light is 0, k from the point.
+    #[test]
+    fn pencil_grain_follows_the_light_mask() {
+        let Some(m) = legacy_masks() else {
+            eprintln!("skipping: no app images");
+            return;
+        };
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        let mut c = Canvas::new(200, 200, 0xffffffff);
+        let pts = [(20.0, 100.0), (100.0, 100.0), (180.0, 100.0)];
+        Renderer::new(&mut c, xf).line(&legacy(1, 0, None, &pts, 0, 160), 1, 0);
+        let mask = &m[PENCIL_LIGHT][mask_pick(180.0, 100.0)];
+        for y in 90..110 {
+            for x in 40..160 {
+                let want = if mask[(y & 63) * 64 + (x & 63)] == 0 { 0xff000000 } else { 0xffffffff };
+                assert_eq!(c.px[y * 200 + x], want, "({x}, {y})");
+            }
         }
     }
 
