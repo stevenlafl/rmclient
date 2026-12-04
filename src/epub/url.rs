@@ -1,19 +1,202 @@
 //! The part of QUrl (qtbase/src/corelib/io/qurl.cpp, Qt 6.10.3) the app's EPUB code resolves
 //! resource references with: `doc.baseUrl().resolved(QUrl(src)).path(QUrl::FullyDecoded)`, the
 //! base being QUrl(spine item href) (docs/traces/epub-svg-toc.md 1.3, epub-css-matcher.md 8).
-//! Parsing follows QUrlPrivate::parse; resolved() follows QUrl::resolved with mergePaths and the
-//! URL-mode normalization (a base without the `file` scheme is never a local file). Not ported:
-//! TolerantMode's recoding of the stored parts, which only changes how they are
-//! percent-encoded; the path is decoded once at the end. Inferred: that no %XX is decoded before
-//! the dot segments are removed, so `%2E%2E` is not a `..`.
+//! Parsing follows QUrlPrivate::parse in TolerantMode, which stores every part recoded to its
+//! PrettyDecoded form (recodeFromUser, qt_urlRecode in qurlrecode.cpp): an unreserved %XX such
+//! as `%2E` is decoded there, before resolved() removes dot segments, so `%2E%2E` is a `..`; a
+//! `%` without two hex digits makes every `%` in that part a `%25`; a %XX run that is valid
+//! UTF-8 becomes the character. resolved() follows QUrl::resolved with mergePaths, and
+//! path(FullyDecoded) is qurlrecode.cpp's decode(): each remaining %XX becomes its byte, U+FFFD
+//! from 0x80 up. Checked against the app's Qt6Core by scripts/compare-epub-qt.sh url.
+//!
+//! Not ported: a `file` or `webdavs` URL (a local file on Windows) is normalized with
+//! UrlNormalizationMode alone, which keeps a leading `..` and folds repeated slashes; here it
+//! gets the remote rules too, since path.rs has no such mode. Host validation (IPv6 literals,
+//! qt_ACE_do's IDNA and STD3 checks) is not ported either: any host text but a `[` without its
+//! `]` counts as a host, which only matters to mergePaths for a base with an empty path.
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Url {
     scheme: Option<String>,
+    /// The raw authority; only toString in the tests and the host test read it.
     authority: Option<String>,
     path: String,
     query: Option<String>,
     fragment: Option<String>,
+    /// QUrlPrivate::IsLocalFile: set by a `file` or (on Windows) `webdavs` scheme.
+    local_file: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    Decode,
+    Leave,
+    Encode,
+}
+
+/// qurlrecode.cpp defaultActionTable, for ' ' to DEL, with one of qurl.cpp's InIsolation lists
+/// (the characters set to decode on top of it).
+fn action_table(decode: &[u8]) -> [Act; 96] {
+    let mut t = [Act::Leave; 96];
+    for (i, a) in t.iter_mut().enumerate() {
+        let c = i as u8 + b' ';
+        *a = match c {
+            b' ' | b'-' | b'.' | b'_' | b'~' => Act::Decode,
+            _ if c.is_ascii_alphanumeric() => Act::Decode,
+            b'"' | b'%' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' | 0x7f => Act::Encode,
+            _ => Act::Leave,
+        };
+    }
+    for &c in decode {
+        t[(c - b' ') as usize] = Act::Decode;
+    }
+    t
+}
+
+/// qurl.cpp userNameInIsolation from its offsets: pathInIsolation (+5), queryInIsolation (+6),
+/// fragmentInIsolation (+7).
+const IN_ISOLATION: &[u8] = b":@][/?#\"<>^\\|{}";
+
+fn hex_value(c: char) -> Option<u32> {
+    c.to_digit(16)
+}
+
+/// QChar::isNonCharacter.
+fn non_character(u: u32) -> bool {
+    (0xfdd0..=0xfdef).contains(&u) || u & 0xfffe == 0xfffe
+}
+
+/// QUtf8Functions::fromUtf8 with QUrlUtf8Traits, over %XX triplets: `s` starts at the `%`
+/// whose byte `b` (0x80 or more) leads the sequence. Returns the character and the byte count,
+/// or None for anything invalid or cut short (Qt's Error and EndOfString alike).
+fn utf8_from_percent(s: &[char], b: u32) -> Option<(char, usize)> {
+    let (need, min, mut uc) = match b {
+        0..=0xc1 => return None,
+        0xc2..=0xdf => (2, 0x80, b & 0x1f),
+        0xe0..=0xef => (3, 0x800, b & 0x0f),
+        0xf0..=0xf4 => (4, 0x10000, b & 0x07),
+        _ => return None,
+    };
+    // peekByte: a triplet that is not %XX reads as 0 or 0xff, never a continuation byte.
+    let peek = |n: usize| -> u32 {
+        let p = &s[3 + n * 3..];
+        match (p[0], hex_value(p[1]), hex_value(p[2])) {
+            ('%', Some(h), Some(l)) => h << 4 | l,
+            ('%', _, _) => 0xff,
+            _ => 0,
+        }
+    };
+    if (s.len() - 3) / 3 < need - 1 {
+        return None;
+    }
+    for n in 0..need - 1 {
+        let x = peek(n);
+        if x & 0xc0 != 0x80 {
+            return None;
+        }
+        uc = uc << 6 | (x & 0x3f);
+    }
+    if uc < min || (0xd800..=0xdfff).contains(&uc) || uc > 0x10ffff || non_character(uc) {
+        return None;
+    }
+    Some((char::from_u32(uc)?, need))
+}
+
+fn push_upper_hex(out: &mut String, c: char) {
+    out.push(c.to_ascii_uppercase());
+}
+
+/// qt_urlRecode(output, input, PrettyDecoded, table), qurlrecode.cpp recode(): what
+/// recodeFromUser stores for a part parsed in TolerantMode.
+fn recode(input: &str, table: &[Act; 96]) -> String {
+    let s: Vec<char> = input.chars().collect();
+    recode_pass(&s, table, false).unwrap_or_else(|| recode_pass(&s, table, true).unwrap())
+}
+
+/// One recode() run; None asks for the retry where every `%` is written as `%25`.
+fn recode_pass(s: &[char], table: &[Act; 96], retry_bad_encoding: bool) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    // Like Qt's, the action outlives the character that set it: a %XX below 0x20 keeps
+    // the '%' entry's Encode.
+    let mut action = Act::Encode;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        let u = c as u32;
+        if u < 0x20 {
+            action = Act::Encode;
+        } else if u < 0x80 {
+            action = table[(u - 0x20) as usize];
+            if action != Act::Encode {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+        }
+        if c == '%' && retry_bad_encoding {
+            out.push_str("%25");
+            i += 1;
+            continue;
+        }
+        if c == '%' {
+            let (Some(h), Some(l)) = (s.get(i + 1).and_then(|&c| hex_value(c)), s.get(i + 2).and_then(|&c| hex_value(c))) else {
+                return None;
+            };
+            let decoded = h << 4 | l;
+            if decoded >= 0x80 {
+                if let Some((ch, n)) = utf8_from_percent(&s[i..], decoded) {
+                    out.push(ch);
+                    i += 3 * n;
+                    continue;
+                }
+                action = Act::Leave;
+            } else if decoded >= 0x20 {
+                action = table[(decoded - 0x20) as usize];
+            }
+            if action == Act::Decode {
+                out.push(char::from_u32(decoded).unwrap());
+            } else {
+                // Left encoded, with the hex uppercased.
+                out.push('%');
+                push_upper_hex(&mut out, s[i + 1]);
+                push_upper_hex(&mut out, s[i + 2]);
+            }
+            i += 3;
+            continue;
+        }
+        if u >= 0x80 {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{u:02X}"));
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// qurlrecode.cpp decode(), the FullyDecoded case: %XX becomes the character, U+FFFD from 0x80
+/// up; any `%` without two hex digits after it leaves the whole input undecoded.
+fn fully_decoded(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let s: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] != '%' {
+            out.push(s[i]);
+            i += 1;
+            continue;
+        }
+        let (Some(h), Some(l)) = (s.get(i + 1).and_then(|&c| hex_value(c)), s.get(i + 2).and_then(|&c| hex_value(c))) else {
+            return input.to_string();
+        };
+        let v = h << 4 | l;
+        out.push(if v >= 0x80 { char::REPLACEMENT_CHARACTER } else { char::from_u32(v).unwrap() });
+        i += 3;
+    }
+    out
 }
 
 /// QUrlPrivate::setScheme's check: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
@@ -46,32 +229,47 @@ impl Url {
         if let Some(c) = colon
             && valid_scheme(&url[..c])
         {
-            u.scheme = Some(url[..c].to_ascii_lowercase());
+            let scheme = url[..c].to_ascii_lowercase();
+            u.local_file = scheme == "file" || scheme == "webdavs";
+            u.scheme = Some(scheme);
             hier_start = c + 1;
         }
+        let path_table = action_table(&IN_ISOLATION[5..]);
         let hier_end = question.unwrap_or(url.len()).min(hash.unwrap_or(url.len()));
         let hier = &url[hier_start..hier_end.max(hier_start)];
         if let Some(rest) = hier.strip_prefix("//") {
             let end = rest.find('/').unwrap_or(rest.len());
             u.authority = Some(rest[..end].to_string());
-            u.path = rest[end..].to_string();
+            u.path = recode(&rest[end..], &path_table);
         } else {
-            u.path = hier.to_string();
+            u.path = recode(hier, &path_table);
         }
-        if let Some(q) = question {
-            u.query = Some(url[q + 1..hash.unwrap_or(url.len())].to_string());
+        if let Some(q) = question
+            && hash.is_none_or(|h| q < h)
+        {
+            u.query = Some(recode(&url[q + 1..hash.unwrap_or(url.len())], &action_table(&IN_ISOLATION[6..])));
         }
         if let Some(h) = hash {
-            u.fragment = Some(url[h + 1..].to_string());
+            u.fragment = Some(recode(&url[h + 1..], &action_table(&IN_ISOLATION[7..])));
         }
         u
     }
 
+    /// host.isEmpty() after QUrlPrivate::setAuthority: the user info ends at the first `@`, a
+    /// port starts at the last `:` (unless it falls inside a leading `[...]`), and setHost
+    /// leaves the host empty when it fails. Of its failures only the missing `]` is ported.
     fn host_empty(&self) -> bool {
-        self.authority.as_deref().is_none_or(|a| {
-            let a = a.rsplit_once('@').map_or(a, |(_, h)| h);
-            a.split(':').next().unwrap_or("").is_empty()
-        })
+        let Some(a) = self.authority.as_deref() else { return true };
+        let a = a.split_once('@').map_or(a, |(_, h)| h);
+        let mut colon = a.rfind(':');
+        if let Some(c) = colon
+            && a.starts_with('[')
+            && a.find(']').is_none_or(|b| b > c)
+        {
+            colon = None;
+        }
+        let host = &a[..colon.unwrap_or(a.len())];
+        host.is_empty() || (host.starts_with('[') && !host.ends_with(']'))
     }
 
     /// QUrlPrivate::mergePaths.
@@ -104,10 +302,13 @@ impl Url {
                 }
             }
             t.scheme = self.scheme.clone();
+            t.local_file |= self.local_file;
         }
         t.fragment = rel.fragment.clone();
+        // normalizePathSegments: UrlNormalizationMode, plus RemotePath unless a local file
+        // (the local-file mode is not in path.rs; see the module comment).
         t.path = super::path::normalize_url_path(&t.path);
-        if t.authority.is_none() && t.path.starts_with('/') {
+        if t.authority.is_none() && !(t.local_file && t.path.starts_with('/')) && t.path.starts_with('/') {
             // fixupNonAuthorityPath: at most one leading slash.
             let n = t.path.len() - t.path.trim_start_matches('/').len();
             t.path.replace_range(..n - 1, "");
@@ -115,9 +316,9 @@ impl Url {
         t
     }
 
-    /// path(QUrl::FullyDecoded): every %XX decoded, the bytes read as UTF-8.
+    /// path(QUrl::FullyDecoded).
     pub fn path_fully_decoded(&self) -> String {
-        percent_decode(&self.path)
+        fully_decoded(&self.path)
     }
 
     #[cfg(test)]
@@ -142,26 +343,6 @@ impl Url {
         }
         s
     }
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let hex = |c: u8| (c as char).to_digit(16);
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
-        {
-            out.push((h * 16 + l) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The archive path a reference in a spine item names: QUrl(href).resolved(QUrl(src))
@@ -344,6 +525,7 @@ mod tests {
         }
     }
 
+
     #[test]
     fn epub_references() {
         assert_eq!(resource_path("OEBPS/Text/c.xhtml", "../Images/a.png"), "OEBPS/Images/a.png");
@@ -353,6 +535,17 @@ mod tests {
         assert_eq!(resource_path("OEBPS/c.xhtml", "/a.png"), "/a.png");
         // A scheme keeps the reference whole; the container is asked for its path.
         assert_eq!(resource_path("OEBPS/c.xhtml", "data:image/png;base64,AAAA"), "image/png;base64,AAAA");
-        assert_eq!(percent_decode("%zz%4"), "%zz%4");
+        // Qt's answers (compare-epub-qt.sh url): %2E is decoded at parse time, so it makes a dot
+        // segment; %2F is left encoded until path(FullyDecoded), after the dot segments go.
+        assert_eq!(resource_path("OEBPS/c.xhtml", "%2e%2e/b.png"), "b.png");
+        assert_eq!(resource_path("OEBPS/c.xhtml", "%2E%2E"), "");
+        assert_eq!(resource_path("OEBPS/c.xhtml", "//h/%2E%2E/a.png"), "/a.png");
+        assert_eq!(resource_path("OEBPS/%2E%2E/c.xhtml", "%2Fa.png"), "/a.png");
+        // A bad % turns every % in the part into %25.
+        assert_eq!(resource_path("chapter.xhtml", "%%41.png"), "%%41.png");
+        // A cut UTF-8 sequence stays encoded, one U+FFFD per byte.
+        assert_eq!(resource_path("a/c.xhtml", "%F0%9F%98.png"), "a/\u{fffd}\u{fffd}\u{fffd}.png");
+        assert_eq!(resource_path("a/c.xhtml", "%F0%9F%98%80.png"), "a/\u{1f600}.png");
+        assert_eq!(fully_decoded("%zz%4"), "%zz%4");
     }
 }
