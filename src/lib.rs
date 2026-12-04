@@ -3,6 +3,7 @@ pub mod auth;
 pub mod engine;
 pub mod epub;
 pub mod inactive;
+pub mod hwc;
 pub mod images;
 pub mod ink;
 pub mod library;
