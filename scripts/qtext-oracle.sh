@@ -22,6 +22,9 @@
 #                                              line (UTF-8): QUrl(base).resolved(QUrl(rel))
 #                                              .path(FullyDecoded) as hex UTF-16, plus isValid
 #                                              and toString of it and of both inputs
+#   qtext-oracle.sh svg <svg> <w> <h> <out.ppm>
+#                                              QSvgRenderer(bytes).render onto a zero-filled
+#                                              RGB16 QImage of w x h, as a PPM
 #   qtext-oracle.sh linebreaktest [N] [opts]   compare the first N (default all) cases of the
 #                                              UCD 17.0.0 LineBreakTest.txt with Qt's line breaks
 #
@@ -127,6 +130,14 @@ url)
     run url in.hex out.json
     [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
     cat "$work/out.json"
+    ;;
+svg)
+    [[ $# -eq 5 && -f $2 ]] || { echo "usage: $0 svg <svg file> <width> <height> <out.ppm>" >&2; exit 2; }
+    cp -- "$2" "$work/in.svg"
+    plugins="Z:${app//\//\\}"
+    run svg in.svg "$3" "$4" out.ppm
+    [[ -s $work/out.ppm ]] || { echo "oracle wrote nothing" >&2; exit 1; }
+    cp -- "$work/out.ppm" "$5"
     ;;
 linebreaktest)
     # Fetched once into the gitignored build dir; Qt 6.10.3's tables are Unicode 17.0
