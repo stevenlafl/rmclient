@@ -35,7 +35,7 @@ pub fn page_at(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, 
 /// renderToImage's {size, offset, target} as FUN_140715d50 applies them: an image of `size`,
 /// the painter translated by -offset, then scaled by target height / pageHeight about the
 /// page's top left. A view tile passes the tile size, the tile's origin relative to the page's
-/// top left and the page size at the view scale (document-open.md section 1, the tile job).
+/// top left and the page size at the view scale (document-open.md section 1, FUN_140569760).
 #[allow(clippy::too_many_arguments)]
 pub fn page_into(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, size: (u32, u32), offset: (f64, f64), target_h: f64, images: Images) -> Result<Pixmap> {
     let (w, h) = size;

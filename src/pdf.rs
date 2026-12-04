@@ -203,7 +203,8 @@ impl OpenPage {
     pub fn render_tile(&self, tile: &mut crate::ink::Canvas, xf: crate::ink::Xform) -> Result<()> {
         let (w, h) = self.scene_size();
         let (pw, ph) = (self.width_pt, self.height_pt);
-        // T, O as the tile job builds them (FUN_140569ad0), then the sub-rectangle mapping.
+        // T, O as DocumentSceneAdaptor's render builds them (FUN_140569760), with the image's
+        // origin at the target's top left, then the sub-rectangle mapping.
         let (tw, th) = (w * xf.m11, h * xf.m22);
         let (ox, oy) = (w / 2.0 * xf.m11 - xf.dx, -xf.dy);
         let k = if tw / th <= pw / ph { tw / pw } else { th / ph };

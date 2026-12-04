@@ -319,9 +319,14 @@ fn raster_ants(t: &[V; 3], w: usize, h: usize, mut f: impl FnMut(usize, usize, f
     }
 }
 
-/// The legacy rasteriser FUN_140b1f130 (section 4.8): vertices sorted by y, rows from
-/// floor(y0) + 0.5 (or 1.5 when the fraction is above 0.5), edges stepped per row in f32 with
-/// +0.5 folded in, columns [(int)xl, (int)xr). Calls `f(x, y)`.
+/// The scan of the fills without varyings (section 4): the legacy painters' FUN_140b1f130, the
+/// Eraser's FUN_140b1ed90 and the Rasterizer<FillShaderAA> / <FillMaskedEraser> virtuals
+/// FUN_140b37640 / FUN_140b36340 (disassembly 0x140b37640-0x140b37893). Vertices sorted by y,
+/// rows from floor(y0) + 0.5 (or 1.5 when the fraction is above 0.5) while row < y1, then while
+/// row < y2, edges stepped per row in f32 with +0.5 folded in, columns [(int)xl, (int)xr).
+/// The Shader and MaskedEraser sort with a three-compare network instead of FUN_140b3a400;
+/// they differ only in which of two equal-y vertices comes first, which gives the same spans.
+/// Calls `f(x, y)`.
 fn raster_legacy(t: &[V; 3], w: usize, h: usize, mut f: impl FnMut(usize, usize)) {
     let mut v = [(t[0].x, t[0].y), (t[1].x, t[1].y), (t[2].x, t[2].y)];
     // FUN_140b3a400: swap on strictly greater.
@@ -711,8 +716,11 @@ fn vx(p: Pt, v: [f32; 4]) -> V {
     V { x: p.0, y: p.1, v }
 }
 
-/// Scan-converts a triangle (FUN_140b1c520): rows at pixel centres, columns
-/// (int)(xl + 0.5) to (int)(xr - 0.5), varyings interpolated linearly. Calls `f(x, y, v)`.
+/// Scan-converts a triangle the way the fills with varyings do (FUN_140b1c520 for SolidAa,
+/// FUN_140b1ccd0 for Markerv2 / Paintbrushv2, the same shape): rows from floor(ymin) + 0.5, or
+/// + 1.5 when the fraction is 0.5 or more, through the last centre at or above ymax; columns
+/// (int)(xl + 0.5) to (int)(xr - 0.5); varyings interpolated linearly. Calls `f(x, y, v)`.
+/// The fills without varyings scan with raster_legacy.
 fn raster(t: &[V; 3], w: usize, h: usize, mut f: impl FnMut(usize, usize, [f32; 4])) {
     let det = (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y);
     if det == 0.0 || !det.is_finite() {
@@ -887,7 +895,8 @@ impl<'a> Renderer<'a> {
                     // base and pres are the fill object's when the triangle was emitted
                     // (0x140b2f160-0x140b2f183): (int)(min(pres 0.3 + base, 1) 255).
                     let m = ((fill[1] * 0.3 + fill[0]).min(1.0) * 255.0) as i32 as u8;
-                    raster(tri, w, h, |x, y, _| {
+                    // Rasterizer<FillShaderAA> FUN_140b37640, span FUN_140b2f0a0.
+                    raster_legacy(tri, w, h, |x, y| {
                         let e = acc.entry(y * w + x).or_insert(0);
                         *e = (*e).max(m);
                     });
@@ -916,10 +925,26 @@ impl<'a> Renderer<'a> {
                     *dst = (oa << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
                 }
             }
-            _ => {
+            Pipe::MaskedEraser | Pipe::Eraser => {
+                // No varyings: Rasterizer<FillMaskedEraser> FUN_140b36340 (span FUN_140b2e0f0)
+                // and the Eraser's FUN_140b1ed90 (span FUN_140b2ef60) scan as raster_legacy.
                 let grid = self.canvas.grid;
                 let px = &mut self.canvas.px;
                 let snapshot = self.snapshot.as_deref();
+                for (tri, _) in &t.out {
+                    raster_legacy(tri, w, h, |x, y| {
+                        let i = y * w + x;
+                        if pipe == Pipe::Eraser {
+                            px[i] = snapshot.map(|s| s[i]).unwrap_or(0xffffffff);
+                        } else if (x as i64 + grid.0 + y as i64 + grid.1) & 1 == 0 {
+                            px[i] = 0xffffffff;
+                        }
+                    });
+                }
+            }
+            _ => {
+                let grid = self.canvas.grid;
+                let px = &mut self.canvas.px;
                 let cov = &mut self.cov;
                 for (tri, fill) in &t.out {
                     raster(tri, w, h, |x, y, v| {
@@ -976,15 +1001,7 @@ impl<'a> Renderer<'a> {
                                     px[i] = col | 0xff000000;
                                 }
                             }
-                            Pipe::MaskedEraser => {
-                                if (x as i64 + grid.0 + y as i64 + grid.1) & 1 == 0 {
-                                    px[i] = 0xffffffff;
-                                }
-                            }
-                            Pipe::Eraser => {
-                                px[i] = snapshot.map(|s| s[i]).unwrap_or(0xffffffff);
-                            }
-                            Pipe::Shader | Pipe::Ants | Pipe::Legacy(_) | Pipe::None => {}
+                            Pipe::Shader | Pipe::MaskedEraser | Pipe::Eraser | Pipe::Ants | Pipe::Legacy(_) | Pipe::None => {}
                         }
                     });
                 }
@@ -1286,6 +1303,24 @@ mod tests {
             }
         }
         assert!(a.px.iter().any(|&p| p != 0xffffffff));
+    }
+
+    /// The fills without varyings scan like FUN_140b37640 / FUN_140b36340 / FUN_140b1ed90: a
+    /// row whose centre lies exactly on the top edge is painted (fraction 0.5 takes + 0.5) and
+    /// one on the bottom edge is not (row < y2). A 1-px band from y 9.5 to 10.5 paints row 9
+    /// only; FUN_140b1c520's rule would paint row 10.
+    #[test]
+    fn no_varying_fills_scan_like_the_app() {
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        // Pipeline width 1 x 0.25 + 0.75 = 1; the Eraser's 4 x 0.25 (no + 0.75).
+        for (tool, width, bg) in [(23, 1, 0xffffffff), (22, 1, 0xff000000), (6, 4, 0xff000000)] {
+            let mut c = Canvas::new(40, 20, bg);
+            let l = legacy(tool, 0, None, &[(5.0, 10.0), (35.0, 10.0)], 255, width);
+            Renderer::new(&mut c, xf).line(&l, tool, 0);
+            let painted = |y: usize| (19..23).any(|x| c.px[y * 40 + x] != bg);
+            assert!(painted(9), "tool {tool}: row 9 untouched");
+            assert!(!painted(10), "tool {tool}: row 10 painted");
+        }
     }
 
     /// MaskedEraser (22) writes where the target pixel's x + y is even.

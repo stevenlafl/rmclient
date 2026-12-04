@@ -498,9 +498,10 @@ impl Page {
         (-pw / 2.0, 0.0, pw, ph)
     }
 
-    /// One tile, in the order of FUN_1408a98a0: the paper (white, a TileRequest's default base
-    /// colour, document-open.md Tiles; or the PDF raster with white around it), the template,
-    /// root text (not drawn yet), then the tree.
+    /// One tile, in the order of FUN_1408a98a0: the paper (white, the base colour FUN_1408ea9a0
+    /// sets, document-open.md Tiles; or the PDF raster with white around it), the template,
+    /// root text, then the tree. The app renders the PDF once per block of tiles and slices it;
+    /// rendering it for `tile` directly is the same up to rounding at a half pixel.
     pub fn draw(&self, tile: &mut Canvas, xf: Xform) -> anyhow::Result<()> {
         tile.px.fill(0xffffffff);
         if self.background_visible() && let Some(p) = &self.pdf {
@@ -536,10 +537,10 @@ impl Page {
     }
 }
 
-/// The tile job's background for an EPUB page (FUN_140569ad0, document-open.md section 1):
-/// renderToImage at the tile size with T = page size x scale and O = the tile's origin relative
-/// to the page's top left, then begin draws that image at (0, 0) over white. A null image (a
-/// page the renderer refuses) leaves the white.
+/// The background for an EPUB page (DocumentSceneAdaptor FUN_140569760, document-open.md
+/// section 1): renderToImage at the tile size with T = page size x scale and O = the tile's
+/// origin relative to the page's top left, then begin draws that image at (0, 0) over white. A
+/// null image (a page the renderer refuses) leaves the white.
 fn epub_tile(e: &EpubPage, tile: &mut Canvas, xf: Xform) -> anyhow::Result<()> {
     let (w, h) = EPUB_PAGE;
     let offset = (w / 2.0 * xf.m11 - xf.dx, -xf.dy);
