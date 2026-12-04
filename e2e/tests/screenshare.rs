@@ -70,8 +70,9 @@ async fn viewer_receives_the_tablet_picture() {
 
     // Full Paper Pro Move size, so the first frame spans many DataChannel messages.
     let script = Script { width: 960, height: 1696, updates: 25, rotation: 90, cursor: (300, 400), ..Default::default() };
+    let room_ready = script.room.clone();
     let tablet_task = tokio::spawn(run_tablet(tablet, script));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(10), room_ready.notified()).await.expect("the tablet made no room");
 
     // The room exists, so the silent join at login finds it.
     let mut c = start(viewer);
@@ -124,8 +125,9 @@ async fn nothing_reaches_the_tablet_before_accept() {
     let viewer = pair_on_bench(&base, "viewer-4", "desktop-windows").await.unwrap();
     let script = Script { width: 64, height: 96, updates: 0, rotation: 0, cursor: (1, 1), ..Default::default() };
     let offers = script.offers.clone();
+    let room_ready = script.room.clone();
     tokio::spawn(run_tablet(tablet, script));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(10), room_ready.notified()).await.expect("the tablet made no room");
 
     let mut c = start(viewer);
     c.wait(10, |e| *e == Event::ServerAvailable).await;
@@ -152,8 +154,9 @@ async fn closing_the_viewer_stops_and_keeps_listening() {
     let tablet = pair_on_bench(&base, "SIM-5", "remarkable").await.unwrap();
     let viewer = pair_on_bench(&base, "viewer-5", "desktop-windows").await.unwrap();
     let script = Script { width: 64, height: 96, updates: 0, rotation: 0, cursor: (1, 1), ..Default::default() };
+    let room_ready = script.room.clone();
     tokio::spawn(run_tablet(tablet, script));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(10), room_ready.notified()).await.expect("the tablet made no room");
 
     let mut c = start(viewer);
     c.dialog(10).await;
@@ -185,8 +188,9 @@ async fn tablet_survives_a_viewer_leaving() {
     let base = bench().await;
     let tablet = pair_on_bench(&base, "SIM-3", "remarkable").await.unwrap();
     let script = Script { width: 64, height: 96, updates: 150, rotation: 0, cursor: (1, 1), ..Default::default() };
+    let room_ready = script.room.clone();
     let tablet_task = tokio::spawn(run_tablet(tablet, script));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(10), room_ready.notified()).await.expect("the tablet made no room");
 
     // First viewer takes one picture and closes its viewer mid-stream.
     let mut a = start(pair_on_bench(&base, "viewer-a", "desktop-windows").await.unwrap());
@@ -215,8 +219,9 @@ async fn second_channel_is_refused_and_the_first_kept() {
     let refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let script =
         Script { width: 200, height: 300, updates: 40, second_channel: Some(refused.clone()), ..Default::default() };
+    let room_ready = script.room.clone();
     let tablet_task = tokio::spawn(run_tablet(tablet, script));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(10), room_ready.notified()).await.expect("the tablet made no room");
 
     let mut c = start(viewer);
     c.dialog(10).await;
@@ -249,8 +254,9 @@ async fn a_channel_after_the_negotiation_timeout_still_goes_live() {
         offer_delay: Duration::from_secs(12),
         ..Default::default()
     };
+    let room_ready = script.room.clone();
     let tablet_task = tokio::spawn(run_tablet(tablet, script));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(10), room_ready.notified()).await.expect("the tablet made no room");
 
     let mut c = start(viewer);
     c.dialog(10).await;
@@ -272,8 +278,9 @@ async fn a_new_user_token_deletes_the_held_room() {
     let tablet = pair_on_bench(&base, "SIM-9", "remarkable").await.unwrap();
     let mut viewer = pair_on_bench(&base, "viewer-9", "desktop-windows").await.unwrap();
     let script = Script { width: 64, height: 96, updates: 0, rotation: 0, cursor: (1, 1), ..Default::default() };
+    let room_ready = script.room.clone();
     tokio::spawn(run_tablet(tablet, script));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(10), room_ready.notified()).await.expect("the tablet made no room");
 
     let token = viewer.refresh_user_token().await.unwrap().clone();
     let (tx, rx) = tokio::sync::watch::channel(Some(token.clone()));
@@ -309,8 +316,9 @@ async fn a_room_call_requeues_a_401_with_a_new_token() {
     let tablet = pair_on_bench(&base, "SIM-10", "remarkable").await.unwrap();
     let mut viewer = pair_on_bench(&base, "viewer-10", "desktop-windows").await.unwrap();
     let script = Script { width: 64, height: 96, updates: 0, rotation: 0, cursor: (1, 1), ..Default::default() };
+    let room_ready = script.room.clone();
     tokio::spawn(run_tablet(tablet, script));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(10), room_ready.notified()).await.expect("the tablet made no room");
     let fresh = viewer.refresh_user_token().await.unwrap().clone();
     let parts: Vec<&str> = fresh.raw.split('.').collect();
     let mut claims: serde_json::Value = serde_json::from_slice(&b64.decode(parts[1].trim_end_matches('=')).unwrap()).unwrap();

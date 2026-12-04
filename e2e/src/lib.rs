@@ -104,6 +104,8 @@ pub struct Script {
     pub second_channel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Wait this long after a request-offer before offering, to model a slow link.
     pub offer_delay: std::time::Duration,
+    /// Notified once the tablet's room exists, so a test can start its viewer after it.
+    pub room: std::sync::Arc<tokio::sync::Notify>,
 }
 
 struct Viewer {
@@ -118,6 +120,7 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
     let mut ws = api.connect_notifications().await?;
     let room = api.create_room().await?;
     log::info!("sim tablet: room {}", room.id);
+    script.room.notify_one();
     let mut viewers: HashMap<String, Viewer> = HashMap::new();
     let mut fb = Framebuffer::new(script.width, script.height);
     draw_page(&mut fb);
