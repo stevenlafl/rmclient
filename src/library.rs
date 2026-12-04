@@ -313,12 +313,12 @@ pub fn load(dir: &Path) -> Vec<Entry> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    // enumerateUnderLock (FUN_1404b5bf0): every `*.metadata` regular file in the root, not a
-    // dot-name; the id is the name up to the first dot, with no UUID check, and the entry
+    // enumerateUnderLock (FUN_1404b5bf0): every `*.metadata` regular file in the root (hidden
+    // on Windows means the hidden attribute, so dot-names are listed); the id is the name up to the first dot, with no UUID check, and the entry
     // reads `<id>.metadata` (loadEntryWithCache FUN_1404b6d50).
     for f in rd.flatten() {
         let name = f.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".metadata") || name.starts_with('.') || !f.file_type().is_ok_and(|t| t.is_file()) {
+        if !name.ends_with(".metadata") || !f.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
         let id = name.split('.').next().unwrap_or_default().to_string();

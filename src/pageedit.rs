@@ -323,7 +323,7 @@ pub(crate) fn set_stale_marker(library: &std::path::Path, page: &str) -> bool {
 /// removal did not fail does the resource folder go, and then the marker is removed
 /// (clearStaleResourceMarker FUN_14084a9e0); otherwise both stay.
 /// cleanupIntermediateFiles (FUN_1404cb810), run once from the load timer before the library
-/// loads (library.md 2 step 3): regular files directly in the library (not dot-names) ending in
+/// loads (library.md 2 step 3): regular files directly in the library ending in
 /// `.zip`, `.glyphs`, `.downloading` or `.uploading` go; a `*.failure` goes only when the entry
 /// its name up to the first dot names has no `.metadata`; then workAreaCleanup (FUN_1404d7380)
 /// recovers interrupted document and page copies from `.workarea` and removes it.
@@ -335,9 +335,9 @@ pub fn cleanup_intermediate_files(dir: &Path) {
         .flatten()
         .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
         .map(|f| f.file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.starts_with('.'))
         .collect();
-    // QDir name filters match without case on Windows.
+    // The listing leaves out hidden files, which on Windows means the hidden attribute only
+    // (qfilesystemmetadata_p.h fillFromFileAttribute), so dot-names are listed. QDir name filters match without case on Windows.
     let ends = |n: &str, ext: &str| n.len() >= ext.len() && n[n.len() - ext.len()..].eq_ignore_ascii_case(ext);
     for n in &files {
         if [".zip", ".glyphs", ".downloading", ".uploading"].iter().any(|e| ends(n, e)) {
@@ -916,10 +916,10 @@ mod tests {
         std::fs::write(d.join(".workarea/A.N.copypage"), b"").unwrap();
         std::fs::write(d.join("A/N.rm"), b"half").unwrap();
         cleanup_intermediate_files(d);
-        for n in ["x.zip", "X.ZIP", "a.glyphs", "b.downloading", "c.uploading", "B.failure"] {
+        for n in ["x.zip", "X.ZIP", "a.glyphs", "b.downloading", "c.uploading", "B.failure", ".h.zip"] {
             assert!(!d.join(n).exists(), "{n} kept");
         }
-        for n in ["A.failure", "A.metadata", ".h.zip", "A/p.zip"] {
+        for n in ["A.failure", "A.metadata", "A/p.zip"] {
             assert!(d.join(n).exists(), "{n} removed");
         }
         assert!(!d.join("A/N.rm").exists(), "the unfinished page is removed");
