@@ -100,7 +100,16 @@ impl Scene {
                         }
                     }
                 }
-                BlockBody::RootText(t) => root_text = Some(t),
+                // FUN_140a79a20 keeps the scene's first root text and merges any later block
+                // into it (FUN_1409374b0, FUN_140ab1160). APPROX: rmclient has no text merge,
+                // so it keeps the first and ignores the rest; no writer makes two.
+                BlockBody::RootText(t) => {
+                    if root_text.is_none() {
+                        root_text = Some(t);
+                    } else {
+                        log::warn!("second root text block ignored");
+                    }
+                }
                 BlockBody::SceneInfo(s) => {
                     if let Some(v) = s.background_visible.as_ref().and_then(|l| l.value) {
                         background_visible = v != 0;

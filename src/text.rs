@@ -382,6 +382,90 @@ impl Layout {
     }
 }
 
+/// The load-time marker check FUN_140aab3c0 (end of FUN_140917ea0, before the replay): over
+/// the live markers in text order, a start (1, 3, 5) enters its style's set and an end (2, 4, 6)
+/// takes ID - 1 (same author, counter - 1) out of it. An end with no such start, and a start
+/// left in a set, are unmatched ("Format markers mismatch:") and tombstoned in memory
+/// (FUN_14093d670), so they format nothing.
+fn unmatched_markers(segs: &[crdt::Seg], entries: &[Entry], code: &dyn Fn(usize) -> i32) -> std::collections::HashSet<Id> {
+    let mut open: [std::collections::HashSet<Id>; 3] = Default::default();
+    let mut bad = std::collections::HashSet::new();
+    for s in segs {
+        let e = entries[s.entry];
+        let c = code(s.entry);
+        if e.deleted || !(1..=6).contains(&c) {
+            continue;
+        }
+        let id = Id { author: e.id.author, counter: e.id.counter + s.off };
+        let style = ((c - 1) / 2) as usize;
+        if c % 2 == 1 {
+            open[style].insert(id);
+        } else if id.counter == 0 || !open[style].remove(&Id { author: id.author, counter: id.counter - 1 }) {
+            bad.insert(id);
+        }
+    }
+    for set in open {
+        bad.extend(set);
+    }
+    if !bad.is_empty() {
+        log::warn!("Format markers mismatch: {} unmatched", bad.len());
+    }
+    bad
+}
+
+/// The paragraph format map's list order (an MSVC unordered_map at doc +0x228; constructor
+/// FUN_140923dc0, try_emplace FUN_140901cc0, rehash FUN_14092b5e0, rebucket FUN_14092ab60):
+/// FNV-1a over the key's 8 bytes (author << 48 | counter, little endian), 8 buckets, max load
+/// factor 1. A key already present keeps its first entry. A new key goes at the list's end when
+/// its bucket is empty, else just before the bucket's first node. Before linking, when
+/// size + 1 exceeds the bucket count, the table grows (x8 while under 512 buckets if that is
+/// enough, else to the need, a power of two) and is rebucketed by walking the list: a node whose
+/// bucket is empty stays, any other moves before that bucket's first node. Returns the indexes
+/// of the entries kept, in list order.
+pub fn format_map_order(keys: &[Id]) -> Vec<usize> {
+    let hash = |id: Id| {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in ((u64::from(id.author) << 48) | id.counter).to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    };
+    let mut list: Vec<usize> = Vec::new();
+    let mut buckets: Vec<Option<usize>> = vec![None; 8];
+    let mut seen = std::collections::HashSet::new();
+    let link = |list: &mut Vec<usize>, buckets: &mut Vec<Option<usize>>, node: usize| {
+        let b = (hash(keys[node]) & (buckets.len() as u64 - 1)) as usize;
+        match buckets[b] {
+            None => {
+                list.push(node);
+                buckets[b] = Some(node);
+            }
+            Some(lo) => {
+                let at = list.iter().position(|&n| n == lo).unwrap();
+                list.insert(at, node);
+                buckets[b] = Some(node);
+            }
+        }
+    };
+    for (i, &k) in keys.iter().enumerate() {
+        if !seen.insert(k) {
+            continue;
+        }
+        let need = list.len() + 1;
+        if need > buckets.len() {
+            let n = buckets.len();
+            let grown = if n < 512 && n * 8 >= need { n * 8 } else { need.max(8) };
+            buckets = vec![None; grown.next_power_of_two()];
+            for node in std::mem::take(&mut list) {
+                link(&mut list, &mut buckets, node);
+            }
+        }
+        link(&mut list, &mut buckets, i);
+    }
+    list
+}
+
 impl Doc {
     pub fn from_root(rt: &lines::RootText, uuid: &dyn Fn(u16) -> [u8; 16]) -> Doc {
         let items: Vec<&lines::TextItem> = rt.text.as_ref().and_then(|t| t.items.as_ref()).map(|i| i.items.iter().collect()).unwrap_or_default();
@@ -416,6 +500,7 @@ impl Doc {
         // FormatState (b, i, a) as nesting counts: codes 1/2 bold +/-, 3/4 italic +/-, 5/6
         // link (no visible effect in this build), FUN_140a9b2a0.
         let (mut bold, mut italic) = (0i32, 0i32);
+        let unmatched = unmatched_markers(&segs, &entries, &|i| code(items[idx[i]]));
         for s in segs {
             let e = entries[s.entry];
             let it = items[idx[s.entry]];
@@ -425,7 +510,7 @@ impl Doc {
                 -1 => vec![OBJECT],
                 _ => Vec::new(),
             };
-            if !e.deleted {
+            if !e.deleted && !unmatched.contains(&e.id) {
                 match c {
                     1 => bold += 1,
                     2 => bold -= 1,
@@ -457,13 +542,11 @@ impl Doc {
         // The load replay (FUN_140aac180, root-text.md 2.3): the reader keeps a key's first
         // entry (try_emplace), then each entry formats the block at position 0 for 0:0, else
         // at its key's visual index + 1, where an unknown key's index is -1. A position past
-        // the end formats nothing; a later entry on the same block wins. The map's list order
-        // is taken as file order (not traced; it matters only when two entries meet).
-        let mut seen = std::collections::HashSet::new();
-        for e in rt.text.as_ref().and_then(|t| t.formats.as_ref()).map(|f| f.entries.as_slice()).unwrap_or_default() {
-            if !seen.insert(e.char_id) {
-                continue;
-            }
+        // the end formats nothing; a later entry on the same block wins. The replay walks the
+        // map's list, whose order format_map_order copies.
+        let fmts = rt.text.as_ref().and_then(|t| t.formats.as_ref()).map(|f| f.entries.as_slice()).unwrap_or_default();
+        let keys: Vec<Id> = fmts.iter().map(|e| e.char_id).collect();
+        for e in format_map_order(&keys).into_iter().map(|i| &fmts[i]) {
             let Some(f) = &e.format else { continue };
             let p = match f.field2.unwrap_or(0) {
                 0 => Para::Old(f.style.unwrap_or(0)),
@@ -933,12 +1016,60 @@ mod tests {
     fn items_follow_their_format_code() {
         let d = doc(&[("ab", 0, 0), ("01234567-89ab-cdef-0123-456789abcdef", 0xffff_ffff, 0), ("https://x", 5, 0), ("", 7, 0), ("", 1, 0), ("c", 0, 0), ("", 2, 0), ("d", 0, 0)], &[]);
         assert_eq!(String::from_utf16_lossy(&d.units), "ab\u{fffc}cd");
-        assert_eq!(d.fmt, vec![(false, false), (false, false), (false, false), (true, false), (false, false)]);
+        // The bold pair's IDs (21, 23) are not adjacent, so the load check drops both.
+        assert_eq!(d.fmt, vec![(false, false); 5]);
         // IDs: a=16 b=17 object=18 link=19 7=20 bold=21 c=22 end=23 d=24.
         assert_eq!(d.pos[&id(18)], 2);
         assert_eq!(d.pos[&id(21)], 3);
         assert_eq!(d.pos[&id(22)], 3);
         assert_eq!(d.pos[&id(24)], 4);
+    }
+
+    /// A root text whose items get the given IDs, kept in file order (not ascending, so the file
+    /// order is the text order).
+    fn doc_ids(items: &[(&str, u32)], ids: &[u64]) -> Doc {
+        let mut rt = root(&items.iter().map(|&(t, c)| (t, c, 0)).collect::<Vec<_>>(), &[]);
+        for (it, &c) in rt.text.as_mut().unwrap().items.as_mut().unwrap().items.iter_mut().zip(ids) {
+            it.id = Some(id(c));
+        }
+        Doc::from_root(&rt, &|_| [0; 16])
+    }
+
+    /// FUN_140aab3c0: an end needs the start with its ID - 1 open; a stray end and a start left
+    /// open format nothing.
+    #[test]
+    fn unmatched_markers_are_dropped() {
+        let bold = |d: &Doc| d.fmt.iter().map(|f| f.0).collect::<Vec<_>>();
+        assert_eq!(bold(&doc_ids(&[("", 1), ("x", 0), ("", 2), ("y", 0)], &[50, 16, 51, 17])), [true, false]);
+        assert_eq!(bold(&doc_ids(&[("", 2), ("", 1), ("x", 0), ("", 2)], &[40, 50, 16, 51])), [true]);
+        assert_eq!(bold(&doc_ids(&[("", 1), ("x", 0), ("", 2)], &[50, 16, 53])), [false]);
+        // An end before its start does not close it.
+        assert_eq!(bold(&doc_ids(&[("", 2), ("x", 0), ("", 1)], &[51, 16, 50])), [false]);
+    }
+
+    /// The map's list order (section 2 of root-text.md): FNV-1a buckets, a later key in a
+    /// non-empty bucket goes before its first node, a duplicate keeps the first entry, and a
+    /// rehash at 9 keys re-splices the list.
+    #[test]
+    fn format_map_order_follows_the_msvc_list() {
+        let fnv = |c: u64| {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in ((1u64 << 48) | c).to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        };
+        // Two keys in one of 8 buckets, then one in another.
+        let a = 16u64;
+        let b = (17..200).find(|&c| fnv(c) & 7 == fnv(a) & 7).unwrap();
+        let c = (17..200).find(|&c| fnv(c) & 7 != fnv(a) & 7).unwrap();
+        assert_eq!(format_map_order(&[id(a), id(c), id(b), id(a)]), [2, 0, 1]);
+        // Nine keys force a rehash (8 -> 64 buckets); each key stays exactly once.
+        let got = format_map_order(&(16..25).map(id).collect::<Vec<_>>());
+        let mut sorted = got.clone();
+        sorted.sort();
+        assert_eq!(sorted, (0..9).collect::<Vec<_>>());
     }
 
     /// Kind 2's level is props byte 0, not field 1; list kinds above 2 are plain.
