@@ -9,9 +9,10 @@
 //! path(FullyDecoded) is qurlrecode.cpp's decode(): each remaining %XX becomes its byte, U+FFFD
 //! from 0x80 up. Checked against the app's Qt6Core by scripts/compare-epub-qt.sh url.
 //!
-//! Not ported: a `file` or `webdavs` URL (a local file on Windows) is normalized with
-//! UrlNormalizationMode alone, which keeps a leading `..` and folds repeated slashes; here it
-//! gets the remote rules too, since path.rs has no such mode. Host validation (IPv6 literals,
+//! A `file` or `webdavs` URL (a local file on Windows) is normalized with UrlNormalizationMode
+//! alone, which keeps a leading `..` and folds repeated slashes (normalize_local_url_path).
+//!
+//! Not ported: host validation (IPv6 literals,
 //! qt_ACE_do's IDNA and STD3 checks) is not ported either: any host text but a `[` without its
 //! `]` counts as a host, which only matters to mergePaths for a base with an empty path.
 
@@ -305,9 +306,8 @@ impl Url {
             t.local_file |= self.local_file;
         }
         t.fragment = rel.fragment.clone();
-        // normalizePathSegments: UrlNormalizationMode, plus RemotePath unless a local file
-        // (the local-file mode is not in path.rs; see the module comment).
-        t.path = super::path::normalize_url_path(&t.path);
+        // normalizePathSegments: UrlNormalizationMode, plus RemotePath unless a local file.
+        t.path = if t.local_file { normalize_local_url_path(&t.path) } else { super::path::normalize_url_path(&t.path) };
         if t.authority.is_none() && !(t.local_file && t.path.starts_with('/')) && t.path.starts_with('/') {
             // fixupNonAuthorityPath: at most one leading slash.
             let n = t.path.len() - t.path.trim_start_matches('/').len();
@@ -347,6 +347,106 @@ impl Url {
 
 /// The archive path a reference in a spine item names: QUrl(href).resolved(QUrl(src))
 /// .path(FullyDecoded).
+/// qt_normalizePathSegments (qdir.cpp:2272-2391) for a local-file URL: UrlNormalizationMode
+/// without RemotePath. rootLength takes a drive ("c:", "/c:/") but no UNC server, repeated
+/// slashes fold into one, a `..` above the start is kept, and an empty result is ".". path.rs
+/// has only the cleanPath and remote modes, so this one lives here.
+fn normalize_local_url_path(path: &str) -> String {
+    let mut p: Vec<char> = path.chars().collect();
+    let n = p.len();
+    let at = |p: &[char], k: usize| p.get(k).copied().unwrap_or('\0');
+    // rootLength, Windows rules in URL mode.
+    let prefix = {
+        let (first, mut second, mut drive) = (at(&p, 0), at(&p, 1), 2);
+        if first == '/' && n > 2 && p[2] == ':' {
+            drive += 1;
+            second = ':';
+        }
+        if second == ':' {
+            if n > drive && p[drive] == '/' { drive + 1 } else { drive }
+        } else {
+            usize::from(first == '/')
+        }
+    };
+    // findStartOfNonNormalizedPath, not remote.
+    let mut i = prefix;
+    let mut last_was_slash = true;
+    while i < n {
+        if last_was_slash && p[i] == '.' && (at(&p, i + 1) == '/' || i + 1 == n || (p[i + 1] == '.' && (i + 2 == n || at(&p, i + 2) == '/'))) {
+            break;
+        }
+        if last_was_slash && p[i] == '/' && i > 0 {
+            i -= 1;
+            break;
+        }
+        last_was_slash = p[i] == '/';
+        i += 1;
+    }
+    if i == n {
+        return path.to_string();
+    }
+    let (end, mut start, mut out, mut inp) = (n, prefix, i, i);
+    loop {
+        if at(&p, inp) == '/' {
+            p[out] = '/';
+            out += 1;
+            inp += 1;
+            while inp < end && p[inp] == '/' {
+                inp += 1;
+            }
+        }
+        let dot = at(&p, inp) == '.' && (inp + 1 == end || at(&p, inp + 1) == '/');
+        let dotdot = !dot && at(&p, inp) == '.' && at(&p, inp + 1) == '.' && (inp + 2 == end || at(&p, inp + 2) == '/');
+        if !dot && !dotdot {
+            while inp < end && p[inp] != '/' {
+                p[out] = p[inp];
+                out += 1;
+                inp += 1;
+            }
+        } else if dotdot && out == start {
+            // Can't go further up: "re-root" without cleaning this segment.
+            p[out] = '.';
+            p[out + 1] = '.';
+            out += 2;
+            if inp + 2 != end {
+                p[out] = '/';
+                out += 1;
+                inp += 1;
+            }
+            start = out;
+            inp += 2;
+        } else {
+            if dotdot {
+                if out > start {
+                    out -= 1;
+                }
+                while out > start && p[out - 1] != '/' {
+                    out -= 1;
+                }
+                inp += 2;
+            } else {
+                inp += 1;
+            }
+            if inp != end && out > start && p[out - 1] == '/' {
+                out -= 1;
+            }
+            if out == start {
+                if inp != end && at(&p, inp) == '/' {
+                    inp += 1;
+                }
+                while prefix == 0 && inp != end && at(&p, inp) == '/' {
+                    inp += 1;
+                }
+            }
+        }
+        if inp >= end {
+            break;
+        }
+    }
+    p.truncate(out);
+    if p.is_empty() { ".".into() } else { p.into_iter().collect() }
+}
+
 pub fn resource_path(href: &str, src: &str) -> String {
     Url::parse(href).resolved(&Url::parse(src)).path_fully_decoded()
 }
@@ -547,5 +647,19 @@ mod tests {
         assert_eq!(resource_path("a/c.xhtml", "%F0%9F%98.png"), "a/\u{fffd}\u{fffd}\u{fffd}.png");
         assert_eq!(resource_path("a/c.xhtml", "%F0%9F%98%80.png"), "a/\u{1f600}.png");
         assert_eq!(fully_decoded("%zz%4"), "%zz%4");
+        // Local files (file, webdavs): slashes fold, a leading .. stays, empty is ".".
+        for (base, rel, path) in [
+            ("file:a.png", "../x.png", "../x.png"),
+            ("file:OEBPS/c.xhtml", "..", "."),
+            ("file:OEBPS/c.xhtml", "a//b/../c.png", "OEBPS/a/c.png"),
+            ("OEBPS/c.xhtml", "file:a//b/./../c.png", "a/c.png"),
+            ("webdavs://h/OEBPS/c.xhtml", "a//b/../c.png", "/OEBPS/a/c.png"),
+            ("file:/c:/book/c.xhtml", "../../../a.png", "/c:/../../a.png"),
+            ("file:c:a/c.xhtml", "../../a.png", "c:../a.png"),
+            ("file:../a//b/c.xhtml", "..//..//a.png", "../a.png"),
+            ("file:", ".", "."),
+        ] {
+            assert_eq!(resource_path(base, rel), path, "{base} + {rel}");
+        }
     }
 }

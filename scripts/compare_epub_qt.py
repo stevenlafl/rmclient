@@ -574,7 +574,9 @@ BASES = ["OEBPS/Text/chapter1.xhtml", "chapter.xhtml", "OEBPS/c.xhtml", "a/b/c/d
          "C:/book/c.xhtml", "OEBPS\\Text\\c.xhtml", "//host/OEBPS/c.xhtml", "data:text/html,x", "OEBPS/a:b/c.xhtml",
          "a:b/c.xhtml", "OEBPS/Text/%zz.xhtml", "OEBPS/Text/%.xhtml", "OEBPS/Text/%FF/c.xhtml", "./OEBPS/c.xhtml",
          "../OEBPS/c.xhtml", "OEBPS//Text/c.xhtml", "OEBPS/./Text/../c.xhtml", "OEBPS/Text/c.xhtml#", "OEBPS/Text/c.xhtml?",
-         "OEBPS/[x]/c.xhtml", "OEBPS/a@b/c.xhtml", "http://example.com/a/b.xhtml", "OEBPS/%E2%82%AC/c.xhtml"]
+         "OEBPS/[x]/c.xhtml", "OEBPS/a@b/c.xhtml", "http://example.com/a/b.xhtml", "OEBPS/%E2%82%AC/c.xhtml",
+         "webdavs://h/OEBPS/c.xhtml", "file:/c:/book/c.xhtml", "file:c:a/c.xhtml", "file:../a//b/c.xhtml",
+         "file:////h//a/c.xhtml", "file:"]
 
 RELS = [
     "../Images/a.png", "a.png", "./a.png", "../../a.png", "../../../a.png", "/a.png", "//a.png", "///a.png", "",
@@ -602,6 +604,9 @@ RELS = [
     "//host", "//host/a.png", "//host:80/a.png", "//user@host/a.png", "//user:pw@host/a.png", "//[::1]/a.png",
     "//[bad/a.png", "//ho st/a.png", "//host%20x/a.png", "//HOST/a.png", "//h:x/a.png", "//:80/a.png", "//@/a.png",
     "//h/%2E%2E/a.png", "//h/../a.png", "//h", "//%41/a.png", "//é/a.png",
+    # local files (file:, webdavs:): Qt folds slashes and keeps a leading ..
+    "a//b/../c.png", "a/b//../../../c.png", ".//a.png", "..//..//a.png", "file:a//b/./../c.png", "file:/c:/x/../../a.png",
+    "file:c:/a/..", "file:c:..", "file:/c:", "webdavs://h/a//b/../../../c.png", "file://h//a/../b.png",
 ]
 
 
