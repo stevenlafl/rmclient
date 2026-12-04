@@ -198,12 +198,10 @@ impl DocumentView {
 
     /// PageErrorOverlay.qml (document.md 4.2) for Page::StatusCode LoadError, the one status
     /// rmclient produces: a .rm the reader refuses or a PDF page that fails to load. No
-    /// background fill.
-    ///
-    /// UX-FIX(qml/common/PageErrorOverlay.qml:99): the app's margin binding is NaN, so Qt
-    /// leaves the diagnostics column at the top of the overlay where it can cover the title
-    /// (docs/traces/qt-runtime.md row 5); we put it at the bottom centre with no margin, where
-    /// the QML anchors it, because the overlap hides the error text.
+    /// background fill. The diagnostics column is anchored bottom with NaN margins, so Qt
+    /// ignores the y and leaves it at the top of the overlay, over the title
+    /// (docs/traces/qt-runtime.md row 5). Copied; moving it is a UX-FIX candidate for Steven
+    /// (docs/app/document.md 12).
     fn error_overlay(&self, ui: &egui::Ui, view: Rect, details: &str) {
         let p = ui.painter();
         let w = view.width() - 2.0 * 18.0;
@@ -239,7 +237,7 @@ impl DocumentView {
                 p.layout(t, FontId::proportional(12.0), pal().ink, view.width())
             })
             .collect();
-        let mut y = view.max.y - gal.iter().map(|g| g.size().y).sum::<f32>();
+        let mut y = view.min.y;
         for g in gal {
             let x = view.center().x - g.size().x / 2.0;
             let h = g.size().y;
