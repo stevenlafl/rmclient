@@ -69,6 +69,9 @@ impl Scene {
         let mut by_parent: HashMap<Id, Vec<Item>> = HashMap::new();
         let mut anchors: HashMap<Id, Anchor> = HashMap::new();
         let mut root_text = None;
+        // Integrator +8 (FUN_140a7a4b0): any block that fails to integrate makes FUN_140a79060
+        // skip the end-of-batch step FUN_140a794d0, attachAnchors included.
+        let mut integrate_failed = false;
         let mut images = HashMap::new();
         for b in &f.blocks {
             match &b.body {
@@ -117,6 +120,17 @@ impl Scene {
                     paper_size = info_paper(s).or(paper_size);
                 }
                 BlockBody::Item(i) => {
+                    // FUN_140a79840: a glyph range with a start anchor before any root text
+                    // ("attempt to integrate a glyph range item into non-existing root
+                    // document") returns 0, but the item is already in the tree and keeps its
+                    // stored rects.
+                    if root_text.is_none()
+                        && let Some(ItemValue::Glyph(g)) = i.value.as_ref().map(|v| &v.v)
+                        && g.start_anchor.is_some_and(|a| a != Id::default())
+                    {
+                        log::warn!("attempt to integrate a glyph range item into non-existing root document");
+                        integrate_failed = true;
+                    }
                     if let Some(p) = i.parent {
                         by_parent.entry(p).or_default().push(i.clone());
                     }
@@ -138,7 +152,9 @@ impl Scene {
             if !doc.is_empty() {
                 text = Some(RootText { prims: doc.prims(&lay), bounds: doc.bounds(&lay) });
             }
-            for (node, a) in anchors {
+            // A failed integrate leaves the anchor manager disconnected: every anchored group
+            // stays at (0, 0) for this load.
+            for (node, a) in anchors.into_iter().filter(|_| !integrate_failed) {
                 // An ID the text does not hold drops the entry: the offset stays (0, 0).
                 let Some(i) = doc.index_of(a.id) else { continue };
                 let (px, py) = doc.char_pos(&lay, i);
@@ -645,5 +661,26 @@ mod tests {
         assert!(near(o(26), (-464.0, 267.6)), "{:?}", o(26));
         assert!(near(o(39), (-396.59375, 337.152)), "{:?}", o(39));
         assert!(near(o(68), (-221.203125, 406.704)), "{:?}", o(68));
+    }
+
+    /// FUN_140a79840 / FUN_140a79060: a glyph range anchored into the text but read before the
+    /// RootText block fails to integrate, so no anchor attaches and every group stays at (0, 0).
+    #[test]
+    fn a_glyph_before_the_root_text_leaves_groups_unanchored() {
+        use crate::lines::{Block, BlockBody, Glyph, Item, ItemValue, Sub};
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Normal_A_stroke_2_layers_v3.3.2.rm");
+        let mut f = File::read(&std::fs::read(p).unwrap()).unwrap();
+        let at = f.blocks.iter().position(|b| matches!(b.body, BlockBody::RootText(_))).unwrap();
+        let glyph = Glyph { start: Some(0), length: Some(1), color: None, text: None, rects: None, start_anchor: Some(Id { author: 1, counter: 16 }), end_anchor: None, end_inclusive: None, argb: None };
+        let item = Item { parent: Some(Id { author: 0, counter: 11 }), id: Some(Id { author: 9, counter: 1 }), left: None, right: None, deleted_length: None, value: Some(Sub { v: ItemValue::Glyph(glyph), extra: vec![] }), extra: vec![] };
+        f.blocks.insert(at, Block { tag: 0x03, version: 1, min_version: 1, extra_header: vec![], body: BlockBody::Item(item.clone()) });
+        assert!(Scene::from_file(&f).offsets.is_empty());
+        // After the root text it integrates, and the anchors attach as usual.
+        let mut f = File::read(&std::fs::read(p).unwrap()).unwrap();
+        let at = f.blocks.iter().position(|b| matches!(b.body, BlockBody::RootText(_))).unwrap();
+        f.blocks.insert(at + 1, Block { tag: 0x03, version: 1, min_version: 1, extra_header: vec![], body: BlockBody::Item(item) });
+        if crate::text::fonts().is_some() {
+            assert!(!Scene::from_file(&f).offsets.is_empty());
+        }
     }
 }
