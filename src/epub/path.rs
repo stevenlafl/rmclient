@@ -10,7 +10,7 @@ pub fn clean_path(path: &str) -> String {
         return String::new();
     }
     let mut buf: Vec<char> = from_native_separators(path);
-    normalize_segments(&mut buf);
+    normalize_segments(&mut buf, Mode::Local);
     // Strip the last slash except for root directories (and "c:/").
     if buf.len() > 1 && buf.last() == Some(&'/') && !(buf.len() == 3 && buf[1] == ':') {
         buf.pop();
@@ -36,22 +36,46 @@ fn from_native_separators(path: &str) -> Vec<char> {
     c.into_iter().map(|x| if x == '\\' { '/' } else { x }).collect()
 }
 
-/// rootLength with the Windows rules and DefaultNormalization (not URL mode).
-fn root_length(name: &[char]) -> usize {
+/// The two normalizations the app reaches: cleanPath's (DefaultNormalization) and a QUrl path
+/// that is not a local file's (UrlNormalizationMode | RemotePath, qurl.cpp:571-577), as
+/// QUrl::resolved runs it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Local,
+    RemoteUrl,
+}
+
+/// rootLength with the Windows rules (qdir.cpp:56-90).
+fn root_length(name: &[char], mode: Mode) -> usize {
     let len = name.len();
     let first = name.first().copied().unwrap_or('\0');
-    let second = name.get(1).copied().unwrap_or('\0');
-    if first == '/' && second == '/' {
+    let mut second = name.get(1).copied().unwrap_or('\0');
+    let url = mode == Mode::RemoteUrl;
+    if first == '/' && second == '/' && !url {
         // A UNC server name, '//server/', is part of the prefix.
         return name.iter().skip(2).position(|&c| c == '/').map_or(len, |p| p + 2 + 1);
     }
+    let mut drive = 2;
+    if first == '/' && url && len > 2 && name[2] == ':' {
+        // "/c:" in a URL path.
+        drive += 1;
+        second = ':';
+    }
     if second == ':' {
-        return if len > 2 && name[2] == '/' { 3 } else { 2 };
+        return if len > drive && name[drive] == '/' { drive + 1 } else { drive };
     }
     usize::from(first == '/')
 }
 
-fn find_start_of_non_normalized(s: &[char], mut i: usize) -> usize {
+/// QUrl's path normalization for a URL that is not a local file: dot segments removed as RFC
+/// 3986 5.2.4 says, slashes kept, nothing put in place of an empty result.
+pub fn normalize_url_path(path: &str) -> String {
+    let mut buf: Vec<char> = path.chars().collect();
+    normalize_segments(&mut buf, Mode::RemoteUrl);
+    buf.into_iter().collect()
+}
+
+fn find_start_of_non_normalized(s: &[char], mut i: usize, remote: bool) -> usize {
     let n = s.len();
     let mut last_was_slash = true;
     while i < n {
@@ -63,7 +87,7 @@ fn find_start_of_non_normalized(s: &[char], mut i: usize) -> usize {
                 break;
             }
         }
-        if last_was_slash && s[i] == '/' && i > 0 {
+        if !remote && last_was_slash && s[i] == '/' && i > 0 {
             i -= 1;
             break;
         }
@@ -73,12 +97,13 @@ fn find_start_of_non_normalized(s: &[char], mut i: usize) -> usize {
     i
 }
 
-/// qt_normalizePathSegments for a local path, in place: `out` writes over the buffer behind
+/// qt_normalizePathSegments (qdir.cpp:2273-2390), in place: `out` writes over the buffer behind
 /// `inp`, as Qt's pointers do. Reading at the end gives '\0', which Qt relies on.
-fn normalize_segments(p: &mut Vec<char>) {
-    let prefix = root_length(p);
+fn normalize_segments(p: &mut Vec<char>, mode: Mode) {
+    let remote = mode == Mode::RemoteUrl;
+    let prefix = root_length(p, mode);
     let n = p.len();
-    let i = find_start_of_non_normalized(p, prefix);
+    let i = find_start_of_non_normalized(p, prefix, remote);
     if i == n {
         return;
     }
@@ -93,6 +118,10 @@ fn normalize_segments(p: &mut Vec<char>) {
             out += 1;
             inp += 1;
             while inp < end && p[inp] == '/' {
+                if remote {
+                    p[out] = p[inp];
+                    out += 1;
+                }
                 inp += 1;
             }
         }
@@ -122,7 +151,7 @@ fn normalize_segments(p: &mut Vec<char>) {
             break;
         }
         if t == T::DotDot {
-            if out == start {
+            if out == start && !remote {
                 // Can't go further up: "re-root" without cleaning this segment.
                 p[out] = '.';
                 p[out + 1] = '.';
@@ -165,7 +194,7 @@ fn normalize_segments(p: &mut Vec<char>) {
         }
     }
     p.truncate(out);
-    if p.is_empty() {
+    if !remote && p.is_empty() {
         p.push('.');
     }
 }
