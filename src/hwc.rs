@@ -299,6 +299,116 @@ fn bbox(o: &serde_json::Value) -> Rect {
     Rect { x: f("x"), y: f("y"), w: f("width"), h: f("height") }
 }
 
+/// FUN_14018f1b0: the app's introsort of the elements by y, ported step for step so that
+/// equal y values come out in the app's order. Depth limit 2 x floor(log2 n); FUN_140191a60
+/// partitions ranges of 17 or more, falling back to a heapsort at depth 0 (sift-down
+/// FUN_140194760, swap FUN_140195200); then an insertion sort over the whole range (guarded
+/// over the first 16, FUN_140193720, unguarded after), which is stable. Comparisons are the
+/// raw f64 `<`, as the app's.
+fn sort_by_y<T>(v: &mut [T], y: impl Fn(&T) -> f64 + Copy) {
+    let n = v.len();
+    if n == 0 {
+        return;
+    }
+    let mut depth = 0;
+    let mut k = n;
+    while k != 1 {
+        depth += 1;
+        k >>= 1;
+    }
+    introsort_loop(v, depth * 2, y);
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && y(&v[j]) < y(&v[j - 1]) {
+            v.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+}
+
+/// FUN_140191a60.
+fn introsort_loop<T>(v: &mut [T], mut depth: usize, y: impl Fn(&T) -> f64 + Copy) {
+    let mut last = v.len();
+    while last >= 17 {
+        let w = &mut v[..last];
+        if depth == 0 {
+            for s in (0..=(last - 2) / 2).rev() {
+                sift_down(w, last, s, y);
+            }
+            let mut len = last;
+            while len > 1 {
+                w.swap(0, len - 1);
+                len -= 1;
+                sift_down(w, len, 0, y);
+            }
+            return;
+        }
+        // The pivot: median of the first, middle and last elements, ties as the app breaks them.
+        let (a, b, c) = (y(&w[0]), y(&w[last / 2]), y(&w[last - 1]));
+        let mut pivot = if b <= a {
+            if c <= a {
+                if c <= b { last / 2 } else { last - 1 }
+            } else {
+                0
+            }
+        } else if c <= b {
+            if c <= a { 0 } else { last - 1 }
+        } else {
+            last / 2
+        };
+        let (mut lo, mut hi) = (0, last);
+        loop {
+            let pv = y(&w[pivot]);
+            while y(&w[lo]) < pv {
+                lo += 1;
+            }
+            let mut j = hi - 1;
+            while pv < y(&w[j]) {
+                j -= 1;
+            }
+            if j <= lo {
+                break;
+            }
+            w.swap(lo, j);
+            if pivot == lo {
+                pivot = j;
+            } else if pivot == j {
+                pivot = lo;
+            }
+            lo += 1;
+            hi = j;
+        }
+        depth -= 1;
+        introsort_loop(&mut w[lo..], depth, y);
+        last = lo;
+    }
+}
+
+/// FUN_140194760: sift the element at `s` down a max-heap of `len` elements.
+fn sift_down<T>(w: &mut [T], len: usize, s: usize, y: impl Fn(&T) -> f64) {
+    if len < 2 || s > (len - 2) / 2 {
+        return;
+    }
+    let pick = |w: &[T], c: usize| if c + 1 < len && y(&w[c]) < y(&w[c + 1]) { c + 1 } else { c };
+    let mut child = pick(w, 2 * s + 1);
+    let top = y(&w[s]);
+    if !(top <= y(&w[child])) {
+        return;
+    }
+    let mut hole = s;
+    loop {
+        w.swap(hole, child);
+        hole = child;
+        if (len - 2) / 2 < child {
+            break;
+        }
+        child = pick(w, 2 * child + 1);
+        if !(top <= y(&w[child])) {
+            break;
+        }
+    }
+}
+
 /// FUN_14018e580 for one reply (section 4): its Text elements sorted by y, cut into lines.
 pub fn jiix_lines(jiix: &serde_json::Value) -> Vec<Line> {
     let mut elements: Vec<(Rect, Vec<Word>)> = Vec::new();
@@ -322,9 +432,7 @@ pub fn jiix_lines(jiix: &serde_json::Value) -> Vec<Line> {
         }
         elements.push((bbox(e), words));
     }
-    // FUN_14018f1b0 is an unstable introsort by y; equal y values may come out in another
-    // order than here (docs/untraced.md).
-    elements.sort_by(|a, b| a.0.y.partial_cmp(&b.0.y).unwrap_or(std::cmp::Ordering::Equal));
+    sort_by_y(&mut elements, |e| e.0.y);
     let mut lines = Vec::new();
     let mut cur = Vec::new();
     for w in elements.into_iter().flat_map(|e| e.1) {

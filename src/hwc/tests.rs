@@ -163,3 +163,42 @@ fn text_is_normalised_before_the_insert() {
     assert_eq!(apply::normalise("a\r\nb\rc\u{2029}d\u{feff}e\u{fffe}"), "a\nb\nc\nde");
     assert_eq!(apply::normalise("plain\n"), "plain\n");
 }
+
+/// FUN_14018f1b0's order: sorted by y; up to 16 elements only the insertion sort runs, so
+/// ties keep their order; from 17 the partition swaps ends, so 17 equal values (pivot the
+/// middle one, every swap pairs k with 16 - k, stopping at the middle) come out reversed.
+#[test]
+fn elements_sort_in_the_apps_order() {
+    let mut small: Vec<(f64, usize)> = (0..16).map(|i| (1.0, i)).collect();
+    sort_by_y(&mut small, |e| e.0);
+    assert_eq!(small.iter().map(|e| e.1).collect::<Vec<_>>(), (0..16).collect::<Vec<_>>());
+
+    let mut ties: Vec<(f64, usize)> = (0..17).map(|i| (1.0, i)).collect();
+    sort_by_y(&mut ties, |e| e.0);
+    assert_eq!(ties.iter().map(|e| e.1).collect::<Vec<_>>(), (0..17).rev().collect::<Vec<_>>());
+
+    // Many sizes and tie patterns, including a depth-limited heapsort: always sorted, never
+    // losing an element.
+    let mut seed = 12345u64;
+    for n in [0, 1, 2, 17, 18, 33, 100, 1000] {
+        for buckets in [1u64, 3, 1000] {
+            let mut v: Vec<(f64, usize)> = (0..n)
+                .map(|i| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (((seed >> 33) % buckets) as f64, i)
+                })
+                .collect();
+            sort_by_y(&mut v, |e| e.0);
+            assert!(v.windows(2).all(|w| w[0].0 <= w[1].0), "n={n} buckets={buckets}");
+            let mut ids: Vec<usize> = v.iter().map(|e| e.1).collect();
+            ids.sort();
+            assert_eq!(ids, (0..n).collect::<Vec<_>>());
+        }
+    }
+    let mut deep: Vec<(f64, usize)> = (0..40).map(|i| ((i % 2) as f64, i)).collect();
+    introsort_loop(&mut deep, 0, |e| e.0);
+    let mut ids: Vec<usize> = deep.iter().map(|e| e.1).collect();
+    ids.sort();
+    assert_eq!(ids, (0..40).collect::<Vec<_>>());
+    assert!(deep.windows(2).all(|w| w[0].0 <= w[1].0), "the heapsort sorts on its own");
+}
