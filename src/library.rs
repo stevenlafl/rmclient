@@ -148,10 +148,12 @@ pub fn content_page_tags(c: &Value) -> Vec<(String, String, i64)> {
         .unwrap_or_default()
 }
 
-/// The visible pages in order: `cPages.pages` without deleted ones, by `idx` (format 2), else
-/// the `pages` strings (format 1). Inferred from the page map's CRDT layout (content.rs).
+/// The visible pages in order, as FUN_140663160 and its siblings pick them: the PageMap
+/// (Document +0x128, from `cPages`) when its id map holds any page, deleted ones included
+/// (+0x1f0 != 0, page-edits.md 1), its live pages by `idx`; else the v1 list (+0x398, from
+/// `pages`).
 pub fn page_ids(c: &Value) -> Vec<String> {
-    if let Some(a) = c["cPages"]["pages"].as_array() {
+    if let Some(a) = c["cPages"]["pages"].as_array().filter(|a| !a.is_empty()) {
         let mut v: Vec<(String, String)> = a
             .iter()
             // `deleted` reads as toInt(0) != 0 (FUN_140867bc0): JSON `true` is not deleted.
@@ -271,11 +273,12 @@ pub fn file_type(dir: &Path, id: &str, read: &str) -> FileType {
     }
 }
 
-/// setContentMetadata's page count: a pageCount key below 1 logs "Invalid pageCount entry" and
-/// gives max(1, pages); with no key, the pages. The page list counted (FUN_14087b230) is taken
-/// as `cPages.pages` (format 2), else `pages` (inferred: which list it reads was not traced).
+/// setContentMetadata's page count (FUN_1406669f0, Document +0x24c): a pageCount key below 1
+/// logs "Invalid pageCount entry" and gives max(1, pages); with no key, the pages. The pages
+/// counted are the v1 list (+0x398) filled from the `pages` key only; `cPages` never counts,
+/// so a format 2 `.content` without `pageCount` gives 0.
 pub fn page_count(c: &Value) -> i64 {
-    let pages = c["cPages"]["pages"].as_array().or_else(|| c["pages"].as_array()).map_or(0, |a| a.len() as i64);
+    let pages = c["pages"].as_array().map_or(0, |a| a.len() as i64);
     match c.get("pageCount") {
         None => pages,
         Some(v) => match v.as_i64() {
@@ -1762,7 +1765,11 @@ mod tests {
         let pc = |v: &str| page_count(&serde_json::from_str(v).unwrap());
         assert_eq!(pc(r#"{"pageCount":0,"pages":null}"#), 1, "rmapi's fresh PDF");
         assert_eq!(pc(r#"{"pageCount":7}"#), 7);
-        assert_eq!(pc(r#"{"pageCount":0,"cPages":{"pages":[1,2,3]}}"#), 3);
+        assert_eq!(pc(r#"{"pageCount":0,"cPages":{"pages":[1,2,3]}}"#), 1, "cPages never counts");
+        assert_eq!(pc(r#"{"cPages":{"pages":[1,2,3]}}"#), 0);
+        let ids = |v: &str| page_ids(&serde_json::from_str(v).unwrap());
+        assert_eq!(ids(r#"{"cPages":{"pages":[]},"pages":["a"]}"#), ["a"], "an empty PageMap falls back to the v1 list");
+        assert_eq!(ids(r#"{"cPages":{"pages":[{"id":"x","idx":{"value":"ba"},"deleted":{"value":1}}]},"pages":["a"]}"#), Vec::<String>::new(), "a PageMap of deleted pages still wins");
         assert_eq!(pc(r#"{"pages":["a","b"]}"#), 2);
         assert_eq!(pc("{}"), 0);
     }
