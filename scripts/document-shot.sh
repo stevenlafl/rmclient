@@ -4,7 +4,7 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release --bin rmclient --example import --example image_page) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|settings|epub [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|settings|epub|convert [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
 # whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
@@ -25,7 +25,9 @@
 # the Settings sheet's General page with a long Windows fonts folder set; epub imports
 # ../epub-books/$BOOK.epub (default the-waste-land) on desk B, which desk A downloads without
 # its index and opens at page $PAGE (default 2: page 1 of that book is the blank page its
-# h2 page break leaves; needs the app's fonts and ../windows-fonts).
+# h2 page break leaves; needs the app's fonts and ../windows-fonts); convert opens the notebook
+# and presses Convert to text, which adds a page after it with the bench's canned reply
+# ("Hello world") as typed text and shows the notification bar (needs the app's fonts).
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -168,7 +170,7 @@ s["rmclient/WindowsFontsFolder"]="/home/someone/.local/share/wineprefixes/window
 os.makedirs(os.path.dirname(p),exist_ok=True); json.dump(s,open(p,"w"))
 PY
 fi
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL; [ "$WHICH" = images ] && ID=$IMG; [ "$WHICH" = settings ] && ID=settings; [ "$WHICH" = epub ] && ID=$EPUB
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL; [ "$WHICH" = images ] && ID=$IMG; [ "$WHICH" = settings ] && ID=settings; [ "$WHICH" = epub ] && ID=$EPUB; [ "$WHICH" = convert ] && ID=convert:$NB
 kwin_wayland --virtual --socket wayland-rmdoc --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
 KP=$!
 trap 'kill $BP $KP 2>/dev/null; sleep 0.5; rm -rf "${W:?}"' EXIT

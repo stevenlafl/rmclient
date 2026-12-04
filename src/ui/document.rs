@@ -25,6 +25,8 @@ pub enum Out {
     NotBuilt(&'static str),
     /// The Page overview button: openPageOverview() (main.md 10.1).
     Overview,
+    /// hwcButton with no item selection: convertPageToTextAction.
+    Convert,
 }
 
 pub struct DocumentView {
@@ -107,6 +109,11 @@ impl DocumentView {
         self.current = n;
         self.label_until = now + PAGE_LABEL_MS;
         self.centred = false;
+    }
+
+    /// The current page's scene, loading it if needed.
+    pub fn scene(&mut self) -> Option<&scene::Scene> {
+        self.page()?.scene.as_ref()
     }
 
     fn page(&mut self) -> Option<&scene::Page> {
@@ -276,7 +283,11 @@ impl DocumentView {
             }
             ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), pal().ink);
             if resp.clicked() {
-                out.push(if tip == "Page overview" { Out::Overview } else { Out::NotBuilt(tip) });
+                out.push(match tip {
+                    "Page overview" => Out::Overview,
+                    "Convert to text" => Out::Convert,
+                    _ => Out::NotBuilt(tip),
+                });
             }
         }
     }

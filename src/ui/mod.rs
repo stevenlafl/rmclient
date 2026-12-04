@@ -9,6 +9,7 @@
 pub mod actions;
 mod covers;
 mod document;
+mod hwc;
 mod library;
 mod login;
 mod menu;
@@ -259,6 +260,8 @@ pub struct App {
     windows_fonts: String,
     windows_fonts_pick: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     hwc_language: String,
+    /// hwcFullPage: the page conversion's notification bar while it is visible.
+    hwc_bar: Option<hwc::HwcBar>,
     clip: Option<Clip>,
     /// movePageSelection, the page overview's page clipboard (main.md 11.2).
     page_clip: Option<overview::Clip>,
@@ -300,7 +303,8 @@ pub struct App {
     /// `export:<id>` selects it and opens the Export dialog instead; `select:<id>` only selects
     /// its tile; `view-export:<id>` opens it and then Export (page mode); `overview:<id>` opens
     /// it and its page overview with page 1 selected; `overview-dup:<id>` then duplicates that
-    /// page and `overview-delete:<id>` asks to delete it. `settings` opens the Settings sheet.
+    /// page and `overview-delete:<id>` asks to delete it; `convert:<id>` opens it and presses
+    /// Convert to text. `settings` opens the Settings sheet.
     auto_open: Option<String>,
 }
 
@@ -375,6 +379,7 @@ impl App {
             windows_fonts: crate::store::load_settings().windows_fonts.unwrap_or_default(),
             windows_fonts_pick: Default::default(),
             hwc_language: "en_US".into(),
+            hwc_bar: None,
             clip: None,
             page_clip: None,
             author: crate::pageedit::uuid_v5(&crate::pageedit::X500, b""),
@@ -1290,8 +1295,7 @@ impl App {
 
     fn event(&mut self, ctx: &egui::Context, e: Event) {
         match e {
-            // The notification bar and applying the result are not built yet (ISSUES.md).
-            Event::Converted(out) => log::info!("handwriting conversion finished: {:?} {:?}", out.status, out.error),
+            Event::Converted(out) => self.converted(ctx, out),
             Event::LibraryChanged => {
                 if let Some(d) = &self.library_dir {
                     self.entries = crate::library::load(d);
@@ -1397,7 +1401,7 @@ impl App {
             self.settings.show();
         } else if let Some(h) = hook {
             let (mode, id) = match h.split_once(':') {
-                Some((m @ ("export" | "select" | "view-export" | "overview" | "overview-dup" | "overview-delete"), i)) => (m, i.to_owned()),
+                Some((m @ ("export" | "select" | "view-export" | "overview" | "overview-dup" | "overview-delete" | "convert"), i)) => (m, i.to_owned()),
                 _ => ("open", h.clone()),
             };
             if self.entries.iter().any(|e| e.id == id) {
@@ -1416,6 +1420,9 @@ impl App {
                         "overview-delete" => self.page_delete_asked(),
                         _ => {}
                     }
+                } else if mode == "convert" {
+                    self.open_document(&ctx, &id, None);
+                    self.start_convert(ctx.input(|i| i.time));
                 } else if mode == "view-export" {
                     self.open_document(&ctx, &id, None);
                     self.run(&ctx, A::Export);
@@ -1639,7 +1646,85 @@ impl App {
                 }
                 document::Out::NotBuilt(what) => log::info!("document view: {what} is not built yet"),
                 document::Out::Overview => doc.overview = Some(overview::PageOverview::open(doc.current)),
+                document::Out::Convert => {
+                    self.start_convert(now);
+                    return;
+                }
             }
+        }
+        let Some(doc) = self.document.as_ref() else { return };
+        let hwc_out = match &self.hwc_bar {
+            Some(bar) if bar.doc == doc.id => bar.ui(ui, ui.max_rect(), now),
+            _ => None,
+        };
+        match hwc_out {
+            Some(hwc::Out::Cancel) => {
+                self.send(Cmd::AbortConvert);
+                self.hwc_bar = None;
+            }
+            Some(hwc::Out::Undo(page)) => {
+                // onUndo: DocumentController.deletePages(id, [newPage]), then goToPage(newPage - 1).
+                let id = doc.id.clone();
+                let back = page.saturating_sub(1);
+                if self.page_op("deletePages", |lib| crate::pageedit::delete(lib, &id, &[page], back)).is_some() {
+                    if let Some(d) = self.document.as_mut() {
+                        d.reload(back);
+                        d.go_to_page(back, now);
+                    }
+                }
+                self.hwc_bar = None;
+            }
+            None => {}
+        }
+    }
+
+    /// convertPageToTextAction (DocumentViewport.qml 650-658): startRecognitionJob(document,
+    /// [current page], language), then hwcFullPage.show().
+    fn start_convert(&mut self, now: f64) {
+        let lang = self.hwc_language.clone();
+        let Some(doc) = self.document.as_mut() else { return };
+        let page = doc.current;
+        let strokes = doc.scene().map(crate::hwc::page_strokes).unwrap_or_default();
+        let range = crate::hwc::strokes_range(&strokes);
+        let tasks: Vec<crate::hwc::job::Task> = crate::hwc::tasks(&strokes, range)
+            .into_iter()
+            .map(|t| crate::hwc::job::Task { page, strokes: t.into_iter().map(|i| strokes[i].clone()).collect() })
+            .collect();
+        log::info!("{} tasks, estimated conversion time: {} ms", tasks.len(), tasks.len() * 20000);
+        self.hwc_bar = Some(hwc::HwcBar::new(&doc.id, vec![page], &lang, tasks.len(), now));
+        self.send(Cmd::Convert { lang, tasks });
+    }
+
+    /// The job's finished signal: on Done, addPageWithTemplateAndPageSize(doc, newPage, "Blank",
+    /// the viewport's paper size) with applyFormattedText in its callback, then goToPage(newPage)
+    /// (DocumentView.qml 897-913).
+    fn converted(&mut self, ctx: &egui::Context, out: crate::hwc::job::Outcome) {
+        let now = ctx.input(|i| i.time);
+        let Some(bar) = self.hwc_bar.as_ref() else { return };
+        if out.status != crate::hwc::job::Status::Done {
+            if let Some(bar) = self.hwc_bar.as_mut() {
+                bar.finish(hwc::State::Error(out.error), now);
+            }
+            return;
+        }
+        let (id, new_page) = (bar.doc.clone(), bar.pages.iter().max().map_or(0, |p| p + 1));
+        // FUN_14018e910: each page of the map in order, its lines through the formatter.
+        let blocks: Vec<crate::hwc::Block> = out.pages.values().flat_map(|l| crate::hwc::blocks(l.clone())).collect();
+        let Some(doc) = self.document.as_mut().filter(|d| d.id == id) else { return };
+        let paper = doc.scene().map_or(crate::scene::DEFAULT_PAPER, |s| s.paper());
+        let paper = (paper.0.round() as u32, paper.1.round() as u32);
+        // Worker mode 1; doAddPage takes the previous page's mode when it has root text
+        // (FUN_1408aa280, not traced).
+        if self.page_op("addPage", |lib| crate::pageedit::add_converted(lib, &id, new_page, paper, 1, &blocks)).is_some() {
+            if let Some(d) = self.document.as_mut() {
+                d.reload(new_page);
+                d.go_to_page(new_page, now);
+            }
+            if let Some(bar) = self.hwc_bar.as_mut() {
+                bar.finish(hwc::State::Done(new_page), now);
+            }
+        } else {
+            self.hwc_bar = None;
         }
     }
 

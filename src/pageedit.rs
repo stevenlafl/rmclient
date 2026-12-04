@@ -113,6 +113,18 @@ pub fn add(lib: &Library, id: &str, pos: usize) -> Result<usize> {
 /// addPageWithTemplateAndPageSize with template Blank and an explicit paper size, as
 /// createNewAction and the handwriting conversion call it (doAddPage, page-edits.md 3.1).
 pub fn add_sized(lib: &Library, id: &str, pos: usize, paper: (u32, u32)) -> Result<usize> {
+    add_page(lib, id, pos, &|author| Ok(blank_page_sized(author, LAYER_1, paper)))
+}
+
+/// The handwriting conversion's add (DocumentView.qml hwcFullPage): the Blank page at `pos`,
+/// whose `.rm` is the blank page with the converted root text already in it, since
+/// applyFormattedText runs on the in-memory scene before the store timer writes it
+/// (root-text-edit.md 4.3, inferred).
+pub fn add_converted(lib: &Library, id: &str, pos: usize, paper: (u32, u32), mode: i32, blocks: &[crate::hwc::Block]) -> Result<usize> {
+    add_page(lib, id, pos, &|author| crate::hwc::apply::converted_page(author, LAYER_1, paper, mode, blocks))
+}
+
+fn add_page(lib: &Library, id: &str, pos: usize, rm: &dyn Fn(&[u8; 16]) -> Result<Vec<u8>>) -> Result<usize> {
     if !enough_space(lib.dir) {
         bail!("Cannot add page, running out of disk space..");
     }
@@ -126,7 +138,7 @@ pub fn add_sized(lib: &Library, id: &str, pos: usize, paper: (u32, u32)) -> Resu
     std::fs::create_dir_all(&folder).with_context(|| format!("Could not create directory {}", folder.display()))?;
     // The app's store timer writes the empty page about 10 s later (page-edits-open.md B);
     // here it is written with the add.
-    crate::sync::write_atomic(&folder.join(format!("{page}.rm")), &blank_page_sized(&lib.author, LAYER_1, paper))?;
+    crate::sync::write_atomic(&folder.join(format!("{page}.rm")), &rm(&lib.author)?)?;
     d.finish(lib, true, pos as i64)
 }
 
