@@ -153,7 +153,7 @@ pub enum Pipe {
     PaintbrushQt,
     /// Legacy painters (section 4.8): Pencil (1), Ballpoint (2, 24), Marker (3), SharpPencil (7).
     Legacy(Legacy),
-    /// AntsPipeline (8, 10, 11): FillAnts not traced. APPROX: not drawn.
+    /// AntsPipeline (8, 10, 11): FillAnts, white and black dashes (section 4.8).
     Ants,
     /// ClearPage (9) and 25 and above: "unhandled tool".
     None,
@@ -234,6 +234,63 @@ fn mask_pick(x: f32, y: f32) -> usize {
     k = k.wrapping_mul(0xd6e8feb86659fd93);
     k ^= k >> 32;
     (k & 3) as usize
+}
+
+/// x86 cvttss2si: truncation, 0x80000000 for NaN and out of range.
+fn cvttss2si(v: f32) -> i32 {
+    if v.is_finite() && v > -2147483904.0 && v < 2147483648.0 { v as i32 } else { i32::MIN }
+}
+
+/// FillAnts' scan (FUN_140b16460): rows from floor(y0) + 0.5 (+ 1.5 when the fraction is at
+/// least 0.5) while y <= the last row centre at or above y2 (floor(y2) + 0.5, or - 0.5 when the
+/// fraction is below 0.5); columns (int)(xl + 0.5) to (int)(xr - 0.5) inclusive; v taken at the
+/// first column centre and stepped by dv/dx only when `f` returns true (a written pixel).
+/// APPROX: the edges and v are evaluated per row, not accumulated in f32 as the app does.
+fn raster_ants(t: &[V; 3], w: usize, h: usize, mut f: impl FnMut(usize, usize, f32) -> bool) {
+    let det = (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y);
+    if det == 0.0 || !det.is_finite() {
+        return;
+    }
+    // The plane v = a x + b y + c.
+    let a = ((t[1].v[0] - t[0].v[0]) * (t[2].y - t[0].y) - (t[2].v[0] - t[0].v[0]) * (t[1].y - t[0].y)) / det;
+    let b = ((t[2].v[0] - t[0].v[0]) * (t[1].x - t[0].x) - (t[1].v[0] - t[0].v[0]) * (t[2].x - t[0].x)) / det;
+    let c = t[0].v[0] - a * t[0].x - b * t[0].y;
+    let ymin = t.iter().map(|v| v.y).fold(f32::INFINITY, f32::min);
+    let ymax = t.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
+    let mut yc = ymin.floor() + if ymin - ymin.floor() < 0.5 { 0.5 } else { 1.5 };
+    let yend = ymax.floor() + if ymax - ymax.floor() >= 0.5 { 0.5 } else { -0.5 };
+    while yc <= yend {
+        if yc >= 0.0 && (yc as usize) < h {
+            let mut xl = f32::INFINITY;
+            let mut xr = f32::NEG_INFINITY;
+            for i in 0..3 {
+                let (p, q) = (t[i], t[(i + 1) % 3]);
+                if (p.y <= yc && q.y >= yc) || (q.y <= yc && p.y >= yc) {
+                    if p.y == q.y {
+                        xl = xl.min(p.x.min(q.x));
+                        xr = xr.max(p.x.max(q.x));
+                    } else {
+                        let x = p.x + (yc - p.y) / (q.y - p.y) * (q.x - p.x);
+                        xl = xl.min(x);
+                        xr = xr.max(x);
+                    }
+                }
+            }
+            if xl <= xr {
+                let c0 = (xl + 0.5) as i64;
+                let c1 = (xr - 0.5) as i64;
+                let mut v = a * (c0 as f32 + 0.5 - xl) + (a * xl + b * yc + c);
+                for x in c0..=c1 {
+                    if x >= 0 && (x as usize) < w {
+                        if f(x as usize, yc as usize, v) {
+                            v += a;
+                        }
+                    }
+                }
+            }
+        }
+        yc += 1.0;
+    }
 }
 
 /// The legacy rasteriser FUN_140b1f130 (section 4.8): vertices sorted by y, rows from
@@ -336,6 +393,8 @@ enum Vary {
     ThresholdAndWidth,
     /// Legacy tessellator: (len 0.02 / S, 1.5 / S r side, T, 1.5 / S r).
     Legacy,
+    /// VaryingGenerator_WidthLength (1 / first width, 0) for the ants: (len f0, 0).
+    Ants { f0: f32 },
 }
 
 struct Tess {
@@ -354,6 +413,7 @@ impl Tess {
             Vary::WidthLength => [len * 0.01 / s, r * side, a[0], a[1], r],
             Vary::ThresholdAndWidth => [len * 0.02, 1.5 * r * side, a[0], 1.5 * r, r],
             Vary::Legacy => [len * 0.02 / s, 1.5 / s * r * side, a[0], 1.5 / s * r, r],
+            Vary::Ants { f0 } => [len * f0, 0.0, 0.0, 0.0, r],
         };
         V { x, y, v }
     }
@@ -600,8 +660,11 @@ impl<'a> Renderer<'a> {
             return;
         }
         let pipe = pipe(tool, color);
-        if matches!(pipe, Pipe::None | Pipe::Ants) {
+        if pipe == Pipe::None {
             return;
+        }
+        if pipe == Pipe::Ants {
+            return self.ants_line(line, &points);
         }
         if let Pipe::Legacy(kind) = pipe {
             return self.legacy_line(&points, kind, line_color(tool, color, line.argb.unwrap_or(0xff000000)));
@@ -781,6 +844,40 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// AntsPipeline (section 4.8): round join and cap; each point's width is (1 / S) x
+    /// (width_u16 x 0.25 x S + 0.75) pixels (FUN_140b03c60 case 6); the varying is arc length x
+    /// 1 / first width (factory FUN_140b2ace0, 0x140b2b20f). FillAnts paints each pixel once per
+    /// line, 0xffffffff or 0xff000000 (table 0x140e8ee40) by cvttss2si(v) & 1, v stepped only on
+    /// written pixels (0x140b16830-0x140b1685e). The line's colour is not used.
+    fn ants_line(&mut self, line: &Line, points: &[Point]) {
+        let s = self.xf.s() as f32;
+        let first_w = points.first().map_or(1.0, |q| q.width as f32 * 0.25);
+        let f0 = 1.0 / first_w;
+        let pts: Vec<P> = points
+            .iter()
+            .map(|q| {
+                let (x, y) = self.xf.map(q.x as f64, q.y as f64);
+                P { x: x as f32, y: y as f32, w: (1.0 / s) * (q.width as f32 * 0.25 * s + 0.75), a: [0.0, 0.0] }
+            })
+            .collect();
+        let mut t = Tess { vary: Vary::Ants { f0 }, join: Join::Round, cap: Cap::Round, s, out: Vec::new() };
+        t.run(&pts, s * line.starting_length.unwrap_or(0.0));
+        let (w, h) = (self.canvas.w, self.canvas.h);
+        let mut done = vec![false; w * h];
+        let px = &mut self.canvas.px;
+        for tri in &t.out {
+            raster_ants(tri, w, h, |x, y, v| {
+                let i = y * w + x;
+                if done[i] {
+                    return false;
+                }
+                done[i] = true;
+                px[i] = if cvttss2si(v) & 1 == 1 { 0xff000000 } else { 0xffffffff };
+                true
+            });
+        }
+    }
+
     /// The per-point feed (section 2.1 and 4.7).
     fn feed(&self, q: &Point, pipe: Pipe, s: f32, legacy: bool) -> P {
         let (x, y) = self.xf.map(q.x as f64, q.y as f64);
@@ -888,6 +985,26 @@ mod tests {
         assert_eq!(row.iter().rposition(|&b| b), Some(20));
         let col: Vec<bool> = (0..40).map(|y| c.px[y * 40 + 15] != 0xffffffff).collect();
         assert_eq!((col.iter().position(|&b| b), col.iter().rposition(|&b| b)), (Some(11), Some(20)));
+    }
+
+    /// A horizontal SelectionTool (11) line, width_u16 8 (first width 2) at S = 1: 2.75 px wide,
+    /// white and black every 2 px of arc length from the start, white first.
+    #[test]
+    fn ants_dash_period() {
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        let mut c = Canvas::new(60, 20, 0xff808080);
+        let mut l = line(11, 0, &[(10.0, 10.0), (50.0, 10.0)]);
+        if let Some(Sub { v: Points::V2(p), .. }) = &mut l.points {
+            p.iter_mut().for_each(|q| q.width = 8);
+        }
+        Renderer::new(&mut c, xf).line(&l, 11, 0);
+        let row: Vec<u32> = (10..30).map(|x| c.px[10 * 60 + x]).collect();
+        for (i, &p) in row.iter().enumerate() {
+            assert_eq!(p, if (i / 2) % 2 == 0 { 0xffffffff } else { 0xff000000 }, "x = {} in {row:x?}", i + 10);
+        }
+        let col: Vec<bool> = (0..20).map(|y| c.px[y * 60 + 30] != 0xff808080).collect();
+        // 8.625 to 11.375 holds the row centres 9.5 and 10.5.
+        assert_eq!(col.iter().filter(|&&b| b).count(), 2, "{col:?}");
     }
 
     #[test]
