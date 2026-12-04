@@ -705,7 +705,8 @@ pub struct Tree {
     /// The cloud's deletedImmutableAction (Synchronizer settings +0x1c), kept across runs.
     #[serde(default)]
     pub deleted_immutable_action: u8,
-    /// The tree metadata's lastSyncTimestamp: ms since the epoch when the tree was saved.
+    /// The tree metadata's lastSyncTimestamp: ms since the epoch when the run's batch started
+    /// (setupBatch's currentMSecsSinceEpoch at synchronizer +0xe0, saved by saveTree).
     #[serde(default)]
     pub last_sync: i64,
 }
@@ -1633,6 +1634,9 @@ impl Syncer {
         // No helper exists for None: the app never syncs ("m_config.protocolFlag !=
         // ProtocolFlag::None").
         ensure!(flag != ProtocolFlag::None, "no sync protocol in the user token's scopes");
+        // setupBatch (FUN_1401cb8f0): the batch's start time, which SavePreviousTree writes as
+        // the tree's lastSyncTimestamp (synchronizer +0xe0, sync-reports.md).
+        let batch_start = crate::sync_report::now_ms();
         // gentree LoadPreviousTreeAction, the run's first action, sets the sync phase to 1, so
         // progressCounts.state reads "Syncing" from here on.
         self.progress.reset();
@@ -2246,7 +2250,7 @@ impl Syncer {
                     next.order = tree_entries.iter().map(|(id, _)| id.clone()).collect();
                     next.entries = tree_entries.into_iter().collect();
                     next.cache = cache;
-                    return self.finish_run(next, flag, out);
+                    return self.finish_run(next, flag, out, batch_start);
                 }
                 let root_version = client_version.max(server.root_version);
                 let root_lines: Vec<Child> = lines.iter().map(|c| Child { hints: if root_version >= 4 { c.hints } else { 0x8000_0000 }, ..c.clone() }).collect();
@@ -2277,19 +2281,19 @@ impl Syncer {
             }
         }
         next.cache = cache;
-        self.finish_run(next, flag, out)
+        self.finish_run(next, flag, out, batch_start)
     }
 
     /// SavePreviousTree and Finished: clear INACTIVE outside Limited mode, save the tree, and
     /// list the entries left inactive (FinishedAction's list for the library).
-    fn finish_run(&mut self, mut next: Tree, flag: ProtocolFlag, mut out: Outcome) -> Result<Outcome> {
+    fn finish_run(&mut self, mut next: Tree, flag: ProtocolFlag, mut out: Outcome, batch_start: i64) -> Result<Outcome> {
         if flag != ProtocolFlag::Limited {
             for e in next.entries.values_mut() {
                 e.inactive = false;
             }
         }
         out.inactive = next.entries.iter().filter(|(_, e)| e.inactive).map(|(id, _)| id.clone()).collect();
-        next.last_sync = crate::sync_report::now_ms();
+        next.last_sync = batch_start;
         if let Err(e) = next.save(&self.tree_file) {
             // saveTree FUN_140284250: UnableToSaveTree with the error ("Failed to move to final
             // location" when the rename fails; rmclient's write_atomic error text otherwise).
