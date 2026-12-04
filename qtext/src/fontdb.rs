@@ -135,6 +135,9 @@ pub enum Unsupported {
     Spacing,
 }
 
+/// QWindowsFontDatabaseBase::familyForStyleHint(AnyStyle) (qwindowsfontdatabasebase.cpp:942-963).
+pub const FALLBACK_FAMILY: &str = "Tahoma";
+
 pub struct FontDb {
     pub mode: Mode,
     pub platform: Platform,
@@ -163,6 +166,21 @@ impl FontDb {
         let family = face.family.clone();
         self.faces.push(Registered { family: family.clone(), weight: face.weight, italic: face.italic, face: Arc::new(face) });
         Ok(family)
+    }
+
+    /// The Windows system fonts: every .ttf in `dir` (Windows' Fonts folder, or
+    /// scripts/windows-fonts.sh's), sorted by file name, each face named as DWrite names it.
+    pub fn add_system_dir(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ttf")))
+            .collect();
+        files.sort();
+        for f in files {
+            self.add_file(&f)?;
+        }
+        Ok(())
     }
 
     /// QFontDatabase::addApplicationFont for a file: family, weight and style as DWrite reads them.
@@ -222,11 +240,21 @@ impl FontDb {
         if spec.capitalization != 0 || spec.letter_spacing.is_some() || spec.word_spacing != 0.0 {
             return Err(Unsupported::Spacing);
         }
+        // QFontDatabasePrivate::load and findFont (qfontdatabase.cpp:2635-2905): the first family,
+        // then the rest of the list as fallBackFamilies, then the DirectWrite fallbacks, whose
+        // first installed entry is familyForStyleHint(AnyStyle), Tahoma: nothing in the HTML or
+        // CSS import sets a style hint or fixed pitch (docs/epub-port.md 1.4). Tahoma is on every
+        // Windows desktop, so the later fallbacks (extraTryFonts, every system family) are never
+        // reached there; without it registered (no Windows fonts given) this is an error.
         let family = spec
             .families
             .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(FALLBACK_FAMILY))
             .find(|f| self.faces.iter().any(|r| r.family.eq_ignore_ascii_case(f)))
-            .ok_or_else(|| Unsupported::Family(spec.families.clone()))?;
+            .ok_or_else(|| Unsupported::Family(spec.families.clone()))?
+            .to_string();
+        let family = &family;
         let best = self
             .faces
             .iter()
