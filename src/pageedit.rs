@@ -105,9 +105,21 @@ impl Open {
 }
 
 /// addPageWithTemplateAndPaperSizeFromPage as addNoteAction calls it (page-edits.md 3.1):
-/// template Blank at `pos` (the page count when out of range). Returns the new current page.
-pub fn add(lib: &Library, id: &str, pos: usize) -> Result<usize> {
-    add_sized(lib, id, pos, DEFAULT_PAPER)
+/// template Blank at `pos` (the page count when out of range), with the paper size of page
+/// `from` (doAddPage G:928839-928846: that page's scene size, stamped when it differs from
+/// 1404 x 1872; a page that does not load gives none). Returns the new current page.
+pub fn add(lib: &Library, id: &str, pos: usize, from: usize) -> Result<usize> {
+    let paper = page_paper(lib, id, from).unwrap_or(DEFAULT_PAPER);
+    add_sized(lib, id, pos, paper)
+}
+
+/// The paper size of page `index`'s scene, rounded as the SceneInfo writer rounds it.
+fn page_paper(lib: &Library, id: &str, index: usize) -> Option<(u32, u32)> {
+    let d = Open::new(lib, id).ok()?;
+    let page = d.edit.live().get(index)?.to_string();
+    let bytes = std::fs::read(d.folder(lib).join(format!("{}.rm", safe(&page).ok()?))).ok()?;
+    let (w, h) = crate::scene::Scene::from_file(&crate::lines::File::read(&bytes).ok()?).paper();
+    Some((w.round() as u32, h.round() as u32))
 }
 
 /// addPageWithTemplateAndPageSize with template Blank and an explicit paper size, as
@@ -532,9 +544,24 @@ mod tests {
         let l = live(&t.0);
         assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[2]))).unwrap(), wide);
         // After A, whose file has no root text, the worker's mode 1 holds.
-        assert_eq!(add(&lib, "D", 1).unwrap(), 1);
+        assert_eq!(add(&lib, "D", 1, 0).unwrap(), 1);
         let l = live(&t.0);
         assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[1]))).unwrap(), blank_page(&author, "Layer 1"));
+    }
+
+    #[test]
+    fn an_added_page_takes_the_reference_pages_paper_size() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        // C is a 954 x 1696 page; adding with C as the reference stamps that size.
+        std::fs::write(t.0.join("D").join("C.rm"), blank_page_sized(&author, "Layer 1", (954, 1696))).unwrap();
+        assert_eq!(add(&lib, "D", 3, 2).unwrap(), 3);
+        let l = live(&t.0);
+        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[3]))).unwrap(), blank_page_sized(&author, "Layer 1", (954, 1696)));
+        // A reference page that does not load gives no size.
+        assert_eq!(add(&lib, "D", 0, 0).unwrap(), 0);
+        let l = live(&t.0);
+        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[0]))).unwrap(), blank_page(&author, "Layer 1"));
     }
 
     #[test]
@@ -554,7 +581,7 @@ mod tests {
     fn add_upgrades_and_inserts() {
         let (t, author) = library();
         let lib = Library { dir: &t.0, author };
-        assert_eq!(add(&lib, "D", 1).unwrap(), 1);
+        assert_eq!(add(&lib, "D", 1, 0).unwrap(), 1);
         let c = content(&t.0);
         assert_eq!(c["formatVersion"], 2);
         assert_eq!(c["pageCount"], 4);

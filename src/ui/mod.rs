@@ -1928,7 +1928,9 @@ impl App {
         }
         let count = self.document.as_ref().map_or(0, |d| d.doc.pages.len());
         let pos = sel.last().map_or(count, |l| l + 1);
-        let Some(cur) = self.page_op("addPage", |lib| crate::pageedit::add(lib, &id, pos)) else { return };
+        // The paper size comes from the highest selected page, or the last page.
+        let from = sel.iter().max().copied().unwrap_or(count.saturating_sub(1));
+        let Some(cur) = self.page_op("addPage", |lib| crate::pageedit::add(lib, &id, pos, from)) else { return };
         if sel.is_empty() {
             // openPage(new, true): the overview hides and the document goes to the new page.
             let now = ctx.input(|i| i.time);
