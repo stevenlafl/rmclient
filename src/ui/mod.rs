@@ -1755,8 +1755,14 @@ impl App {
         let (id, new_page) = (bar.doc.clone(), bar.pages.iter().max().map_or(0, |p| p + 1));
         // FUN_14018e910: each page of the map in order, its lines through the formatter.
         let blocks: Vec<crate::hwc::Block> = out.pages.values().flat_map(|l| crate::hwc::blocks(l.clone())).collect();
-        let Some(doc) = self.document.as_mut().filter(|d| d.id == id) else { return };
-        let paper = doc.scene().map_or(crate::scene::DEFAULT_PAPER, |s| s.paper());
+        if self.document.as_ref().is_none_or(|d| d.id != id) {
+            return;
+        }
+        // addPageWithTemplateAndPageSize(SceneController.explicitPaperSize): that starts as an
+        // invalid QSizeF and only follows a size change the viewed scene emits (FUN_14043aa60 ->
+        // FUN_140441600; loading a page emits none), so for a document opened from disk no size
+        // is passed and the page is an unstamped 1404 x 1872 (docs/traces/handwriting.md 6).
+        let paper = crate::scene::DEFAULT_PAPER;
         let paper = (paper.0.round() as u32, paper.1.round() as u32);
         if self.page_op("addPage", |lib| crate::pageedit::add_converted(lib, &id, new_page, paper, &blocks)).is_some() {
             // The overview selects the new page; otherwise hwcFullPage.newPage is set and the
