@@ -28,12 +28,12 @@ const EMPTY_HASH: &str = "000000000000000000000000000000000000000000000000000000
 
 /// transaction.cpp shouldRetry's status table (0x141020360).
 const RETRY_STATUS: [u16; 7] = [408, 425, 429, 500, 502, 503, 504];
-/// Retry-After above this is not retried (FUN_14031ceb0); below 2 counts as 2.
+/// Retry-After above this is not retried (shouldRetry); FUN_14031ceb0 floors it at 2.
 const RETRY_AFTER_MAX: u64 = 180;
-/// Not the app's: shouldRetry allows 4 retries (transaction +0x180 < 4, FUN_14031f770) with
-/// 500 ms / 3 s / 10 s / 30 s delays plus jitter (docs/traces/sync-cloud.md row 13). Still
-/// 3 here with 2 << n s until the retry rework (ISSUES.md, Sync).
-const MAX_RETRIES: u32 = 3;
+/// shouldRetry stops once the transaction's count (+0x180) reaches 4 (FUN_14031f770).
+const MAX_RETRIES: u32 = 4;
+/// FUN_14031c600's base delays for retries 1 to 4 (0x140ff55f0), in ms.
+const RETRY_BASE_MS: [u64; 4] = [500, 3000, 10000, 30000];
 /// handleRedirect FUN_14031ef20 pushes each Location onto a list that starts empty and follows
 /// only while the list holds at most 4 (cmp $0x4 at 0x14031f0c1), so the 5th redirect fails.
 const MAX_REDIRECTS: u32 = 4;
@@ -145,6 +145,10 @@ pub struct Session {
     http2_off: std::sync::atomic::AtomicBool,
     /// The rate-limited state's deadline (sync+0x448, set while +0x450 is on).
     limited_until: std::sync::Mutex<Option<std::time::Instant>>,
+    /// http::Manager +0x140: per host, the time before which no request to it goes out. A
+    /// retry pushes it to the later of it and now, plus the retry delay; addTransaction
+    /// (FUN_1402f3330) holds every new request to that host until then.
+    host_holds: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 /// The process's Session.
@@ -155,7 +159,7 @@ pub fn session() -> std::sync::Arc<Session> {
 
 impl Default for Session {
     fn default() -> Self {
-        Self { limit: DEFAULT_JOBS.into(), running: 0.into(), wake: tokio::sync::Notify::new(), http2_off: false.into(), limited_until: None.into() }
+        Self { limit: DEFAULT_JOBS.into(), running: 0.into(), wake: tokio::sync::Notify::new(), http2_off: false.into(), limited_until: None.into(), host_holds: Default::default() }
     }
 }
 
@@ -269,6 +273,53 @@ impl Session {
     }
 }
 
+/// shouldRetry (FUN_14031daf0) for a reply with a status: the delay before re-sending, or
+/// None. `retries` is the count so far (reset by each followed redirect), `reader` whether the
+/// request streams its body to a reader (only blob downloads), `redirected` whether an
+/// authenticated request was redirected (ExpiredToken goes back to the original URL then).
+/// Returns the delay and whether it is the ExpiredToken case. docs/traces/sync-cloud.md row 13.
+pub fn retry_delay(retries: u32, reader: bool, reply: &Reply, redirected: bool) -> Option<(Duration, bool)> {
+    if retries >= MAX_RETRIES {
+        return None;
+    }
+    let table = || Duration::from_millis(retry_base(retries + 1, jitter()));
+    if reply.incomplete {
+        // "Failure during successful response, retry" unless a reader takes the body.
+        return (!reader).then(|| (table(), false));
+    }
+    if reply.ok() {
+        return None;
+    }
+    match reply.headers.get("retry-after").map(|v| v.as_bytes()) {
+        Some(v) => match std::str::from_utf8(v).ok().and_then(|s| s.parse::<i32>().ok()) {
+            Some(n) => {
+                let n = (n.max(2)) as u64;
+                (n <= RETRY_AFTER_MAX).then(|| (Duration::from_secs(n), false))
+            }
+            // Present but not a number: retried with the table delay, whatever the status.
+            None => Some((table(), false)),
+        },
+        None if RETRY_STATUS.contains(&reply.status) => Some((table(), false)),
+        None => {
+            let expired = reply.status == 400 && redirected && reply.body.windows(25).any(|w| w == b"<Code>ExpiredToken</Code>");
+            expired.then(|| (table(), true))
+        }
+    }
+}
+
+/// FUN_14031c600: retry n's base plus up to 10% of it, `r` in [0, 1).
+fn retry_base(n: u32, r: f64) -> u64 {
+    let base = RETRY_BASE_MS[(n.max(1) as usize - 1).min(3)];
+    base + (r * 0.1 * base as f64) as u64
+}
+
+/// A random number in [0, 1) (QRandomGenerator64::global in the app).
+fn jitter() -> f64 {
+    use std::hash::{BuildHasher, Hasher};
+    let x = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
 /// Redirect mode 2 (FUN_1403051a0) is set only by Upload/Download BlobJob, RootHashJob and
 /// SchemaJob: the blob and schema files and the root hash. CheckMissingFilesJob
 /// (/sync/v3/check-files), DownloadMissingHashesJob (/sync/v3/missing) and the sync report keep
@@ -301,6 +352,19 @@ pub struct Transport {
     pub batch: u32,
 }
 
+/// One request's fixed parts, as the job built it.
+struct Req<'a> {
+    method: &'a Method,
+    token: &'a str,
+    filename: Option<&'a str>,
+    extra: &'a [(&'a str, String)],
+    body: Option<&'a [u8]>,
+    /// Redirect mode 2.
+    follow: bool,
+    /// A reader callback takes the body (DownloadBlobJob).
+    reader: bool,
+}
+
 impl Transport {
     /// A Transport with a fresh Session.
     pub fn new(api: Api) -> Result<Self> {
@@ -329,6 +393,12 @@ impl Transport {
     }
 
     pub async fn send(&self, method: Method, path: &str, filename: Option<&str>, extra: &[(&str, String)], body: Option<Vec<u8>>) -> Result<Reply> {
+        self.send_with(method, path, filename, extra, body, false).await
+    }
+
+    /// `reader`: the request streams its body to a reader callback, as only DownloadBlobJob
+    /// does, so a body that breaks off is not retried here (the caller resumes it).
+    pub async fn send_with(&self, method: Method, path: &str, filename: Option<&str>, extra: &[(&str, String)], body: Option<Vec<u8>>, reader: bool) -> Result<Reply> {
         ensure!(path.starts_with('/'), "path must start with /");
         ensure!(method == Method::GET || writes_allowed(&self.cloud), "cloud writes are off (RMCLIENT_CLOUD_WRITES): refused {method} {path}");
         // The gateway host comes from the user token (its tectonic claim), so both are read
@@ -340,27 +410,8 @@ impl Transport {
         };
         base.set_path(path);
         self.auth.lock().await.check(&base)?;
-        let mut attempt = 0;
-        loop {
-            let reply = self.send_once(&method, base.clone(), &token, filename, extra, body.as_deref(), follows_redirects(path)).await?;
-            self.session.note_reply(reply.status, &reply.headers);
-            if RETRY_STATUS.contains(&reply.status) && attempt < MAX_RETRIES {
-                let after = reply.headers.get("retry-after").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
-                let wait = match after {
-                    Some(s) if s > RETRY_AFTER_MAX => {
-                        log::warn!("{path}: Retry-After: {s} exceeds max value {RETRY_AFTER_MAX}, no retrying");
-                        return Ok(reply);
-                    }
-                    Some(s) => s.max(2),
-                    None => 2u64 << attempt,
-                };
-                log::info!("{path}: re-scheduling because of the response status={} in {wait}s", reply.status);
-                attempt += 1;
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                continue;
-            }
-            return Ok(reply);
-        }
+        let req = Req { method: &method, token: &token, filename, extra, body: body.as_deref(), follow: follows_redirects(path), reader };
+        self.exchange(&req, base, path).await
     }
 
     /// SyncReport's POST /sync/reports/v1 (sendReports FUN_1402549a0): the bearer token and
@@ -382,57 +433,50 @@ impl Transport {
         r.ok().map(|r| r.status().as_u16()).filter(|s| !crate::api::redirect_refused(*s))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn send_once(&self, method: &Method, mut url: Url, token: &str, filename: Option<&str>, extra: &[(&str, String)], body: Option<&[u8]>, follow: bool) -> Result<Reply> {
+    /// Wait out the host's hold (http::Manager +0x140), if any.
+    async fn wait_host(&self, url: &Url) {
+        let until = self.session.host_holds.lock().unwrap().get(url.host_str().unwrap_or_default()).copied();
+        if let Some(t) = until {
+            tokio::time::sleep_until(t.into()).await;
+        }
+    }
+
+    /// onTransactionResponse (FUN_1402f3cb0) for one request: send, then shouldRetry, then
+    /// handleRedirect by the job's mode, then the reply. A retry re-sends the request as it
+    /// stands (the redirected URL, auth dropped if the host changed); each followed redirect
+    /// resets the retry count.
+    async fn exchange(&self, req: &Req<'_>, mut url: Url, path: &str) -> Result<Reply> {
         let mut auth = true;
         let mut range: Option<(u64, u64)> = None;
-        for redirects in 0..=MAX_REDIRECTS {
+        let mut redirects = 0u32;
+        let mut retries = 0u32;
+        // handleRedirect keeps the first URL of an authenticated request (+0x160).
+        let mut original: Option<Url> = None;
+        loop {
+            self.wait_host(&url).await;
             let mut rb = self
                 .http
-                .request(method.clone(), url.clone())
+                .request(req.method.clone(), url.clone())
                 .header("rm-sync-id", &self.sync_id)
                 .header("rm-batch-number", self.batch.to_string());
-            if let Some(f) = filename {
+            if let Some(f) = req.filename {
                 rb = rb.header("rm-filename", f);
             }
-            for (k, v) in extra {
+            for (k, v) in req.extra {
                 rb = rb.header(*k, v);
             }
             if let Some((lo, hi)) = range {
                 rb = rb.header("x-goog-content-length-range", format!("{lo},{hi}"));
             }
             if auth {
-                rb = rb.bearer_auth(token);
+                rb = rb.bearer_auth(req.token);
             }
-            if let Some(b) = body {
+            if let Some(b) = req.body {
                 rb = rb.body(b.to_vec());
             }
+            // No HTTP status: shouldRetry never retries it.
             let r = rb.send().await?;
             let status = r.status().as_u16();
-            if follow && (status == 302 || status == 303) {
-                ensure!(redirects < MAX_REDIRECTS, "Maximum number of redirections ({MAX_REDIRECTS}) exceeded");
-                let loc = r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default();
-                ensure!(!loc.is_empty(), "Redirection response with missing or empty Location header");
-                let next = url.join(loc).map_err(|_| anyhow!("Illegal redirection url {loc}"))?;
-                ensure!(next.host_str().is_some() && !next.path().is_empty(), "Illegal redirection url {next}");
-                ensure!(!(url.scheme() == "https" && next.scheme() != "https"), "Illegal redirection url {next}");
-                self.allowed(&next)?;
-                if let Some(v) = r.headers().get("x-goog-content-length-range").and_then(|v| v.to_str().ok()) {
-                    let (lo, hi) = v.split_once(',').context("bad x-goog-content-length-range")?;
-                    let (lo, hi): (u64, u64) = (lo.trim().parse()?, hi.trim().parse()?);
-                    if let Some(b) = body {
-                        ensure!((lo..=hi).contains(&(b.len() as u64)), "upload size {} outside {lo},{hi}", b.len());
-                    }
-                    range = Some((lo, hi));
-                }
-                if next.host_str() != url.host_str() || next.port_or_known_default() != url.port_or_known_default() {
-                    log::debug!("Remove authorization for request");
-                    auth = false;
-                }
-                url = next;
-                continue;
-            }
-            ensure!(!crate::api::redirect_refused(status), "redirect status {status} is not followed");
             let headers = r.headers().clone();
             let mut r = r;
             let mut body = Vec::new();
@@ -448,9 +492,79 @@ impl Transport {
                     }
                 }
             }
-            return Ok(Reply { status, headers, body, incomplete });
+            let reply = Reply { status, headers, body, incomplete };
+            self.session.note_reply(reply.status, &reply.headers);
+            if let Some((delay, expired)) = retry_delay(retries, req.reader, &reply, original.is_some()) {
+                if expired && let Some(o) = original.take() {
+                    // FUN_14031f890: back to the URL before the redirects, with auth.
+                    url = o;
+                    auth = true;
+                    range = None;
+                }
+                retries += 1;
+                log::info!("{path}: re-scheduling because of the response status={status} in {} ms", delay.as_millis());
+                self.hold(&url, delay);
+                continue;
+            }
+            if req.follow && (status == 302 || status == 303) {
+                // A missing Location or a malformed target returns 1 (retry) while the count
+                // is under 4, else 2 (http::Error 3).
+                let malformed = |what: String| -> Result<()> {
+                    ensure!(retries < MAX_RETRIES, "{what}");
+                    log::warn!("{what}");
+                    Ok(())
+                };
+                let loc = reply.headers.get("location").and_then(|v| v.to_str().ok()).unwrap_or_default();
+                if loc.is_empty() {
+                    malformed("Redirection response with missing or empty Location header".into())?;
+                    retries += 1;
+                    self.hold(&url, Duration::from_millis(retry_base(retries, jitter())));
+                    continue;
+                }
+                redirects += 1;
+                ensure!(redirects <= MAX_REDIRECTS, "Maximum number of redirections ({MAX_REDIRECTS}) exceeded");
+                let next = match url.join(loc) {
+                    Ok(n) if n.host_str().is_some_and(|h| !h.is_empty()) && !n.path().is_empty() => n,
+                    _ => {
+                        malformed(format!("Illegal redirection url {loc}"))?;
+                        retries += 1;
+                        self.hold(&url, Duration::from_millis(retry_base(retries, jitter())));
+                        continue;
+                    }
+                };
+                ensure!(!(url.scheme() == "https" && next.scheme() != "https"), "Illegal redirection url {next}");
+                self.allowed(&next)?;
+                if let Some(v) = reply.headers.get("x-goog-content-length-range").and_then(|v| v.to_str().ok()) {
+                    let (lo, hi) = v.split_once(',').context("bad x-goog-content-length-range")?;
+                    let (lo, hi): (u64, u64) = (lo.trim().parse()?, hi.trim().parse()?);
+                    if let Some(b) = req.body {
+                        ensure!((lo..=hi).contains(&(b.len() as u64)), "upload size {} outside {lo},{hi}", b.len());
+                    }
+                    range = Some((lo, hi));
+                }
+                if original.is_none() && auth {
+                    original = Some(url.clone());
+                }
+                if next.host_str() != url.host_str() || next.port_or_known_default() != url.port_or_known_default() {
+                    log::debug!("Remove authorization for request");
+                    auth = false;
+                }
+                url = next;
+                retries = 0;
+                continue;
+            }
+            ensure!(!crate::api::redirect_refused(status), "redirect status {status} is not followed");
+            return Ok(reply);
         }
-        unreachable!()
+    }
+
+    /// FUN_1402f4640 / onTransactionResponse: the host's hold becomes the later of it and now,
+    /// plus `delay`, and the retry waits for it.
+    fn hold(&self, url: &Url, delay: Duration) {
+        let mut holds = self.session.host_holds.lock().unwrap();
+        let now = std::time::Instant::now();
+        let e = holds.entry(url.host_str().unwrap_or_default().to_owned()).or_insert(now);
+        *e = (*e).max(now) + delay;
     }
 }
 
@@ -1209,7 +1323,7 @@ async fn fetch_blob(t: &Transport, c: &Child, rep: &mut Reports) -> Result<Vec<u
     let mut crc_retry = false;
     loop {
         let extra: Vec<(&str, String)> = mismatch.iter().map(|m| ("rm-sha256-mismatch", m.clone())).collect();
-        let mut r = t.send(Method::GET, &path, Some(&c.name), &extra, None).await?;
+        let mut r = t.send_with(Method::GET, &path, Some(&c.name), &extra, None, true).await?;
         if !r.ok() {
             return Err(r.error().into());
         }
@@ -1229,7 +1343,7 @@ async fn fetch_blob(t: &Transport, c: &Child, rep: &mut Reports) -> Result<Vec<u
             }
             last = got;
             attempts += 1;
-            r = t.send(Method::GET, &path, Some(&c.name), &[("range", format!("bytes={got}-"))], None).await?;
+            r = t.send_with(Method::GET, &path, Some(&c.name), &[("range", format!("bytes={got}-"))], None, true).await?;
             if !r.ok() {
                 return Err(r.error().into());
             }
@@ -2392,6 +2506,72 @@ fn entry_files(library: &Path, id: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// handleRedirect follows 4 redirects; the 5th 302 fails the request.
+    #[tokio::test]
+    async fn the_fifth_redirect_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = l.accept().await else { return };
+                let k = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf).await;
+                let reply = format!("HTTP/1.1 302 Found\r\nlocation: http://{addr}/sync/v3/files/hop{k}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                let _ = c.write_all(reply.as_bytes()).await;
+            }
+        });
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+        let mut api = Api::new(crate::api::Cloud::Bench(base), "d".into(), None).unwrap();
+        api.set_user_token(Some(crate::api::UserToken { raw: "t".into(), exp: i32::MAX as i64, tectonic: None }));
+        let t = Transport::new(api).unwrap();
+        let Err(e) = t.send(Method::GET, "/sync/v3/files/abc", None, &[], None).await else { panic!("a 5th redirect was followed") };
+        assert!(format!("{e:#}").contains("Maximum number of redirections"), "{e:#}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 5);
+        // check-files keeps mode 0: the first 302 already fails it.
+        count.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(t.send(Method::GET, "/sync/v3/missing", None, &[], None).await.is_err());
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn retry_delay_follows_should_retry() {
+        let reply = |status: u16, ra: Option<&str>, body: &[u8], incomplete: bool| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let Some(v) = ra {
+                headers.insert("retry-after", v.parse().unwrap());
+            }
+            Reply { status, headers, body: body.to_vec(), incomplete }
+        };
+        let ms = |d: Option<(Duration, bool)>| d.map(|(d, _)| d.as_millis() as u64);
+        // The table, retries 1 to 4, each base plus up to 10%.
+        for (n, base) in [(0, 500), (1, 3000), (2, 10000), (3, 30000)] {
+            let d = ms(retry_delay(n, false, &reply(503, None, b"", false), false)).unwrap();
+            assert!((base..base + base / 10).contains(&d), "retry {n}: {d}");
+        }
+        // The 5th retry is not sent.
+        assert_eq!(retry_delay(4, false, &reply(503, None, b"", false), false), None);
+        // Not in the table, no Retry-After: no retry; success never.
+        assert_eq!(retry_delay(0, false, &reply(404, None, b"", false), false), None);
+        assert_eq!(retry_delay(0, false, &reply(200, Some("5"), b"", false), false), None);
+        // Retry-After on any failing status, floored at 2, over 180 refused.
+        assert_eq!(ms(retry_delay(0, false, &reply(404, Some("1"), b"", false), false)), Some(2000));
+        assert_eq!(ms(retry_delay(0, false, &reply(503, Some("180"), b"", false), false)), Some(180000));
+        assert_eq!(retry_delay(0, false, &reply(503, Some("181"), b"", false), false), None);
+        // A Retry-After that is not a number: retried with the table delay.
+        assert!(ms(retry_delay(0, false, &reply(404, Some("soon"), b"", false), false)).is_some_and(|d| (500..550).contains(&d)));
+        // A body that breaks off after the status: retried unless a reader takes it.
+        assert!(retry_delay(0, false, &reply(200, None, b"", true), false).is_some());
+        assert_eq!(retry_delay(0, true, &reply(200, None, b"", true), false), None);
+        // ExpiredToken on a redirected authenticated request.
+        let expired = reply(400, None, b"<Error><Code>ExpiredToken</Code></Error>", false);
+        assert!(matches!(retry_delay(0, false, &expired, true), Some((_, true))));
+        assert_eq!(retry_delay(0, false, &expired, false), None);
+    }
+
     use super::*;
 
     #[test]
