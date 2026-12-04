@@ -43,6 +43,24 @@ struct Anchor {
     origin_x: Option<f32>,
 }
 
+/// The paper size a SceneInfo block gives the scene, as the reader FUN_1409ef220 resolves it:
+/// lwwPaperSizeF (field 8) when its timestamp's counter is not 0, else paperSizeF (field 7) when
+/// both sides are above 0, else paperSize (field 5) when both are at least 1, else none.
+pub fn info_paper(s: &crate::lines::SceneInfo) -> Option<(f64, f64)> {
+    if let Some(l) = &s.lww_paper_size_f
+        && l.timestamp.is_some_and(|t| t.counter & 0xffff_ffff_ffff != 0)
+    {
+        return l.value.as_ref().map(|v| (v.v[0], v.v[1]));
+    }
+    if let Some(f) = &s.paper_size_f
+        && f.v[0] > 0.0
+        && f.v[1] > 0.0
+    {
+        return Some((f.v[0], f.v[1]));
+    }
+    s.paper_size.as_ref().filter(|p| p.v[0] as i32 >= 1 && p.v[1] as i32 >= 1).map(|p| (p.v[0] as f64, p.v[1] as f64))
+}
+
 impl Scene {
     pub fn from_file(f: &File) -> Scene {
         let mut visible = HashMap::new();
@@ -87,9 +105,7 @@ impl Scene {
                     if let Some(v) = s.background_visible.as_ref().and_then(|l| l.value) {
                         background_visible = v != 0;
                     }
-                    if let Some(p) = &s.paper_size {
-                        paper_size = Some((p.v[0] as f64, p.v[1] as f64));
-                    }
+                    paper_size = info_paper(s).or(paper_size);
                 }
                 BlockBody::Item(i) => {
                     if let Some(p) = i.parent {
@@ -441,6 +457,37 @@ fn epub_tile(e: &EpubPage, tile: &mut Canvas, xf: Xform) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_info_paper_follows_the_readers_fallbacks() {
+        use crate::lines::{Lww, SceneInfo, Sub};
+        let id = |counter| Some(Id { author: 1, counter });
+        let lww = |ts, v: [f64; 2]| Some(Lww { timestamp: ts, value: Some(Sub { v, extra: vec![] }), extra: vec![] });
+        let info = |p: Option<[u32; 2]>, f: Option<[f64; 2]>, l| SceneInfo {
+            current_layer: None,
+            background_visible: None,
+            root_document_visible: None,
+            paper_size: p.map(|v| Sub { v, extra: vec![] }),
+            extended_content_rect: None,
+            paper_size_f: f.map(|v| Sub { v, extra: vec![] }),
+            lww_paper_size_f: l,
+            preferred_layout: None,
+            extra: vec![],
+        };
+        // A stamped register wins over the other two.
+        let s = info(Some([1404, 1872]), Some([1404.0, 1872.0]), lww(id(14), [954.0, 1696.0]));
+        assert_eq!(info_paper(&s), Some((954.0, 1696.0)));
+        // A register with counter 0 (whatever the author) falls back to paperSizeF.
+        let s = info(Some([1404, 1872]), Some([1620.0, 2160.0]), lww(id(0), [954.0, 1696.0]));
+        assert_eq!(info_paper(&s), Some((1620.0, 2160.0)));
+        // Only paperSize: an older page.
+        let s = info(Some([954, 1696]), None, None);
+        assert_eq!(info_paper(&s), Some((954.0, 1696.0)));
+        // A zero paperSizeF is skipped for paperSize; nothing usable gives none.
+        let s = info(Some([954, 1696]), Some([0.0, 0.0]), None);
+        assert_eq!(info_paper(&s), Some((954.0, 1696.0)));
+        assert_eq!(info_paper(&info(Some([0, 0]), None, None)), None);
+    }
 
     /// docs/traces/anchors.md section 6: Vertical anchors keep origin_x; y is the baseline of
     /// the anchor character's line (234 + 4 + 29.6, then 45.552 + 24 per plain line). Needs
