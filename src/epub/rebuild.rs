@@ -28,6 +28,9 @@ pub fn language_direction(language: &str) -> i32 {
 struct Styles {
     by_url: Vec<(Url, String)>,
     list: Vec<String>,
+    /// Manifest href and rewritten text of each stylesheet, and the book fonts that loaded.
+    by_href: Vec<(String, String)>,
+    font_paths: Vec<String>,
 }
 
 /// FUN_1406e94b0 with FUN_1406e7440 per stylesheet: read as fromLocal8Bit, its @font-face fonts
@@ -65,7 +68,12 @@ fn styles(book: &Book, text_scale: f64, db: &mut FontDb) -> Styles {
         let n: i32 = texts.iter_mut().map(|t| css::replace_aliases(t, &fonts)).sum();
         log::debug!("fonts loaded, replaced {n} occurences in {} css", texts.len());
     }
-    Styles { by_url: book.stylesheets.iter().map(|h| Url::parse(h)).zip(texts.iter().cloned()).collect(), list: texts }
+    Styles {
+        by_url: book.stylesheets.iter().map(|h| Url::parse(h)).zip(texts.iter().cloned()).collect(),
+        by_href: book.stylesheets.iter().cloned().zip(texts.iter().cloned()).collect(),
+        font_paths: fonts.iter().map(|f| f.path.clone()).collect(),
+        list: texts,
+    }
 }
 
 /// The fragment's QTextDocument resources: loadResource(StyleSheetResource) (FUN_140713f70)
@@ -157,10 +165,29 @@ fn image_sizes(doc: &qtext::document::Document, book: &Book, href: &str, svgs: &
     Ok(out)
 }
 
+/// One spine item as rebuild handed it to qtext, for comparing against the app's Qt
+/// (examples/epub_compare.rs).
+pub struct Chapter<'a> {
+    pub href: &'a str,
+    /// What setHtml got: the item after load.rs's copy and rewrites.
+    pub html: &'a str,
+    pub doc: &'a qtext::document::Document,
+    pub layout: &'a std::result::Result<qtext::layout::DocumentLayout, qtext::layout::Unsupported>,
+    /// Every manifest stylesheet's href and rewritten text, as loadResource serves them.
+    pub stylesheets: &'a [(String, String)],
+    /// Archive paths of the @font-face fonts that loaded.
+    pub fonts: &'a [String],
+}
+
 /// FUN_1406ea660 for a desktop import. `db` holds the app's fonts (FontDb::app_fonts); the
 /// book's @font-face fonts are added to it. Err when qtext cannot lay out a fragment the way Qt
 /// would (an unported feature), since the page count would then be wrong.
 pub fn rebuild(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>) -> Result<Index> {
+    rebuild_with(book, base_db, &mut |_| {})
+}
+
+/// rebuild, showing `observe` every spine item once it is laid out (or refused).
+pub fn rebuild_with(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, observe: &mut dyn FnMut(&Chapter)) -> Result<Index> {
     let settings = qtext::app::Settings {
         direction: language_direction(book.metadata.get("language").map_or("", String::as_str)),
         ..Default::default()
@@ -201,7 +228,9 @@ pub fn rebuild(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>) -> Re
         let metrics = qtext::css_glue::AppMetrics::new(base_db().context("app fonts")?);
         let mut doc = qtext::app::build_document(&html, &res, &settings, Box::new(metrics)).map_err(|e| anyhow!("{href}: setHtml: {e:?}"))?;
         doc.image_sizes = image_sizes(&doc, book, &href, &loaded.svgs, page).map_err(|e| anyhow!("{href}: {e}"))?;
-        let layout = qtext::layout::layout(&doc, &mut db).map_err(|e| anyhow!("{href}: layout: {e:?}"))?;
+        let layout = qtext::layout::layout(&doc, &mut db);
+        observe(&Chapter { href: &href, html: &html, doc: &doc, layout: &layout, stylesheets: &styles.by_href, fonts: &styles.font_paths });
+        let layout = layout.map_err(|e| anyhow!("{href}: layout: {e:?}"))?;
         let block_count = doc.blocks.len() as i32;
         let page_count = layout.page_count;
         for node in toc.values() {

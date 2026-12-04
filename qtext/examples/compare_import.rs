@@ -10,25 +10,7 @@
 mod oracle;
 use qtext::font::Mode;
 use qtext::fontdb::{FontDb, Platform};
-use qtext::format::Format;
 use serde_json::Value as J;
-
-/// A format as the oracle dumps it: properties by id. The root frame's ObjectIndex is left out:
-/// the oracle dumps it after layout created the frame, the port models only list indices.
-fn normal(f: &Format) -> (i32, Vec<(u32, qtext::format::Value)>) {
-    let mut p: Vec<_> = f.props.iter().filter(|(k, _)| !(*k == 0 && f.format_type == qtext::format::format_type::FRAME)).cloned().collect();
-    p.sort_by_key(|(k, _)| *k);
-    (f.format_type, p)
-}
-
-fn show(f: &Format) -> String {
-    let (t, p) = normal(f);
-    let mut s = format!("type {t}");
-    for (k, v) in p {
-        s += &format!(" {k:#x}={v:?}");
-    }
-    s
-}
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -56,59 +38,7 @@ fn main() {
         }
     };
 
-    let mut bad = 0;
-    let mut report = |what: String| {
-        bad += 1;
-        if bad <= 12 {
-            println!("{what}");
-        }
-    };
-    if normal(&qt.root_frame) != normal(&port.root_frame) {
-        report(format!("root frame:\n  qt   {}\n  port {}", show(&qt.root_frame), show(&port.root_frame)));
-    }
-    if qt.blocks.len() != port.blocks.len() {
-        report(format!("blocks: qt {}, port {}", qt.blocks.len(), port.blocks.len()));
-    }
-    for (i, (q, p)) in qt.blocks.iter().zip(&port.blocks).enumerate() {
-        if q.text != p.text {
-            report(format!(
-                "block {i} text:\n  qt   {:?}\n  port {:?}",
-                String::from_utf16_lossy(&q.text),
-                String::from_utf16_lossy(&p.text)
-            ));
-        }
-        if normal(&q.format) != normal(&p.format) {
-            report(format!("block {i} format:\n  qt   {}\n  port {}", show(&q.format), show(&p.format)));
-        }
-        if normal(&q.char_format) != normal(&p.char_format) {
-            report(format!("block {i} char format:\n  qt   {}\n  port {}", show(&q.char_format), show(&p.char_format)));
-        }
-        let qo = qt.object_for_format(&q.format).map(normal);
-        let po = port.object_for_format(&p.format).map(normal);
-        if qo != po {
-            report(format!("block {i} list object:\n  qt   {qo:?}\n  port {po:?}"));
-        }
-        if q.sep != p.sep {
-            report(format!("block {i} separator: qt {:#x}, port {:#x}", q.sep, p.sep));
-        }
-        let qt_t = qt.object_for_format(&q.char_format).map(normal);
-        let port_t = port.object_for_format(&p.char_format).map(normal);
-        if qt_t != port_t {
-            report(format!("block {i} table object:\n  qt   {qt_t:?}\n  port {port_t:?}"));
-        }
-        let qr: Vec<_> = q.ranges.iter().map(|(s, l, f)| (*s, *l, normal(f))).collect();
-        let pr: Vec<_> = p.ranges.iter().map(|(s, l, f)| (*s, *l, normal(f))).collect();
-        if qr != pr {
-            let mut s = format!("block {i} ranges:");
-            for (s0, l, f) in &q.ranges {
-                s += &format!("\n  qt   {s0}+{l} {}", show(f));
-            }
-            for (s0, l, f) in &p.ranges {
-                s += &format!("\n  port {s0}+{l} {}", show(f));
-            }
-            report(s);
-        }
-    }
+    let bad = oracle::diff_model(&qt, &port);
     let model_ok = bad == 0;
     println!("model: {} blocks, {bad} differ", qt.blocks.len());
 

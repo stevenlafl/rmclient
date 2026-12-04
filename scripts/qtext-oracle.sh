@@ -31,6 +31,11 @@
 # font (the main prefix sees all of the host's). QTEXT_ORACLE_FAMILIES=1 adds Qt's family list,
 # with each family's writing systems, to the layout output.
 #
+# A book chapter in layout mode: QTEXT_ORACLE_RESOURCES=<dir> holds resources.tsv ("kind TAB url
+# TAB file" lines: css, image or font, file relative to <dir>), which the oracle adds as the
+# app's loadResource and font loading would serve them, and QTEXT_ORACLE_BASE=<href> is the
+# fragment document's baseUrl (client/examples/epub_compare.rs writes both).
+#
 # Mode A: every screen at 100%, devicePixelRatio 1, so DWrite full hinting (whole-pixel advances).
 # Mode B: a screen above 100%; QT_SCALE_FACTOR=1.25 gives devicePixelRatio 1.25 with the app's
 # PassThrough rounding, so design metrics in 26.6 fixed point. opts is the
@@ -66,8 +71,10 @@ if [[ -n ${QTEXT_ORACLE_FONTS:-} ]]; then
         "$fonts" "$work/fccache" >"$work/fonts.conf"
     export FONTCONFIG_FILE=$work/fonts.conf
 fi
+resources=
+[[ -n ${QTEXT_ORACLE_RESOURCES:-} ]] && resources=$(winpath "$QTEXT_ORACLE_RESOURCES")
 run() {
-    (cd "$work" && WINEPREFIX=$prefix WINEDEBUG=-all WINEDLLOVERRIDES=$overrides \
+    (cd "$work" && QTEXT_ORACLE_RESOURCES=$resources WINEPREFIX=$prefix WINEDEBUG=-all WINEDLLOVERRIDES=$overrides \
         WINEPATH="Z:${app//\//\\}" QTEXT_ORACLE_PLATFORMS="Z:${app//\//\\}\\platforms" \
         QTEXT_ORACLE_SCALE_FACTOR=${scale:-} QTEXT_ORACLE_DIRECTION=${direction:-0} \
         QTEXT_ORACLE_PLUGINS=${plugins:-} \
