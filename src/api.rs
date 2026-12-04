@@ -501,18 +501,15 @@ pub fn http_error_text(code: u8) -> &'static str {
 /// The http::Error a transport failure corresponds to, by the Qt backend's map
 /// (calculateReplyStatus FUN_140333fc0, docs/traces/sync-cloud.md row 13): host not found 2,
 /// TLS with an expired or not-yet-valid certificate 6, other TLS 7, anything else 10.
-/// reqwest's errors are matched to those classes by their text. The timeout case is not in
-/// that map (Qt's TimeoutError gives 10 there); 8 "connecting timeout" is set by a path not yet
-/// traced, so rmclient keeps 8 for a timeout until it is.
+/// reqwest's errors are matched to those classes by their text. A timeout is 10 too: the app's
+/// timeouts are Qt's transfer timeout (QNetworkRequest::setTransferTimeout, _global.c:559030),
+/// whose abort is a Qt error the map sends to 10 (row 13).
 pub fn net_error(e: &anyhow::Error) -> u8 {
     let chain = format!("{e:#}").to_lowercase();
-    let timeout = e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout));
     if chain.contains("certificate") && (chain.contains("expired") || chain.contains("not valid yet") || chain.contains("notvalidyet")) {
         6
     } else if chain.contains("certificate") || chain.contains("tls") || chain.contains("handshake") {
         7
-    } else if timeout {
-        8
     } else if chain.contains("dns") || chain.contains("lookup") {
         2
     } else {
@@ -635,6 +632,17 @@ mod tests {
 
     /// device/new goes out as the app sends it: Qt's indented JSON, keys sorted, with
     /// content-type application/json (bytes from PyQt6's QJsonDocument::toJson(Indented)).
+    #[tokio::test]
+    async fn a_timed_out_request_is_an_unspecified_network_error() {
+        // Qt's transfer timeout aborts with a Qt error the app's map gives 10, not 8.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let e = reqwest::Client::new().get(url).timeout(std::time::Duration::from_millis(100)).send().await.unwrap_err();
+        assert!(e.is_timeout());
+        assert_eq!(net_error(&e.into()), 10);
+        drop(l);
+    }
+
     #[tokio::test]
     async fn device_new_body_is_qt_indented_json() {
         use std::io::{Read, Write};
