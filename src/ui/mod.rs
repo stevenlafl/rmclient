@@ -770,7 +770,8 @@ impl App {
     /// The app's edit methods set the entry's store-on-unlock flag; the unlock runs
     /// storeChangesAndUpload, whose 0 ms entryUploadTimer emits Entry::uploadRequested, which
     /// Backend and Library forward as entryUploadRequested(id) to requestEntrySync
-    /// (docs/traces/document-open.md 4). So an edit is synced on the next event-loop pass.
+    /// (docs/traces/document-open.md 4). So the entry sync is requested on the next event-loop
+    /// pass; the helper then starts it about 100 ms later (ISSUES.md, Sync).
     fn edit(&mut self, what: &str, f: impl FnOnce(&std::path::Path, &[crate::library::Entry]) -> anyhow::Result<()>) {
         let Some(dir) = self.library_dir.clone() else { return };
         if !self.writable {
