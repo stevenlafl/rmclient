@@ -370,7 +370,8 @@ pub struct App {
     /// it and its page overview with page 1 selected; `overview-dup:<id>` then duplicates that
     /// page and `overview-delete:<id>` asks to delete it; `convert:<id>` opens it and presses
     /// Convert to text; `convert-overview:<id>` opens its page overview with the current page
-    /// selected and presses Convert there. `settings` opens the Settings sheet.
+    /// selected and presses Convert there. `settings` opens the Settings sheet; `new-notebook`
+    /// opens the New notebook dialog.
     auto_open: Option<String>,
 }
 
@@ -840,6 +841,10 @@ impl App {
     /// (docs/traces/document-open.md 4). So the entry sync is requested on the next event-loop
     /// pass; the helper then starts it about 100 ms later (ISSUES.md, Sync).
     fn edit(&mut self, what: &str, f: impl FnOnce(&std::path::Path, &[crate::library::Entry]) -> anyhow::Result<()>) {
+        self.edit_upload(what, f, true);
+    }
+
+    fn edit_upload(&mut self, what: &str, f: impl FnOnce(&std::path::Path, &[crate::library::Entry]) -> anyhow::Result<()>, upload: bool) {
         let Some(dir) = self.library_dir.clone() else { return };
         if !self.writable {
             // Not the app's behaviour: rmclient's own gate until cloud writes are turned on.
@@ -860,6 +865,7 @@ impl App {
         let mut ids: Vec<String> = self.entries.iter().filter(|e| !before.contains(e)).map(|e| e.id.clone()).collect();
         ids.extend(before.iter().filter(|b| !self.entries.iter().any(|e| e.id == b.id)).map(|b| b.id.clone()));
         if let Some(tx) = self.sync_kick.as_ref().and_then(|k| k.lock().unwrap().clone())
+            && upload
             && !ids.is_empty()
         {
             tx.send(crate::sync::Request { logout: false, entries: ids }).ok();
@@ -1476,6 +1482,9 @@ impl App {
         if hook.as_deref() == Some("settings") {
             self.auto_open = None;
             self.settings.show();
+        } else if hook.as_deref() == Some("new-notebook") {
+            self.auto_open = None;
+            self.run(&ctx, A::CreateNew);
         } else if let Some(h) = hook {
             let (mode, id) = match h.split_once(':') {
                 Some((m @ ("export" | "select" | "view-export" | "overview" | "overview-dup" | "overview-delete" | "convert" | "convert-overview"), i)) => (m, i.to_owned()),
@@ -1609,7 +1618,7 @@ impl App {
             self.quiet_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, id, p));
             last = p as i64;
         }
-        self.quiet_edit("updateLastOpened", |d| crate::library::edit::document_opened(d, id));
+        self.local_edit("updateLastOpened", |d| crate::library::edit::document_opened(d, id));
         let now = ctx.input(|i| i.time);
         self.release_document();
         let mut view = document::DocumentView::open(&dir, id, &e.name, last, now, password);
@@ -1701,6 +1710,17 @@ impl App {
             return;
         }
         self.edit(what, |d, _| f(d));
+    }
+
+    /// A document write with no upload request: `.metadata` only marked dirty in the app, which
+    /// goes up with the entry's next store (document-open.md 4: updateLastOpened takes no lock
+    /// and requests nothing).
+    fn local_edit(&mut self, what: &str, f: impl FnOnce(&std::path::Path) -> anyhow::Result<()>) {
+        if !self.writable {
+            log::info!("{what}: skipped, cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            return;
+        }
+        self.edit_upload(what, |d, _| f(d), false);
     }
 
     fn document_screen(&mut self, ui: &mut egui::Ui) {
@@ -3237,10 +3257,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// NamingDialog's New notebook (docs/traces/new-notebook.md): createDocument writes the
-    /// constructor's `.content` at format 2 and `.metadata`, no `.rm`; the template task sets
-    /// the first page's template to Blank; the view opens with that page held and deferred,
-    /// and the store set writes it.
+    /// NamingDialog's New notebook (docs/traces/new-notebook.md), driven through the dialog:
+    /// createDocument writes the constructor's `.content` at format 2 and `.metadata`, no
+    /// `.rm`, with one upload request; the template task sets the first page to Blank with a
+    /// second; the view opens with that page held and deferred; the store set writes it and
+    /// close uploads it with lastOpenedPage 0. A stored Settings.paperSize stamps the page.
     #[test]
     fn new_notebook_follows_create_document() {
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
@@ -3253,33 +3274,72 @@ mod tests {
         let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_sync_kick(Arc::new(Mutex::new(Some(ktx))));
         app.paper = (1404, 1872);
         app.client_edit = true;
+        let mut uploads = |krx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::sync::Request>| {
+            let mut n = 0;
+            while let Ok(r) = krx.try_recv() {
+                assert_eq!(r.entries.len(), 1);
+                n += 1;
+            }
+            n
+        };
         app.run(&ctx, A::CreateNew);
         assert_eq!((app.dialog, app.naming_text.as_str(), app.naming_cover), (Some(Dialog::Naming("New notebook")), "Notebook", -1));
-        app.create_notebook(&ctx, "Notebook", "", 0);
+        // The dialog: one frame to focus the field, then `First page` and Enter.
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        app.naming_cover = 0;
+        ctx.run_ui(egui::RawInput { screen_rect: screen, events: vec![enter], ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        assert_eq!(app.dialog, None, "Create");
         let d = app.document.as_ref().expect("the view opens");
         let (id, page) = (d.id.clone(), d.doc.pages[0].0.clone());
+        assert_eq!(uploads(&mut krx), 2, "createDocument's collapsed store, then the template task's");
         let c: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.content"))).unwrap()).unwrap();
+        let keys: Vec<&str> = c.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "cPages", "coverPageNumber", "customZoomCenterX", "customZoomCenterY", "customZoomOrientation", "customZoomPageHeight",
+                "customZoomPageWidth", "customZoomScale", "documentMetadata", "extraMetadata", "fileType", "fontName", "formatVersion",
+                "lineHeight", "orientation", "pageCount", "pageTags", "sizeInBytes", "tags", "textAlignment", "textScale", "zoomMode",
+            ]
+        );
         assert_eq!((c["fileType"].as_str(), c["formatVersion"].as_i64(), c["pageCount"].as_i64()), (Some("notebook"), Some(2), Some(1)));
         assert_eq!((c["coverPageNumber"].as_i64(), c["orientation"].as_str()), (Some(0), Some("portrait")));
-        assert!(c.get("pages").is_none() && c.get("redirectionPageMap").is_none());
         let p = &c["cPages"]["pages"][0];
         assert_eq!(p["id"], page.as_str());
         assert_eq!(p["template"], serde_json::json!({"timestamp": "1:1", "value": "Blank"}));
         assert_eq!(c["cPages"]["lastOpened"], serde_json::json!({"timestamp": "0:0", "value": ""}), "the rebuild had lastOpenedPage -1");
-        let m: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.metadata"))).unwrap()).unwrap();
+        assert!(!dir.join(format!("{id}.pagedata")).exists());
+        let meta = || -> serde_json::Value { serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.metadata"))).unwrap()).unwrap() };
+        let m = meta();
         assert_eq!((m["type"].as_str(), m["visibleName"].as_str(), m["parent"].as_str()), (Some("DocumentType"), Some("Notebook"), Some("")));
+        assert_eq!((m["lastOpenedPage"].as_i64(), m["new"].as_bool(), m["source"].as_str()), (Some(-1), Some(false), Some("")));
         let rm = dir.join(&id).join(format!("{page}.rm"));
         assert!(!rm.exists(), "createDocument writes no page file");
+        let d = app.document.as_ref().unwrap();
         assert_eq!((d.stores.as_slice(), d.doc.pending.contains_key(&page)), (std::slice::from_ref(&page), true));
-        let mut n = 0;
-        while let Ok(r) = krx.try_recv() {
-            assert_eq!(r.entries, [id.clone()]);
-            n += 1;
-        }
-        assert!(n >= 2, "createDocument's store, then the template task's");
-        app.document_timers(&ctx, 10.0);
+        let due = d.stores_due.expect("the store set's timer");
+        app.document_timers(&ctx, due);
         assert_eq!(std::fs::read(&rm).unwrap(), crate::pageedit::blank_page(&app.author, "Layer 1"));
-        assert!(krx.try_recv().is_err(), "a store while open waits for the lock manager");
+        assert_eq!(uploads(&mut krx), 0, "a store while open waits for the lock manager");
+        // Close: setLastOpenedPage writes 0 and names the page; the earlier store uploads.
+        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        for events in [vec![], vec![esc]] {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        }
+        assert!(app.document.is_none(), "closed");
+        assert_eq!(meta()["lastOpenedPage"].as_i64(), Some(0));
+        let c: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.content"))).unwrap()).unwrap();
+        assert_eq!(c["cPages"]["lastOpened"]["value"], page.as_str());
+        assert!(uploads(&mut krx) >= 1, "close uploads the stored page");
+        // A stored Settings.paperSize other than 1404 x 1872 stamps the first page.
+        app.paper = (954, 1696);
+        app.create_notebook(&ctx, "Small", "", -1);
+        let d = app.document.as_ref().unwrap();
+        let bytes = d.doc.pending[&d.doc.pages[0].0].clone();
+        let (w, h) = crate::scene::Scene::from_file(&crate::lines::File::read(&bytes).unwrap()).paper();
+        assert_eq!((w.round(), h.round()), (954.0, 1696.0));
         std::fs::remove_dir_all(&dir).ok();
     }
 

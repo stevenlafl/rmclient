@@ -4,7 +4,7 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release --bin rmclient --example import --example image_page) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|settings|epub|convert|convert-wait|convert-error|convert-overview [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|settings|epub|convert|convert-wait|convert-error|convert-overview|new-notebook [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
 # whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
@@ -30,7 +30,8 @@
 # ("Hello world") as typed text and shows the notification bar (needs the app's fonts);
 # convert-wait holds the bench's reply for 20 s, which shows the bar converting, and
 # convert-error answers 408 three times, which shows the ServerError text; convert-overview
-# converts from the page overview, which selects the new page instead of opening it.
+# converts from the page overview, which selects the new page instead of opening it;
+# new-notebook opens the New notebook dialog over the library.
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -173,7 +174,7 @@ s["rmclient/WindowsFontsFolder"]="/home/someone/.local/share/wineprefixes/window
 os.makedirs(os.path.dirname(p),exist_ok=True); json.dump(s,open(p,"w"))
 PY
 fi
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL; [ "$WHICH" = images ] && ID=$IMG; [ "$WHICH" = settings ] && ID=settings; [ "$WHICH" = epub ] && ID=$EPUB; [ "${WHICH%%-*}" = convert ] && ID=convert:$NB; [ "$WHICH" = convert-overview ] && ID=convert-overview:$NB
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL; [ "$WHICH" = images ] && ID=$IMG; [ "$WHICH" = settings ] && ID=settings; [ "$WHICH" = new-notebook ] && ID=new-notebook; [ "$WHICH" = epub ] && ID=$EPUB; [ "${WHICH%%-*}" = convert ] && ID=convert:$NB; [ "$WHICH" = convert-overview ] && ID=convert-overview:$NB
 fault() { curl -sf -o /dev/null -X POST -H 'content-type: application/json' --data "$1" "$URL/bench/v1/convert/fault"; }
 [ "$WHICH" = convert-wait ] && fault '{"delayMs": 20000}'
 [ "$WHICH" = convert-error ] && fault '{"status": 408, "times": 3}'

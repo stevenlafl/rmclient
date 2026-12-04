@@ -573,7 +573,7 @@ pub fn naming(ui: &mut egui::Ui, title: &str, text: &mut String, fresh: bool, co
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         res = Some(false);
     }
-    let h = if cover.is_some() { 330.0 } else { 230.0 };
+    let h = if cover.is_some() { 300.0 } else { 230.0 };
     let card = egui::Rect::from_center_size(r.center(), Vec2::new(456.0 + 64.0, h));
     ui.painter().rect_filled(card, 8.0, pal().light);
     let inside = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| card.contains(p));

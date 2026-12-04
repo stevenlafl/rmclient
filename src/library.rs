@@ -765,8 +765,8 @@ pub mod edit {
         let doc = crate::content::edit::Doc { author, last_opened_page: -1 };
         let mut e = crate::content::edit::Edit::open_created(&serde_json::to_vec(&c)?, &[String::new()], &doc)?;
         let now = now_ms();
-        // createdTime: whether the backend's add sets it was not read (new-notebook.md 4); now,
-        // as for a folder, is inferred.
+        // createdTime: the library add (DotFiles FUN_1404d27f0) calls the entry's vtable 0xa0,
+        // FUN_140683550, which sets it to now when 0 (new-notebook.md 3).
         let m = json!({
             "createdTime": now,
             "lastModified": now,
