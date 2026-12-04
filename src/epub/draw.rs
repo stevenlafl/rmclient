@@ -1,12 +1,12 @@
 //! One page of a laid-out EPUB chapter as the app draws it (docs/traces/epub.md section 6): a
 //! QImage in Format_RGB16 at the page size, filled white, the document layout drawn with the
 //! page's band as the clip. Glyph placement is qtext::paint's (checked glyph by glyph against
-//! the app's Qt, client/qtext/README.md); the pixels come from the same font files' outlines
-//! through tiny-skia, so they are close to Qt's DirectWrite rendering, not identical.
+//! the app's Qt, client/qtext/README.md); the pixels come from the same font files' hinted
+//! outlines through tiny-skia, so they are close to Qt's DirectWrite rendering, not identical.
 //!
 //! Drawn: text, in black. Not yet: text colours and decorations, backgrounds, list markers,
-//! rules and table borders, images, right-to-left blocks, DirectWrite's bold simulation, glyph
-//! offsets from shaping (mark positioning). Lines qtext::paint refuses come back as an error.
+//! rules and table borders, images, right-to-left blocks, DirectWrite's bold and oblique
+//! simulations, glyph offsets from shaping (mark positioning). Lines qtext::paint refuses come back as an error.
 
 use anyhow::{Result, anyhow};
 use qtext::document::Document;
@@ -25,17 +25,14 @@ pub fn page(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32) -> 
     let mut paint = Paint::default();
     paint.set_color_rgba8(0, 0, 0, 255);
     paint.anti_alias = true;
-    let mut faces: HashMap<usize, Option<ab_glyph::FontRef>> = HashMap::new();
+    // Per engine: the face's outlines and a hinting instance at the engine's pixel size.
+    let mut faces: HashMap<usize, Option<Outlines>> = HashMap::new();
     for run in &runs {
         for g in &run.glyphs {
             let Some(e) = db.multi_engine(run.font, (g.id >> 24) as usize) else { continue };
             let engine = db.engine(e);
-            let face = &engine.face;
-            let Some(outlines) = faces.entry(e).or_insert_with(|| ab_glyph::FontRef::try_from_slice_and_index(face.data(), face.index()).ok()) else {
-                continue;
-            };
-            let k = (engine.pixel_size / f64::from(face.upem)) as f32;
-            if let Some(path) = glyph_path(outlines, (g.id & 0xff_ffff) as u16, k) {
+            let Some(o) = faces.entry(e).or_insert_with(|| Outlines::new(engine)) else { continue };
+            if let Some(path) = o.path((g.id & 0xff_ffff) as u16) {
                 let (x, y) = pixel_origin(g.x, g.y - top, if engine.supports_sub_pixel_positions() { subpixel_count() } else { 0 });
                 let t = Transform::from_translate(x as f32, y as f32);
                 pm.fill_path(&path, &paint, FillRule::Winding, t, None);
@@ -69,46 +66,61 @@ fn subpixel_count() -> u32 {
     std::env::var("RMCLIENT_EPUB_SUBPIXEL").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
 }
 
-/// The glyph's outline scaled by `k` (pixels per font unit), y down, origin on the baseline.
-fn glyph_path(f: &ab_glyph::FontRef, id: u16, k: f32) -> Option<tiny_skia::Path> {
-    use ab_glyph::{Font as _, OutlineCurve as C};
-    let o = f.outline(ab_glyph::GlyphId(id))?;
-    let p = |q: ab_glyph::Point| (q.x * k, -q.y * k);
-    let mut b = PathBuilder::new();
-    let mut last: Option<(f32, f32)> = None;
-    for c in &o.curves {
-        let start = match c {
-            C::Line(a, _) | C::Quad(a, _, _) | C::Cubic(a, _, _, _) => p(*a),
-        };
-        if last != Some(start) {
-            if last.is_some() {
-                b.close();
-            }
-            b.move_to(start.0, start.1);
-        }
-        let end = match c {
-            C::Line(_, e) => {
-                let e = p(*e);
-                b.line_to(e.0, e.1);
-                e
-            }
-            C::Quad(_, c1, e) => {
-                let (c1, e) = (p(*c1), p(*e));
-                b.quad_to(c1.0, c1.1, e.0, e.1);
-                e
-            }
-            C::Cubic(_, c1, c2, e) => {
-                let (c1, c2, e) = (p(*c1), p(*c2), p(*e));
-                b.cubic_to(c1.0, c1.1, c2.0, c2.1, e.0, e.1);
-                e
-            }
-        };
-        last = Some(end);
+/// A face's glyph outlines as Wine's DirectWrite rasterises them for the oracle: loaded with
+/// FreeType's default flags at the engine's whole pixel size (proton-wine dlls/dwrite/
+/// freetype.c:93-107, 689), so hinted with the TrueType bytecode for a smooth target, which
+/// FreeType's v40 interpreter applies vertically only. skrifa's hinter is FreeType-compatible.
+/// On Windows, DirectWrite's default grid fit follows the font's gasp table, which turns it on
+/// for EB Garamond at every size (inferred; docs/epub-port.md section 2.2).
+struct Outlines<'a> {
+    glyphs: skrifa::outline::OutlineGlyphCollection<'a>,
+    hinting: Option<skrifa::outline::HintingInstance>,
+    size: skrifa::instance::Size,
+}
+
+impl<'a> Outlines<'a> {
+    fn new(engine: &'a qtext::font::Engine) -> Option<Outlines<'a>> {
+        use skrifa::MetadataProvider as _;
+        let font = skrifa::FontRef::from_index(engine.face.data(), engine.face.index()).ok()?;
+        let glyphs = font.outline_glyphs();
+        let size = skrifa::instance::Size::new(engine.pixel_size as f32);
+        let hinting = skrifa::outline::HintingInstance::new(&glyphs, size, skrifa::instance::LocationRef::default(), skrifa::outline::Target::default()).ok();
+        Some(Outlines { glyphs, hinting, size })
     }
-    if last.is_some() {
-        b.close();
+
+    /// The glyph's outline in pixels, y down, origin on the baseline.
+    fn path(&self, id: u16) -> Option<tiny_skia::Path> {
+        use skrifa::outline::DrawSettings;
+        let glyph = self.glyphs.get(skrifa::GlyphId::new(u32::from(id)))?;
+        let mut pen = Pen(PathBuilder::new());
+        let settings = match &self.hinting {
+            Some(h) => DrawSettings::hinted(h, false),
+            None => DrawSettings::unhinted(self.size, skrifa::instance::LocationRef::default()),
+        };
+        glyph.draw(settings, &mut pen).ok()?;
+        pen.0.finish()
     }
-    b.finish()
+}
+
+/// skrifa's pen into a tiny-skia path, flipping y (font units point up).
+struct Pen(PathBuilder);
+
+impl skrifa::outline::OutlinePen for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, -y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, -y);
+    }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.0.quad_to(cx0, -cy0, x, -y);
+    }
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.0.cubic_to(cx0, -cy0, cx1, -cy1, x, -y);
+    }
+    fn close(&mut self) {
+        self.0.close();
+    }
 }
 
 /// Format_RGB16's 5-6-5 bits, read back the way Qt widens them (qt_conv16ToRgb: the top bits

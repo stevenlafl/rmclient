@@ -3847,6 +3847,7 @@ dependencies = [
  "sha1",
  "sha2",
  "size",
+ "skrifa",
  "tiny-skia",
  "tokio",
  "tokio-tungstenite",

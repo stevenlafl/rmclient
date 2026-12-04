@@ -276,7 +276,7 @@ With QTEXT_ORACLE_GLYPHS=1 the oracle also dumps every glyph's id and position f
 QTextLine::glyphRuns, and compare_import checks src/paint.rs against them line by line (as sets
 of positioned glyphs, since Qt lists a right-to-left run's glyphs in logical order). Last run
 (2026-12-03), left to right, both modes: every line of every corpus file identical, apart from
-the 13 lines in images.html and floats.html that hold an image, which paint.rs refuses.
+the lines that hold an image (13 in images.html and 13 in floats.html), which paint.rs refuses.
 
 scripts/compare-fallback.sh runs compare-import.sh on ../../scripts/qtext-oracle/fonts/ with a
 known set of Windows system fonts: the oracle gets its own Wine prefix whose system fonts are
