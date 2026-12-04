@@ -805,6 +805,52 @@ async fn a_stale_resource_marker_rolls_the_entry_back() {
     std::fs::remove_dir_all(&tmp).ok();
 }
 
+/// beginEntry's page-folder tombstones (../cloud/docs/api/sync.md, Tombstones): they stay out
+/// of the tree; one for a resource the server lacks is deleted, one for a resource the server
+/// has stays until that resource is removed.
+#[tokio::test]
+async fn page_folder_tombstones_follow_begin_entry() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-T", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-t", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("tomb-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let doc = "77777777-7777-4777-8777-777777777777";
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()),
+            (format!("{doc}.metadata"), meta("Notes", "DocumentType", "")),
+            (format!("{doc}/p.rm"), b"page".to_vec()),
+            (format!("{doc}/p/a.png"), b"image a".to_vec()),
+            (format!("{doc}/p/b.png"), b"image b".to_vec()),
+        ],
+    );
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    let lib = a.library.clone();
+    let path = |n: &str| lib.join(format!("{doc}/p/{n}"));
+    assert!(path("a.png").is_file() && path("b.png").is_file());
+    std::fs::write(path("gone.png.tombstone"), b"").unwrap();
+    std::fs::write(path("b.png.tombstone"), b"").unwrap();
+    std::fs::remove_file(path("a.png")).unwrap();
+    std::fs::write(path("a.png.tombstone"), b"").unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert!(!path("gone.png.tombstone").exists(), "no server copy: deleted");
+    assert!(path("b.png.tombstone").exists(), "the server has b.png: kept");
+    assert!(!path("a.png.tombstone").exists(), "a.png removed on the server, its tombstone cleared");
+    assert_eq!(o.files_uploaded, 0, "no tombstone goes up: {o:?}");
+    let o = a.run(&user).await.unwrap();
+    assert!(!path("a.png").exists(), "not downloaded again: {o:?}");
+    assert!(path("b.png").is_file());
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
 /// Sync reports (docs/app/sync-reports.md): the first run has no tree (MissingTreeFile), a
 /// deleted immutable file reports its policy, the body carries the run's ReportInfo and no sync
 /// headers, a run without messages sends nothing, and 410 stops reporting for the session.

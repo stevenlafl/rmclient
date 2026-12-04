@@ -1806,6 +1806,19 @@ impl Syncer {
             // Names in schema order: the server's, then the previous tree's, then files the
             // entry has locally that neither lists.
             let scanned = self.entry_files(id);
+            // beginEntry (FUN_1402d0490): findResourcesForPage lists each page's `*.tombstone`
+            // files with its resources (FUN_1408406c0, concatenated by FUN_1402d5c00); none
+            // goes into the local tree, and one whose resource the entry's node has no server
+            // record of (no such child, or +0x40 unset) is deleted.
+            for res in resource_tombstones(&self.library, id) {
+                if !s.is_some_and(|e| e.files.iter().any(|f| f.name == res)) {
+                    let t = tombstone_name(&res);
+                    log::info!("Delete tombstone marker {t}");
+                    if let Err(e) = std::fs::remove_file(self.library.join(&t)) {
+                        log::warn!("Failed to remove tombstone marker {t:?}: {e}");
+                    }
+                }
+            }
             let mut names: Vec<String> = Vec::new();
             for e in [s, p].into_iter().flatten() {
                 for f in &e.files {
@@ -2541,6 +2554,31 @@ fn has_stale_resources(library: &Path, id: &str) -> bool {
         .any(|f| f.file_type().is_ok_and(|t| t.is_file()) && f.file_name().to_str().is_some_and(|n| n.ends_with(".staleresources")))
 }
 
+/// The resources with a tombstone in a page folder, `<id>/<page>/<name>` without the suffix:
+/// findResourcesForPage's tombstone listing (FUN_1408406c0, `*.tombstone` in
+/// resourceDirectoryPath), for each page with a `.rm` in `<id>/`. Same listing rules as
+/// entry_files: regular files, no name starting with ".".
+fn resource_tombstones(library: &Path, id: &str) -> Vec<String> {
+    let names = |rel: &str| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(library.join(rel))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|f| f.file_name().to_str().map(str::to_owned))
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        v.sort();
+        v
+    };
+    let mut v = Vec::new();
+    for page in names(id).iter().filter_map(|n| n.strip_suffix(".rm")) {
+        let dir = format!("{id}/{page}");
+        v.extend(names(&dir).iter().filter_map(|n| n.strip_suffix(".tombstone")).map(|n| format!("{dir}/{n}")));
+    }
+    v
+}
+
 /// An entry's local files, as findFilesInEntry (FUN_1402d3510) gathers them, sorted by
 /// name: `<id>.<ext>` beside the entry, the `.rm` and `.json` files in its folders, and each
 /// page's resources.
@@ -2551,7 +2589,8 @@ pub(crate) fn entry_files(library: &Path, id: &str) -> Vec<String> {
     // .thumbnails), listed through FileSystem::hasAnyFileExtension with {".rm", ".json"}
     // (0x14101bc40). For a `.rm`, findResourcesForPage (FUN_1402d19b0) adds the files in
     // resourceDirectoryPath, `<id>/<page id>` (entry-files.cpp, "{}/{}"), through
-    // FUN_1408403c0 with no name filter. Both listings are FileSystem vtable +0xb8
+    // FUN_1408403c0, concatenated with its `*.tombstone` files
+    // (FUN_1408406c0), which beginEntry keeps out of the tree (resource_tombstones). Both listings are FileSystem vtable +0xb8
     // (FUN_1403c0010, a one-level directory_iterator) with flags 1: regular files only
     // (FUN_1403c08d0; directories, symlinks and junctions are left out), and without flag 4
     // a name starting with "." is skipped (FUN_1403bf110), which also hides rmclient's temp
