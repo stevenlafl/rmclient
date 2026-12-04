@@ -973,12 +973,14 @@ impl App {
     }
 
     /// LibraryHelpers.qml's Library connections (library.md 10.4): entriesTrashed,
-    /// entriesRestored and entriesDeleted, each shown for Values.popupTimeout (4000 ms). Which ids
-    /// the library puts in each signal is taken from the edit's effect: entries that moved into
-    /// or out of the trash, and entries that are gone (inferred; the emitters were not traced).
-    /// "%n item(s) were deleted" counts signals within one popupTimeout window, not items, and
-    /// has no English translation, so it shows as written (docs/traces/library.md 14). Names
-    /// are not middle-elided to half the content width as the app does.
+    /// entriesRestored and entriesDeleted, each shown for Values.popupTimeout (4000 ms).
+    /// moveEntriesToTrash and restoreEntriesFromTrash emit once with every entry moved (facade
+    /// FUN_1404839e0, FUN_140483950); deleteEntries calls deleteEntry for each entry on its
+    /// to-delete list, folder contents included, and each purge emits entriesDeleted with that
+    /// one id (purgeEntry FUN_1404d4860), so "%n item(s) were deleted", which counts signals
+    /// within one popupTimeout window, counts the entries deleted. It has no English
+    /// translation, so it shows as written (docs/traces/library.md 14). Names are not
+    /// middle-elided to half the content width as the app does.
     fn library_notifications(&mut self, before: &[crate::library::Entry]) {
         use crate::library::TRASH_ID;
         let now = self.ui_time;
@@ -1001,12 +1003,13 @@ impl App {
         if !restored.is_empty() {
             msg = Some(line(&restored, "\"%1\" was restored to My files", "%1 items were restored to My files"));
         }
-        if before.iter().any(|b| !self.entries.iter().any(|e| e.id == b.id)) {
+        let gone = before.iter().filter(|b| !self.entries.iter().any(|e| e.id == b.id)).count();
+        if gone > 0 {
             if now >= self.deleted_window_until {
                 self.deleted_window_until = now + TOAST_SECS;
                 self.deleted_items = 0;
             }
-            self.deleted_items += 1;
+            self.deleted_items += gone as u32;
             msg = Some(format!("{} item(s) were deleted", self.deleted_items));
         }
         if let Some(m) = msg {
@@ -3631,6 +3634,7 @@ mod tests {
         let a = edit::create_collection(&dir, "", "Alpha").unwrap();
         let b = edit::create_collection(&dir, "", "Beta").unwrap();
         let c = edit::create_collection(&dir, "", "Gamma").unwrap();
+        edit::create_collection(&dir, &c, "Inside").unwrap();
         let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
         let text = |app: &App| app.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         app.edit("moveEntriesToTrash", |d, _| edit::trash(d, std::slice::from_ref(&a)));
@@ -3642,7 +3646,7 @@ mod tests {
         app.edit("deleteEntries", |d, all| edit::delete(d, all, std::slice::from_ref(&b)).map(|_| ()));
         assert_eq!(text(&app), "1 item(s) were deleted");
         app.edit("deleteEntries", |d, all| edit::delete(d, all, std::slice::from_ref(&c)).map(|_| ()));
-        assert_eq!(text(&app), "2 item(s) were deleted", "counts deletions within the popup timeout");
+        assert_eq!(text(&app), "3 item(s) were deleted", "one signal per entry, folder contents included, within the popup timeout");
         std::fs::remove_dir_all(&base).ok();
     }
 
