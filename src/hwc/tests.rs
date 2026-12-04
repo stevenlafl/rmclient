@@ -122,3 +122,44 @@ fn a_fragment_ending_just_left_of_a_line_is_joined_in_front() {
 fn the_filter_keeps_writing_and_drops_erasers_highlighters_and_white() {
     assert!(writes(0) && writes(17) && writes(23) && !writes(6) && !writes(8) && !writes(22) && !writes(24));
 }
+
+#[test]
+fn a_converted_page_writes_the_root_text_the_trace_derives() {
+    // docs/traces/root-text-edit.md section 7: "Hello\n" as Paragraph, "milk\n" as Bulletpoint
+    // on a fresh 1404 x 1872 page, layout mode 1.
+    let blocks = vec![
+        Block { kind: Kind::Paragraph, lines: vec![vec![word("Hello", 0.0, 0.0, 1.0, 1.0)]] },
+        Block { kind: Kind::Bullet, lines: vec![vec![word("-", 0.0, 0.0, 1.0, 1.0), word(" ", 0.0, 0.0, 0.0, 0.0), word("milk", 0.0, 0.0, 1.0, 1.0)]] },
+    ];
+    let author = [0x33; 16];
+    let page = apply::converted_page(&author, "Layer 1", (1404, 1872), 1, &blocks).unwrap();
+    let payload = concat!(
+        "1f0000",
+        "2c61000000",
+        "1c45000000", "1c40000000", "02",
+        "0c1b000000", "2f010f", "3f0000", "4f0000", "5400000000", "6c08000000", "0601", "48656c6c6f0a",
+        "0c1a000000", "2f0116", "3f0114", "4f0000", "5400000000", "6c07000000", "0501", "6d696c6b0a",
+        "2c12000000", "1c0d000000", "01", "0114", "1f011b", "2c02000000", "1104",
+        "3c10000000", "0000000000407dc0", "0000000000406d40",
+        "4400006a44",
+        "5c0d000000", "1c08000000", "1f0002", "2400006a44",
+    );
+    let hx = hex::encode(&page);
+    let block = format!("95000000000101{}{payload}", "07");
+    assert!(hx.contains(&block), "root text block not found in {hx}");
+    // Between the SceneTreeMove and the first SceneTreeNode.
+    let f = crate::lines::File::read(&page).unwrap();
+    let tags: Vec<u8> = f.blocks.iter().map(|b| b.tag).collect();
+    assert_eq!(tags, [0x09, 0x00, 0x0a, 0x0d, 0x01, 0x07, 0x02, 0x02, 0x04]);
+    let stats = f.blocks.iter().find_map(|b| match &b.body {
+        crate::lines::BlockBody::PageStats(p) => Some(p.fields),
+        _ => None,
+    });
+    assert_eq!(stats.unwrap()[2..4], [Some(12), Some(3)]);
+}
+
+#[test]
+fn text_is_normalised_before_the_insert() {
+    assert_eq!(apply::normalise("a\r\nb\rc\u{2029}d\u{feff}e\u{fffe}"), "a\nb\nc\nde");
+    assert_eq!(apply::normalise("plain\n"), "plain\n");
+}

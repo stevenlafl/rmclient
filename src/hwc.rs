@@ -3,6 +3,7 @@
 //! follows docs/traces/handwriting.md (sections named in the comments) and, for the request
 //! and the error table, docs/traces/dialogs-shell.md row 11.
 
+pub mod apply;
 pub mod job;
 
 use crate::lines::ItemValue;

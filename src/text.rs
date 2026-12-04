@@ -370,6 +370,13 @@ pub struct Layout {
     pub height: f64,
 }
 
+impl Layout {
+    /// QTextDocument::lineCount: the laid-out lines of every block.
+    pub fn line_count(&self) -> usize {
+        self.blocks.iter().map(|b| b.lines.len()).sum()
+    }
+}
+
 impl Doc {
     pub fn from_root(rt: &lines::RootText, uuid: &dyn Fn(u16) -> [u8; 16]) -> Doc {
         let items: Vec<&lines::TextItem> = rt.text.as_ref().and_then(|t| t.items.as_ref()).map(|i| i.items.iter().collect()).unwrap_or_default();
@@ -475,6 +482,16 @@ impl Doc {
 
     pub fn is_empty(&self) -> bool {
         self.units.is_empty()
+    }
+
+    /// The text's length in UTF-16 units.
+    pub fn char_count(&self) -> usize {
+        self.units.len()
+    }
+
+    /// QTextDocument::blockCount: the paragraphs, the empty one after a final "\n" included.
+    pub fn paragraph_count(&self) -> usize {
+        self.blocks.len()
     }
 
     /// The text origin in scene units (FUN_14093bb80's translate).
