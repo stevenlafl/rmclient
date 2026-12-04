@@ -17,11 +17,19 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 /// Page `page` of the chapter, as an RGBA pixmap of the page size.
 pub fn page(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32) -> Result<Pixmap> {
-    let (w, h) = (doc.page_width.round() as u32, doc.page_height.round() as u32);
+    page_at(doc, layout, db, page, (doc.page_width.round() as u32, doc.page_height.round() as u32))
+}
+
+/// Page `page` drawn into an image of `size`, as FUN_140715d50 does for a target size: the
+/// painter scaled by size.height / pageHeight about the page's top left (no offset; the
+/// thumbnail and a fitted page pass none).
+pub fn page_at(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, size: (u32, u32)) -> Result<Pixmap> {
+    let (w, h) = size;
     let mut pm = Pixmap::new(w, h).ok_or_else(|| anyhow!("page size {w}x{h}"))?;
     pm.fill(tiny_skia::Color::WHITE);
     let runs = qtext::paint::page_runs(doc, layout, page).map_err(|e| anyhow!("page {page}: not drawn yet: {e:?}"))?;
     let top = page as f64 * doc.page_height;
+    let k = f64::from(h) / doc.page_height;
     let mut paint = Paint::default();
     paint.set_color_rgba8(0, 0, 0, 255);
     paint.anti_alias = true;
@@ -32,15 +40,35 @@ pub fn page(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32) -> 
             let Some(e) = db.multi_engine(run.font, (g.id >> 24) as usize) else { continue };
             let engine = db.engine(e);
             let Some(o) = faces.entry(e).or_insert_with(|| Outlines::new(engine)) else { continue };
-            if let Some(path) = o.path((g.id & 0xff_ffff) as u16) {
-                let (x, y) = pixel_origin(g.x, g.y - top, if engine.supports_sub_pixel_positions() { subpixel_count() } else { 0 });
-                let t = Transform::from_translate(x as f32, y as f32);
-                pm.fill_path(&path, &paint, FillRule::Winding, t, None);
-            }
+            let Some(path) = o.path((g.id & 0xff_ffff) as u16) else { continue };
+            let t = if cached(engine.pixel_size, k) {
+                // getGlyphPositions maps each position through the painter's matrix and truncates
+                // it to 26.6 (qfontengine.cpp:358-366); the glyph image is the outline under the
+                // same matrix (Wine: FT_Glyph_Transform, freetype.c:695-703).
+                let dx = qtext::fixed::Fixed::from_real(g.x * k).to_real();
+                let dy = qtext::fixed::Fixed::from_real((g.y - top) * k).to_real();
+                let (x, y) = pixel_origin(dx, dy, if engine.supports_sub_pixel_positions() { subpixel_count() } else { 0 });
+                Transform::from_scale(k as f32, k as f32).post_translate(x as f32, y as f32)
+            } else {
+                // QPaintEngineEx::drawStaticTextItem: the glyphs' outlines at their exact positions
+                // (GetGlyphRunOutline at the pixel size; Wine hints it the same way,
+                // freetype.c:443-470) as one antialiased path under the matrix.
+                Transform::from_translate(g.x as f32, (g.y - top) as f32).post_scale(k as f32, k as f32)
+            };
+            pm.fill_path(&path, &paint, FillRule::Winding, t, None);
         }
     }
     rgb16(&mut pm);
     Ok(pm)
+}
+
+/// QRasterPaintEngine::shouldDrawCachedGlyphs for a DirectWrite engine: the font database
+/// registers every face smoothly scalable (qwindowsdirectwritefontdatabase.cpp:511-513), so the
+/// glyph cache is used only while pixelSize^2 x |det(matrix)| <= 64^2
+/// (QPaintEngineEx::shouldDrawCachedGlyphs, qpaintengineex.cpp:1083-1096, QT_MAX_CACHED_GLYPH_SIZE
+/// 64). At scale 1 that sends a 76 px h1 to the path route.
+fn cached(pixel_size: f64, k: f64) -> bool {
+    pixel_size * pixel_size * (k * k) <= 64.0 * 64.0
 }
 
 /// Where QRasterPaintEngine::drawCachedGlyphs puts a glyph (qpaintengine_raster.cpp:2838-2843):

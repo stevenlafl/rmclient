@@ -6,6 +6,8 @@
 //! Writes <prefix>-<page>-port.png and <prefix>-<page>-diff.png (red where only Qt inked,
 //! blue where only the port did).
 //!   render_compare <html> <qt prefix> <A|B> [ltr|rtl]
+//! Each page is drawn at the oracle image's size (QTEXT_ORACLE_RENDER_SIZE scales it). Exits
+//! nonzero when a page passes QTEXT_RENDER_CEILING percent (default 1.5).
 //! QTEXT_SYSTEM_FONTS as in compare_import.
 use rmclient::epub::draw;
 use std::path::Path;
@@ -33,9 +35,14 @@ fn main() -> anyhow::Result<()> {
     let doc = qtext::app::build_document(&html, &qtext::html::NoResources, &settings, Box::new(metrics)).map_err(|e| anyhow::anyhow!("import: {e:?}"))?;
     let mut db = fonts()?;
     let layout = qtext::layout::layout(&doc, &mut db).map_err(|e| anyhow::anyhow!("layout: {e:?}"))?;
+    // A drawn page with more than this share of pixels off fails the run (QTEXT_RENDER_CEILING,
+    // percent). The default sits above what bold text, rules and borders, not drawn or not
+    // emboldened yet, leave on the corpus. A page not drawn yet is reported and does not count.
+    let ceiling: f64 = std::env::var("QTEXT_RENDER_CEILING").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5);
+    let mut over = Vec::new();
     for p in 0..layout.page_count {
         let qt = ppm(&std::fs::read(format!("{prefix}-{p}.ppm"))?)?;
-        let port = match draw::page(&doc, &layout, &db, p) {
+        let port = match draw::page_at(&doc, &layout, &db, p, qt.dimensions()) {
             Ok(pm) => pm,
             Err(e) => {
                 println!("page {p}: {e}");
@@ -65,8 +72,13 @@ fn main() -> anyhow::Result<()> {
         }
         diff.save(format!("{prefix}-{p}-diff.png"))?;
         let n = u64::from(w) * u64::from(h);
-        println!("page {p}: {:.3}% of pixels differ by more than 64, mean difference {:.3}", far as f64 * 100.0 / n as f64, sum as f64 / n as f64);
+        let share = far as f64 * 100.0 / n as f64;
+        println!("page {p}: {share:.3}% of pixels differ by more than 64, mean difference {:.3}", sum as f64 / n as f64);
+        if share > ceiling {
+            over.push(p);
+        }
     }
+    anyhow::ensure!(over.is_empty(), "pages {over:?} over the {ceiling}% ceiling");
     Ok(())
 }
 
