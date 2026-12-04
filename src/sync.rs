@@ -1732,9 +1732,9 @@ impl Syncer {
                 }
             }
             // Each file's page: the last .rm before it in name order. The app takes the last .rm
-            // before it in the node's child order; its local scan and the schemas it writes put
-            // a page's resources right after the page, in name order, but the order of a node
-            // merged from both sides was not traced (inferred).
+            // before it in the node's child order, and every child, from either side, is
+            // inserted by a lower_bound on its name (FUN_14029d780, FUN_14029d960;
+            // ../cloud/docs/api/sync.md, Child order), so that is name order.
             let pages: BTreeMap<&str, Option<&str>> = {
                 let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
                 sorted.sort_unstable();
