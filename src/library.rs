@@ -828,65 +828,78 @@ pub mod edit {
         Ok((id, page))
     }
 
-    /// BundleExporter::beginExport (bundleexporter.cpp FUN_14057c1f0): a zip of the document.
-    /// `<id>.metadata` and `<id>.content` are required ("No .metadata file present during
-    /// bundle export", "No .content ..."), `<id>.pagedata` is added when not empty (addData,
-    /// mode 0644, named `{id}{suffix}`); then `<id>.pdf`, `<id>.epub`, `<id>.epubindex`; then
-    /// the files directly in `<id>`, `<id>.textconversion` and `<id>.highlights` (not
-    /// `<id>.thumbnails`), each page's `<page>/` images alongside its `.rm`. The app writes the
-    /// first three from its Document; here their files are used as they are.
+    /// BundleExporter::beginExport (bundleexporter.cpp FUN_14057c1f0, docs/traces/bundle.md 2):
+    /// a KZip of the document. `<id>.metadata` and `<id>.content` are required ("No .metadata
+    /// file present during bundle export", "No .content ..."), `<id>.pagedata` is added when not
+    /// empty; these three are written with mode 0100644 and "now" as their time. Then
+    /// `<id>.pdf`, `<id>.epub`, `<id>.epubindex` when they exist, then the files directly in
+    /// `<id>`, `<id>.textconversion` and `<id>.highlights` (not `<id>.thumbnails`), dotfiles
+    /// included, each `.rm` followed by its `<page>/` png, jpg and jpeg images; these carry their own
+    /// modification time (local) and a Windows st_mode. A file that cannot be read is left out.
+    /// The app writes the first three from its Document; here their files are used
+    /// (ISSUES.md "Export as rM file").
     pub fn export_rmdoc(dir: &Path, id: &str, out: &Path) -> Result<()> {
-        use std::io::Write;
-        let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o644);
+        use crate::epub::kzip;
+        let name = read_meta(dir, id).ok().and_then(|m| m.get("visibleName").and_then(Value::as_str).map(str::to_owned)).unwrap_or_default();
+        log::info!("Exporting path={}, name={name}", out.display());
+        // KArchive writes through a QSaveFile: nothing appears at `out` until close commits.
         let tmp = out.with_extension("rmdoc.part");
-        let mut z = zip::ZipWriter::new(std::fs::File::create(&tmp)?);
-        let res = (|| {
+        let file = match std::fs::File::create(&tmp) {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!("Failed to open archive {:?}, error={:?}", out.display().to_string(), e.to_string());
+                bail!("Failed to open archive {out:?}: {e}");
+            }
+        };
+        let mut z = kzip::Writer::new(std::io::BufWriter::new(file));
+        let res = (|| -> Result<()> {
             for (suffix, required) in [(".metadata", true), (".content", true), (".pagedata", false)] {
                 let data = std::fs::read(dir.join(format!("{id}{suffix}"))).unwrap_or_default();
                 if data.is_empty() {
-                    ensure!(!required, "No {suffix} file present during bundle export");
+                    if required {
+                        log::warn!("No {suffix} file present during bundle export");
+                        bail!("No {suffix} file present during bundle export");
+                    }
                     continue;
                 }
                 log::debug!(" - adding {id}{suffix} with size: {}", data.len());
-                z.start_file(format!("{id}{suffix}"), opts)?;
-                z.write_all(&data)?;
+                z.add(&format!("{id}{suffix}"), &data, 0o100644, None)?;
             }
-            let mut add = |rel: String| -> Result<()> {
-                let p = dir.join(&rel);
-                if p.is_file() {
-                    z.start_file(rel.replace('\\', "/"), opts)?;
-                    z.write_all(&std::fs::read(p)?)?;
-                }
+            // addFile (FUN_14057c0c0) -> addLocalFile: a file _stat64 or open refuses is left
+            // out with no entry (KArchive only sets its errorString, which nothing reads).
+            let mut add = |rel: &str| -> Result<()> {
+                let p = dir.join(rel);
+                log::debug!(" - adding {} as '{rel}'", p.display());
+                let (Ok(md), Ok(data)) = (std::fs::metadata(&p), std::fs::read(&p)) else { return Ok(()) };
+                // APPROX(Windows st_mode): MSVC's _stat64 gives 0100666, or 0100444 for a
+                // read-only file, the owner bits copied to group and other (not seen in a run).
+                let mode = if md.permissions().readonly() { 0o100444 } else { 0o100666 };
+                z.add(rel, &data, mode, md.modified().ok())?;
                 Ok(())
             };
             for suffix in [".pdf", ".epub", ".epubindex"] {
-                add(format!("{id}{suffix}"))?;
+                let rel = format!("{id}{suffix}");
+                if dir.join(&rel).exists() {
+                    add(&rel)?;
+                }
             }
             // The page image formats (FUN_14057c850): png, jpg, jpeg, as `*.%0` filters.
             const IMAGES: [&str; 3] = ["png", "jpg", "jpeg"];
             for suffix in ["", ".textconversion", ".highlights"] {
                 let d = format!("{id}{suffix}");
-                let Ok(rd) = std::fs::read_dir(dir.join(&d)) else { continue };
-                let mut names: Vec<String> = rd.flatten().filter(|f| f.path().is_file()).map(|f| f.file_name().to_string_lossy().into_owned()).collect();
-                names.sort();
-                for n in names {
-                    add(format!("{d}/{n}"))?;
+                for n in listing(&dir.join(&d), |_| true) {
+                    add(&format!("{d}/{n}"))?;
                     if let Some(page) = n.strip_suffix(".rm") {
-                        let Ok(rd) = std::fs::read_dir(dir.join(&d).join(page)) else { continue };
-                        let mut imgs: Vec<String> = rd
-                            .flatten()
-                            .map(|f| f.file_name().to_string_lossy().into_owned())
-                            .filter(|n| n.rsplit_once('.').is_some_and(|(_, e)| IMAGES.contains(&e.to_lowercase().as_str())))
-                            .collect();
-                        imgs.sort();
-                        for i in imgs {
-                            add(format!("{d}/{page}/{i}"))?;
+                        let images = |n: &str| n.rsplit_once('.').is_some_and(|(_, e)| IMAGES.contains(&e.to_lowercase().as_str()));
+                        for i in listing(&dir.join(&d).join(page), images) {
+                            add(&format!("{d}/{page}/{i}"))?;
                         }
                     }
                 }
             }
             Ok(())
         })();
+        // The app ignores close's result; a file rmclient could not write is still an error.
         let res = res.and_then(|()| z.finish().map(|_| ()).map_err(Into::into));
         match res {
             Ok(()) => std::fs::rename(&tmp, out).map_err(Into::into),
@@ -895,6 +908,38 @@ pub mod edit {
                 Err(e)
             }
         }
+    }
+
+    /// QDirIterator(path, filters, QDir::Files | NoDotAndDotDot): the files of one folder
+    /// (symlinks to files included, not recursive), names matching `keep`. Without QDir::Hidden
+    /// the app skips hidden files, which on Windows means the FILE_ATTRIBUTE_HIDDEN attribute
+    /// only (Qt 6.10.3 qfilesystemmetadata_p.h:336, qdirlisting.cpp:457), never a leading dot;
+    /// the files of a library carry no such attribute, so dotfiles are listed and nothing is
+    /// skipped. APPROX(NTFS FindFirstFile order): the app takes the OS order; NTFS returns
+    /// names in its upcase-table collation, here each UTF-16 unit uppercased (not seen in a
+    /// run), with ties, which NTFS cannot hold, by bytes.
+    fn listing(folder: &Path, keep: impl Fn(&str) -> bool) -> Vec<String> {
+        let Ok(rd) = std::fs::read_dir(folder) else { return Vec::new() };
+        let mut v: Vec<String> = rd
+            .flatten()
+            .filter(|f| f.path().is_file())
+            .map(|f| f.file_name().to_string_lossy().into_owned())
+            .filter(|n| keep(n))
+            .collect();
+        let key = |n: &str| -> Vec<u16> {
+            n.encode_utf16()
+                .map(|u| {
+                    let Some(c) = char::from_u32(u.into()) else { return u };
+                    let mut up = c.to_uppercase();
+                    match (up.next(), up.next()) {
+                        (Some(x), None) if (x as u32) < 0x10000 => x as u16,
+                        _ => u,
+                    }
+                })
+                .collect()
+        };
+        v.sort_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.cmp(b)));
+        v
     }
 
     /// isSupportedFormat (FUN_1404a11c0): the file name's suffix, lower-cased, is pdf, epub or
@@ -1228,46 +1273,62 @@ pub mod edit {
         write_json(&p, &c)
     }
 
-    /// importBundle (documentimporter.cpp FUN_14049fbf0) for an `.rmdoc`: a zip whose first
-    /// `<uuid>.metadata` entry names the document ("bundle is empty", "bundle doesn't contain an
-    /// rM Document.."); it is unpacked into an import folder, loaded, and cloned under its own
-    /// visibleName (no " copy", no uniqueVisibleName), then the import folder is removed.
-    /// It lands in `parent`: importBundle sets no parent, and Library::onImported then gives it
-    /// the job's collection, or root when that id is not a collection (docs/traces/library.md
-    /// section 10).
+    /// importBundle (documentimporter.cpp FUN_14049fbf0, docs/traces/bundle.md 1) for an
+    /// `.rmdoc`. Read with KZip ("Could not open bundle"), checked by checkArchive ("Incorrect
+    /// archive file {:?}: {}": a symlink, a path climbing out or absolute, anywhere in the zip),
+    /// then the document id is a top-level `<id>.metadata` with any stem ("bundle is empty",
+    /// "bundle doesn't contain an rM Document.."). Every entry is unpacked into the import
+    /// folder as copyTo does (an unsupported method anywhere: "Failed to unpack"), the
+    /// document loaded ("Failed to load import") and cloned under its own visibleName (no
+    /// " copy", no uniqueVisibleName); the import folder is then removed. It lands in `parent`:
+    /// importBundle sets no parent, and Library::onImported then gives it the job's collection,
+    /// or root when that id is not a collection (docs/traces/library.md section 10).
     pub fn import_rmdoc(dir: &Path, bundle: &Path, parent: &str) -> Result<String> {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(bundle)?).with_context(|| format!("Incorrect archive file {bundle:?}"))?;
-        ensure!(!zip.is_empty(), "bundle is empty");
-        let id = (0..zip.len())
-            .filter_map(|i| zip.name_for_index(i).map(str::to_owned))
-            .find_map(|n| n.strip_suffix(".metadata").filter(|s| uuid::Uuid::parse_str(s).is_ok()).map(str::to_owned))
-            .context("bundle doesn't contain an rM Document..")?;
-        let work = dir.with_file_name(format!("imports-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&work).with_context(|| format!("Failed to create directory {work:?}"))?;
-        let res = (|| {
-            for i in 0..zip.len() {
-                let mut f = zip.by_index(i)?;
-                // Only the document's own files, and never outside the import folder.
-                let Some(rel) = f.enclosed_name() else { continue };
-                if !rel.to_string_lossy().starts_with(&id) || f.is_dir() {
-                    continue;
-                }
-                let out = work.join(rel);
-                std::fs::create_dir_all(out.parent().unwrap())?;
-                std::io::copy(&mut f, &mut std::fs::File::create(&out)?).context("Failed to unpack")?;
-            }
-            let meta = read_meta(&work, &id).context("Failed to load import")?;
-            let name = meta.get("visibleName").and_then(Value::as_str).unwrap_or_default().to_owned();
-            // onImported (FUN_1404d3930): the job's collection, or root when the id is not a
-            // collection; "trash" resolves to the trash.
-            let is_collection = read_meta(dir, parent).is_ok_and(|m| m.get("type").and_then(Value::as_str) == Some("CollectionType"));
-            let parent = if parent == TRASH_ID || is_collection { parent } else { "" };
-            clone_document(&work, &id, dir, &name, parent)
-        })();
-        if let Err(e) = std::fs::remove_dir_all(&work) {
-            log::warn!("Failed to remove import directory {work:?}: {e}");
+        use crate::epub::kzip;
+        let url = format!("file://{}", bundle.display());
+        let fail = |msg: String| -> anyhow::Error {
+            log::warn!("{msg}");
+            anyhow::anyhow!(msg)
+        };
+        // QDebug spaces its operands: `"Could not open bundle " << url` has two spaces.
+        let root = std::fs::read(bundle).map_err(|e| e.to_string()).and_then(|b| kzip::open(&b)).map_err(|_| fail(format!("Could not open bundle  QUrl({url:?})")))?;
+        kzip::check(&root).map_err(|e| fail(format!("Incorrect archive file {url:?}: {e}")))?;
+        if root.is_empty() {
+            return Err(fail("bundle is empty".into()));
         }
-        res
+        // The first name in the root's QHash order; sorted here (kzip.rs names), so of several
+        // top-level .metadata files the app may pick another.
+        let mut keys: Vec<&String> = root.keys().collect();
+        keys.sort();
+        let id = keys.iter().find_map(|n| n.strip_suffix(".metadata")).ok_or_else(|| fail("bundle doesn't contain an rM Document..".into()))?.to_owned();
+        // The app's folder is `<TempLocation>/remarkable-imports`; rmclient keeps it beside the
+        // library (off a RAM-backed /tmp, on the library's disk) under the app's name, with
+        // the app's life: cleared first, a failure there only logged, kept after a failed load,
+        // removed after success.
+        let work = dir.with_file_name("remarkable-imports");
+        if work.exists()
+            && let Err(e) = std::fs::remove_dir_all(&work)
+        {
+            log::warn!("Failed to remove imports from {}: {e}", work.display());
+        }
+        if let Err(e) = std::fs::create_dir_all(&work) {
+            log::warn!("Failed to create directory {}: {e}", work.display());
+        }
+        kzip::copy_to(&root, &work).map_err(|e| {
+            log::debug!("copyTo: {e}");
+            fail(format!("Failed to unpack  QUrl({url:?})"))
+        })?;
+        let meta = read_meta(&work, &id).map_err(|_| fail(format!("Failed to load import  QUrl({url:?})")))?;
+        let name = meta.get("visibleName").and_then(Value::as_str).unwrap_or_default().to_owned();
+        // onImported (FUN_1404d3930): the job's collection, or root when the id is not a
+        // collection; "trash" resolves to the trash.
+        let is_collection = read_meta(dir, parent).is_ok_and(|m| m.get("type").and_then(Value::as_str) == Some("CollectionType"));
+        let parent = if parent == TRASH_ID || is_collection { parent } else { "" };
+        let new = clone_document(&work, &id, dir, &name, parent)?;
+        if let Err(e) = std::fs::remove_dir_all(&work) {
+            log::warn!("Failed to remove import directory {}: {e}", work.display());
+        }
+        Ok(new)
     }
 
     fn copy_tree(from: &Path, to: &Path) -> Result<()> {
@@ -1831,8 +1892,10 @@ mod tests {
 
     #[test]
     fn edits() {
-        let dir = std::env::temp_dir().join(format!("rmclient-edit-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
+        // The library sits in its own folder: the bundle import works beside it.
+        let base = std::env::temp_dir().join(format!("rmclient-edit-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("library");
         let a = edit::create_collection(&dir, "", "A").unwrap();
         let b = edit::create_collection(&dir, &a, "B").unwrap();
         let odd = edit::create_collection(&dir, "nope", "C").unwrap();
@@ -1892,30 +1955,42 @@ mod tests {
         assert!(!std::fs::read_to_string(dir.join(format!("{c1}.metadata"))).unwrap().contains("tags"));
         assert!(edit::clone(&dir, &all, &odd, "").is_err(), "folders cannot be copied");
 
-        // .rmdoc import: the bundle's document under a new id, its own name, in the target.
-        let bundle = dir.with_file_name("t.rmdoc");
-        {
+        // .rmdoc import: a name climbing out of the bundle fails the whole bundle, leaving
+        // nothing in the library; without it the bundle's document comes in under a new id, its
+        // own name, in the target.
+        let bundle = base.join("t.rmdoc");
+        let bid = "11111111-1111-4111-8111-111111111111";
+        let write_bundle = |evil: bool| {
             let mut z = zip::ZipWriter::new(std::fs::File::create(&bundle).unwrap());
             let o = zip::write::SimpleFileOptions::default();
-            let bid = "11111111-1111-4111-8111-111111111111";
-            for (n, b) in [(format!("{bid}.content"), &b"{}"[..]), (format!("{bid}.metadata"), br#"{"visibleName":"Bundled","parent":"elsewhere"}"#), (format!("{bid}/p.rm"), b"rm"), ("../evil".into(), b"x")] {
+            let mut files = vec![(format!("{bid}.content"), &b"{}"[..]), (format!("{bid}.metadata"), br#"{"visibleName":"Bundled","parent":"elsewhere"}"#), (format!("{bid}/p.rm"), b"rm")];
+            if evil {
+                files.push(("../evil".into(), b"x"));
+            }
+            for (n, b) in files {
                 z.start_file(n, o).unwrap();
                 std::io::Write::write_all(&mut z, b).unwrap();
             }
             z.finish().unwrap();
-        }
+        };
+        write_bundle(true);
+        let before = load(&dir).len();
+        let err = edit::import_rmdoc(&dir, &bundle, &odd).unwrap_err().to_string();
+        assert!(err.starts_with("Incorrect archive file ") && err.contains("Parent directory reference found: "), "{err}");
+        assert_eq!(load(&dir).len(), before);
+        assert!(!base.join("evil").exists() && !base.join("remarkable-imports").exists());
+        write_bundle(false);
         let im = edit::import_rmdoc(&dir, &bundle, &odd).unwrap();
         let e = load(&dir).into_iter().find(|e| e.id == im).unwrap();
         assert_eq!((e.name.as_str(), e.parent.as_str()), ("Bundled", odd.as_str()));
         assert_eq!(std::fs::read(dir.join(format!("{im}/p.rm"))).unwrap(), b"rm");
-        assert!(!dir.with_file_name("evil").exists());
-        assert!(std::fs::read_dir(dir.parent().unwrap()).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().starts_with("imports-")));
+        assert!(!base.join("remarkable-imports").exists(), "removed after success");
         std::fs::remove_file(&bundle).unwrap();
 
         // Export as an .rmdoc and back: the same files, no thumbnails.
         std::fs::create_dir_all(dir.join(format!("{im}.thumbnails"))).unwrap();
         std::fs::write(dir.join(format!("{im}.thumbnails/p.png")), b"t").unwrap();
-        let out = dir.with_file_name("out.rmdoc");
+        let out = base.join("out.rmdoc");
         edit::export_rmdoc(&dir, &im, &out).unwrap();
         let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
         let mut names: Vec<String> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().to_owned()).collect();
@@ -1958,6 +2033,114 @@ mod tests {
         }
         assert!(!dir.join(&b).exists());
         assert!(dir.join(format!("{odd}.metadata")).exists());
-        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The bundle import's whole-bundle failures and document pick, and the export's order,
+    /// modes and times (docs/traces/bundle.md 1 and 2). The zip crate reads the export as an
+    /// independent reader.
+    #[test]
+    fn bundles_follow_the_app() {
+        use crate::epub::kzip;
+        let base = std::env::temp_dir().join(format!("rmclient-bundle-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = base.join("b.rmdoc");
+        let import = |z: Vec<u8>| {
+            std::fs::write(&bundle, z).unwrap();
+            edit::import_rmdoc(&dir, &bundle, "").map_err(|e| e.to_string())
+        };
+        // Any stem names the document; entries outside it are unpacked and unused.
+        let id = import(kzip::tests::zip(&[(b"foo.content", b"{}", 0), (b"foo.metadata", br#"{"visibleName":"Foo"}"#, 8), (b"foo/p.rm", b"rm", 8), (b"other.txt", b"x", 0)])).unwrap();
+        assert_eq!(load(&dir).iter().find(|e| e.id == id).unwrap().name, "Foo");
+        assert_eq!(std::fs::read(dir.join(format!("{id}/p.rm"))).unwrap(), b"rm");
+        // A .metadata only inside a folder is no document.
+        assert_eq!(import(kzip::tests::zip(&[(b"x/foo.metadata", b"{}", 0)])).unwrap_err(), "bundle doesn't contain an rM Document..");
+        // A zip64 end record ahead of the end record fails the read.
+        let mut z = kzip::tests::zip(&[(b"foo.metadata", b"{}", 0)]);
+        let at = z.len() - 22;
+        z.splice(at..at, b"PK\x06\x06".iter().copied().chain([0; 52]));
+        assert!(import(z).unwrap_err().starts_with("Could not open bundle "));
+        // An unsupported method anywhere fails the unpack.
+        assert!(import(kzip::tests::zip(&[(b"foo.metadata", b"{}", 0), (b"junk.bin", b"x", 12)])).unwrap_err().starts_with("Failed to unpack "));
+        // A document that does not load: the import folder stays until the next import.
+        assert!(import(kzip::tests::zip(&[(b"foo.metadata", b"not json", 0)])).unwrap_err().starts_with("Failed to load import "));
+        assert!(base.join("remarkable-imports/foo.metadata").exists());
+        assert_eq!(load(&dir).len(), 1);
+
+        // Export: the in-memory three (0100644, now), then the files, dotfiles included (not
+        // hidden on Windows), in the NTFS-like order, each `.rm` followed by its page images,
+        // each file with its own time and a Windows mode; other files in a page folder stay out.
+        let doc = "22222222-2222-4222-8222-222222222222";
+        std::fs::write(dir.join(format!("{doc}.metadata")), br#"{"visibleName":"D","type":"DocumentType"}"#).unwrap();
+        std::fs::write(dir.join(format!("{doc}.content")), b"{}").unwrap();
+        std::fs::write(dir.join(format!("{doc}.pagedata")), b"\n").unwrap();
+        std::fs::write(dir.join(format!("{doc}.pdf")), b"%PDF").unwrap();
+        std::fs::create_dir_all(dir.join(format!("{doc}/a"))).unwrap();
+        for n in [".hidden", "B.rm", "a.rm", "_x.rm", "c.json", "a/i.PNG", "a/.h.png", "a/n.txt"] {
+            std::fs::write(dir.join(format!("{doc}/{n}")), n).unwrap();
+        }
+        let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001);
+        std::fs::File::options().write(true).open(dir.join(format!("{doc}/a.rm"))).unwrap().set_modified(t).unwrap();
+        let ro = dir.join(format!("{doc}/B.rm"));
+        let mut perm = std::fs::metadata(&ro).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&ro, perm).unwrap();
+        let today = || kzip::dos_time(std::time::SystemTime::now()).1;
+        let before = today();
+        let out = base.join("D.rmdoc");
+        edit::export_rmdoc(&dir, doc, &out).unwrap();
+        let after = today();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let got: Vec<(String, Option<u32>)> = (0..z.len()).map(|i| z.by_index(i).map(|f| (f.name().to_owned(), f.unix_mode())).unwrap()).collect();
+        let want: Vec<(String, Option<u32>)> = [
+            (format!("{doc}.metadata"), 0o100644),
+            (format!("{doc}.content"), 0o100644),
+            (format!("{doc}.pagedata"), 0o100644),
+            (format!("{doc}.pdf"), 0o100666),
+            (format!("{doc}/.hidden"), 0o100666),
+            (format!("{doc}/a.rm"), 0o100666),
+            (format!("{doc}/a/.h.png"), 0o100666),
+            (format!("{doc}/a/i.PNG"), 0o100666),
+            (format!("{doc}/B.rm"), 0o100444),
+            (format!("{doc}/c.json"), 0o100666),
+            (format!("{doc}/_x.rm"), 0o100666),
+        ]
+        .into_iter()
+        .map(|(n, m)| (n, Some(m)))
+        .collect();
+        assert_eq!(got, want);
+        for i in 0..z.len() {
+            assert_eq!(z.by_index(i).unwrap().compression(), zip::CompressionMethod::Deflated);
+        }
+        assert!([before, after].contains(&z.by_index(0).unwrap().last_modified().unwrap().datepart()), "in-memory entries take now");
+        // a.rm carries its own modification time, in local time.
+        let tt = 1_700_000_001 as libc::time_t;
+        // SAFETY: localtime_r writes only into the tm it is given.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&tt, &mut tm) };
+        let m = z.by_index(5).unwrap().last_modified().unwrap();
+        let fields = (m.year() as i32, m.month() as i32, m.day() as i32, m.hour() as i32, m.minute() as i32, m.second() as i32);
+        assert_eq!(fields, (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec & !1));
+        // Every entry reads back through the zip crate, CRC checked, as its source.
+        for i in 3..z.len() {
+            let mut f = z.by_index(i).unwrap();
+            let mut got = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut got).unwrap();
+            assert_eq!(got, std::fs::read(dir.join(f.name())).unwrap(), "{}", f.name());
+        }
+        let mut f = z.by_index(0).unwrap();
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut got).unwrap();
+        assert_eq!(got, std::fs::read(dir.join(format!("{doc}.metadata"))).unwrap());
+        drop(f);
+        // No UTF-8 flag, no descriptor: the first local header's flags are 0.
+        let raw = std::fs::read(&out).unwrap();
+        assert_eq!(&raw[6..8], [0, 0]);
+        // And it comes back in.
+        let back = edit::import_rmdoc(&dir, &out, "").unwrap();
+        assert_eq!(std::fs::read(dir.join(format!("{back}/_x.rm"))).unwrap(), b"_x.rm");
+        std::fs::remove_dir_all(&base).ok();
     }
 }

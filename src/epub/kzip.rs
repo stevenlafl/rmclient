@@ -1,11 +1,15 @@
-//! The app's zip reader: KDE KArchive's KZip, linked statically (logging category "kf.archive";
+//! The app's zip code: KDE KArchive's KZip, linked statically (logging category "kf.archive";
 //! docs/traces/epub.md 2.3). KZip::openArchive (FUN_140736280) walks the file front to back
 //! rather than reading the end record, so a zip64 or truncated archive fails as a whole, while a
 //! damaged member (an unknown method, a bad CRC, a corrupt deflate stream) only loses that
-//! member or the tail of its data.
+//! member or the tail of its data. EPUB and `.rmdoc` import read through `open`; the bundle
+//! import adds checkArchive (`check`) and KArchiveDirectory::copyTo (`copy_to`), and the bundle
+//! export writes through `Writer` (docs/traces/bundle.md).
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::SystemTime;
 
 use super::css::from_local_8bit;
 use super::path::clean_path;
@@ -13,9 +17,22 @@ use super::path::clean_path;
 #[derive(Debug)]
 pub enum Node {
     Dir(HashMap<String, Node>),
-    /// The decoded data (None for an unsupported method, which reads as missing) and the
-    /// stored uncompressed size.
-    File(Option<Vec<u8>>, u32),
+    /// The decoded data (None for an unsupported method, which reads as missing), the stored
+    /// uncompressed size, and what checkArchive and copyTo read.
+    File(Option<Vec<u8>>, u32, Meta),
+}
+
+/// A file entry's KZipFileEntry fields beyond its data.
+#[derive(Debug, Clone, Default)]
+pub struct Meta {
+    /// The central directory's name, a trailing '/' cut (KZipFileEntry::path, FUN_140738130).
+    pub path: String,
+    /// The local data offset (KArchiveFile::position), copyTo's sort key.
+    pub pos: u32,
+    /// 0o100644 unless made-by is Unix, then the external attributes' high 16 bits.
+    pub mode: u32,
+    /// symLinkTarget: set only for a Unix S_IFLNK entry whose bytes the local pass kept (`open`).
+    pub symlink: Option<String>,
 }
 
 fn le16(b: &[u8], i: usize) -> u32 {
@@ -102,7 +119,7 @@ fn find_or_create<'a>(root: &'a mut HashMap<String, Node>, path: &str, depth: u3
         None => ("", path),
     };
     // Look the path up whole first, as the app does, then create it under its parent.
-    if let Some(Node::File(_, size)) = lookup(root, path) {
+    if let Some(Node::File(_, size, _)) = lookup(root, path) {
         if *size > 0 {
             log::warn!("{path:?} is normal file, but there are file paths in the archive assuming it is a directory, bailing out");
             return None;
@@ -145,7 +162,10 @@ pub fn lookup<'a>(dir: &'a HashMap<String, Node>, name: &str) -> Option<&'a Node
 /// KZip::openArchive (FUN_140736280). Err carries KZip's error text, which the app never shows.
 pub fn open(bytes: &[u8]) -> Result<HashMap<String, Node>, String> {
     let mut root = HashMap::new();
-    let mut extra_len: HashMap<&[u8], u32> = HashMap::new();
+    // Per raw name (FUN_140731ec0): the local extra field's length, and the member's bytes when
+    // the local pass read them (stored, no descriptor, 1 to 4095 bytes), else empty. A later
+    // local header with the same name replaces both.
+    let mut local: HashMap<&[u8], (u32, &[u8])> = HashMap::new();
     let mut p = 0usize;
     let mut first = true;
     loop {
@@ -169,7 +189,7 @@ pub fn open(bytes: &[u8]) -> Result<HashMap<String, Node>, String> {
                 return Err("Invalid ZIP File. Broken ExtraField.".into());
             }
             p += elen;
-            extra_len.insert(name, elen as u32);
+            let mut saved: &[u8] = &[];
             let mut check = true;
             if flags & 8 != 0 {
                 let (at, _) = find(bytes, p, &[DESCRIPTOR]).ok_or("Could not seek to next header token")?;
@@ -179,6 +199,7 @@ pub fn open(bytes: &[u8]) -> Result<HashMap<String, Node>, String> {
                 if p + usize_ > bytes.len() {
                     return Err("Invalid ZIP file. Name not completely read (#5)".into());
                 }
+                saved = &bytes[p..p + usize_];
                 p += usize_;
             } else if csize > bytes.len() {
                 match find(bytes, p, &[DESCRIPTOR, CENTRAL, LOCAL]) {
@@ -190,6 +211,7 @@ pub fn open(bytes: &[u8]) -> Result<HashMap<String, Node>, String> {
             } else {
                 p += csize;
             }
+            local.insert(name, (elen as u32, saved));
             if check {
                 let s = bytes.get(p..p + 4).ok_or("Invalid ZIP file. Unexpected end of file. (#1)")?;
                 if s == DESCRIPTOR {
@@ -201,16 +223,18 @@ pub fn open(bytes: &[u8]) -> Result<HashMap<String, Node>, String> {
         } else if sig == CENTRAL {
             let start = p - 4;
             let h = bytes.get(p..p + 42).ok_or("Invalid ZIP file, central entry too short (not long enough for valid entry)")?;
-            let (made_by, method, csize, usize_, nlen, elen, clen, local) =
-                (le16(h, 0) >> 8, le16(h, 6), le32(h, 16), le32(h, 20), le16(h, 24) as usize, le16(h, 26) as usize, le16(h, 28) as usize, le32(h, 38));
-            let _ = made_by;
+            let (made_by, method, csize, usize_, nlen, elen, clen, ext, offset) =
+                (le16(h, 0) >> 8, le16(h, 6), le32(h, 16), le32(h, 20), le16(h, 24) as usize, le16(h, 26) as usize, le16(h, 28) as usize, le32(h, 34), le32(h, 38));
             p += 42;
             if nlen == 0 {
                 return Err("Invalid ZIP file, file path name length smaller or equal to zero".into());
             }
             let raw = bytes.get(p..p + nlen).ok_or("Invalid ZIP file. Unexpected end of file.")?;
             let mut name = from_local_8bit(raw);
-            let pos = local.wrapping_add(30).wrapping_add(nlen as u32).wrapping_add(extra_len.get(raw).copied().unwrap_or(0));
+            let (extra, saved) = local.get(raw).copied().unwrap_or((0, &[]));
+            let pos = offset.wrapping_add(30).wrapping_add(nlen as u32).wrapping_add(extra);
+            // Directories get mode | 0x41c0 (Unix) or 0x41ed; nothing reads a directory's mode.
+            let mode = if made_by == 3 { ext >> 16 } else { 0o100644 };
             let is_dir = name.ends_with('/');
             if is_dir {
                 name.pop();
@@ -238,7 +262,9 @@ pub fn open(bytes: &[u8]) -> Result<HashMap<String, Node>, String> {
                 if dir.contains_key(own) {
                     log::warn!("directory  {parent:?} has entry {own:?} already");
                 } else {
-                    dir.insert(own.to_string(), Node::File(data, usize_));
+                    let symlink = (mode & 0xf000 == 0xa000 && !saved.is_empty()).then(|| from_local_8bit(saved));
+                    let meta = Meta { path: name.clone(), pos, mode, symlink };
+                    dir.insert(own.to_string(), Node::File(data, usize_, meta));
                 }
             }
             p = start + 46 + nlen + elen + clen;
@@ -254,15 +280,308 @@ pub fn open(bytes: &[u8]) -> Result<HashMap<String, Node>, String> {
     }
 }
 
+/// A directory's names in a fixed order. The app walks a QHash, whose order changes with the
+/// per-process seed; sorting keeps rmclient's runs repeatable and picks one of the app's orders.
+fn names(dir: &HashMap<String, Node>) -> Vec<&String> {
+    let mut v: Vec<&String> = dir.keys().collect();
+    v.sort();
+    v
+}
+
+/// checkArchive's path test (FUN_1404f1f20 for a directory, FUN_1404f2300 for a file): the path
+/// as a Windows std::filesystem::path, lexically_normal ('/' to '\', "." and ".." folded), is
+/// refused when its first element is ".." or ".", or when it is absolute: a drive letter with
+/// a separator after it, or a root name as MSVC's _Find_root_name_end (FUN_1403bd520) finds it
+/// (`\\server`, `\\?\`, `\\.\`, `\??\`). So `/x` and `C:x` pass, `C:/x` and `//host/x` do not.
+fn escapes(p: &str) -> bool {
+    let s: Vec<char> = p.chars().map(|c| if c == '/' { '\\' } else { c }).collect();
+    let sep = |i: usize| s.get(i) == Some(&'\\');
+    if s.len() >= 2 && s[0].is_ascii_alphabetic() && s[1] == ':' {
+        // The root name "X:" is the first element; only "X:\" is absolute.
+        return sep(2);
+    }
+    if sep(0) && sep(3) && ((sep(1) && (s[2] == '?' || s[2] == '.')) || (s[1] == '?' && s[2] == '?')) {
+        return true;
+    }
+    if sep(0) && sep(1) && s.len() >= 3 && !sep(2) {
+        return true;
+    }
+    if sep(0) {
+        // The root directory is the first element.
+        return false;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    let text: String = s.iter().collect();
+    for part in text.split('\\').filter(|x| !x.is_empty()) {
+        match part {
+            "." => {}
+            ".." if parts.last().is_some_and(|l| *l != "..") => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    matches!(parts.first().copied().unwrap_or("."), "." | "..")
+}
+
+/// checkArchive (FUN_1404f36d0 -> FUN_1404f30d0, documentimporter.cpp): the tree walked depth
+/// first from the root with base "zip-toplevel". A child that is a symlink fails; a directory
+/// fails when `base/name` escapes (base growing as cleanPath(base/dirname), so only a climb
+/// above the root counts); a file fails when its stored path escapes. The first failure is
+/// returned, its message naming the entry. The app's other messages ("zip {:?} is not open for
+/// reading", "Failed to retrieve archive content", "Unable to access entry {:?}", "Failed to
+/// check file {:?}", "Failed to check subdir {:?}") cannot happen on this tree, and neither can
+/// a directory's own "Symlink found in zip for: {:?} ...": a directory's mode is or-ed with
+/// 0x41c0 or 0x41ed, never S_IFLNK.
+pub fn check(root: &HashMap<String, Node>) -> Result<(), String> {
+    check_dir(root, "zip-toplevel")
+}
+
+fn check_dir(dir: &HashMap<String, Node>, base: &str) -> Result<(), String> {
+    for name in names(dir) {
+        match &dir[name] {
+            Node::File(_, _, m) => {
+                if let Some(t) = &m.symlink {
+                    return Err(format!("Symlink found in zip for {name:?} (pointing to {t:?})"));
+                }
+                if escapes(&m.path) {
+                    return Err(format!("Parent directory reference found: {name:?}"));
+                }
+            }
+            Node::Dir(d) => {
+                let joined = format!("{base}/{name}");
+                if escapes(&joined) {
+                    return Err(format!("Parent directory reference found: {name:?}"));
+                }
+                check_dir(d, &clean_path(&joined))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// KArchiveDirectory::copyTo(dest, recursive) (FUN_14072b200): every directory created (a
+/// failure fails the copy), one whose absolute path does not start with the destination's
+/// redirected to the destination, then every file written in data-position order. Err carries
+/// what failed; the app's copyTo only returns false.
+pub fn copy_to(root: &HashMap<String, Node>, dest: &Path) -> Result<(), String> {
+    let abs = std::path::absolute(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let dest_dir = clean_path(&abs.to_string_lossy());
+    let mut files: Vec<(u32, &str, Option<&[u8]>, u32)> = Vec::new();
+    // A QMap from position to folder, as the app keeps it: two entries at one position both
+    // go to the folder seen last.
+    let mut folder: HashMap<u32, String> = HashMap::new();
+    let mut stack = vec![(root, dest_dir.clone())];
+    while let Some((dir, mut cur)) = stack.pop() {
+        if !clean_path(&cur).starts_with(&dest_dir) {
+            log::warn!(
+                "Attempted export into folder {cur:?} which is outside of the extraction root folder {dest_dir:?} . Changing export of contained files to extraction root folder."
+            );
+            cur = dest_dir.clone();
+        }
+        std::fs::create_dir_all(&cur).map_err(|e| format!("{cur}: {e}"))?;
+        for name in names(dir) {
+            match &dir[name] {
+                // The app makes a link here (QFile::link, a .lnk on Windows). The bundle import
+                // never gets this far with one: check refuses symlinks first.
+                Node::File(_, _, m) if m.symlink.is_some() => {}
+                Node::File(d, size, m) => {
+                    files.push((m.pos, name, d.as_deref(), *size));
+                    folder.insert(m.pos, cur.clone());
+                }
+                Node::Dir(d) => stack.push((d, format!("{cur}/{name}"))),
+            }
+        }
+    }
+    files.sort_by_key(|f| f.0);
+    for (pos, name, data, size) in files {
+        copy_file(&folder[&pos], name, data, size)?;
+    }
+    Ok(())
+}
+
+/// KArchiveFile::copyTo (FUN_14072c120): `dir/name` opened ReadWrite|Truncate; no device (an
+/// unsupported method) removes it and fails. Then exactly `size` bytes (the central directory's
+/// uncompressed size) in 1 MiB chunks, each written whole whatever the read returned, so a
+/// short stream leaves the buffer's earlier bytes in the tail; no CRC is checked. Write errors
+/// are ignored, as the app ignores QFile::write's result.
+/// APPROX(uninitialised buffer): the app's QByteArray is resized without being filled, so the
+/// first chunk's tail is whatever the heap held; zero stands in for it.
+/// The exec bits of the entry's mode go through QFile::setPermissions, which on Windows only
+/// maps the write bits to the read-only attribute, so they change nothing there; rmclient
+/// leaves the file's permissions as created.
+fn copy_file(dir: &str, name: &str, data: Option<&[u8]>, size: u32) -> Result<(), String> {
+    const CHUNK: usize = 1 << 20;
+    let path = format!("{dir}/{name}");
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).map_err(|e| format!("{path}: {e}"))?;
+    let Some(data) = data else {
+        drop(f);
+        std::fs::remove_file(&path).ok();
+        return Err(format!("{path}: unsupported compression method"));
+    };
+    let mut buf = vec![0u8; (size as usize).min(CHUNK)];
+    let (mut left, mut at) = (size as usize, 0usize);
+    while left > 0 {
+        let n = left.min(CHUNK);
+        let got = &data[at.min(data.len())..(at + n).min(data.len())];
+        buf[..got.len()].copy_from_slice(got);
+        let _ = f.write_all(&buf[..n]);
+        at += n;
+        left -= n;
+    }
+    Ok(())
+}
+
+/// The MS-DOS time and date fields (FUN_140738c70): `second>>1 | minute<<5 | hour<<11` and
+/// `day | month<<5 | (year-1980)<<9`, each cut to 16 bits.
+pub fn dos_fields(year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32) -> (u16, u16) {
+    ((second >> 1 | minute << 5 | hour << 11) as u16, (day | month << 5 | (year - 1980) << 9) as u16)
+}
+
+/// A time as DOS fields in local time, as the QDateTime the app passes is (whole seconds).
+pub fn dos_time(t: SystemTime) -> (u16, u16) {
+    let secs = match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs_f64().ceil() as i64),
+    };
+    let tt = secs as libc::time_t;
+    // SAFETY: localtime_r writes only into the tm it is given.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&tt, &mut tm) };
+    dos_fields(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+struct Written {
+    name: Vec<u8>,
+    mode: u32,
+    mtime: Option<SystemTime>,
+    crc: u32,
+    csize: u32,
+    usize: u32,
+    offset: u32,
+}
+
+/// KZip's write side as BundleExporter uses it (docs/traces/bundle.md 2.2): the constructor's
+/// compression 8 and NoExtraField, so every entry, an empty one included, is raw deflate at
+/// zlib level 6 (memLevel 8, default strategy: flate2's zlib backend, the same zlib 1.3.1),
+/// with no extra field, no UTF-8 flag and no data descriptor. KZip writes placeholders for the
+/// CRC and sizes and patches them at close; here they are known before the header is written,
+/// and the file comes out the same.
+pub struct Writer<W: Write> {
+    out: W,
+    at: u64,
+    entries: Vec<Written>,
+}
+
+fn put16(v: &mut Vec<u8>, x: u32) {
+    v.extend_from_slice(&(x as u16).to_le_bytes());
+}
+
+fn put32(v: &mut Vec<u8>, x: u32) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+
+impl<W: Write> Writer<W> {
+    pub fn new(out: W) -> Self {
+        Writer { out, at: 0, entries: Vec::new() }
+    }
+
+    /// writeFile / addLocalFile through doPrepareWriting (FUN_140734ea0). `mode` goes into the
+    /// central record's external attributes; `mtime` None is an invalid QDateTime, which the
+    /// DOS conversion replaces with now, here and again at `finish`. The name's bytes are
+    /// written as given (APPROX: QFile::encodeName is the ANSI code page on Windows; every
+    /// name the exporter makes is ASCII). An earlier entry with the same name is dropped from
+    /// the central directory, its bytes left in the file.
+    pub fn add(&mut self, name: &str, data: &[u8], mode: u32, mtime: Option<SystemTime>) -> std::io::Result<()> {
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
+        e.write_all(data)?;
+        let body = e.finish()?;
+        let mut crc = flate2::Crc::new();
+        crc.update(data);
+        let (time, date) = dos_time(mtime.unwrap_or_else(SystemTime::now));
+        let w = Written { name: name.as_bytes().to_vec(), mode, mtime, crc: crc.sum(), csize: body.len() as u32, usize: data.len() as u32, offset: self.at as u32 };
+        let mut h = Vec::with_capacity(30 + w.name.len());
+        h.extend_from_slice(LOCAL);
+        put16(&mut h, 0x0014);
+        put16(&mut h, 0);
+        put16(&mut h, 8);
+        put16(&mut h, time.into());
+        put16(&mut h, date.into());
+        put32(&mut h, w.crc);
+        put32(&mut h, w.csize);
+        put32(&mut h, w.usize);
+        put16(&mut h, w.name.len() as u32);
+        put16(&mut h, 0);
+        h.extend_from_slice(&w.name);
+        self.out.write_all(&h)?;
+        self.out.write_all(&body)?;
+        self.at += (h.len() + body.len()) as u64;
+        self.entries.retain(|x| x.name != w.name);
+        self.entries.push(w);
+        Ok(())
+    }
+
+    /// closeArchive (FUN_140733be0): one central record per entry in the order added (made by
+    /// 0x0314, external attributes `(mode & 0xffff) << 16`), then the end record. Fields are
+    /// cut to their width; there are no zip64 records.
+    pub fn finish(mut self) -> std::io::Result<W> {
+        let start = self.at;
+        let mut c = Vec::new();
+        for w in &self.entries {
+            let (time, date) = dos_time(w.mtime.unwrap_or_else(SystemTime::now));
+            c.extend_from_slice(CENTRAL);
+            put16(&mut c, 0x0314);
+            put16(&mut c, 0x0014);
+            put16(&mut c, 0);
+            put16(&mut c, 8);
+            put16(&mut c, time.into());
+            put16(&mut c, date.into());
+            put32(&mut c, w.crc);
+            put32(&mut c, w.csize);
+            put32(&mut c, w.usize);
+            put16(&mut c, w.name.len() as u32);
+            put16(&mut c, 0);
+            put16(&mut c, 0);
+            put16(&mut c, 0);
+            put16(&mut c, 0);
+            put32(&mut c, (w.mode & 0xffff) << 16);
+            put32(&mut c, w.offset);
+            c.extend_from_slice(&w.name);
+        }
+        let size = c.len() as u32;
+        c.extend_from_slice(EOCD);
+        put16(&mut c, 0);
+        put16(&mut c, 0);
+        put16(&mut c, self.entries.len() as u32);
+        put16(&mut c, self.entries.len() as u32);
+        put32(&mut c, size);
+        put32(&mut c, start as u32);
+        put16(&mut c, 0);
+        self.out.write_all(&c)?;
+        self.out.flush()?;
+        Ok(self.out)
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
 
-    /// A hand-made archive: (raw name, data, method, flags), then the central directory.
+    /// A hand-made archive: (raw name, data, method), then the central directory.
     pub fn zip(entries: &[(&[u8], &[u8], u16)]) -> Vec<u8> {
+        let v: Vec<_> = entries.iter().map(|&(n, d, m)| (n, d, m, None, None)).collect();
+        zip_with(&v)
+    }
+
+    /// (raw name, data, method, Unix mode, stored uncompressed size).
+    pub type Entry<'a> = (&'a [u8], &'a [u8], u16, Option<u32>, Option<u32>);
+
+    /// `zip` with, per entry, a Unix mode (made-by 3, the mode in the external attributes'
+    /// high half) and a stored uncompressed size other than the data's. The CRC is always 0.
+    pub fn zip_with(entries: &[Entry]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();
-        for &(name, data, method) in entries {
+        for &(name, data, method, unix, usize_) in entries {
             let off = out.len() as u32;
             let body = if method == 8 {
                 let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
@@ -279,7 +598,7 @@ pub mod tests {
             h.extend_from_slice(&[0; 4]);
             h.extend_from_slice(&crc.to_le_bytes());
             h.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            h.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            h.extend_from_slice(&usize_.unwrap_or(data.len() as u32).to_le_bytes());
             h.extend_from_slice(&(name.len() as u16).to_le_bytes());
             h.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(LOCAL);
@@ -287,9 +606,10 @@ pub mod tests {
             out.extend_from_slice(name);
             out.extend_from_slice(&body);
             central.extend_from_slice(CENTRAL);
-            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&(if unix.is_some() { 0x0314u16 } else { 20 }).to_le_bytes());
             central.extend_from_slice(&h);
-            central.extend_from_slice(&[0; 10]);
+            central.extend_from_slice(&[0; 6]);
+            central.extend_from_slice(&(unix.unwrap_or(0) << 16).to_le_bytes());
             central.extend_from_slice(&off.to_le_bytes());
             central.extend_from_slice(name);
         }
@@ -301,7 +621,7 @@ pub mod tests {
 
     fn file<'a>(root: &'a HashMap<String, Node>, path: &str) -> Option<&'a [u8]> {
         match lookup(root, path)? {
-            Node::File(d, _) => d.as_deref(),
+            Node::File(d, ..) => d.as_deref(),
             Node::Dir(_) => None,
         }
     }
@@ -332,7 +652,7 @@ pub mod tests {
     fn damage_is_per_member_framing_is_whole() {
         let mut z = zip(&[(b"a.bin", b"x", 12), (b"b.html", &[b'q'; 3000], 8)]);
         let r = open(&z).unwrap();
-        assert!(matches!(r.get("a.bin"), Some(Node::File(None, _))));
+        assert!(matches!(r.get("a.bin"), Some(Node::File(None, ..))));
         assert_eq!(file(&r, "b.html").map(|d| d.len()), Some(3000));
         // Cut before the end signature.
         assert!(open(&z[..z.len() - 22]).is_err());
@@ -365,5 +685,164 @@ pub mod tests {
         assert!(open(&zip(&[(b"OEBPS", b"x", 0), (b"OEBPS/a", b"y", 0)])).unwrap_err().contains("is actually a file"));
         let r = open(&zip(&[(b"OEBPS", b"", 0), (b"OEBPS/a", b"y", 0)])).unwrap();
         assert_eq!(file(&r, "OEBPS/a"), Some(&b"y"[..]));
+    }
+
+    fn raw_deflate(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn dos_fields_pack_as_the_app() {
+        // 2026-12-04 13:45:58: 58>>1 | 45<<5 | 13<<11, 4 | 12<<5 | 46<<9.
+        assert_eq!(dos_fields(2026, 12, 4, 13, 45, 58), (0x6dbd, 0x5d84));
+        assert_eq!(dos_fields(1980, 1, 1, 0, 0, 1), (0, 0x21));
+    }
+
+    /// Every header field of section 2.2 by offset, for a fixed mtime.
+    #[test]
+    fn writer_bytes() {
+        let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_764_855_958);
+        let (time, date) = dos_time(t);
+        let meta = br#"{"visibleName":"x"}"#;
+        let mut w = Writer::new(Vec::new());
+        w.add("11111111-1111-4111-8111-111111111111.metadata", meta, 0o100644, Some(t)).unwrap();
+        w.add("d/e.rm", b"", 0o100666, Some(t)).unwrap();
+        let z = w.finish().unwrap();
+        let body = raw_deflate(meta);
+        assert_eq!(body, [0xab, 0x56, 0x2a, 0xcb, 0x2c, 0xce, 0x4c, 0xca, 0x49, 0xf5, 0x4b, 0xcc, 0x4d, 0x55, 0xb2, 0x52, 0xaa, 0x50, 0xaa, 0x05, 0x00]);
+        let mut crc = flate2::Crc::new();
+        crc.update(meta);
+        let name = b"11111111-1111-4111-8111-111111111111.metadata";
+        // Local header 1.
+        assert_eq!(&z[0..4], LOCAL);
+        assert_eq!((le16(&z, 4), le16(&z, 6), le16(&z, 8)), (0x14, 0, 8));
+        assert_eq!((le16(&z, 10), le16(&z, 12)), (time.into(), date.into()));
+        assert_eq!((le32(&z, 14), le32(&z, 18), le32(&z, 22)), (crc.sum(), body.len() as u32, meta.len() as u32));
+        assert_eq!((le16(&z, 26), le16(&z, 28)), (name.len() as u32, 0));
+        assert_eq!(&z[30..30 + name.len()], name);
+        let d1 = 30 + name.len();
+        assert_eq!(&z[d1..d1 + body.len()], &body[..]);
+        // Local header 2: an empty entry is method 8 with the stream 03 00.
+        let l2 = d1 + body.len();
+        assert_eq!(&z[l2..l2 + 4], LOCAL);
+        assert_eq!((le16(&z, l2 + 6), le16(&z, l2 + 8)), (0, 8));
+        assert_eq!((le32(&z, l2 + 14), le32(&z, l2 + 18), le32(&z, l2 + 22)), (0, 2, 0));
+        assert_eq!(&z[l2 + 30..l2 + 36], b"d/e.rm");
+        assert_eq!(&z[l2 + 36..l2 + 38], [3, 0]);
+        // Central records, in the order added.
+        let c1 = l2 + 38;
+        assert_eq!(&z[c1..c1 + 4], CENTRAL);
+        assert_eq!((le16(&z, c1 + 4), le16(&z, c1 + 6), le16(&z, c1 + 8), le16(&z, c1 + 10)), (0x0314, 0x14, 0, 8));
+        assert_eq!((le16(&z, c1 + 12), le16(&z, c1 + 14)), (time.into(), date.into()));
+        assert_eq!((le32(&z, c1 + 16), le32(&z, c1 + 20), le32(&z, c1 + 24)), (crc.sum(), body.len() as u32, meta.len() as u32));
+        assert_eq!((le16(&z, c1 + 28), le16(&z, c1 + 30), le16(&z, c1 + 32)), (name.len() as u32, 0, 0));
+        assert_eq!((le16(&z, c1 + 34), le16(&z, c1 + 36)), (0, 0));
+        assert_eq!((le32(&z, c1 + 38), le32(&z, c1 + 42)), (0o100644 << 16, 0));
+        let c2 = c1 + 46 + name.len();
+        assert_eq!((le32(&z, c2 + 38), le32(&z, c2 + 42)), (0o100666 << 16, l2 as u32));
+        assert_eq!(&z[c2 + 46..c2 + 52], b"d/e.rm");
+        // End record.
+        let e = c2 + 52;
+        assert_eq!(&z[e..e + 4], EOCD);
+        assert_eq!((le16(&z, e + 4), le16(&z, e + 6), le16(&z, e + 8), le16(&z, e + 10)), (0, 0, 2, 2));
+        assert_eq!((le32(&z, e + 12), le32(&z, e + 16), le16(&z, e + 20)), ((e - c1) as u32, c1 as u32, 0));
+        assert_eq!(z.len(), e + 22);
+        // And it reads back.
+        let r = open(&z).unwrap();
+        assert_eq!(file(&r, std::str::from_utf8(name).unwrap()), Some(&meta[..]));
+        let Some(Node::File(Some(d), 0, m)) = lookup(&r, "d/e.rm") else { panic!() };
+        assert!(d.is_empty());
+        assert_eq!((m.path.as_str(), m.pos, m.mode, m.symlink.is_none()), ("d/e.rm", (l2 + 36) as u32, 0o100666, true));
+    }
+
+    /// An entry with "now" for its time: the local and the central header each take their own.
+    #[test]
+    fn writer_now_and_duplicates() {
+        let before = dos_time(SystemTime::now()).1;
+        let mut w = Writer::new(Vec::new());
+        w.add("a", b"1", 0o100644, None).unwrap();
+        w.add("a", b"2", 0o100644, None).unwrap();
+        let z = w.finish().unwrap();
+        let after = dos_time(SystemTime::now()).1;
+        assert!([before, after].contains(&(le16(&z, 12) as u16)), "the local date is today's");
+        // The first "a" stays in the file but leaves the central directory.
+        let e = z.len() - 22;
+        assert_eq!(le16(&z, e + 10), 1);
+        assert_eq!(file(&open(&z).unwrap(), "a"), Some(&b"2"[..]));
+    }
+
+    #[test]
+    fn check_rejects() {
+        let msg = |names: &[&[u8]]| {
+            let v: Vec<_> = names.iter().map(|n| (*n, &b"x"[..], 0u16)).collect();
+            check(&open(&zip(&v)).unwrap())
+        };
+        for bad in [&b"../evil"[..], b"a/../../x", b"C:/x", b"//host/x", b"../", b"..\\x", b"a/.."] {
+            let e = msg(&[bad]).expect_err(&String::from_utf8_lossy(bad));
+            assert!(e.starts_with("Parent directory reference found: "), "{e}");
+        }
+        for good in [&b"/x"[..], b"C:x", b"a/../b", b"a/b/../c", b"./x", b"zip/x"] {
+            msg(&[good]).unwrap_or_else(|e| panic!("{}: {e}", String::from_utf8_lossy(good)));
+        }
+        assert_eq!(msg(&[b"ok", b"../evil"]).unwrap_err(), "Parent directory reference found: \"..\"");
+        // A symlink: made-by Unix, S_IFLNK, stored, no descriptor, 1 to 4095 bytes.
+        let link = |data: &[u8], method| check(&open(&zip_with(&[(b"l", data, method, Some(0o120777), None)])).unwrap());
+        assert_eq!(link(b"t", 0).unwrap_err(), "Symlink found in zip for \"l\" (pointing to \"t\")");
+        link(b"t", 8).unwrap();
+        link(b"", 0).unwrap();
+        // A plain Unix file passes.
+        check(&open(&zip_with(&[(b"f", b"t", 0, Some(0o100755), None)])).unwrap()).unwrap();
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("rmclient-kzip-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        d
+    }
+
+    #[test]
+    fn copy_to_sizes() {
+        let d = scratch("sizes");
+        // A stored member whose usize is past its data: the tail is the buffer's, zero in the
+        // first chunk, the previous chunk's bytes after it.
+        let big = (1 << 20) + 20;
+        let z = zip_with(&[(b"s.bin", b"0123456789", 0, None, Some(big)), (b"dir/t.bin", b"abc", 0, None, Some(5000))]);
+        copy_to(&open(&z).unwrap(), &d).unwrap();
+        let s = std::fs::read(d.join("s.bin")).unwrap();
+        assert_eq!(s.len(), big as usize);
+        assert_eq!(&s[..10], b"0123456789");
+        assert!(s[10..1 << 20].iter().all(|&b| b == 0));
+        assert_eq!(&s[1 << 20..], b"0123456789\0\0\0\0\0\0\0\0\0\0");
+        let t = std::fs::read(d.join("dir/t.bin")).unwrap();
+        assert_eq!((t.len(), &t[..3]), (5000, &b"abc"[..]));
+        // A corrupt deflate keeps its decoded prefix and is usize long; the CRC (0 in these
+        // fixtures) is never checked.
+        let text: Vec<u8> = (0..20000u32).map(|i| b"abcdefghij"[(i * 7 % 10) as usize] ^ (i / 997) as u8).collect();
+        let mut z = zip(&[(b"c.txt", &text, 8)]);
+        let mid = 36 + (z.len() - 36) / 2;
+        z[mid..mid + 40].fill(0xff);
+        copy_to(&open(&z).unwrap(), &d).unwrap();
+        let c = std::fs::read(d.join("c.txt")).unwrap();
+        assert_eq!(c.len(), text.len());
+        assert_eq!(&c[..1000], &text[..1000]);
+        // An unsupported method anywhere fails the copy, and its file is removed.
+        let z = zip(&[(b"a.txt", b"a", 0), (b"m.bin", b"x", 12)]);
+        assert!(copy_to(&open(&z).unwrap(), &d).is_err());
+        assert!(!d.join("m.bin").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// A folder outside the destination is redirected into it (copyTo's own guard).
+    #[test]
+    fn copy_to_stays_inside() {
+        let base = scratch("inside");
+        let d = base.join("out");
+        copy_to(&open(&zip(&[(b"../x", b"1", 0), (b"a/../../y", b"2", 0)])).unwrap(), &d).unwrap();
+        assert_eq!(std::fs::read(d.join("x")).unwrap(), b"1");
+        assert_eq!(std::fs::read(d.join("y")).unwrap(), b"2");
+        assert!(!base.join("x").exists() && !base.join("y").exists());
+        std::fs::remove_dir_all(&base).ok();
     }
 }

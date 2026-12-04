@@ -33,7 +33,7 @@ impl Archive {
                 let Node::Dir(d) = dir.entry(f.to_string()).or_insert_with(|| Node::Dir(HashMap::new())) else { panic!() };
                 dir = d;
             }
-            dir.insert(parts[parts.len() - 1].to_string(), Node::File(Some(b.to_vec()), b.len() as u32));
+            dir.insert(parts[parts.len() - 1].to_string(), Node::File(Some(b.to_vec()), b.len() as u32, kzip::Meta::default()));
         }
         Archive { root }
     }
@@ -50,7 +50,7 @@ impl Archive {
             }
         }
         match kzip::lookup(dir, last)? {
-            Node::File(d, _) => d.as_deref(),
+            Node::File(d, ..) => d.as_deref(),
             Node::Dir(_) => None,
         }
     }
