@@ -339,6 +339,8 @@ pub struct App {
     /// The naming dialog's text field and whether it just opened (select all, focus).
     naming_text: String,
     naming_fresh: bool,
+    /// NamingDialog's coverPageNumber (NewNotebook): -1 or 0.
+    naming_cover: i64,
     tag_popup: sheets::TagPopup,
     /// Files picked in FileImportDialog, delivered from its thread.
     picked: Arc<Mutex<Option<Vec<std::path::PathBuf>>>>,
@@ -453,6 +455,7 @@ impl App {
             toast_pending: false,
             naming_text: String::new(),
             naming_fresh: false,
+            naming_cover: -1,
             tag_popup: sheets::TagPopup::default(),
             document: None,
             auto_open: std::env::var("RMCLIENT_OPEN_DOCUMENT").ok(),
@@ -1324,7 +1327,12 @@ impl App {
                 }
                 self.clip = Some(Clip { cut: false, ..clip });
             }
-            A::CreateNew => self.dialog = Some(Dialog::Naming("New notebook")),
+            A::CreateNew => {
+                self.naming_text = crate::library::unique_visible_name(&self.entries, "Notebook");
+                self.naming_fresh = true;
+                self.naming_cover = -1;
+                self.dialog = Some(Dialog::Naming("New notebook"));
+            }
             A::Export => {
                 // While viewing, DocumentView's onExportFiles opens page mode on the current
                 // page (main.qml's handler is off then); else open(selection, []). None selected
@@ -2094,6 +2102,40 @@ impl App {
         }
     }
 
+    /// NamingDialog's createNewNotebook (docs/traces/new-notebook.md 1): createDocument with
+    /// setOrientation and setCoverPageNumber (one store, one upload request, as the app's
+    /// collapsed timer gives), then the view opens, then the template task: the first page's
+    /// template set to Blank (its own store and upload) and its scene, loaded with no file and
+    /// stamped with Settings.paperSize, held and deferred like an added page.
+    /// `documentView.textMode = true` is not applied: rmclient has no text mode.
+    fn create_notebook(&mut self, ctx: &egui::Context, name: &str, parent: &str, cover: i64) {
+        let author = self.author;
+        let mut made = None;
+        self.edit("createDocument", |d, _| {
+            made = Some(crate::library::edit::create_notebook(d, parent, name, cover, author)?);
+            Ok(())
+        });
+        let Some((id, page)) = made else { return };
+        self.open_document(ctx, &id, None);
+        let mut changed = false;
+        self.edit("setTemplateForPage", |dir, _| {
+            changed = crate::pageedit::set_template(&crate::pageedit::Library { dir, author }, &id, 0, "Blank")?;
+            Ok(())
+        });
+        if let Some(d) = self.document.as_mut().filter(|d| d.id == id) {
+            d.reload(0);
+            // FUN_1408aa520 stamps only a size other than the scene's 1404 x 1872.
+            let bytes = crate::pageedit::blank_page_layout(&author, "Layer 1", self.paper, 1);
+            d.doc.pending.insert(page, bytes);
+            if changed {
+                // doSetPageTemplate's modified -> onModified -> FUN_140565180.
+                let now = ctx.input(|i| i.time);
+                self.defer_page(0, now);
+            }
+            log::info!("document view: text mode is not built; the new notebook opens in the normal view");
+        }
+    }
+
     /// doAddPage's new scene, held by the open view until the store set writes it.
     fn hold_scene(&mut self, added: crate::pageedit::Added) {
         if let Some(d) = self.document.as_mut() {
@@ -2414,7 +2456,7 @@ impl App {
                 &format!("reMarkable for {}\n{}", std::env::consts::OS, sheets::version_text()),
             ),
             Dialog::WhatsNew => sheets::placeholder(ui, "What's new", "Release notes for rmclient are not written yet."),
-            Dialog::Naming("New folder") => match sheets::naming(ui, "New folder", &mut self.naming_text, std::mem::take(&mut self.naming_fresh)) {
+            Dialog::Naming("New folder") => match sheets::naming(ui, "New folder", &mut self.naming_text, std::mem::take(&mut self.naming_fresh), None) {
                 Some(true) => {
                     let (name, parent) = (self.naming_text.clone(), self.library.dir.clone());
                     let mut made = None;
@@ -2430,7 +2472,19 @@ impl App {
                 Some(false) => true,
                 None => false,
             },
-            Dialog::Naming(title) => sheets::placeholder(ui, title, "Notebooks come with the editor (stage 4)."),
+            Dialog::Naming("New notebook") => {
+                match sheets::naming(ui, "New notebook", &mut self.naming_text, std::mem::take(&mut self.naming_fresh), Some(&mut self.naming_cover)) {
+                    Some(true) => {
+                        let ctx = ui.ctx().clone();
+                        let (name, parent, cover) = (self.naming_text.clone(), self.library.dir.clone(), self.naming_cover);
+                        self.create_notebook(&ctx, &name, &parent, cover);
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
+            Dialog::Naming(title) => sheets::placeholder(ui, title, "Not built yet."),
             // onAccepted: if modified, setEntryTags(id, selectedTags, partiallySelectedTags)
             // for each selected entry, then clear the selection.
             Dialog::Tags => {
@@ -3180,6 +3234,52 @@ mod tests {
         eframe::App::on_exit(&mut app);
         assert!(app.document.is_none() && rm(&p3).exists());
         assert_eq!(uploads(&mut krx), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// NamingDialog's New notebook (docs/traces/new-notebook.md): createDocument writes the
+    /// constructor's `.content` at format 2 and `.metadata`, no `.rm`; the template task sets
+    /// the first page's template to Blank; the view opens with that page held and deferred,
+    /// and the store set writes it.
+    #[test]
+    fn new_notebook_follows_create_document() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (ktx, mut krx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-newnb-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_sync_kick(Arc::new(Mutex::new(Some(ktx))));
+        app.paper = (1404, 1872);
+        app.client_edit = true;
+        app.run(&ctx, A::CreateNew);
+        assert_eq!((app.dialog, app.naming_text.as_str(), app.naming_cover), (Some(Dialog::Naming("New notebook")), "Notebook", -1));
+        app.create_notebook(&ctx, "Notebook", "", 0);
+        let d = app.document.as_ref().expect("the view opens");
+        let (id, page) = (d.id.clone(), d.doc.pages[0].0.clone());
+        let c: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.content"))).unwrap()).unwrap();
+        assert_eq!((c["fileType"].as_str(), c["formatVersion"].as_i64(), c["pageCount"].as_i64()), (Some("notebook"), Some(2), Some(1)));
+        assert_eq!((c["coverPageNumber"].as_i64(), c["orientation"].as_str()), (Some(0), Some("portrait")));
+        assert!(c.get("pages").is_none() && c.get("redirectionPageMap").is_none());
+        let p = &c["cPages"]["pages"][0];
+        assert_eq!(p["id"], page.as_str());
+        assert_eq!(p["template"], serde_json::json!({"timestamp": "1:1", "value": "Blank"}));
+        assert_eq!(c["cPages"]["lastOpened"], serde_json::json!({"timestamp": "0:0", "value": ""}), "the rebuild had lastOpenedPage -1");
+        let m: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.metadata"))).unwrap()).unwrap();
+        assert_eq!((m["type"].as_str(), m["visibleName"].as_str(), m["parent"].as_str()), (Some("DocumentType"), Some("Notebook"), Some("")));
+        let rm = dir.join(&id).join(format!("{page}.rm"));
+        assert!(!rm.exists(), "createDocument writes no page file");
+        assert_eq!((d.stores.as_slice(), d.doc.pending.contains_key(&page)), (std::slice::from_ref(&page), true));
+        let mut n = 0;
+        while let Ok(r) = krx.try_recv() {
+            assert_eq!(r.entries, [id.clone()]);
+            n += 1;
+        }
+        assert!(n >= 2, "createDocument's store, then the template task's");
+        app.document_timers(&ctx, 10.0);
+        assert_eq!(std::fs::read(&rm).unwrap(), crate::pageedit::blank_page(&app.author, "Layer 1"));
+        assert!(krx.try_recv().is_err(), "a store while open waits for the lock manager");
         std::fs::remove_dir_all(&dir).ok();
     }
 

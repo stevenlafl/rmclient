@@ -722,6 +722,74 @@ pub mod edit {
         Ok(id)
     }
 
+    /// LibraryController.createDocument (FUN_1404dd3b0) with the setOrientation(Qt.Vertical)
+    /// and setCoverPageNumber(cover) NamingDialog runs in the same pass, whose upload requests
+    /// the app collapses into one (docs/traces/new-notebook.md 1, 2, 2a). The `.content` is the
+    /// Document constructor's defaults (import.md 3) for a notebook with one page, upgraded to
+    /// format 2 by the format 1 rebuild (FUN_140668010 -> FUN_14065e890) with an empty template.
+    /// No `.rm` is written. Returns the document id and the first page's id.
+    pub fn create_notebook(dir: &Path, parent: &str, name: &str, cover: i64, author: [u8; 16]) -> Result<(String, String)> {
+        log::debug!("Creating document {name:?} in Collection({parent})");
+        if !crate::pageedit::enough_space(dir) {
+            bail!("Not enough free disk space, refusing to create new document");
+        }
+        let parent_ok = parent.is_empty() || read_meta(dir, parent).is_ok_and(|m| m.get("type").and_then(Value::as_str) == Some("CollectionType"));
+        ensure!(parent_ok, "parent collection not locked.");
+        let id = uuid::Uuid::new_v4().to_string();
+        let page = uuid::Uuid::new_v4().to_string();
+        let c = json!({
+            "coverPageNumber": cover,
+            "customZoomCenterX": 0,
+            "customZoomCenterY": 936,
+            "customZoomOrientation": "portrait",
+            "customZoomPageHeight": 1872,
+            "customZoomPageWidth": 1404,
+            "customZoomScale": 1,
+            "documentMetadata": {},
+            "extraMetadata": {},
+            "fileType": "notebook",
+            "fontName": "",
+            "formatVersion": 1,
+            "lineHeight": 100,
+            "orientation": "portrait",
+            "pageCount": 1,
+            "pageTags": [],
+            "pages": [page],
+            "tags": [],
+            "textAlignment": "justify",
+            "textScale": 1,
+            "zoomMode": "bestFit",
+        });
+        // The constructor's lastOpenedPage is -1: the rebuild sets no lastOpened register
+        // ("Invalid last page=-1"), and `.metadata` keeps -1 until close.
+        let doc = crate::content::edit::Doc { author, last_opened_page: -1 };
+        let mut e = crate::content::edit::Edit::open_created(&serde_json::to_vec(&c)?, &[String::new()], &doc)?;
+        let now = now_ms();
+        // createdTime: whether the backend's add sets it was not read (new-notebook.md 4); now,
+        // as for a folder, is inferred.
+        let m = json!({
+            "createdTime": now,
+            "lastModified": now,
+            "lastOpened": now,
+            "lastOpenedPage": -1,
+            "new": false,
+            "parent": parent,
+            "pinned": false,
+            "source": "",
+            "type": "DocumentType",
+            "visibleName": name,
+        });
+        let Value::Object(m) = m else { unreachable!() };
+        std::fs::create_dir_all(dir.join(&id))?;
+        let cp = dir.join(format!("{id}.content"));
+        crate::sync::write_atomic(&cp, &e.bytes())?;
+        write_json(&dir.join(format!("{id}.metadata")), &m)?;
+        e.set("sizeInBytes", Value::String(super::disk_size(dir, &id).to_string()));
+        crate::sync::write_atomic(&cp, &e.bytes())?;
+        log::info!("Setting orientation on {id} to portrait; cover page number {cover}");
+        Ok((id, page))
+    }
+
     /// BundleExporter::beginExport (bundleexporter.cpp FUN_14057c1f0): a zip of the document.
     /// `<id>.metadata` and `<id>.content` are required ("No .metadata file present during
     /// bundle export", "No .content ..."), `<id>.pagedata` is added when not empty (addData,

@@ -80,6 +80,20 @@ impl Open {
         self.meta.get("lastOpenedPage").and_then(Value::as_i64).unwrap_or(0)
     }
 
+    /// storeChangesAndUpload without setCurrentPage: lastModified = now when `changed`, then
+    /// `.content` with sizeInBytes recomputed (the size-dirty flag +0x248) and `.metadata`.
+    fn save(mut self, lib: &Library, changed: bool) -> Result<()> {
+        if changed {
+            self.meta.insert("lastModified".into(), Value::String(now_ms().to_string()));
+        }
+        let cp = lib.dir.join(format!("{}.content", self.id));
+        crate::sync::write_atomic(&cp, &self.edit.bytes())?;
+        let size = crate::library::disk_size(lib.dir, &self.id);
+        self.edit.set("sizeInBytes", Value::String(size.to_string()));
+        crate::sync::write_atomic(&cp, &self.edit.bytes())?;
+        crate::library::edit::write_json(&lib.dir.join(format!("{}.metadata", self.id)), &self.meta)
+    }
+
     /// The handler's tail (page-edits.md 2.4): the merge's lastModified, setCurrentPage, then
     /// storeChangesAndUpload (`.content` when dirty with sizeInBytes, `.metadata`).
     fn finish(mut self, lib: &Library, changed: bool, current: i64) -> Result<usize> {
@@ -239,17 +253,28 @@ pub fn store_lines(lib: &Library, id: &str, pages: &[(String, Vec<u8>)]) -> Resu
         crate::sync::write_atomic(&folder.join(format!("{}.rm", safe(page)?)), bytes)?;
         log::debug!("   page stored with size {}", bytes.len());
         size += bytes.len() as u64;
+        // pageStored's handler: lastModified and the page's modifed from one clock reading.
         let now = now_ms();
         d.meta.insert("lastModified".into(), Value::String(now.to_string()));
         d.edit.set_modified(page, now as i64);
     }
-    let cp = lib.dir.join(format!("{id}.content"));
-    crate::sync::write_atomic(&cp, &d.edit.bytes())?;
-    let total = crate::library::disk_size(lib.dir, id);
-    d.edit.set("sizeInBytes", Value::String(total.to_string()));
-    crate::sync::write_atomic(&cp, &d.edit.bytes())?;
-    crate::library::edit::write_json(&lib.dir.join(format!("{id}.metadata")), &d.meta)?;
+    d.save(lib, false)?;
     Ok(size)
+}
+
+/// setTemplateForPage's task (SetPageTemplateTask, docs/traces/new-notebook.md 3): the worker's
+/// Request(SetTemplate) sets the page's template register when the name differs, and the
+/// finish handler merges it (lastModified = now) and stores. Returns whether it changed, which
+/// is when doSetPageTemplate emits modified and defers the page.
+pub fn set_template(lib: &Library, id: &str, index: usize, name: &str) -> Result<bool> {
+    let mut d = Open::new(lib, id)?;
+    let Some(page) = d.edit.live().get(index).cloned() else { return Ok(false) };
+    log::debug!(" -> doSetPageTemplate: {index}, name={name}, id={page}");
+    let changed = d.edit.set_template(&page, name);
+    if changed {
+        d.save(lib, true)?;
+    }
+    Ok(changed)
 }
 
 /// deletePageFiles FUN_14083f0d0. The stale resource marker is not modelled (how it is stored

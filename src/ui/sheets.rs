@@ -565,7 +565,7 @@ fn all_tags(ui: &mut egui::Ui, p: &mut TagPopup, r: egui::Rect) {
 /// Some(true) to create (button, Return or Enter, only when the trimmed name is not empty),
 /// Some(false) on Escape or a click on the backdrop, None while open. `fresh` selects the
 /// whole text and focuses the field, as the dialog does each time it becomes visible.
-pub fn naming(ui: &mut egui::Ui, title: &str, text: &mut String, fresh: bool) -> Option<bool> {
+pub fn naming(ui: &mut egui::Ui, title: &str, text: &mut String, fresh: bool, cover: Option<&mut i64>) -> Option<bool> {
     let r = ui.max_rect();
     let backdrop = ui.interact(r, ui.scope_id().with("naming-backdrop"), Sense::click());
     ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 0x88));
@@ -573,7 +573,8 @@ pub fn naming(ui: &mut egui::Ui, title: &str, text: &mut String, fresh: bool) ->
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         res = Some(false);
     }
-    let card = egui::Rect::from_center_size(r.center(), Vec2::new(456.0 + 64.0, 230.0));
+    let h = if cover.is_some() { 330.0 } else { 230.0 };
+    let card = egui::Rect::from_center_size(r.center(), Vec2::new(456.0 + 64.0, h));
     ui.painter().rect_filled(card, 8.0, pal().light);
     let inside = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| card.contains(p));
     if backdrop.clicked() && !inside {
@@ -594,6 +595,17 @@ pub fn naming(ui: &mut egui::Ui, title: &str, text: &mut String, fresh: bool) ->
                 }
             }
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            // NewNotebook only (NamingDialog.qml 200-224): `Notebook cover`, then the radio
+            // pair, -1 `Last page visited` (the default) and 0 `First page`.
+            if let Some(cover) = cover {
+                ui.add_space(16.0);
+                ui.label(RichText::new("Notebook cover").size(18.0).color(pal().dark));
+                for (v, label) in [(-1, "Last page visited"), (0, "First page")] {
+                    if ui.radio(*cover == v, RichText::new(label).size(15.0).color(pal().dark)).clicked() {
+                        *cover = v;
+                    }
+                }
+            }
             ui.add_space(24.0);
             let b = egui::Button::new(RichText::new("Create").size(15.0).color(pal().light)).fill(pal().dark).min_size(Vec2::new(183.0, 32.0));
             if (ui.add(b).clicked() || enter) && !text.trim().is_empty() {

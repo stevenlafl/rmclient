@@ -110,6 +110,12 @@ pub struct Doc {
     pub last_opened_page: i64,
 }
 
+/// Where the v1 template list comes from when a format 1 document is rebuilt.
+enum Templates<'a> {
+    Pagedata(&'a str),
+    List(&'a [String]),
+}
+
 /// A document's `.content` opened for page edits, its cPages held as the app's PageMap.
 pub struct Edit {
     c: Map<String, Value>,
@@ -124,6 +130,17 @@ impl Edit {
     /// Load and, for format 1, upgrade (ensureFormat FUN_14065e7e0 with the rebuild of
     /// FUN_14065e890). `pagedata` is the `.pagedata` text, read only for format 1.
     pub fn open(content: &[u8], pagedata: &str, doc: &Doc) -> Result<Edit> {
+        Edit::open_with(content, Templates::Pagedata(pagedata), doc)
+    }
+
+    /// A document built in memory (createDocument, docs/traces/new-notebook.md 2): its v1
+    /// template list holds `templates` as given (empty strings for a new notebook's page), not
+    /// the `.pagedata` loader's lines padded with Blank.
+    pub fn open_created(content: &[u8], templates: &[String], doc: &Doc) -> Result<Edit> {
+        Edit::open_with(content, Templates::List(templates), doc)
+    }
+
+    fn open_with(content: &[u8], templates: Templates, doc: &Doc) -> Result<Edit> {
         let c = object(content).unwrap_or_default();
         // FUN_1406cefc0 turns a missing or bad value into 1; setContentMetadata keeps the rest.
         let v = c.get("formatVersion").map_or(1, |v| json_int(v).max(1).min(i64::MAX));
@@ -139,7 +156,7 @@ impl Edit {
             e.pm.load(e.c.get("cPages"));
         } else {
             log::info!("Updating format version to: 2");
-            e.rebuild(pagedata, doc.last_opened_page);
+            e.rebuild(templates, doc.last_opened_page);
             e.c.insert("formatVersion".into(), 2.into());
             e.dirty = true;
         }
@@ -151,7 +168,7 @@ impl Edit {
     }
 
     /// FUN_14065e890's rebuild (page-edits.md 1.1): the v1 lists into a new PageMap.
-    fn rebuild(&mut self, pagedata: &str, last_opened_page: i64) {
+    fn rebuild(&mut self, given: Templates, last_opened_page: i64) {
         let c = &self.c;
         let ids: Vec<String> = match c.get("pages") {
             Some(Value::Array(a)) => a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect(),
@@ -184,15 +201,20 @@ impl Edit {
         // The .pagedata loader FUN_140661df0: lines trimmed, up to the first empty one or
         // pageCount, then padded to pageCount with the last line, or Blank.
         let mut templates: Vec<String> = Vec::new();
-        for l in pagedata.split('\n').map(str::trim) {
-            if l.is_empty() || templates.len() >= page_count {
-                break;
+        match given {
+            Templates::Pagedata(pagedata) => {
+                for l in pagedata.split('\n').map(str::trim) {
+                    if l.is_empty() || templates.len() >= page_count {
+                        break;
+                    }
+                    templates.push(l.to_string());
+                }
+                let pad = templates.last().cloned().unwrap_or_else(|| "Blank".into());
+                while templates.len() < page_count {
+                    templates.push(pad.clone());
+                }
             }
-            templates.push(l.to_string());
-        }
-        let pad = templates.last().cloned().unwrap_or_else(|| "Blank".into());
-        while templates.len() < page_count {
-            templates.push(pad.clone());
+            Templates::List(l) => templates = l.to_vec(),
         }
         // initializePages FUN_140871670.
         if !notebook && original < 0 {
@@ -446,6 +468,23 @@ impl Edit {
             }
             None => log::warn!("Unknown page id {id} when setting modified time"),
         }
+    }
+
+    /// PageMap template set (FUN_140877730 -> FUN_140876bf0): the page's template register gets
+    /// `name` with its own counter + 1. doSetPageTemplate (FUN_14055f380) only calls it when the
+    /// name differs; returns whether it did.
+    pub fn set_template(&mut self, id: &str, name: &str) -> bool {
+        let Some(prev) = self.pm.pages.get(id).map(|p| (p.template.value.clone(), p.template.ts)) else {
+            log::warn!("Unknown page id {id} when setting template");
+            return false;
+        };
+        if prev.0 == name {
+            return false;
+        }
+        let ts = self.ts(prev.1);
+        self.pm.pages.get_mut(id).unwrap().template = Reg { ts, value: name.to_string() };
+        self.dirty = true;
+        true
     }
 
     /// Sets a top-level `.content` key (sizeInBytes at the store).
