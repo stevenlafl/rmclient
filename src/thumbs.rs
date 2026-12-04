@@ -49,9 +49,10 @@ fn scaled(w: usize, h: usize, tw: usize, th: usize, expand: bool) -> (usize, usi
 /// or content renders its scene at paper size (transposed for landscape) over its paper rect,
 /// or the PDF or EPUB page when there is one, then scales smoothly with
 /// KeepAspectRatioByExpanding; any other page is the source page's raster fitted into the
-/// thumbnail size, or white. An imported EPUB's pages all have the "Blank" template (its
+/// thumbnail size, or white. A loaded EPUB's pages all have the "Blank" template (its
 /// `.pagedata` lines are empty, and the format 1 conversion gives those "Blank"), so they take
-/// the scene branch: the book page drawn at paper size (epub::pages::render), then scaled.
+/// the scene branch: the book page drawn at paper size (epub::pages::render), then scaled. At
+/// import the pages still have template "" and page 0 takes the direct branch instead.
 /// APPROX: the
 /// app renders the scene with antialiasing off and rmclient's ink renderer has only the
 /// antialiased path; the smooth scale is a box filter. Root text bounds do not count as content
@@ -83,13 +84,13 @@ pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
         }
     };
     let out = if doc.is_epub && (!template.is_empty() || content) {
-        // The scene branch over the book's page. The scene's background image comes from the
-        // document renderer as for a PDF (document-open.md, Tiles step 1): the EPUB page drawn
-        // into the paper-size image, offset 0, target the page rect at the render scale (the
-        // renderer's 1404 x 1872 over a 1404-wide note rect, so scale 1; inferred from the PDF
-        // path, the EPUB background call itself was not read). begin draws it at (0, 0) over
-        // white, then the template, root text and ink follow, and the image is scaled smoothly
-        // to cover the thumbnail size. A landscape book page is not handled.
+        // The scene branch over the book's page. The scene's background is a
+        // DocumentSceneAdaptor, whose render (FUN_140569760) asks the renderer for the request's
+        // size with origin x scale as the offset and the renderer's page size x scale as the
+        // target: here the paper-size image, offset 0, target 1404 x 1872 (scale = image width /
+        // the 1404-wide note rect = 1; document-open.md section 6). begin draws it at (0, 0) over
+        // white, then the template, root text and ink follow, and the image is scaled smoothly to
+        // cover the thumbnail size. A landscape book page is not handled.
         anyhow::ensure!(!landscape, "EPUB page {index}: a landscape page is not drawn");
         let (pw, ph) = page.scene.as_ref().map(|s| s.paper()).unwrap_or(scene::DEFAULT_PAPER);
         let mut c = Canvas::new(pw as usize, ph as usize, 0xffffffff);

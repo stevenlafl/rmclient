@@ -294,8 +294,9 @@ Georgia then serif, an unknown family then Verdana, monospace and Courier New, a
 private-use characters going to Marlett and Wingdings (its plain, italic and bold paragraphs
 stay in EB Garamond, which has those arrows). styles.html sends characters EB Garamond lacks
 (box drawing, card suits, a smiley) through fallback from upright, italic, bold and bold
-italic text, has Hebrew and Arabic in Latin paragraphs (one pointed, so right-to-left marks
-carry shaping offsets), private-use characters that land on a
+italic text, has Hebrew and Arabic in Latin paragraphs (one pointed: its Hebrew points carry
+nonzero shaping offsets inside a right-to-left run, y 42 to 47 against a 38.3 baseline, and
+match Qt glyph for glyph; Wine's Tahoma gives the Arabic marks none), private-use characters that land on a
 different family upright and italic, italic Tahoma with and without a second CSS family (the
 style rule above), italic code, and em margins on Georgia paragraphs. single.html sets a long
 paragraph in each of six system fonts. The oracle's layout output names the family of every

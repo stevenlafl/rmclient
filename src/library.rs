@@ -1055,9 +1055,13 @@ pub mod edit {
         write_json(&dir.join(format!("{id}.metadata")), &m)?;
         set_pdf_pages(dir, &id, n as usize)?;
         // The page 0 StoreThumbnail request (FUN_14049dd90 sends it for every type): the book's
-        // cover when it has one, else page 0 drawn (thumbs::generate).
+        // cover when it has one, else page 0 drawn (thumbs::generate). The import's worker holds
+        // the pages doSetPageCount made, template "" (import.md section 4), so page 0 takes the
+        // direct branch; the "Blank" a later load gives them comes from the v1 conversion.
         log::info!("EPUB {id}: {n} pages");
-        if let Err(e) = crate::thumbs::generate(&crate::scene::Doc::open(dir, &id), 0) {
+        let mut doc = crate::scene::Doc::open(dir, &id);
+        doc.templates = vec![String::new(); doc.pages.len()];
+        if let Err(e) = crate::thumbs::generate(&doc, 0) {
             log::warn!("thumbnail of page 0: {e:#}");
         }
         store_size(dir, &id)?;
@@ -1415,6 +1419,13 @@ mod tests {
         assert!(n > 1);
         assert_eq!((c["pageCount"].as_i64(), c["originalPageCount"].as_i64()), (Some(n as i64), Some(n as i64)));
         assert_eq!(std::fs::read(lib.join(format!("{id}.pagedata"))).unwrap().len(), n as usize);
+        // No cover, so page 0's thumbnail is the page drawn at 384 x 512 (the direct branch),
+        // text and all.
+        let p0 = c["pages"][0].as_str().unwrap();
+        let (w, h, px) = crate::thumbs::load(&crate::thumbs::folder(&lib, &id).join(format!("{p0}.png"))).unwrap();
+        assert_eq!((w, h), (384, 512));
+        assert!(px.chunks(4).filter(|p| p[0] < 128).count() > 1000);
+        assert!(!crate::thumbs::folder(&lib, &id).join("cover.png").exists());
         // A zip that is not a book leaves nothing behind.
         let bad = dir.join("in/bad.epub");
         std::fs::write(&bad, b"not a zip").unwrap();
