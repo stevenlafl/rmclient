@@ -629,7 +629,7 @@ pub fn redirect_refused(status: u16) -> bool {
 /// http::Error text (FUN_140309410).
 pub fn http_error_text(code: u8) -> &'static str {
     match code {
-        0 => "Operation cancelled",
+        0 => "Operation cancelled (abort)",
         1 => "Partial download error",
         2 => "Host not found error",
         3 => "Redirection error",
@@ -724,6 +724,28 @@ impl Notification {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FUN_140309410's switch, case by case.
+    #[test]
+    fn http_error_texts_match_the_app() {
+        let app = [
+            "Operation cancelled (abort)",
+            "Partial download error",
+            "Host not found error",
+            "Redirection error",
+            "Token failure",
+            "Error during response receipt",
+            "SSL certificate time error",
+            "SSL handshake failed",
+            "Connecting timeout",
+            "Send failed",
+            "Unspecified network error",
+        ];
+        for (i, t) in app.iter().enumerate() {
+            assert_eq!(http_error_text(i as u8), *t);
+        }
+        assert_eq!(http_error_text(11), "Unknown error!");
+    }
 
     fn jwt(claims: Value) -> String {
         format!("{}.{}.sig", B64.encode("{}"), B64.encode(claims.to_string()))
