@@ -62,6 +62,10 @@ pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
             Err(e) => log::warn!("failed extracting cover: {e:#}"),
         }
     }
+    // Every other EPUB thumbnail has the book's page as its picture (renderToImage, or the
+    // scene's background), and drawing that is not wired yet: write nothing, so no white file
+    // outlives the day it is.
+    anyhow::ensure!(!doc.is_epub, "EPUB page {index} not drawn (EPUB page drawing is not wired)");
     let (pid, _) = doc.pages.get(index).with_context(|| format!("no page {index}"))?;
     let (page, err) = doc.page(index);
     if let Some(e) = err {
@@ -239,6 +243,9 @@ mod tests {
         let (w, h, px) = load(&p).unwrap();
         assert_eq!((w, h, &px[..4]), (600, 900, &[200, 10, 10, 255][..]));
         assert!(!folder(&t, id).join("cover.png.tmp").exists());
+        // Other pages are not drawn yet, and leave no file behind.
+        assert!(generate(&doc, 1).is_err());
+        assert!(existing(&t, id, 1, Some("p1"), true).is_none());
         std::fs::remove_dir_all(&t).unwrap();
     }
 
