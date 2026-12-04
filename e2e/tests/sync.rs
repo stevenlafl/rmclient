@@ -543,6 +543,21 @@ async fn local_edits_upload() {
     let log: Vec<[String; 6]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
     let root_puts = log.iter().filter(|l| l[0] == "PUT" && l[1] == "/sync/v3/root").count();
     assert!(root_puts >= 3, "first upload, the 412, the retry: {root_puts}");
+
+    // checkAuthentication (FUN_14031f620): a 401 requeues the request with a new user token,
+    // counted with the retries, so the fifth 401 in a row fails it as http::Error 4.
+    let root_gets = |log: &[[String; 6]]| log.iter().filter(|l| l[0] == "GET" && l[1] == "/sync/v4/root").count();
+    let before = root_gets(&c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json::<Vec<[String; 6]>>().await.unwrap());
+    c.post(base.join("/bench/v1/sync/fault").unwrap()).json(&json!({"path": "/sync/v4/root", "status": 401})).send().await.unwrap();
+    a.run(&user).await.unwrap();
+    let log: Vec<[String; 6]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    assert_eq!(root_gets(&log) - before, 2, "the 401 and its requeue");
+    let before = root_gets(&log);
+    c.post(base.join("/bench/v1/sync/fault").unwrap()).json(&json!({"path": "/sync/v4/root", "status": 401, "times": 5})).send().await.unwrap();
+    let e = a.run(&user).await.unwrap_err();
+    assert!(format!("{e:#}").contains("Token failure"), "{e:#}");
+    let log: Vec<[String; 6]> = c.get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    assert_eq!(root_gets(&log) - before, 5, "four requeues, then the failure");
     let o = b.run(&user).await.unwrap();
     assert!(o.entries_removed >= 1);
     assert!(!b.library.join(format!("{folder}.metadata")).exists());

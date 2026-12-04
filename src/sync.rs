@@ -451,6 +451,7 @@ impl Transport {
         let mut range: Option<String> = None;
         let mut redirects = 0u32;
         let mut retries = 0u32;
+        let mut token = req.token.to_owned();
         // handleRedirect keeps the first URL of an authenticated request (+0x160).
         let mut original: Option<Url> = None;
         // addTransaction admits the request once; retries and redirects execute it directly.
@@ -471,7 +472,7 @@ impl Transport {
                 rb = rb.header("x-goog-content-length-range", r.as_str());
             }
             if auth {
-                rb = rb.bearer_auth(req.token);
+                rb = rb.bearer_auth(&token);
             }
             if let Some(b) = req.body {
                 rb = rb.body(b.to_vec());
@@ -507,6 +508,17 @@ impl Transport {
                 retries += 1;
                 log::info!("{path}: re-scheduling because of the response status={status} in {} ms", delay.as_millis());
                 self.manager.retry_after(&url, delay).await;
+                continue;
+            }
+            // checkAuthentication (FUN_14031f620, transaction.cpp), asked when shouldRetry said
+            // no: a 401 on an authenticated request (auth mode 1) counts as a retry (+0x180),
+            // waits for a new token (state 1, requestTokenRefresh) and is sent again with it;
+            // once the count is at 4 it finishes as http::Error 4 instead.
+            if status == 401 && auth {
+                ensure!(retries < MAX_RETRIES, "{}", crate::api::http_error_text(4));
+                log::info!("{path}: Detected expired token. Requeue transaction and signalling for a new token");
+                retries += 1;
+                token = self.auth.lock().await.new_user_token().await?;
                 continue;
             }
             if req.follow && (status == 302 || status == 303) {
@@ -2589,14 +2601,71 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
         // A resolved conflict asks for an entry sync at once (onEntryUpdate, FUN_140137620).
         // Otherwise wait for the next request; those that came in during the run fold into one.
         if let Some(a) = again {
-            req = a;
+            req = gather(a, &mut kicks).await;
+            continue;
+        }
+        // Requests that came in during the run: their timer has run out by now, so the next
+        // run starts at once with all of them.
+        if let Ok(next) = kicks.try_recv() {
+            req = next;
+            while let Ok(more) = kicks.try_recv() {
+                req.merge(more);
+            }
             continue;
         }
         let Some(next) = kicks.recv().await else { return };
-        req = next;
-        while let Ok(more) = kicks.try_recv() {
-            req.merge(more);
-        }
+        req = gather(next, &mut kicks).await;
+    }
+}
+
+/// The helper's single-shot QTimer (helper+0x60, FUN_140136bb0): a request starts it with
+/// 100 ms, or 10 ms once a full sync is pending (+0xb8), and a later request restarts it only
+/// when that would end it sooner. Requests that come in meanwhile join the run.
+async fn gather(mut req: Request, kicks: &mut tokio::sync::mpsc::UnboundedReceiver<Request>) -> Request {
+    let wait = |r: &Request| std::time::Duration::from_millis(if r.entries.is_empty() { 10 } else { 100 });
+    let mut deadline = tokio::time::Instant::now() + wait(&req);
+    while let Ok(Some(more)) = tokio::time::timeout_at(deadline, kicks.recv()).await {
+        req.merge(more);
+        deadline = deadline.min(tokio::time::Instant::now() + wait(&req));
+    }
+    req
+}
+
+#[cfg(test)]
+mod gather_tests {
+    use super::{Request, gather};
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_within_100_ms_join_one_run() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let one = |id: &str| Request { logout: false, entries: vec![id.into()] };
+        let t0 = tokio::time::Instant::now();
+        let sender = tokio::spawn({
+            let tx = tx.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                tx.send(Request { logout: false, entries: vec!["b".into()] }).unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                tx.send(Request { logout: false, entries: vec!["c".into()] }).unwrap();
+            }
+        });
+        let r = gather(one("a"), &mut rx).await;
+        assert_eq!(r.entries, ["a", "b"], "c came 120 ms after the first");
+        assert_eq!(t0.elapsed().as_millis(), 100, "the deadline does not move later");
+        sender.await.unwrap();
+        // A full sync request pulls the run in to 10 ms after it.
+        // ("c" is still queued from above; keep a sender so the channel stays open.)
+        assert_eq!(rx.recv().await.unwrap().entries, ["c"]);
+        let t0 = tokio::time::Instant::now();
+        let tx2 = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tx.send(Request::default()).unwrap();
+        });
+        let r = gather(Request { logout: false, entries: vec!["c".into()] }, &mut rx).await;
+        assert!(r.entries.is_empty());
+        assert_eq!(t0.elapsed().as_millis(), 30);
+        drop(tx2);
     }
 }
 

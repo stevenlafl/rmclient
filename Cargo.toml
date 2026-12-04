@@ -52,3 +52,7 @@ sha1 = "0.10"
 pcre2 = "0.2"
 # The Qt 6.10.3 port for EPUB pages (LGPL-3.0-only, its own crate: docs/epub-port.md section 5).
 qtext = { path = "qtext" }
+
+[dev-dependencies]
+# A paused clock for timer tests (tokio::test(start_paused)).
+tokio = { version = "1", features = ["test-util"] }

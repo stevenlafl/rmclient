@@ -519,6 +519,23 @@ impl Api {
         self.refresh.as_ref().is_some_and(|r| r.send(()).is_ok())
     }
 
+    /// A token newer than the current one: with an auth task, requestTokenRefresh
+    /// (FUN_1402f53c0) and wait for authTokenChanged, as a requeued transaction waits in state
+    /// 1, at most 30 s (the Manager's token timer, +0xe0; that its expiry fails the request
+    /// with http::Error 4 is inferred); without an auth task, fetch it directly.
+    pub async fn new_user_token(&mut self) -> Result<String> {
+        if let Some(mut rx) = self.shared.clone() {
+            rx.borrow_and_update();
+            ensure!(self.request_refresh(), "{}", http_error_text(4));
+            match tokio::time::timeout(std::time::Duration::from_secs(30), rx.changed()).await {
+                Ok(Ok(())) => return self.user_token().await,
+                _ => anyhow::bail!("{}", http_error_text(4)),
+            }
+        }
+        self.refresh_user_token().await?;
+        Ok(self.user.as_ref().unwrap().raw.clone())
+    }
+
     pub async fn user_token(&mut self) -> Result<String> {
         if let Some(rx) = &self.shared {
             let t = rx.borrow().clone();
