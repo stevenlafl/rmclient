@@ -1065,6 +1065,40 @@ impl Request {
     }
 }
 
+impl Request {
+    /// updateNotificationReceived (SyncComplete) -> FUN_140136c30: requestEntrySync with an
+    /// empty id, so an entry sync whose set holds "" (no check-files, minimalSync), not a full
+    /// sync.
+    pub fn sync_complete() -> Request {
+        Request { logout: false, entries: vec![String::new()] }
+    }
+
+    /// Notifications::connected -> FUN_140136c80 ("Reconnect sync, last successful at {}"): an
+    /// entry sync with an empty id when the last successful run ended under 2 h ago
+    /// (71999999999 ticks of 100 ns, at 0x140136dee), else requestSync, a full sync.
+    pub fn reconnect(last_success: Option<std::time::Instant>, now: std::time::Instant) -> Request {
+        match last_success {
+            Some(t) if now.saturating_duration_since(t) < Duration::from_secs(7200) => Request::sync_complete(),
+            _ => Request::default(),
+        }
+    }
+}
+
+/// The helper's last successful sync time (+0x50, set flag +0x58), kept by onSyncStatusChanged
+/// (FUN_1401381d0): status 0 (Syncing) leaves it, 1 (Success) records now, any other clears it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LastSuccess(pub Option<std::time::Instant>);
+
+impl LastSuccess {
+    pub fn status(&mut self, status: u8, now: std::time::Instant) {
+        match status {
+            0 => {}
+            1 => self.0 = Some(now),
+            _ => self.0 = None,
+        }
+    }
+}
+
 /// Files whose conflicts have a resolver that can do other than take the server's copy (XoApp
 /// registers types 2, .rm, and 3, .content; FUN_140132750 gives the type). The .metadata
 /// resolver (type 4) only acts on a preset of Ours, which sync never sets.
@@ -2432,7 +2466,7 @@ pub fn status_code(name: &str) -> u8 {
 }
 
 /// The app's sync driver, download side: a full sync at start (login and startup request one),
-/// another on each kick (SyncComplete), a kick during a run queued once ("Delay request while
+/// another run on each kick (SyncComplete, notifications connect), a kick during a run queued once ("Delay request while
 /// syncing", then "Sync again: pending request").
 pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::UnboundedReceiver<Request>, status: impl Fn(Status) + Send + Sync + 'static) {
     let status = std::sync::Arc::new(status);
@@ -3023,6 +3057,22 @@ mod tests {
         assert!(!seen[0].0.contains("rm-parent-hash"), "{}", seen[0].0);
         assert!(seen[2].0.contains("\r\ncontent-type: application/json\r\n"), "{}", seen[2].0);
         assert_eq!(seen[2].1, format!("{{\n    \"broadcast\": true,\n    \"generation\": 1,\n    \"hash\": \"{}\"\n}}\n", h("r")));
+    }
+
+    #[test]
+    fn notifications_request_entry_syncs_like_the_helper() {
+        use std::time::{Duration, Instant};
+        assert_eq!(Request::sync_complete().entries, [""], "an entry sync, not a full one");
+        let now = Instant::now() + Duration::from_secs(10_000);
+        assert_eq!(Request::reconnect(None, now), Request::default(), "no success yet: full");
+        assert_eq!(Request::reconnect(Some(now - Duration::from_secs(7199)), now), Request::sync_complete());
+        assert_eq!(Request::reconnect(Some(now - Duration::from_secs(7200)), now), Request::default());
+        let mut l = LastSuccess::default();
+        l.status(1, now);
+        l.status(0, now + Duration::from_secs(5));
+        assert_eq!(l.0, Some(now), "Syncing keeps it");
+        l.status(8, now);
+        assert_eq!(l.0, None, "a failure clears it");
     }
 
     #[test]

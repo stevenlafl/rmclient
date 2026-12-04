@@ -1449,8 +1449,8 @@ impl App {
                     self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
                 }
             }
-            // main.rs routes it to the sync task; nothing for the UI.
-            Event::SyncComplete => {}
+            // main.rs routes them to the sync task; nothing for the UI.
+            Event::SyncComplete | Event::NotificationsConnected => {}
             Event::InactiveEntries(ids) => self.inactivity.finished(&ids),
             Event::Sync(s) => {
                 let now = ctx.input(|i| i.time);

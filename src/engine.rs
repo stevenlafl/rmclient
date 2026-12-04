@@ -77,6 +77,8 @@ pub enum Event {
     Rotation(i32),
     /// The account's `SyncComplete` notification: another device moved the root.
     SyncComplete,
+    /// Notifications::connected: the notifications socket (re)connected.
+    NotificationsConnected,
     /// A sync run finished (sent by main.rs's router, not the engine): reload the library.
     LibraryChanged,
     /// DocumentSync's status for SyncNotification and LibraryHelpers (main.rs's router).
@@ -204,7 +206,10 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
                 Some(c) => e.command(c).await,
                 None => break,
             },
-            Some(n) = nrx.recv() => e.notification(n).await,
+            Some(n) = nrx.recv() => match n {
+                Note::Connected => e.emit(Event::NotificationsConnected),
+                Note::Received(n) => e.notification(n).await,
+            },
             Some((id, pe)) = prx.recv() => e.peer_event(id, pe).await,
             Some((loud, r)) = jrx.recv() => e.joined(loud, r).await,
             _ = tick(&mut e.negotiation_timer) => e.negotiation_tick(),
@@ -607,6 +612,13 @@ impl Engine {
 }
 
 /// The notifications socket (Notifications, notifications.cpp; docs/screenshare-ui.md section 9).
+/// What the notifications task hands the engine.
+enum Note {
+    /// Notifications::connected (signal 8).
+    Connected,
+    Received(Notification),
+}
+
 /// Timings from the config built at 0x1400394ff: reconnect 500 ms, jitter bound 500 ms, ping
 /// every 45 s, pong wait 10 s, connect timeout 10 s. A dropped or rejected socket is retried
 /// after 500 ms: checkIfShouldConnect restarts the reconnect timer at 500 ms when the socket
@@ -616,7 +628,7 @@ impl Engine {
 /// The app's backoff never builds past that. Asks auth for a new token on auth errors, and
 /// forwards the two Screenshare events, as roomNotification does, and SyncComplete, which
 /// onNotificationReceived (FUN_1402e9270) turns into a sync.
-async fn notifications(mut api: Api, tx: UnboundedSender<Notification>) {
+async fn notifications(mut api: Api, tx: UnboundedSender<Note>) {
     const RECONNECT_MS: u32 = 500;
     const JITTER_MS: u32 = 500;
     loop {
@@ -624,6 +636,7 @@ async fn notifications(mut api: Api, tx: UnboundedSender<Notification>) {
         match tokio::time::timeout(Duration::from_secs(10), api.connect_notifications()).await {
             Ok(Ok(mut ws)) => {
                 log::info!("Connected to notifications server");
+                tx.send(Note::Connected).ok();
                 let mut ping = interval(Duration::from_secs(45));
                 ping.tick().await;
                 let mut pong_due: Option<Instant> = None;
@@ -643,7 +656,7 @@ async fn notifications(mut api: Api, tx: UnboundedSender<Notification>) {
                                 if let Some(n) = Notification::parse(&t)
                                     && matches!(n.event.as_str(), "ScreenshareRoomCreated" | "ScreenshareMessage" | "SyncComplete")
                                 {
-                                    tx.send(n).ok();
+                                    tx.send(Note::Received(n)).ok();
                                 }
                             }
                             Some(Ok(Message::Pong(_))) => pong_due = None,

@@ -127,18 +127,28 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
             }
         }
     });
-    // The engine's events go to the UI, except SyncComplete, which kicks the sync task.
+    // The engine's events go to the UI, except SyncComplete and the notifications connect,
+    // which kick the sync task as DocumentSyncInterfaceHelper's slots do.
     let (engine_tx, mut engine_rx) = mpsc::unbounded_channel::<engine::Event>();
     let kick: Arc<Mutex<Option<mpsc::UnboundedSender<rmclient::sync::Request>>>> = Arc::default();
-    let (k, ui_ev, ui_kick) = (kick.clone(), ev_tx.clone(), kick.clone());
+    let last_success: Arc<Mutex<rmclient::sync::LastSuccess>> = Arc::default();
+    let (k, ui_ev, ui_kick, last) = (kick.clone(), ev_tx.clone(), kick.clone(), last_success.clone());
     rt.spawn(async move {
         while let Some(e) = engine_rx.recv().await {
-            if e == engine::Event::SyncComplete {
-                if let Some(tx) = k.lock().unwrap().as_ref() {
-                    tx.send(rmclient::sync::Request::default()).ok();
+            let req = match e {
+                engine::Event::SyncComplete => rmclient::sync::Request::sync_complete(),
+                engine::Event::NotificationsConnected => {
+                    let l = last.lock().unwrap().0;
+                    log::info!("Reconnect sync, last successful at {l:?}");
+                    rmclient::sync::Request::reconnect(l, std::time::Instant::now())
                 }
-            } else {
-                ui_ev.send(e).ok();
+                e => {
+                    ui_ev.send(e).ok();
+                    continue;
+                }
+            };
+            if let Some(tx) = k.lock().unwrap().as_ref() {
+                tx.send(req).ok();
             }
         }
     });
@@ -151,10 +161,12 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
             let (tx, rx) = mpsc::unbounded_channel();
             *current.lock().unwrap() = Some(tx);
             tokio::spawn(engine::run(api.clone(), efb.clone(), rx, eev.clone()));
-            // Login and startup request a full sync; SyncComplete requests more.
+            // Login and startup request a full sync; SyncComplete and the notifications
+            // connect request more. A new login builds a new helper, so no last success yet.
             let (ktx, krx) = mpsc::unbounded_channel();
             *kick.lock().unwrap() = Some(ktx);
-            let sev = sev.clone();
+            *last_success.lock().unwrap() = Default::default();
+            let (sev, last) = (sev.clone(), last_success.clone());
             let status = move |s: rmclient::sync::Status| {
                 let st = match &s {
                     rmclient::sync::Status::Syncing => engine::SyncState::Syncing,
@@ -166,6 +178,12 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
                     }
                     rmclient::sync::Status::Failed { status, detail } => engine::SyncState::Failed { status: *status, detail: detail.clone() },
                 };
+                let code = match &st {
+                    engine::SyncState::Syncing | engine::SyncState::Progress(_) => 0,
+                    engine::SyncState::Done => 1,
+                    engine::SyncState::Failed { status, .. } => *status,
+                };
+                last.lock().unwrap().status(code, std::time::Instant::now());
                 sev.send(engine::Event::Sync(st)).ok();
             };
             *sync_task.lock().unwrap() = Some(tokio::spawn(rmclient::sync::service(api, sdata.clone(), krx, status)));

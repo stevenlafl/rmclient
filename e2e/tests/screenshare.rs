@@ -88,7 +88,9 @@ async fn viewer_waits_for_a_room() {
     // Viewer starts first: the silent join finds nothing and shows nothing.
     let mut c = start(viewer);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(c.events.try_recv().is_err(), "a silent join must not report anything");
+    // NotificationsConnected goes to the sync task (main.rs), not to the user.
+    let shown: Vec<Event> = std::iter::from_fn(|| c.events.try_recv().ok()).filter(|e| *e != Event::NotificationsConnected).collect();
+    assert!(shown.is_empty(), "a silent join must not report anything: {shown:?}");
 
     let script = Script { width: 64, height: 96, updates: 3, rotation: 0, cursor: (1, 1), ..Default::default() };
     tokio::spawn(run_tablet(tablet, script));
