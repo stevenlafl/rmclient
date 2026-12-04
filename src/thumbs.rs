@@ -53,6 +53,15 @@ fn scaled(w: usize, h: usize, tw: usize, th: usize, expand: bool) -> (usize, usi
 /// antialiased path; the smooth scale is a box filter. Root text bounds do not count as content
 /// yet (no root text layout of its rect).
 pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
+    // An EPUB's page 0 is the book's cover image when it has one; any failure is logged and the
+    // page is drawn as usual (FUN_14055d170 before the branches, documentworker.cpp).
+    if doc.is_epub && index == 0 {
+        let cover = folder(&doc.dir, &doc.id).join("cover.png");
+        match extract_cover(&doc.dir.join(format!("{}.epub", doc.id)), &cover) {
+            Ok(()) => return Ok(cover),
+            Err(e) => log::warn!("failed extracting cover: {e:#}"),
+        }
+    }
     let (pid, _) = doc.pages.get(index).with_context(|| format!("no page {index}"))?;
     let (page, err) = doc.page(index);
     if let Some(e) = err {
@@ -108,6 +117,37 @@ pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
     }
     std::fs::rename(&tmp, &fin).context("Failed to move thumbnail into place")?;
     Ok(fin)
+}
+
+/// EpubContext::extractAndStoreCoverArtwork (FUN_1406e5390, epubcontext.cpp): nothing to do
+/// when `cover` exists; else the book is opened, its cover item decoded as QImage::fromData
+/// would, and saved as PNG at the image's own size through `<cover>.tmp` and a rename.
+/// APPROX: SVG, XBM and XPM covers, which the app decodes through qsvg and Qt's built-in
+/// readers, are not decoded here, so such a book's page 0 is drawn instead.
+pub fn extract_cover(epub: &Path, cover: &Path) -> Result<()> {
+    use crate::epub::book;
+    if cover.exists() {
+        log::debug!("Thumbnail already exists at {}, skipping extraction", cover.display());
+        return Ok(());
+    }
+    let bytes = std::fs::read(epub).with_context(|| format!("failed loading epub {}", epub.display()))?;
+    let b = book::Archive::from_zip(&bytes)
+        .and_then(|a| book::Book::open(a).map_err(anyhow::Error::msg))
+        .with_context(|| format!("failed loading epub {}", epub.display()))?;
+    let img = b
+        .cover_bytes()
+        .and_then(|d| image::load_from_memory(d).ok())
+        .with_context(|| format!("got null cover image for {}", epub.display()))?
+        .to_rgba8();
+    let dir = cover.parent().context("cover path")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("failed creating thumbnail directory: {}", dir.display()))?;
+    let mut tmp = cover.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    img.save_with_format(&tmp, image::ImageFormat::Png).with_context(|| format!("failed saving thumbnail image: {}", cover.display()))?;
+    std::fs::rename(&tmp, cover).with_context(|| format!("rename {} {}", tmp.display(), cover.display()))?;
+    log::info!("Extracted thumbnail from {} and saved to {}", epub.display(), cover.display());
+    Ok(())
 }
 
 /// Box-filtered resize (APPROX: Qt's smooth scaling differs in detail).
@@ -167,6 +207,37 @@ mod tests {
         // An A4 PDF page (1876 x 2653 scene units): expanding covers, fitting stays inside.
         assert_eq!(scaled(1876, 2653, 384, 512, true), (384, 543));
         assert_eq!(scaled(1876, 2653, 384, 512, false), (362, 512));
+    }
+
+    #[test]
+    fn an_epub_page_0_thumbnail_is_its_cover_at_full_size() {
+        use std::io::Write;
+        let t = std::env::temp_dir().join(format!("rmcover-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let id = "22222222-2222-4222-8222-222222222222";
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(600, 900, image::Rgba([200, 10, 10, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut z = zip::ZipWriter::new(std::fs::File::create(t.join(format!("{id}.epub"))).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        for (name, data) in [
+            ("mimetype", &b"application/epub+zip"[..]),
+            ("META-INF/container.xml", br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>"#),
+            ("c.opf", br#"<?xml version="1.0"?><package><manifest><item id="i" href="img/c.png" media-type="image/png" properties="cover-image"/></manifest></package>"#),
+            ("img/c.png", &png),
+        ] {
+            z.start_file(name, o).unwrap();
+            z.write_all(data).unwrap();
+        }
+        z.finish().unwrap();
+        std::fs::write(t.join(format!("{id}.content")), r#"{"fileType":"epub","pages":["p0","p1"]}"#).unwrap();
+        let doc = scene::Doc::open(&t, id);
+        let p = generate(&doc, 0).unwrap();
+        assert_eq!(p, folder(&t, id).join("cover.png"));
+        assert_eq!(existing(&t, id, 0, Some("p0"), true).as_deref(), Some(p.as_path()));
+        let (w, h, px) = load(&p).unwrap();
+        assert_eq!((w, h, &px[..4]), (600, 900, &[200, 10, 10, 255][..]));
+        assert!(!folder(&t, id).join("cover.png.tmp").exists());
+        std::fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

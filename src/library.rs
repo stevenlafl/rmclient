@@ -963,8 +963,9 @@ pub mod edit {
     /// rebuilt and written to `<id>.epubindex`, the title replacing the name, and the paginated
     /// page count stored as the worker's first load would. Not like the app: a book qtext cannot
     /// lay out the way Qt would (an unported layout feature), or no app fonts to lay out with,
-    /// fails the import instead of storing a page count that would differ; and no page 0
-    /// thumbnail is written, since drawing EPUB pages is not built.
+    /// fails the import instead of storing a page count that would differ; and the page 0
+    /// thumbnail is only the book's cover image (thumbs::extract_cover), since a book without
+    /// one needs its page 0 drawn, which is not wired yet.
     pub fn import_epub(dir: &Path, file: &Path, parent: &str, visual_name: &str) -> Result<String> {
         use crate::epub::{book, rebuild};
         ensure!(file.exists(), "Dropped non-existent file");
@@ -1068,7 +1069,13 @@ pub mod edit {
         let Value::Object(m) = m else { unreachable!() };
         write_json(&dir.join(format!("{id}.metadata")), &m)?;
         set_pdf_pages(dir, &id, n as usize)?;
-        log::info!("EPUB {id}: {n} pages; no thumbnail (EPUB page drawing is not built)");
+        // The page 0 StoreThumbnail request (FUN_14049dd90 sends it for every type): the book's
+        // cover when it has one. Without one the app draws page 0, which is not wired yet.
+        let cover = crate::thumbs::folder(dir, &id).join("cover.png");
+        match crate::thumbs::extract_cover(&dst, &cover) {
+            Ok(()) => log::info!("EPUB {id}: {n} pages"),
+            Err(e) => log::warn!("failed extracting cover: {e:#}; EPUB {id}: {n} pages, page 0 not drawn (not built)"),
+        }
         store_size(dir, &id)?;
         log::info!("returning document");
         Ok(id)

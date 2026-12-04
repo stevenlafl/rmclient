@@ -278,6 +278,8 @@ pub struct Doc {
     /// Each page's template name (cPages `template`).
     pub templates: Vec<String>,
     pub is_pdf: bool,
+    /// The worker's file type is "epub" (doGenerateThumbnail's cover check).
+    pub is_epub: bool,
     pub pdf: Option<std::sync::Arc<Vec<u8>>>,
     /// The password a locked PDF was unlocked with (memory only, pdf-password.md 2).
     pub password: Option<String>,
@@ -293,9 +295,11 @@ impl Doc {
             .ok()
             .and_then(|v| v["fileType"].as_str().map(String::from))
             .unwrap_or_default();
-        let is_pdf = crate::library::file_type(dir, id, &read_type) == crate::library::FileType::Pdf;
+        let ft = crate::library::file_type(dir, id, &read_type);
+        let is_pdf = ft == crate::library::FileType::Pdf;
+        let is_epub = ft == crate::library::FileType::Ebook;
         let pdf = if is_pdf { std::fs::read(dir.join(format!("{id}.pdf"))).ok().map(std::sync::Arc::new) } else { None };
-        Doc { dir: dir.into(), id: id.into(), pages, templates, is_pdf, pdf, password: None }
+        Doc { dir: dir.into(), id: id.into(), pages, templates, is_pdf, is_epub, pdf, password: None }
     }
 
     /// The source PDF page behind page `i`, if any. An unset redir is -1, a note page: the

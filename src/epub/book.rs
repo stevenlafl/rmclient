@@ -82,6 +82,9 @@ pub struct Book {
     pub spine: Vec<String>,
     /// The id of the last manifest item with properties exactly "nav" (container +0x90).
     pub nav: String,
+    /// The id of the last manifest item with properties exactly "cover-image" or id "cover"
+    /// (container +0xa8; None while that QString is null).
+    pub cover: Option<String>,
 }
 
 /// QUrl::fromPercentEncoding(s.toUtf8()): QByteArray::fromPercentEncoding (qbytearray.cpp:4723),
@@ -201,10 +204,39 @@ impl Book {
         if properties == "nav" {
             self.nav = id.clone();
         }
+        if properties == "cover-image" || id == "cover" {
+            self.cover = Some(id.clone());
+        }
         if media_type == "text/css" {
             self.stylesheets.push(href.clone());
         }
         self.manifest.insert(id, Item { href, media_type });
+    }
+
+    /// EpubContainer::getImage (FUN_1406f68f0) for the cover item: the item's bytes when its
+    /// media-type is byte for byte one QImageReader::supportedMimeTypes lists with the app's
+    /// plugins (qgif, qico, qjpeg, qsvg next to reMarkable.exe, and Qt6Gui's built-in formats).
+    /// QImage::fromData then picks the decoder from the bytes, not the type.
+    pub fn cover_bytes(&self) -> Option<&[u8]> {
+        const SUPPORTED: &[&str] = &[
+            "image/bmp",
+            "image/gif",
+            "image/jpeg",
+            "image/png",
+            "image/svg+xml",
+            "image/svg+xml-compressed",
+            "image/vnd.microsoft.icon",
+            "image/x-portable-bitmap",
+            "image/x-portable-graymap",
+            "image/x-portable-pixmap",
+            "image/x-xbitmap",
+            "image/x-xpixmap",
+        ];
+        let item = self.manifest.get(self.cover.as_deref()?)?;
+        if !SUPPORTED.contains(&item.media_type.as_str()) {
+            return None;
+        }
+        self.archive.open(&item.href)
     }
 
     /// FUN_1406fab70, one child node of `<metadata>`.
@@ -365,6 +397,24 @@ mod tests {
 
     fn opf(body: &str) -> Vec<u8> {
         format!("<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" version=\"2.0\">{body}</package>").into_bytes()
+    }
+
+    #[test]
+    fn the_cover_is_the_last_cover_image_or_id_cover_item_with_a_qt_image_type() {
+        let book = |items: &str| {
+            let p = opf(&format!("<manifest>{items}</manifest>"));
+            let a = Archive::from_files(&[("mimetype", b"application/epub+zip"), ("META-INF/container.xml", CONTAINER), ("OEBPS/content.opf", &p), ("OEBPS/a.png", b"A"), ("OEBPS/b.jpg", b"B")]);
+            Book::open(a).unwrap()
+        };
+        let b = book(r#"<item id="x" href="a.png" media-type="image/png" properties="cover-image"/><item id="cover" href="b.jpg" media-type="image/jpeg"/>"#);
+        assert_eq!(b.cover.as_deref(), Some("cover"));
+        assert_eq!(b.cover_bytes(), Some(&b"B"[..]));
+        // properties must be exactly "cover-image", and the type exactly one Qt lists.
+        let b = book(r#"<item id="x" href="a.png" media-type="image/png" properties="cover-image svg"/>"#);
+        assert_eq!(b.cover, None);
+        let b = book(r#"<item id="x" href="b.jpg" media-type="image/jpg" properties="cover-image"/>"#);
+        assert_eq!(b.cover.as_deref(), Some("x"));
+        assert_eq!(b.cover_bytes(), None);
     }
 
     #[test]
