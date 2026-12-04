@@ -30,8 +30,9 @@ const EMPTY_HASH: &str = "000000000000000000000000000000000000000000000000000000
 const RETRY_STATUS: [u16; 7] = [408, 425, 429, 500, 502, 503, 504];
 /// Retry-After above this is not retried (FUN_14031ceb0); below 2 counts as 2.
 const RETRY_AFTER_MAX: u64 = 180;
-/// Inferred: the app's per-request attempt limit and its delay without Retry-After were not
-/// traced (the request carries a retry policy at +0x48, not a count).
+/// Not the app's: shouldRetry allows 4 retries (transaction +0x180 < 4, FUN_14031f770) with
+/// 500 ms / 3 s / 10 s / 30 s delays plus jitter (docs/traces/sync-cloud.md row 13). Still
+/// 3 here with 2 << n s until the retry rework (ISSUES.md, Sync).
 const MAX_RETRIES: u32 = 3;
 /// handleRedirect FUN_14031ef20 pushes each Location onto a list that starts empty and follows
 /// only while the list holds at most 4 (cmp $0x4 at 0x14031f0c1), so the 5th redirect fails.
@@ -268,6 +269,14 @@ impl Session {
     }
 }
 
+/// Redirect mode 2 (FUN_1403051a0) is set only by Upload/Download BlobJob, RootHashJob and
+/// SchemaJob: the blob and schema files and the root hash. CheckMissingFilesJob
+/// (/sync/v3/check-files), DownloadMissingHashesJob (/sync/v3/missing) and the sync report keep
+/// mode 0, so any redirect but 304 fails them (api::redirect_refused).
+fn follows_redirects(path: &str) -> bool {
+    path.starts_with("/sync/v3/files/") || path == "/sync/v4/root" || path == "/sync/v3/root"
+}
+
 /// FUN_1401f3430: a reply is rate limited on 429, or when x-ratelimit-remaining /
 /// x-ratelimit-limit is below 0.2.
 pub fn rate_limited(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
@@ -275,7 +284,8 @@ pub fn rate_limited(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
     status == 429 || matches!((num("x-ratelimit-remaining"), num("x-ratelimit-limit")), (Some(r), Some(l)) if l > 0.0 && r / l < 0.2)
 }
 
-/// Requests for one sync run: the common headers, redirect mode 2 and the retry rules.
+/// Requests for one sync run: the common headers, the redirect mode of each job
+/// (follows_redirects) and the retry rules.
 pub struct Transport {
     http: reqwest::Client,
     /// Which cloud: fixed for the Transport's life.
@@ -332,7 +342,7 @@ impl Transport {
         self.auth.lock().await.check(&base)?;
         let mut attempt = 0;
         loop {
-            let reply = self.send_once(&method, base.clone(), &token, filename, extra, body.as_deref()).await?;
+            let reply = self.send_once(&method, base.clone(), &token, filename, extra, body.as_deref(), follows_redirects(path)).await?;
             self.session.note_reply(reply.status, &reply.headers);
             if RETRY_STATUS.contains(&reply.status) && attempt < MAX_RETRIES {
                 let after = reply.headers.get("retry-after").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
@@ -368,10 +378,12 @@ impl Transport {
         url.set_path("/sync/reports/v1");
         api.check(&url).ok()?;
         let r = self.http.post(url).bearer_auth(token).header("content-type", "application/json").body(body).send().await;
-        r.ok().map(|r| r.status().as_u16())
+        // Redirect mode 0: a refused 3xx is http::Error 3 with no status.
+        r.ok().map(|r| r.status().as_u16()).filter(|s| !crate::api::redirect_refused(*s))
     }
 
-    async fn send_once(&self, method: &Method, mut url: Url, token: &str, filename: Option<&str>, extra: &[(&str, String)], body: Option<&[u8]>) -> Result<Reply> {
+    #[allow(clippy::too_many_arguments)]
+    async fn send_once(&self, method: &Method, mut url: Url, token: &str, filename: Option<&str>, extra: &[(&str, String)], body: Option<&[u8]>, follow: bool) -> Result<Reply> {
         let mut auth = true;
         let mut range: Option<(u64, u64)> = None;
         for redirects in 0..=MAX_REDIRECTS {
@@ -397,7 +409,7 @@ impl Transport {
             }
             let r = rb.send().await?;
             let status = r.status().as_u16();
-            if status == 302 || status == 303 {
+            if follow && (status == 302 || status == 303) {
                 ensure!(redirects < MAX_REDIRECTS, "Maximum number of redirections ({MAX_REDIRECTS}) exceeded");
                 let loc = r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default();
                 ensure!(!loc.is_empty(), "Redirection response with missing or empty Location header");
@@ -420,7 +432,7 @@ impl Transport {
                 url = next;
                 continue;
             }
-            ensure!(!(300..400).contains(&status) || status == 304, "redirect status {status} is not followed");
+            ensure!(!crate::api::redirect_refused(status), "redirect status {status} is not followed");
             let headers = r.headers().clone();
             let mut r = r;
             let mut body = Vec::new();
