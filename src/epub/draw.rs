@@ -4,9 +4,9 @@
 //! the app's Qt, client/qtext/README.md); the pixels come from the same font files' hinted
 //! outlines through tiny-skia, so they are close to Qt's DirectWrite rendering, not identical.
 //!
-//! Drawn: text, in black, images, horizontal rules, list markers and table borders (solid,
-//! inset and outset, without border-collapse). Not yet: text colours and decorations,
-//! backgrounds, collapsed and per-cell table borders, right-to-left blocks, DirectWrite's oblique simulation.
+//! Drawn, in qtext::paint's order: text in its colour, single underlines, strike-outs and
+//! overlines, backgrounds, images, horizontal rules, list markers and table borders (solid, inset
+//! and outset). Not yet: right-to-left blocks, DirectWrite's oblique simulation.
 //! Bold simulation is Wine's (embolden.rs). Lines qtext::paint refuses come back as an error.
 
 use anyhow::{Result, anyhow};
@@ -45,54 +45,127 @@ pub fn page_into(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32
     let top = page as f64 * doc.page_height;
     let k = target_h / doc.page_height;
     let (ox, oy) = offset;
-    for f in &parts.fills {
-        // QRasterPaintEngine::drawRects (qpaintengine_raster.cpp:1490-1513): the rect as a line
-        // from the middle of its left edge to the middle of its right edge, width h / w of it.
-        let (x, y, w, h) = f.rect;
-        let map = |px: f64, py: f64| (px * k - ox, (py - top) * k - oy);
-        fill_rect(&mut pm, map(x, y + h * 0.5), map(x + w, y + h * 0.5), h / w, f.color);
-    }
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(0, 0, 0, 255);
-    paint.anti_alias = true;
+    let map = |px: f64, py: f64| (px * k - ox, (py - top) * k - oy);
+    let mut paint = Paint { anti_alias: true, ..Default::default() };
     // Per engine: the face's outlines and a hinting instance at the engine's pixel size.
     let mut faces: HashMap<usize, Option<Outlines>> = HashMap::new();
-    for run in &parts.runs {
-        for g in &run.glyphs {
-            let Some(e) = db.multi_engine(run.font, (g.id >> 24) as usize) else { continue };
-            let engine = db.engine(e);
-            let Some(o) = faces.entry(e).or_insert_with(|| Outlines::new(engine)) else { continue };
-            let Some(path) = o.path((g.id & 0xff_ffff) as u16) else { continue };
-            let t = if cached(engine.pixel_size, k) {
-                // getGlyphPositions maps each position through the painter's matrix and truncates
-                // it to 26.6 (qfontengine.cpp:358-366); the glyph image is the outline under the
-                // same matrix (Wine: FT_Glyph_Transform, freetype.c:695-703).
-                let dx = qtext::fixed::Fixed::from_real(g.x * k - ox).to_real();
-                let dy = qtext::fixed::Fixed::from_real((g.y - top) * k - oy).to_real();
-                let (x, y) = pixel_origin(dx, dy, if engine.supports_sub_pixel_positions() { subpixel_count() } else { 0 });
-                Transform::from_scale(k as f32, k as f32).post_translate(x as f32, y as f32)
-            } else {
-                // QPaintEngineEx::drawStaticTextItem: the glyphs' outlines at their exact positions
-                // (GetGlyphRunOutline at the pixel size; Wine hints it the same way,
-                // freetype.c:443-470) as one antialiased path under the matrix.
-                Transform::from_translate(g.x as f32, (g.y - top) as f32).post_scale(k as f32, k as f32).post_translate(-ox as f32, -oy as f32)
-            };
-            pm.fill_path(&path, &paint, FillRule::Winding, t, None);
+    // drawTextItem turns Antialiasing on for a scaled painter; the page painter has none of its
+    // own, so the decorations are aliased only at scale 1.
+    let antialiased = k != 1.0;
+    use qtext::paint::Op;
+    for op in &parts.order {
+        match *op {
+            Op::Fill(i) => {
+                // QRasterPaintEngine::drawRects (qpaintengine_raster.cpp:1490-1513): the rect as a
+                // line from the middle of its left edge to the middle of its right edge, width
+                // h / w of it.
+                let f = &parts.fills[i];
+                let (x, y, w, h) = f.rect;
+                fill_rect(&mut pm, map(x, y + h * 0.5), map(x + w, y + h * 0.5), h / w, f.color);
+            }
+            Op::Background(i) => {
+                let f = &parts.backgrounds[i];
+                let (x, y, w, h) = f.rect;
+                fill_aligned(&mut pm, map(x, y), map(x + w, y + h), f.color);
+            }
+            Op::Run(i) => {
+                let run = &parts.runs[i];
+                let c = run.color;
+                paint.set_color_rgba8((c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8);
+                for g in &run.glyphs {
+                    let Some(e) = db.multi_engine(run.font, (g.id >> 24) as usize) else { continue };
+                    let engine = db.engine(e);
+                    let Some(o) = faces.entry(e).or_insert_with(|| Outlines::new(engine)) else { continue };
+                    let Some(path) = o.path((g.id & 0xff_ffff) as u16) else { continue };
+                    let t = if cached(engine.pixel_size, k) {
+                        // getGlyphPositions maps each position through the painter's matrix and
+                        // truncates it to 26.6 (qfontengine.cpp:358-366); the glyph image is the
+                        // outline under the same matrix (Wine: FT_Glyph_Transform,
+                        // freetype.c:695-703).
+                        let dx = qtext::fixed::Fixed::from_real(g.x * k - ox).to_real();
+                        let dy = qtext::fixed::Fixed::from_real((g.y - top) * k - oy).to_real();
+                        let (x, y) = pixel_origin(dx, dy, if engine.supports_sub_pixel_positions() { subpixel_count() } else { 0 });
+                        Transform::from_scale(k as f32, k as f32).post_translate(x as f32, y as f32)
+                    } else {
+                        // QPaintEngineEx::drawStaticTextItem: the glyphs' outlines at their exact
+                        // positions (GetGlyphRunOutline at the pixel size; Wine hints it the same
+                        // way, freetype.c:443-470) as one antialiased path under the matrix.
+                        Transform::from_translate(g.x as f32, (g.y - top) as f32).post_scale(k as f32, k as f32).post_translate(-ox as f32, -oy as f32)
+                    };
+                    pm.fill_path(&path, &paint, FillRule::Winding, t, None);
+                }
+            }
+            Op::Image(i) => {
+                let im = &parts.images[i];
+                let (x, y, w, h) = im.rect;
+                let img = images(&im.name).map_err(|e| anyhow!("page {page}: not drawn yet: {e:#}"))?.unwrap_or_else(missing_image);
+                draw_image(&mut pm, &img, (x, y - top, w, h), k, offset);
+            }
+            Op::Bullet(i) => draw_bullet(&mut pm, &parts.bullets[i], k, (ox, oy), top),
+            Op::Rule(i) => {
+                let r = &parts.rules[i];
+                draw_rule(&mut pm, map(r.x1, r.y), map(r.x2, r.y), k);
+            }
+            Op::Decorations(i) => {
+                let engine = |d: &qtext::paint::Decoration| db.multi_engine(d.font, d.engine).map(|e| db.engine(e));
+                for l in qtext::paint::decoration_lines(&parts.decorations[i], engine, antialiased) {
+                    draw_decoration(&mut pm, map(l.x1, l.y), map(l.x2, l.y), l.width, k, antialiased, l.color);
+                }
+            }
         }
-    }
-    for im in &parts.images {
-        let (x, y, w, h) = im.rect;
-        let img = images(&im.name).map_err(|e| anyhow!("page {page}: not drawn yet: {e:#}"))?.unwrap_or_else(missing_image);
-        draw_image(&mut pm, &img, (x, y - top, w, h), k, offset);
-    }
-    for bullet in &parts.bullets {
-        draw_bullet(&mut pm, bullet, k, (ox, oy), top);
-    }
-    for r in &parts.rules {
-        draw_rule(&mut pm, (r.x1 * k - ox, (r.y - top) * k - oy), (r.x2 * k - ox, (r.y - top) * k - oy), k);
     }
     rgb16(&mut pm);
     Ok(pm)
+}
+
+/// QRasterPaintEngine::fillRect(QRectF) without Antialiasing under a translation or scale
+/// (qpaintengine_raster.cpp:1696-1714): the mapped rect's edges qRound-ed
+/// (toNormalizedFillRect), filled whole. `a` and `b` are the top left and bottom right in device
+/// pixels. APPROX for a colour with alpha, blended as a coverage.
+fn fill_aligned(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), color: u32) {
+    let r = |v: f64| if v >= 0.0 { (v + 0.5) as i64 } else { (v - 0.5) as i64 };
+    let (mut x1, mut y1, mut x2, mut y2) = (r(a.0), r(a.1), r(b.0), r(b.1));
+    if x2 < x1 {
+        std::mem::swap(&mut x1, &mut x2);
+    }
+    if y2 < y1 {
+        std::mem::swap(&mut y1, &mut y2);
+    }
+    let (x1, y1) = (x1.max(0), y1.max(0));
+    let (x2, y2) = (x2.min(i64::from(pm.width())), y2.min(i64::from(pm.height())));
+    for y in y1..y2 {
+        for x in x1..x2 {
+            rgb16_span(pm, x, y, color, color >> 24);
+        }
+    }
+}
+
+/// QPainter::drawLine with drawTextItemDecoration's pen: solid, flat cap, `width` wide, not
+/// cosmetic, from `a` to `b` in device pixels. QRasterPaintEngine::drawLines takes the fast pen
+/// when width x scale <= 1 (updatePen, qpaintengine_raster.cpp:656-659): QCosmeticStroker's
+/// line, aliased or antialiased, no caps, with opacity int(256 x width x scale); a line whose
+/// ends meet is drawPoints, the pixel under it. Wider, QPaintEngineEx::drawLines strokes it
+/// to QRasterPaintEngine::stroke's line branch (:1554-1596): QRasterizer::rasterizeLine with
+/// width x scale over the length, no square cap, and a line whose ends meet draws nothing.
+/// Decorations are horizontal, so only those branches are ported.
+fn draw_decoration(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), width: f64, k: f64, antialiased: bool, color: u32) {
+    if width * k <= 1.0 {
+        let opacity = ((256.0 * width * k) as i32).clamp(0, 256);
+        if a == b {
+            rgb16_span(pm, a.0.floor() as i64, a.1.floor() as i64, color, ((255 * opacity) >> 8) as u32);
+        } else if antialiased {
+            cosmetic_hline_aa(pm, a, b, opacity, color);
+        } else {
+            cosmetic_hline(pm, a, b, (255 * opacity) >> 8, false, color);
+        }
+    } else if a != b {
+        let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        if antialiased {
+            fill_rect(pm, a, b, width * k / len, color);
+        } else {
+            raster_hline(pm, a, b, width * k / len, false, color);
+        }
+    }
 }
 
 /// drawListItem's bullets on a painter with Antialiasing set, in black: fillRect for a square,
@@ -143,9 +216,9 @@ fn draw_bullet(pm: &mut Pixmap, b: &qtext::paint::Bullet, k: f64, (ox, oy): (f64
 fn draw_rule(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), k: f64) {
     if k <= 1.0 {
         let opacity = ((256.0 * k) as i32).clamp(0, 256);
-        cosmetic_hline(pm, a, b, (255 * opacity) >> 8);
+        cosmetic_hline(pm, a, b, (255 * opacity) >> 8, true, BLACK);
     } else {
-        raster_hline(pm, a, b, k / ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt());
+        raster_hline(pm, a, b, k / ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt(), true, BLACK);
     }
 }
 
@@ -244,7 +317,11 @@ fn rgb16_span(pm: &mut Pixmap, x: i64, y: i64, color: u32, coverage: u32) {
     };
     let src = [(color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff];
     for (k, c) in d.iter_mut().enumerate() {
-        let v = if coverage == 255 { src[k] } else { byte_mul(src[k], coverage) + byte_mul(u32::from(*c), 255 - coverage) };
+        // The pixel as the RGB16 image holds it: glyphs are drawn in 8 bits and only rounded to
+        // 5-6-5 at the end (rgb16), so round them here first.
+        let q = u32::from(*c);
+        let dst = if k == 1 { ((q >> 2) << 2) | (q >> 6) } else { ((q >> 3) << 3) | (q >> 5) };
+        let v = if coverage == 255 { src[k] } else { byte_mul(src[k], coverage) + byte_mul(dst, 255 - coverage) };
         *c = match k {
             1 => {
                 let g6 = v >> 2;
@@ -258,25 +335,17 @@ fn rgb16_span(pm: &mut Pixmap, x: i64, y: i64, color: u32, coverage: u32) {
     }
 }
 
-fn blend_black(pm: &mut Pixmap, x: i64, y: i64, coverage: i32) {
-    if x < 0 || y < 0 || x >= i64::from(pm.width()) || y >= i64::from(pm.height()) {
-        return;
-    }
-    let i = 4 * (y as usize * pm.width() as usize + x as usize);
-    let d = &mut pm.data_mut()[i..i + 3];
-    for c in d {
-        *c = ((u32::from(*c) * (255 - coverage as u32) + 127) / 255) as u8;
-    }
-}
+const BLACK: u32 = 0xff00_0000;
 
-/// QCosmeticStroker::drawLine for one line from a fresh stroker (no previous pixel, both caps):
-/// the rough float clip to the device rect grown by 1 and 2, 26.6 truncation, capAdjust's half
-/// pixel at each end, and the horizontal branch of drawLine (qcosmeticstroker.cpp:709-907).
-fn cosmetic_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), coverage: i32) {
+/// QCosmeticStroker::drawLine for one line from a fresh stroker (no previous pixel): the rough
+/// float clip to the device rect grown by 1 and 2, 26.6 truncation, capAdjust's half pixel at
+/// each end when `caps` (any cap but flat), and the horizontal branch of drawLine
+/// (qcosmeticstroker.cpp:709-907). Pixels blend as blend_color_generic does (rgb16_span).
+fn cosmetic_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), coverage: i32, caps: bool, color: u32) {
     let (w, h) = (f64::from(pm.width()), f64::from(pm.height()));
     if a == b {
         // drawPoints: the pixel under the point.
-        blend_black(pm, a.0.floor() as i64, a.1.floor() as i64, coverage);
+        rgb16_span(pm, a.0.floor() as i64, a.1.floor() as i64, color, coverage as u32);
         return;
     }
     let ((mut x1, mut y1), (mut x2, mut y2)) = (a, b);
@@ -296,21 +365,67 @@ fn cosmetic_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), coverage: i32) 
     }
     let yinc = ((y2 - y1) << 16) / (x2 - x1);
     let mut y = y1 << 10;
-    x1 -= 32;
-    y -= yinc >> 1;
-    x2 += 32;
+    if caps {
+        x1 -= 32;
+        y -= yinc >> 1;
+        x2 += 32;
+    }
     let (mut x, xs) = ((x1 + 32) >> 6, (x2 + 32) >> 6);
     let round = if yinc > 0 { 32 } else { 0 };
     if x != xs {
         y += (((x << 6) + round - x1) * yinc) >> 6;
         loop {
-            blend_black(pm, x, y >> 16, coverage);
+            rgb16_span(pm, x, y >> 16, color, coverage as u32);
             y += yinc;
             x += 1;
             if x >= xs {
                 break;
             }
         }
+    }
+}
+
+/// drawLineAA's horizontal branch for one flat-capped line (qcosmeticstroker.cpp:911-1072): the
+/// same clip and 26.6 truncation as cosmetic_hline, then each column split between the two
+/// rows the 16.16 y falls across, the end columns weighted by how much of them the line covers.
+/// drawPixel scales each coverage by the stroker's opacity.
+fn cosmetic_hline_aa(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), opacity: i32, color: u32) {
+    let (w, h) = (f64::from(pm.width()), f64::from(pm.height()));
+    let ((mut x1, mut y1), (mut x2, mut y2)) = (a, b);
+    if !clip_line(&mut x1, &mut y1, &mut x2, &mut y2, (-1.0, w + 1.0, -1.0, h + 1.0)) {
+        return;
+    }
+    let f26 = |v: f64| (v * 64.0) as i64;
+    let (mut x1, mut y1, mut x2, mut y2) = (f26(x1), f26(y1), f26(x2), f26(y2));
+    let (dx, dy) = (x2 - x1, y2 - y1);
+    if dx.abs() < dy.abs() || dx == 0 {
+        return;
+    }
+    let yinc = dy * 65536 / dx;
+    if x1 > x2 {
+        std::mem::swap(&mut x1, &mut x2);
+        std::mem::swap(&mut y1, &mut y2);
+    }
+    let mut y = (y1 - 32) * 1024;
+    y -= (((x1 & 63) - 32) * yinc) >> 6;
+    let (mut x, xs) = (x1 >> 6, x2 >> 6);
+    let (start, end) = if x == xs { (x2 - x1, 0) } else { (64 - (x1 & 63), x2 & 63) };
+    let pair = |pm: &mut Pixmap, x: i64, y: i64, weight: i64| {
+        let alpha = (y >> 8) & 0xff;
+        let px = |pm: &mut Pixmap, py: i64, cov: i64| rgb16_span(pm, x, py, color, ((cov * i64::from(opacity)) >> 8) as u32);
+        px(pm, y >> 16, ((255 - alpha) * weight) >> 6);
+        px(pm, (y >> 16) + 1, (alpha * weight) >> 6);
+    };
+    pair(pm, x, y, start);
+    y += yinc;
+    x += 1;
+    while x < xs {
+        pair(pm, x, y, 64);
+        y += yinc;
+        x += 1;
+    }
+    if end != 0 {
+        pair(pm, x, y, end);
     }
 }
 
@@ -363,15 +478,16 @@ fn clip_line(x1: &mut f64, y1: &mut f64, x2: &mut f64, y2: &mut f64, (xmin, xmax
     true
 }
 
-/// QRasterizer::rasterizeLine (qrasterizer.cpp:768) for a horizontal line, aliased, square cap,
-/// `width` relative to the line's length, against the device rect.
-fn raster_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), mut width: f64) {
+/// QRasterizer::rasterizeLine (qrasterizer.cpp:768) for a horizontal line, aliased, with or
+/// without a square cap, `width` relative to the line's length, against the device rect.
+fn raster_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), mut width: f64, square: bool, color: u32) {
     if a == b || !(width > 0.0) {
         return;
     }
     let (cw, ch) = (f64::from(pm.width()), f64::from(pm.height()));
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let (mut pa, mut pb) = ((a.0 - 0.5 * width * dx, a.1 - 0.5 * width * dy), (b.0 + 0.5 * width * dx, b.1 + 0.5 * width * dy));
+    let cap = if square { 0.5 * width } else { 0.0 };
+    let (mut pa, mut pb) = ((a.0 - cap * dx, a.1 - cap * dy), (b.0 + cap * dx, b.1 + cap * dy));
     let offs = (dy.abs() * width * 0.5, dx.abs() * width * 0.5);
     if !clip_line(&mut pa.0, &mut pa.1, &mut pb.0, &mut pb.1, (-offs.0, cw + offs.0, -offs.1, ch + offs.1)) {
         return;
@@ -409,7 +525,7 @@ fn raster_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), mut width: f64) {
     let i_right = if right < 0.5 { -1 } else { (right - 0.5) as i64 };
     for py in i_top..=i_bottom {
         for px in i_left..=i_right {
-            blend_black(pm, px, py, 255);
+            rgb16_span(pm, px, py, color, 255);
         }
     }
 }
@@ -593,6 +709,34 @@ fn rgb16(pm: &mut Pixmap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dark(pm: &Pixmap) -> Vec<(u32, u32, u8)> {
+        let w = pm.width();
+        pm.data().chunks_exact(4).enumerate().filter(|(_, p)| p[0] < 255).map(|(i, p)| (i as u32 % w, i as u32 / w, p[0])).collect()
+    }
+
+    #[test]
+    fn a_flat_capped_aa_line_on_a_half_pixel_fills_one_row_between_its_ends() {
+        // y = 10.5 puts the 16.16 y at row 10 with no spill into row 11; x from 2 to 6, no caps.
+        let mut pm = Pixmap::new(10, 20).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        cosmetic_hline_aa(&mut pm, (2.0, 10.5), (6.0, 10.5), 256, BLACK);
+        assert_eq!(dark(&pm), (2..6).map(|x| (x, 10, 0)).collect::<Vec<_>>());
+        // At 0.75 coverage the pixels blend in RGB16: BYTE_MUL(255, 64) = 64 -> 5 bits -> 66.
+        let mut pm = Pixmap::new(10, 20).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        cosmetic_hline_aa(&mut pm, (2.0, 10.5), (3.0, 10.5), 192, BLACK);
+        assert_eq!(dark(&pm), vec![(2, 10, 66)]);
+    }
+
+    #[test]
+    fn a_background_fills_its_rounded_rect() {
+        let mut pm = Pixmap::new(10, 10).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        // (1.4, 2.5) to (3.5, 4.4): qRound gives x 1..4 and y 3..4.
+        fill_aligned(&mut pm, (1.4, 2.5), (3.5, 4.4), BLACK);
+        assert_eq!(dark(&pm), vec![(1, 3, 0), (2, 3, 0), (3, 3, 0)]);
+    }
 
     #[test]
     fn an_image_is_point_sampled_in_16_16_fixed_point_over_its_rounded_rect() {

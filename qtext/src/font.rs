@@ -48,6 +48,10 @@ pub struct Face {
     /// DWRITE_FONT_METRICS.xHeight as Wine fills it: OS/2 sxHeight from version 2, else upem/2
     /// (proton-wine dlls/dwrite/opentype.c:2037-2076).
     pub x_height: i32,
+    /// DWRITE_FONT_METRICS underlinePosition and underlineThickness as Wine fills them: the post
+    /// table's, the thickness upem / 14 when it is 0 or there is no post table
+    /// (opentype.c:2063-2070).
+    pub underline: (i16, u16),
     /// The family DWrite reports: WWS name (21) unless fsSelection says the typographic name is
     /// WWS-conformant, then typographic (16), then family (1) (opentype.c:2636-2692).
     pub family: String,
@@ -103,6 +107,8 @@ impl Face {
         };
         let tag = |t: &[u8; 4]| f.table_data(read_fonts::types::Tag::new(t)).is_some();
         let embedded_bitmaps = tag(b"EBLC") || tag(b"CBLC") || tag(b"bdat");
+        let (up, ut) = f.post().map_or((0, 0), |p| (p.underline_position().to_i16(), p.underline_thickness().to_i16() as u16));
+        let underline = (up, if ut == 0 { upem / 14 } else { ut });
         let writing_systems = writing_systems_from_os2(
             [os2.ul_unicode_range_1(), os2.ul_unicode_range_2(), os2.ul_unicode_range_3(), os2.ul_unicode_range_4()],
             os2.ul_code_page_range_1(),
@@ -111,6 +117,7 @@ impl Face {
             index,
             writing_systems,
             x_height: if sx == 0 { upem as i32 / 2 } else { sx },
+            underline,
             family: family_name(&f, fs & 0x100 == 0),
             weight,
             italic: fs & 0x1 != 0 || fs & 0x200 != 0,
@@ -273,6 +280,26 @@ impl Engine {
     /// QWindowsFontEngineDirectWrite::xHeight: DESIGN_TO_LOGICAL of the DWrite metric.
     pub fn x_height(&self) -> Fixed {
         self.design_to_logical(self.face.x_height as f64)
+    }
+
+    /// QWindowsFontEngineDirectWrite::lineThickness: DESIGN_TO_LOGICAL of the underline
+    /// thickness when positive, else QFontEngine's ad hoc weight x pixelSize / 7000, at least 1.
+    /// Wine's thickness is never 0, so the ad hoc branch only runs for a pixel size so small
+    /// that the score is far below 7000, where it gives 1.
+    pub fn line_thickness(&self) -> Fixed {
+        let t = self.design_to_logical(f64::from(self.face.underline.1));
+        if t > Fixed::ZERO { t } else { Fixed::from_int(1) }
+    }
+
+    /// QWindowsFontEngineDirectWrite::underlinePosition: DESIGN_TO_LOGICAL of DWrite's position
+    /// when positive (DWrite's is above the baseline, so a font's usual negative one is not),
+    /// else QFontEngine's ((lineThickness * 2) + 3) / 6 in QFixed.
+    pub fn underline_position(&self) -> Fixed {
+        let p = self.design_to_logical(f64::from(self.face.underline.0));
+        if p > Fixed::ZERO {
+            return p;
+        }
+        (self.line_thickness().mul_int(2) + Fixed::from_int(3)).div_int(6)
     }
 
     /// glyphIndex (GetGlyphIndicesW): 0 when the font has no glyph.

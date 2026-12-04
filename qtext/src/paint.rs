@@ -34,7 +34,189 @@ pub struct Run {
     pub block: usize,
     pub font: usize,
     pub glyphs: Vec<Glyph>,
+    /// The pen's colour as QRgb: the item's foreground brush (setPen(QPen(brush, 0)),
+    /// qtextlayout.cpp:2254-2261), else the paint context's Text, which the app sets black.
+    pub color: u32,
 }
+
+/// What drawTextItemDecoration (qpainter.cpp:6001-6098) is called with for one glyph run of one
+/// font engine (drawTextItem splits a multi-engine item by engine, qpainter.cpp:6216-6296): the
+/// run's pen position on the baseline, its width (the effective advances), and the format's
+/// decorations. draw_internal delays them (enableDelayDecorations, qtextlayout.cpp:2682) and
+/// draws the line's lot after its text: decoration_lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decoration {
+    pub font: usize,
+    /// The multi engine's sub-engine (the glyphs' high byte).
+    pub engine: usize,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub underline: bool,
+    pub strike_out: bool,
+    pub overline: bool,
+    pub color: u32,
+    /// QTextCharFormat::underlineColor when valid: underline, strike-out and overline take it.
+    pub underline_color: Option<u32>,
+}
+
+/// One line drawTextItemDecoration draws: QLineF((x1, y), (x2, y)) with a solid, flat-capped
+/// pen `width` wide (not cosmetic), in document coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecorationLine {
+    pub x1: f64,
+    pub x2: f64,
+    pub y: f64,
+    pub width: f64,
+    pub color: u32,
+}
+
+impl Decoration {
+    /// The underline, strike-out and overline for the font engine `fe` on a painter that
+    /// `antialiased` says has Antialiasing (drawTextItem turns it on for a scaled painter,
+    /// qpainter.cpp:6176-6206). Without it, the underline pen is the rounded thickness, at least
+    /// 1. The underline sits ceil(underlinePosition) plus half the pen below the baseline, kept
+    /// within the descent when the position is.
+    pub fn lines(&self, fe: &crate::font::Engine, antialiased: bool) -> [Option<DecorationLine>; 3] {
+        let lt = fe.line_thickness();
+        let (x1, x2) = (self.x.floor(), (self.x + self.width).floor());
+        let deco = self.underline_color.unwrap_or(self.color);
+        let mut out = [None; 3];
+        if self.underline {
+            let width = if antialiased { lt.to_real() } else { lt.round().max(Fixed::from_int(1)).to_real() };
+            let half = width / 2.0;
+            let offset = fe.underline_position().to_real();
+            let descent = fe.descent().to_real();
+            let mut adjusted = offset.ceil() + half;
+            if offset <= descent {
+                adjusted = adjusted.min(descent - half);
+            }
+            out[0] = Some(DecorationLine { x1, x2, y: self.y + adjusted, width, color: deco });
+        }
+        let ascent = fe.ascent().to_real();
+        if self.strike_out {
+            out[1] = Some(DecorationLine { x1, x2, y: self.y - ascent / 3.0, width: lt.to_real(), color: deco });
+        }
+        if self.overline {
+            out[2] = Some(DecorationLine { x1, x2, y: self.y - ascent, width: lt.to_real(), color: deco });
+        }
+        out
+    }
+}
+
+/// QTextEngine::drawDecorations for one line (qtextengine.cpp:3828-3891): its underlines, run
+/// by run, with adjustUnderlines giving each stretch of touching underlines (one's x2 equal to
+/// the next one's x1, qFuzzyCompare) the lowest position and widest pen of the stretch, then the
+/// strike-outs, then the overlines. `engine` gives a decoration's font engine.
+pub fn decoration_lines<'a>(line: &[Decoration], engine: impl Fn(&Decoration) -> Option<&'a crate::font::Engine>, antialiased: bool) -> Vec<DecorationLine> {
+    let mut lists: [Vec<DecorationLine>; 3] = Default::default();
+    for d in line {
+        let Some(fe) = engine(d) else { continue };
+        for (k, l) in d.lines(fe, antialiased).into_iter().enumerate() {
+            lists[k].extend(l);
+        }
+    }
+    adjust_underlines(&mut lists[0]);
+    lists.into_iter().flatten().collect()
+}
+
+/// QTextEngine::adjustUnderlines: each stretch of underlines where one's x2 meets the next
+/// one's x1 (qFuzzyCompare) takes the stretch's lowest y and widest pen.
+fn adjust_underlines(u: &mut [DecorationLine]) {
+    let fuzzy = |p1: f64, p2: f64| (p1 - p2).abs() * 1_000_000_000_000.0 <= p1.abs().min(p2.abs());
+    let mut start = 0;
+    while start < u.len() {
+        let (mut y, mut width, mut last_end) = (u[start].y, u[start].width, u[start].x1);
+        let mut end = start;
+        while end < u.len() && fuzzy(last_end, u[end].x1) {
+            y = y.max(u[end].y);
+            width = width.max(u[end].width);
+            last_end = u[end].x2;
+            end += 1;
+        }
+        // An x1 no comparison matches (NaN) starts its own stretch, as in Qt.
+        end = end.max(start + 1);
+        for l in &mut u[start..end] {
+            l.y = y;
+            l.width = width;
+        }
+        start = end;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(x1: f64, x2: f64, y: f64, width: f64) -> DecorationLine {
+        DecorationLine { x1, x2, y, width, color: BLACK }
+    }
+
+    #[test]
+    fn touching_underlines_share_the_lowest_position_and_widest_pen() {
+        // Two runs that meet at 20 (a font change mid-word), then a gap, then one alone.
+        let mut u = [line(10.0, 20.0, 5.0, 1.0), line(20.0, 30.0, 6.5, 2.0), line(31.0, 40.0, 4.0, 1.0)];
+        adjust_underlines(&mut u);
+        assert_eq!(u, [line(10.0, 20.0, 6.5, 2.0), line(20.0, 30.0, 6.5, 2.0), line(31.0, 40.0, 4.0, 1.0)]);
+        // An underline starting at 0 matches only an exact 0 (qFuzzyCompare's relative test).
+        let mut u = [line(0.0, 0.0, 1.0, 1.0), line(0.0, 5.0, 2.0, 1.0)];
+        adjust_underlines(&mut u);
+        assert_eq!(u[0].y, 2.0);
+    }
+
+    #[test]
+    fn text_style_reads_colour_and_decorations() {
+        use crate::format::{Format, Value};
+        let mut f = Format::char();
+        assert_eq!(text_style(0, Some(&f)), Ok((BLACK, false, false, false, None)));
+        f.set(prop::FOREGROUND_BRUSH, Value::Brush(0xff0a141e));
+        f.set_bool(prop::FONT_UNDERLINE, true);
+        f.set_bool(prop::FONT_STRIKE_OUT, true);
+        assert_eq!(text_style(0, Some(&f)), Ok((0xff0a141e, true, true, false, None)));
+        // TextUnderlineStyle wins over FontUnderline; only single is drawn.
+        f.set_int(prop::TEXT_UNDERLINE_STYLE, 0);
+        assert_eq!(text_style(0, Some(&f)).unwrap().1, false);
+        f.set_int(prop::TEXT_UNDERLINE_STYLE, 6);
+        assert!(text_style(0, Some(&f)).is_err());
+        f.set_int(prop::TEXT_UNDERLINE_STYLE, 1);
+        f.set(prop::TEXT_UNDERLINE_COLOR, Value::Other(crate::css_glue::INVALID_COLOR.into()));
+        assert_eq!(text_style(0, Some(&f)).unwrap().4, None);
+        f.set(prop::FOREGROUND_BRUSH, Value::Other("QBrush".into()));
+        assert!(text_style(0, Some(&f)).is_err());
+    }
+}
+
+/// The pen colour and decorations of text in format `f` (initWithScriptItem,
+/// qtextengine.cpp:3928-3942: TextUnderlineStyle when set, else the FontUnderline flag).
+/// Refused: a non-solid brush or a colour Color::rgba8 lacks, and underline styles other than
+/// single.
+fn text_style(index: usize, f: Option<&crate::format::Format>) -> Result<(u32, bool, bool, bool, Option<u32>), Unsupported> {
+    use crate::format::Value;
+    let Some(f) = f else { return Ok((BLACK, false, false, false, None)) };
+    let color = match f.get(prop::FOREGROUND_BRUSH) {
+        None => BLACK,
+        Some(Value::Brush(c)) => *c,
+        Some(_) => return Err(Unsupported::Text(index, "a text brush without a solid colour")),
+    };
+    let underline = if f.has(prop::TEXT_UNDERLINE_STYLE) {
+        match f.int(prop::TEXT_UNDERLINE_STYLE) {
+            0 => false,
+            1 => true,
+            _ => return Err(Unsupported::Text(index, "an underline style other than single")),
+        }
+    } else {
+        f.bool(prop::FONT_UNDERLINE)
+    };
+    let underline_color = match f.get(prop::TEXT_UNDERLINE_COLOR) {
+        None => None,
+        Some(Value::Brush(c)) => Some(*c),
+        Some(Value::Other(t)) if t == crate::css_glue::INVALID_COLOR => None,
+        Some(_) => return Err(Unsupported::Text(index, "an underline colour")),
+    };
+    Ok((color, underline, f.bool(prop::FONT_STRIKE_OUT), f.bool(prop::FONT_OVERLINE), underline_color))
+}
+
+const BLACK: u32 = 0xff00_0000;
 
 /// An image to draw: QTextImageFormat::name (the resource it loads) stretched over the rect,
 /// in document coordinates (x, y, width, height).
@@ -79,24 +261,113 @@ pub enum Unsupported {
     Tab(usize),
     /// A table decoration not ported, at this table index.
     Table(usize, &'static str),
+    /// A text style not ported, in this block.
+    Text(usize, &'static str),
 }
 
-/// What page `page`'s band shows: the glyph runs of every line that intersects it, in block and
-/// line order, and its images, inline ones in line order and then the floats.
+/// One thing to paint, as an index into its Page vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Fill(usize),
+    Background(usize),
+    Run(usize),
+    Image(usize),
+    Bullet(usize),
+    Rule(usize),
+    /// One line's decorations, drawn after its text (drawDecorations).
+    Decorations(usize),
+}
+
+/// What page `page`'s band shows, and `order`, the order the painter draws it in: the root
+/// frame's background, each table's decoration and cell borders and backgrounds (drawFrame
+/// draws a table before the blocks in its cells; nothing else on the page overlaps them), then
+/// block by block its background, list marker, lines (each line's character backgrounds, its
+/// items, its decorations) and rule, then the floats.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Page {
     pub runs: Vec<Run>,
     pub images: Vec<Image>,
     pub rules: Vec<Rule>,
     pub bullets: Vec<Bullet>,
-    /// Table borders, in drawing order. drawFrame paints a table's decoration and each cell's
-    /// border before the cell's text; nothing else on the page overlaps them, so they go first.
+    /// Table borders.
     pub fills: Vec<Fill>,
+    /// Backgrounds: QPainter::fillRect with a solid brush on a painter without Antialiasing.
+    pub backgrounds: Vec<Fill>,
+    /// Each line's underlines, strike-outs and overlines, in item order.
+    pub decorations: Vec<Vec<Decoration>>,
+    pub order: Vec<Op>,
+}
+
+impl Page {
+    fn fill(&mut self, f: Fill) {
+        self.order.push(Op::Fill(self.fills.len()));
+        self.fills.push(f);
+    }
+    fn background(&mut self, f: Fill) {
+        self.order.push(Op::Background(self.backgrounds.len()));
+        self.backgrounds.push(f);
+    }
+    fn run(&mut self, r: Run) {
+        self.order.push(Op::Run(self.runs.len()));
+        self.runs.push(r);
+    }
+    fn image(&mut self, i: Image) {
+        self.order.push(Op::Image(self.images.len()));
+        self.images.push(i);
+    }
+    fn bullet(&mut self, b: Bullet) {
+        self.order.push(Op::Bullet(self.bullets.len()));
+        self.bullets.push(b);
+    }
+    fn rule(&mut self, r: Rule) {
+        self.order.push(Op::Rule(self.rules.len()));
+        self.rules.push(r);
+    }
+    fn decorations(&mut self, d: Vec<Decoration>) {
+        if !d.is_empty() {
+            self.order.push(Op::Decorations(self.decorations.len()));
+            self.decorations.push(d);
+        }
+    }
+
+    /// `o` painted after what is already here.
+    fn append(&mut self, o: Page) {
+        let (f, bg, r, i, bu, ru, d) = (self.fills.len(), self.backgrounds.len(), self.runs.len(), self.images.len(), self.bullets.len(), self.rules.len(), self.decorations.len());
+        self.order.extend(o.order.iter().map(|op| match *op {
+            Op::Fill(k) => Op::Fill(k + f),
+            Op::Background(k) => Op::Background(k + bg),
+            Op::Run(k) => Op::Run(k + r),
+            Op::Image(k) => Op::Image(k + i),
+            Op::Bullet(k) => Op::Bullet(k + bu),
+            Op::Rule(k) => Op::Rule(k + ru),
+            Op::Decorations(k) => Op::Decorations(k + d),
+        }));
+        self.fills.extend(o.fills);
+        self.backgrounds.extend(o.backgrounds);
+        self.runs.extend(o.runs);
+        self.images.extend(o.images);
+        self.bullets.extend(o.bullets);
+        self.rules.extend(o.rules);
+        self.decorations.extend(o.decorations);
+    }
+}
+
+/// A background brush's colour: None for no brush, Err for one the port cannot paint.
+fn background_color(f: &crate::format::Format, what: &'static str, err: impl Fn(&'static str) -> Unsupported) -> Result<Option<u32>, Unsupported> {
+    match f.get(prop::BACKGROUND_BRUSH) {
+        None => Ok(None),
+        Some(crate::format::Value::Brush(c)) => Ok(Some(*c)),
+        Some(_) => Err(err(what)),
+    }
 }
 
 pub fn page(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Page, Unsupported> {
     let (top, bottom) = (page as f64 * doc.page_height, (page + 1) as f64 * doc.page_height);
     let mut out = Page::default();
+    // drawFrameDecoration for the root frame: its background over the whole clip.
+    if let Some(c) = background_color(&doc.root_frame, "a page background without a solid colour", |w| Unsupported::Text(0, w))? {
+        out.background(Fill { rect: (0.0, top, doc.page_width, doc.page_height), color: c });
+    }
     table_borders(doc, layout, top, bottom, &mut out)?;
     for i in 0..doc.blocks.len() {
         block(doc, layout, i, 0.0, top, bottom, &mut out)?;
@@ -112,7 +383,7 @@ pub fn page(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Page, 
             .find(|r| r.2.int(prop::OBJECT_TYPE) == 1 && r.2.int(prop::OBJECT_INDEX) == f.object)
             .map(|r| r.2.string(prop::IMAGE_NAME))
             .unwrap_or_default();
-        out.images.push(Image { name, rect: (f.x, f.y, f.width, f.height) });
+        out.image(Image { name, rect: (f.x, f.y, f.width, f.height) });
     }
     Ok(out)
 }
@@ -156,26 +427,31 @@ fn rule(b: &crate::document::Block, (rx, ry, rw, rh): (f64, f64, f64, f64)) -> R
 fn block(doc: &Document, layout: &DocumentLayout, i: usize, dy: f64, top: f64, bottom: f64, out: &mut Page) -> Result<(), Unsupported> {
     let (b, bl) = (&doc.blocks[i], &layout.blocks[i]);
     let mut part = Page::default();
+    // drawBlock returns before anything when the block's rect misses the clip; otherwise its
+    // background (not for a rule, whose background colour is not kept), the list marker
+    // (drawListItem), the text, then the rule.
+    let hit = bounding_rect(bl).filter(|r| !(r.1 + dy + r.3 < top || r.1 + dy > bottom));
+    if let Some(r) = hit {
+        if !b.format.has(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH)
+            && let Some(c) = background_color(&b.format, "a block background without a solid colour", |w| Unsupported::Text(i, w))?
+        {
+            part.background(Fill { rect: r, color: c });
+        }
+        if let Some(m) = &bl.marker {
+            marker(i, b, bl, m, &mut part)?;
+        }
+    }
     for line in &bl.lines {
         let y = bl.rect.1 + (line.y - bl.y) + dy;
         if y + line.height <= top || y >= bottom {
             continue;
         }
-        let (runs, images) = line_runs(doc, i, b, bl, line)?;
-        part.runs.extend(runs);
-        part.images.extend(images);
+        part.append(line_runs(doc, i, b, bl, line)?);
     }
-    // drawBlock returns before anything when the block's rect misses the clip; otherwise the
-    // list marker comes first (drawListItem), then the text, then the rule.
-    if let Some(r) = bounding_rect(bl)
-        && !(r.1 + dy + r.3 < top || r.1 + dy > bottom)
+    if let Some(r) = hit
+        && b.format.has(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH)
     {
-        if let Some(m) = &bl.marker {
-            marker(i, b, bl, m, &mut part)?;
-        }
-        if b.format.has(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH) {
-            part.rules.push(rule(b, r));
-        }
+        part.rule(rule(b, r));
     }
     if dy != 0.0 {
         for r in &mut part.runs {
@@ -189,15 +465,18 @@ fn block(doc: &Document, layout: &DocumentLayout, i: usize, dy: f64, top: f64, b
         for r in &mut part.rules {
             r.y += dy;
         }
+        for bg in &mut part.backgrounds {
+            bg.rect.1 += dy;
+        }
+        for d in part.decorations.iter_mut().flatten() {
+            d.y += dy;
+        }
         for bu in &mut part.bullets {
             let (Bullet::Square(_, y, _, _) | Bullet::Circle(_, y, _, _) | Bullet::Disc(_, y, _, _)) = bu;
             *y += dy;
         }
     }
-    out.runs.extend(part.runs);
-    out.images.extend(part.images);
-    out.rules.extend(part.rules);
-    out.bullets.extend(part.bullets);
+    out.append(part);
     Ok(())
 }
 
@@ -250,7 +529,7 @@ const TBLR: [usize; 4] = [0, 3, 1, 2];
 /// qDrawEdge (qcssutil.cpp:149-195) with no corner widths: the edge's rect filled, inset and
 /// outset lightening the bottom and right, or the top and left, edges. `style` is
 /// QTextFrameFormat::BorderStyle (QCss's minus one); none draws nothing.
-fn q_draw_edge(t: usize, (x1, y1, x2, y2): (f64, f64, f64, f64), edge: usize, style: i32, color: u32, out: &mut Vec<Fill>) -> Result<(), Unsupported> {
+fn q_draw_edge(t: usize, (x1, y1, x2, y2): (f64, f64, f64, f64), edge: usize, style: i32, color: u32, out: &mut Page) -> Result<(), Unsupported> {
     const NONE: i32 = 0;
     const SOLID: i32 = 3;
     const INSET: i32 = 9;
@@ -266,7 +545,7 @@ fn q_draw_edge(t: usize, (x1, y1, x2, y2): (f64, f64, f64, f64), edge: usize, st
     // drawRects normalizes and skips an empty rect.
     let (rx, ry, rw, rh) = (x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs());
     if rw > 0.0 && rh > 0.0 {
-        out.push(Fill { rect: (rx, ry, rw, rh), color: c });
+        out.fill(Fill { rect: (rx, ry, rw, rh), color: c });
     }
     Ok(())
 }
@@ -277,7 +556,7 @@ fn q_draw_edge(t: usize, (x1, y1, x2, y2): (f64, f64, f64, f64), edge: usize, st
 /// no corner widths fills each edge's rect; inset and outset lighten the bottom and right, or
 /// the top and left, edges. `style` is QTextFrameFormat::BorderStyle.
 #[allow(clippy::too_many_arguments)]
-fn draw_border(doc: &Document, t: usize, rect: (f64, f64, f64, f64), top_margin: f64, bottom_margin: f64, border: f64, color: u32, style: i32, out: &mut Vec<Fill>) -> Result<(), Unsupported> {
+fn draw_border(doc: &Document, t: usize, rect: (f64, f64, f64, f64), top_margin: f64, bottom_margin: f64, border: f64, color: u32, style: i32, out: &mut Page) -> Result<(), Unsupported> {
     if style == 0 {
         return Ok(());
     }
@@ -473,7 +752,7 @@ impl Cells<'_> {
     /// drawCellBorder (qtextdocumentlayout.cpp:1557-1695) for one edge of cell `i` in
     /// `br` (x, y, width, height).
     #[allow(clippy::too_many_arguments)]
-    fn draw_cell_border(&self, i: usize, br: (f64, f64, f64, f64), edge: usize, force_header_row: i32, adjust_top: bool, adjust_bottom: bool, ignore_above: bool, out: &mut Vec<Fill>) -> Result<(), Unsupported> {
+    fn draw_cell_border(&self, i: usize, br: (f64, f64, f64, f64), edge: usize, force_header_row: i32, adjust_top: bool, adjust_bottom: bool, ignore_above: bool, out: &mut Page) -> Result<(), Unsupported> {
         let ed = self.axis_edge(i, edge);
         if ed.width == 0.0 {
             return Ok(());
@@ -539,7 +818,7 @@ impl Cells<'_> {
     /// drawTableCellBorder (qtextdocumentlayout.cpp:1697-1791): cell `i` at `cr` on every page it
     /// spans, its top and bottom edges suppressed and its side anchors left alone where a page
     /// break cuts the row.
-    fn table_cell_border(&self, doc: &Document, i: usize, cr: (f64, f64, f64, f64), out: &mut Vec<Fill>) -> Result<(), Unsupported> {
+    fn table_cell_border(&self, doc: &Document, i: usize, cr: (f64, f64, f64, f64), out: &mut Page) -> Result<(), Unsupported> {
         let t = self.t;
         let c = self.cell(i);
         let ph = doc.page_height;
@@ -645,11 +924,19 @@ fn table_borders(doc: &Document, layout: &DocumentLayout, top: f64, bottom: f64,
         };
         let header_rows = t.format.int(prop::TABLE_HEADER_ROW_COUNT).min(t.rows - 1);
         let (start_page, end_page) = ((abs_y / ph) as i32, ((abs_y + t.size.1) / ph) as i32);
+        // drawFrameDecoration, without border-collapse: the background inside the margins and
+        // border, then the border.
+        if !t.border_collapse
+            && let Some(c) = background_color(&t.format, "a table background without a solid colour", |w| Unsupported::Table(ti, w))?
+        {
+            let (lm, rm, tm, bm) = (t.left_margin, t.right_margin, t.top_margin, t.bottom_margin);
+            page.background(Fill { rect: (off.0 + lm + border, off.1 + tm + border, t.size.0 - lm - rm - 2.0 * border, t.size.1 - tm - bm - 2.0 * border), color: c });
+        }
         if !t.border_collapse && border != 0.0 {
             let (lm, rm, tm, bm) = (t.left_margin, t.right_margin, t.top_margin, t.bottom_margin);
             let w = t.size.0 - 2.0 * border - lm - rm;
             let h = t.size.1 - 2.0 * border - tm - bm;
-            draw_border(doc, ti, (off.0 + lm, off.1 + tm, w + border, h + border), t.effective_top_margin, t.effective_bottom_margin, border, table_brush()?, style, &mut page.fills)?;
+            draw_border(doc, ti, (off.0 + lm, off.1 + tm, w + border, h + border), t.effective_top_margin, t.effective_bottom_margin, border, table_brush()?, style, page)?;
         }
         let cell_style = match style {
             9 => 10,
@@ -664,15 +951,34 @@ fn table_borders(doc: &Document, layout: &DocumentLayout, top: f64, bottom: f64,
             w > 0.0 && h > 0.0 && x < doc.page_width && x + w > 0.0 && y < bottom && y + h > top
         };
         // drawTableCell's borders for cell i at r.
-        let draw_cell = |i: usize, r: (f64, f64, f64, f64), out: &mut Vec<Fill>| -> Result<(), Unsupported> {
+        let draw_cell = |i: usize, r: (f64, f64, f64, f64), out: &mut Page| -> Result<(), Unsupported> {
             let c = cells.cell(i);
             let configured = prop::TABLE_CELL_BORDER_TBLR.iter().any(|&p| c.format.has(p));
+            let mut top_margin = t.effective_top_margin + t.cell_spacing + border;
+            if c.row >= header_rows {
+                top_margin += t.header_height;
+            }
             if !t.border_collapse && border != 0.0 && !configured {
-                let mut top_margin = t.effective_top_margin + t.cell_spacing + border;
-                if c.row >= header_rows {
-                    top_margin += t.header_height;
-                }
                 draw_border(doc, ti, (r.0 - 1.0, r.1 - 1.0, r.2 + 1.0, r.3 + 1.0), top_margin, bottom_margin, 1.0, table_brush()?, cell_style, out)?;
+            }
+            // The cell's background, cut to each page's margins and the clip when the cell
+            // spans pages (qtextdocumentlayout.cpp:1864-1893).
+            if let Some(col) = background_color(&c.format, "a cell background without a solid colour", |w| Unsupported::Table(ti, w))? {
+                let pages = |v: f64| if doc.page_height > 0.0 { (v / doc.page_height) as i32 } else { 0 };
+                let (tp, bp) = (pages(r.1), pages(r.1 + r.3));
+                if tp == bp {
+                    out.background(Fill { rect: r, color: col });
+                } else {
+                    for pg in tp..=bp {
+                        let (x, y, w, h) = to_rect(r);
+                        let t0 = (f64::from(pg) * doc.page_height + top_margin).max(top);
+                        let b0 = (f64::from(pg + 1) * doc.page_height - bottom_margin).min(bottom);
+                        let (ny, nb) = (y.max(t0), (y + h).min(b0));
+                        if nb > ny {
+                            out.background(Fill { rect: (x, ny, w, nb - ny), color: col });
+                        }
+                    }
+                }
             }
             if configured || (t.border_collapse && border != 0.0) {
                 cells.table_cell_border(doc, i, r, out)?;
@@ -695,7 +1001,7 @@ fn table_borders(doc: &Document, layout: &DocumentLayout, top: f64, bottom: f64,
                 if !visible(i, r) {
                     continue;
                 }
-                draw_cell(i, r, &mut page.fills)?;
+                draw_cell(i, r, page)?;
                 if layout.tables.iter().any(|n| n.parent == Some((ti, i))) {
                     return Err(Unsupported::Table(ti, "a table inside a repeated header cell"));
                 }
@@ -722,7 +1028,7 @@ fn table_borders(doc: &Document, layout: &DocumentLayout, top: f64, bottom: f64,
             }
             let r = (c.rect.0 + off.0, c.rect.1 + off.1, c.rect.2, c.rect.3);
             if visible(i, r) {
-                draw_cell(i, r, &mut page.fills)?;
+                draw_cell(i, r, page)?;
             }
         }
     }
@@ -756,9 +1062,9 @@ fn marker(index: usize, b: &crate::document::Block, bl: &BlockLayout, m: &crate:
     let x = pos.0 - f64::from(m.space) - w;
     let y = pos.1 + f64::from(m.height / 2) - h / 2.0;
     match m.style {
-        ls::SQUARE => out.bullets.push(Bullet::Square(x, y, w, h)),
-        ls::CIRCLE => out.bullets.push(Bullet::Circle(x + 0.5, y + 0.5, w, h)),
-        ls::DISC => out.bullets.push(Bullet::Disc(x, y, w, h)),
+        ls::SQUARE => out.bullet(Bullet::Square(x, y, w, h)),
+        ls::CIRCLE => out.bullet(Bullet::Circle(x + 0.5, y + 0.5, w, h)),
+        ls::DISC => out.bullet(Bullet::Disc(x, y, w, h)),
         _ => {
             let baseline = pos.1 + m.ascent.to_real();
             let mut px = Fixed::from_real(x);
@@ -774,7 +1080,7 @@ fn marker(index: usize, b: &crate::document::Block, bl: &BlockLayout, m: &crate:
                     }
                 }
                 if !glyphs.is_empty() {
-                    out.runs.push(Run { block: index, font: it.font, glyphs });
+                    out.run(Run { block: index, font: it.font, glyphs, color: BLACK });
                 }
             }
         }
@@ -782,8 +1088,10 @@ fn marker(index: usize, b: &crate::document::Block, bl: &BlockLayout, m: &crate:
     Ok(())
 }
 
-/// One line's runs and inline images (QTextLine::draw_internal for a left-to-right line).
-pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &BlockLayout, line: &Line) -> Result<(Vec<Run>, Vec<Image>), Unsupported> {
+/// One line as QTextLine::draw_internal paints it: every item's character background
+/// (fillRect of the item's x and width by the line's top and height, toAlignedRect), then the
+/// items, glyph runs and inline images, then the decorations.
+pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &BlockLayout, line: &Line) -> Result<Page, Unsupported> {
     if crate::layout::text_direction(b) {
         return Err(Unsupported::RightToLeft(index));
     }
@@ -796,8 +1104,23 @@ pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &
     let baseline = bl.rect.1 + (line.y - bl.y) + line.ascent;
     let mut runs = Vec::new();
     let mut images = Vec::new();
+    let mut decorations = Vec::new();
+    let mut backgrounds = Vec::new();
+    // Runs and images in item order: (is an image, index).
+    let mut items_out: Vec<(bool, usize)> = Vec::new();
+    let line_top = bl.rect.1 + (line.y - bl.y);
+    let mut char_background = |f: Option<&crate::format::Format>, x0: Fixed, x1: Fixed| -> Result<(), Unsupported> {
+        if let Some(f) = f
+            && let Some(c) = background_color(f, "a text background without a solid colour", |w| Unsupported::Text(index, w))?
+        {
+            let (l, r) = (x0.to_real().floor(), x1.to_real().ceil());
+            let (t, bt) = (line_top.floor(), (line_top + line.height).ceil());
+            backgrounds.push(Fill { rect: (l, t, r - l, bt - t), color: c });
+        }
+        Ok(())
+    };
     if line.length == 0 {
-        return Ok((runs, images));
+        return Ok(Page::default());
     }
     // QTextLineItemIterator: the items from the line's first to the one holding its last
     // character (trailing spaces excluded), in visual order.
@@ -818,8 +1141,10 @@ pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &
                 let float = f.and_then(|f| doc.object_for_format(f)).is_some_and(|ff| ff.int(prop::CSS_FLOAT) != 0);
                 if !float && let Some(f) = f {
                     let rect = (x.to_real(), baseline - it.ascent.to_real(), it.width.to_real(), (it.ascent + it.descent).to_real());
+                    items_out.push((true, images.len()));
                     images.push(Image { name: f.string(prop::IMAGE_NAME), rect });
                 }
+                char_background(f, x, x + it.width)?;
                 x = x + it.width;
                 continue;
             }
@@ -830,6 +1155,9 @@ pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &
             continue;
         }
         let (gs, ge) = glyph_range(it, len, s - it.position, e - it.position);
+        let format = b.ranges.iter().find(|(st, len, _)| it.position >= *st && it.position < st + len).map(|r| &r.2);
+        let (color, underline, strike_out, overline, underline_color) = if it.kind == ItemKind::Text { text_style(index, format)? } else { (BLACK, false, false, false, None) };
+        let start_x = x;
         // QTextLineItemIterator::next: a soft hyphen that ends the line is shown (shaping gave
         // it the hyphen's glyph and advance, qtextengine.cpp:1335).
         let shown = (it.position + len >= end && b.text[end - 1] == 0xad && ge > gs).then_some(ge - 1);
@@ -855,11 +1183,52 @@ pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &
                 x = x + it.advances[g] + just(g);
             }
         }
+        if it.kind == ItemKind::Text && (underline || strike_out || overline) && ge > gs {
+            // drawTextItem's split by engine (the glyphs' high byte), each part as wide as its
+            // effective advances, laid out from the run's left or, right to left, its right.
+            let rtl = it.bidi_level % 2 == 1;
+            let mut px = if rtl { x } else { start_x };
+            let mut g = gs;
+            while g < ge {
+                let which = it.glyphs[g] >> 24;
+                let mut w = Fixed::ZERO;
+                let mut end = g;
+                while end < ge && it.glyphs[end] >> 24 == which {
+                    if printed(end) {
+                        w = w + it.advances[end] + just(end);
+                    }
+                    end += 1;
+                }
+                if rtl {
+                    px = px - w;
+                }
+                decorations.push(Decoration { font: it.font, engine: which as usize, x: px.to_real(), y: baseline, width: w.to_real(), underline, strike_out, overline, color, underline_color });
+                if !rtl {
+                    px = px + w;
+                }
+                g = end;
+            }
+        }
+        char_background(format, start_x, x)?;
         if it.kind == ItemKind::Text && !glyphs.is_empty() {
-            runs.push(Run { block: index, font: it.font, glyphs });
+            items_out.push((false, runs.len()));
+            runs.push(Run { block: index, font: it.font, glyphs, color });
         }
     }
-    Ok((runs, images))
+    let mut out = Page::default();
+    for bg in backgrounds {
+        out.background(bg);
+    }
+    let (mut runs, mut images) = (runs.into_iter().map(Some).collect::<Vec<_>>(), images.into_iter().map(Some).collect::<Vec<_>>());
+    for (image, k) in items_out {
+        if image {
+            out.image(images[k].take().expect("each image once"));
+        } else {
+            out.run(runs[k].take().expect("each run once"));
+        }
+    }
+    out.decorations(decorations);
+    Ok(out)
 }
 
 /// A glyph at pen position x on the baseline, moved by its shaping offset (getGlyphPositions:

@@ -1,15 +1,16 @@
 # Per-file render ceilings for compare-render.sh: the share of pixels (percent) a page may have
-# off by more than 64 grey levels. Each is the worst page of the run on 2026-12-04 (list markers,
-# table borders and repeated table headers drawn) plus 0.05 (0.01 where the run was exact), so a
-# regression in placement, hinting, emboldening or decoration fails. Lower one when a fix lands.
-# Images are served by corpus-images.py. What is left is mostly css.html's text colour,
-# background colour, underline and strike-out, not drawn yet.
+# off by more than 64 in any colour channel. Each is the worst page of the run on 2026-12-04
+# (text colours, decorations, backgrounds, list markers, table borders and repeated headers
+# drawn) plus 0.05 (0.01 where the run was exact), so a regression in placement, hinting,
+# emboldening or decoration fails. Lower one when a fix lands. Images are served by
+# corpus-images.py. A light background (#eee) is under the threshold, so it needs its own check
+# (docs/epub-port.md section 7).
 # size (page, <w>x<h>, or <w>x<h>@<tile> for QTEXT_ORACLE_RENDER_TILE)  file  ceiling
 page	bidi	0.01
 page	blocks	0.01
 page	caps	0.051
-page	css	0.244
-page	floats	0.054
+page	css	0.051
+page	floats	0.01
 page	headings	0.051
 page	hyphens	0.01
 page	images	0.053
@@ -25,11 +26,11 @@ page	tables	0.01
 384x512	bidi	0.01
 384x512	blocks	0.01
 384x512	caps	0.01
-384x512	css	0.247
-384x512	floats	0.053
+384x512	css	0.052
+384x512	floats	0.01
 384x512	headings	0.051
 384x512	hyphens	0.01
-384x512	images	0.084
+384x512	images	0.085
 384x512	lazy	0.01
 384x512	lists	0.01
 384x512	marks	0.01

@@ -80,7 +80,9 @@ fn main() -> anyhow::Result<()> {
             let pp = &port.data()[4 * i..4 * i + 3];
             let gq = (u32::from(q[0]) + u32::from(q[1]) + u32::from(q[2])) / 3;
             let gp = (u32::from(pp[0]) + u32::from(pp[1]) + u32::from(pp[2])) / 3;
-            let dd = gq.abs_diff(gp);
+            // The largest channel difference, so a wrong colour counts even where its grey
+            // level is close (a link's colour against plain blue differs by 22 in grey).
+            let dd = (0..3).map(|c| u32::from(q[c]).abs_diff(u32::from(pp[c]))).max().unwrap_or(0);
             sum += u64::from(dd);
             far += u64::from(dd > 64);
             *d = if dd <= 64 {
@@ -95,7 +97,7 @@ fn main() -> anyhow::Result<()> {
         diff.save(format!("{prefix}-{p}-diff.png"))?;
         let n = u64::from(w) * u64::from(h);
         let share = far as f64 * 100.0 / n as f64;
-        println!("page {p}: {share:.3}% of pixels differ by more than 64, mean difference {:.3}", sum as f64 / n as f64);
+        println!("page {p}: {share:.3}% of pixels differ by more than 64 in a channel, mean difference {:.3}", sum as f64 / n as f64);
         if share > ceiling {
             over.push(p);
         }

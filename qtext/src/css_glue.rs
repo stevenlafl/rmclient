@@ -89,14 +89,18 @@ impl FontMetrics for AppMetrics {
     }
 }
 
-/// The application palette. Every role resolves, as in Qt; the colors only paint (the formats
-/// keep a brush's type, not its color), so they are Qt's Windows light defaults and unverified.
+/// The application palette. Every role resolves, as in Qt. Link and LinkVisited are what
+/// QWindowsTheme::populateLightSystemBasePalette gives them, the accent's Dark2 and Dark3
+/// (qwindowstheme.cpp:303-331), from the stock Windows accent palette, which Wine also seeds
+/// (proton-wine dlls/windows.ui/uisettings.c:289-296; the oracle draws an `<a href>` in it). A
+/// Windows user with another accent colour gets other link colours. The rest only feed
+/// palette() values in style sheets and are unverified.
 fn app_palette() -> Palette {
     let mut p = Palette::default();
     for (i, c) in p.colors.iter_mut().enumerate() {
         *c = Some(match i {
-            14 => Color::from_rgb(0, 0, 255, 255),   // Link
-            15 => Color::from_rgb(255, 0, 255, 255), // LinkVisited
+            14 => Color::from_rgb(0x00, 0x42, 0x75, 255), // Link
+            15 => Color::from_rgb(0x00, 0x26, 0x42, 255), // LinkVisited
             0 | 6 | 8 | 19 => Color::from_rgb(0, 0, 0, 255),
             _ => Color::from_rgb(255, 255, 255, 255),
         });
@@ -371,13 +375,30 @@ pub fn parse_style_attribute(p: &mut Parser, node: usize, value: &str) {
 
 /// QColor::fromString(value) set as a brush, for the color and bgcolor attributes. QBrush(color)
 /// is solid whether or not the color parsed.
-pub fn color_brush_from_string(_value: &str) -> Value {
-    Value::Other("QBrush".into())
+pub fn color_brush_from_string(value: &str) -> Value {
+    solid_brush(&crate::css::Color::from_string(&crate::css::qstring::utf16(value)))
 }
+
+/// QBrush(color), solid: its QRgb where Color::rgba8 has it (an invalid colour paints black),
+/// else a brush the port cannot paint.
+pub fn solid_brush(c: &crate::css::Color) -> Value {
+    c.rgba8().map_or(Value::Other("QBrush".into()), Value::Brush)
+}
+
+/// QTextCharFormat::setUnderlineColor(c): a valid colour's QRgb; an invalid one is stored and
+/// then ignored by drawing (underlineColor().isValid() is false), which `INVALID_COLOR` marks.
+pub fn underline_color(c: &crate::css::Color) -> Value {
+    if !c.is_valid() {
+        return Value::Other(INVALID_COLOR.into());
+    }
+    c.rgba8().map_or(Value::Other("QColor".into()), Value::Brush)
+}
+
+pub const INVALID_COLOR: &str = "QColor(invalid)";
 
 /// QBrush::style() != Qt::NoBrush for a stored brush. Only brushes with a style are stored.
 pub fn brush_is_visible(v: &Value) -> bool {
-    matches!(v, Value::Other(t) if t == "QBrush")
+    matches!(v, Value::Brush(_)) || matches!(v, Value::Other(t) if t == "QBrush")
 }
 
 /// QTextCharFormat::setUnderlineStyle.
@@ -472,7 +493,7 @@ pub fn apply_css_declarations(p: &mut Parser, n: usize, decls: &[Declaration]) {
         let ident = if first.type_ == ValueType::KnownIdentifier { first.known_value() } else { KnownValue::UnknownValue };
         match decl.property_id {
             Property::Color => match decl.color_value(&css.palette) {
-                Ok(_) => node.char_format.set(prop::FOREGROUND_BRUSH, Value::Other("QBrush".into())),
+                Ok(c) => node.char_format.set(prop::FOREGROUND_BRUSH, solid_brush(&c)),
                 Err(_) => refused = Some("color"),
             },
             Property::Float => {
@@ -605,7 +626,7 @@ pub fn apply_css_declarations(p: &mut Parser, n: usize, decls: &[Declaration]) {
                 }
             }
             Property::TextDecorationColor => match decl.color_value(&css.palette) {
-                Ok(_) => node.char_format.set(prop::TEXT_UNDERLINE_COLOR, Value::Other("QColor".into())),
+                Ok(c) => node.char_format.set(prop::TEXT_UNDERLINE_COLOR, underline_color(&c)),
                 Err(_) => refused = Some("text-decoration-color"),
             },
             Property::ListStyleType | Property::ListStyle => set_list_style(node, &decl.values),
@@ -647,6 +668,7 @@ pub fn apply_css_declarations(p: &mut Parser, n: usize, decls: &[Declaration]) {
                 }
             }
             Property::QtForeground => match decl.brush_value(&css.palette) {
+                Ok(b) if b.style == BrushStyle::SolidPattern => node.char_format.set(prop::FOREGROUND_BRUSH, solid_brush(&b.color)),
                 Ok(_) => node.char_format.set(prop::FOREGROUND_BRUSH, Value::Other("QBrush".into())),
                 Err(_) => refused = Some("-qt-foreground"),
             },
@@ -716,9 +738,10 @@ pub fn apply_css_declarations(p: &mut Parser, n: usize, decls: &[Declaration]) {
             if !image.is_empty() {
                 refused = Some("background-image");
             } else if brush.style != BrushStyle::NoBrush {
-                node.char_format.set(prop::BACKGROUND_BRUSH, Value::Other("QBrush".into()));
+                let v = if brush.style == BrushStyle::SolidPattern { solid_brush(&brush.color) } else { Value::Other("QBrush".into()) };
+                node.char_format.set(prop::BACKGROUND_BRUSH, v.clone());
                 if node.id == el::HR {
-                    node.block_format.set(prop::BACKGROUND_BRUSH, Value::Other("QBrush".into()));
+                    node.block_format.set(prop::BACKGROUND_BRUSH, v);
                 }
             }
         }
