@@ -129,15 +129,19 @@ fn rect_of(scene: Option<&Scene>, pdf: Option<&crate::pdf::OpenPage>, landscape:
 }
 
 /// pageOutputPath FUN_140571e30: `<folder>/<name> - page <n>.<ext>`, the name sanitised as
-/// validUniqueFilePath does (`.\/:*?"<>|` to `_`). Existing files are overwritten. The cut that
-/// keeps the component under 255 characters is approximate (arithmetic not read).
+/// validUniqueFilePath does (`.\/:*?"<>|` to `_`). Existing files are overwritten. Only the
+/// document name is cut, in UTF-16 units (0x140571f39..0x140571f5d): with L the length of
+/// ` - page <n>` plus the extension, a name with L + 1 + name > 255 becomes its first 254 - L
+/// units, so the file name is 255.
 pub fn page_path(folder: &Path, name: &str, n: usize, ext: &str) -> PathBuf {
-    let base = format!("{name} - page {n}");
-    let mut s: String = base.chars().map(|c| if ".\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
-    let max = 254 - ext.len() - 1;
-    if s.chars().count() > max {
-        s = s.chars().take(max).collect();
-    }
+    let part = format!(" - page {n}");
+    let l = part.encode_utf16().count() + ext.encode_utf16().count();
+    let name = if l + 1 + name.encode_utf16().count() <= 255 {
+        name.to_owned()
+    } else {
+        crate::library::edit::qstring_left(name, 254usize.saturating_sub(l))
+    };
+    let s: String = format!("{name}{part}").chars().map(|c| if ".\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
     folder.join(format!("{s}.{ext}"))
 }
 
@@ -1022,6 +1026,14 @@ mod tests {
         assert_eq!(page_rect(&blank, false), (-702, 0, 1404, 1872));
         assert_eq!(page_rect(&blank, true), (-936, 0, 1872, 1404));
         assert_eq!(page_path(Path::new("/x"), "Notes v1.2", 3, "png"), Path::new("/x/Notes v1_2 - page 3.png"));
+        // Only the name is cut, and the file name comes to 255: " - page 3" (9) + ".png" (4).
+        let long = "n".repeat(300);
+        let p = page_path(Path::new("/x"), &long, 3, "png");
+        let f = p.file_name().unwrap().to_str().unwrap();
+        assert_eq!(f.len(), 255);
+        assert!(f.ends_with(" - page 3.png"));
+        let fits = "n".repeat(242);
+        assert_eq!(page_path(Path::new("/x"), &fits, 3, "png").file_name().unwrap().len(), 255);
         // A PDF-backed page is its PDF page (100 x 200 pt) united with the content, not the
         // paper: 315.27 x 630.55 scene units, centred on x = 0.
         crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");

@@ -650,21 +650,33 @@ pub mod edit {
 
     /// validUniqueFilePath (FUN_1403c4310): `<folder>/<name>.<ext>` with each of `.\\/:*?"<>|` in
     /// the name replaced by `_`, or the first free `<name> (n).<ext>` from n = 1; an existing
-    /// file is never replaced. The app cuts a name whose path part reaches 255 characters; its
-    /// exact arithmetic was not read, so this keeps name plus suffix under 255 (approximate).
+    /// file is never replaced. Before the first try the name is cut once (FUN_1403bb390, its
+    /// only caller 0x1403c46de): when name plus `.ext` reaches 255 UTF-16 units the name becomes
+    /// its first 255 - len(`.ext`) units. The ` (n)` candidates are built on the cut name and not
+    /// cut again, so they can pass 255.
     pub fn unique_file_path(folder: &Path, name: &str, ext: &str) -> std::path::PathBuf {
         let clean: String = name.chars().map(|c| if ".\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
         let ext = ext.trim_start_matches('.');
         let dot = if ext.is_empty() { String::new() } else { format!(".{ext}") };
-        let fit = |suffix: &str| -> String {
-            let room = 254usize.saturating_sub(suffix.chars().count());
-            clean.chars().take(room).collect::<String>() + suffix
-        };
-        let first = folder.join(fit(&dot));
+        let (n16, d16) = (clean.encode_utf16().count(), dot.encode_utf16().count());
+        let name = if n16 + d16 < 255 { clean } else { qstring_left(&clean, 255usize.saturating_sub(d16)) };
+        let first = folder.join(format!("{name}{dot}"));
         if !first.exists() {
             return first;
         }
-        (1..).map(|n| folder.join(fit(&format!(" ({n}){dot}")))).find(|p| !p.exists()).unwrap()
+        (1..).map(|n| folder.join(format!("{name} ({n}){dot}"))).find(|p| !p.exists()).unwrap()
+    }
+
+    /// QString::left: the first `n` UTF-16 units. A cut inside a surrogate pair drops the pair,
+    /// since a Rust string cannot hold half of it (the app would keep a lone high surrogate).
+    pub fn qstring_left(s: &str, n: usize) -> String {
+        let mut used = 0;
+        s.chars()
+            .take_while(|c| {
+                used += c.len_utf16();
+                used <= n
+            })
+            .collect()
     }
 
     /// moveEntryToTrash (FUN_1404e0b80): a move to the trash ("moving {:?} to trash").
@@ -1516,6 +1528,16 @@ mod tests {
         assert_eq!(p.file_name().unwrap(), "Notes v1_2_ a_b.rmdoc");
         std::fs::write(&p, b"").unwrap();
         assert_eq!(edit::unique_file_path(&dir, "Notes v1.2: a/b", "rmdoc").file_name().unwrap(), "Notes v1_2_ a_b (1).rmdoc");
+
+        // FUN_1403bb390: name + ".rmdoc" under 255 UTF-16 units is kept; at 255 the name is cut
+        // to 249 once, and " (1)" goes on the cut name.
+        let n = |len: usize| "a".repeat(len);
+        let name = |p: std::path::PathBuf| p.file_name().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(name(edit::unique_file_path(&dir, &n(248), "rmdoc")), format!("{}.rmdoc", n(248)));
+        assert_eq!(name(edit::unique_file_path(&dir, &n(300), "rmdoc")), format!("{}.rmdoc", n(249)));
+        let wide = "\u{1F600}".repeat(130);
+        assert_eq!(name(edit::unique_file_path(&dir, &wide, "")).encode_utf16().count(), 254);
+        assert_eq!(edit::qstring_left("ab\u{1F600}c", 3), "ab");
         std::fs::remove_dir_all(&dir).ok();
     }
 
