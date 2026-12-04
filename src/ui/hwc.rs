@@ -66,7 +66,7 @@ pub fn error_message(e: ConvertError) -> &'static str {
     }
 }
 
-const BAR_H: f32 = 56.0;
+pub const BAR_H: f32 = 56.0;
 
 impl HwcBar {
     pub fn new(doc: &str, pages: Vec<usize>, lang: &str, tasks: usize, now: f64) -> HwcBar {

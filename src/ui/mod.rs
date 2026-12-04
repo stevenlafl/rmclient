@@ -1622,6 +1622,7 @@ impl App {
         if doc.overview.is_some() {
             return self.overview_screen(ui, now, can_edit);
         }
+        doc.bottom_bar = if self.hwc_bar.as_ref().is_some_and(|b| b.doc == doc.id) { hwc::BAR_H } else { 0.0 };
         let outs = doc.ui(ui, now, can_edit);
         // onInvalidPassword: the document locks itself and the flag is stored.
         if std::mem::take(&mut doc.invalid_password) {
@@ -1634,6 +1635,9 @@ impl App {
         for o in outs {
             match o {
                 document::Out::Close => {
+                    // onClosed: hwcFullPage.cancel().
+                    self.hwc_cancel();
+                    let Some(doc) = self.document.as_mut() else { return };
                     // onDeactivated: viewport.close(), LibraryController.setLastOpenedPage(id,
                     // currentPage); onClosed clears the library selection.
                     let (id, page) = (doc.id.clone(), doc.current);
@@ -1645,7 +1649,12 @@ impl App {
                     return;
                 }
                 document::Out::NotBuilt(what) => log::info!("document view: {what} is not built yet"),
-                document::Out::Overview => doc.overview = Some(overview::PageOverview::open(doc.current)),
+                document::Out::Overview => {
+                    // openPageOverview(): hwcFullPage.cancel().
+                    doc.overview = Some(overview::PageOverview::open(doc.current));
+                    self.hwc_cancel();
+                    return;
+                }
                 document::Out::Convert => {
                     self.start_convert(now);
                     return;
@@ -1653,15 +1662,16 @@ impl App {
             }
         }
         let Some(doc) = self.document.as_ref() else { return };
+        // goToPage: a page other than the converted one hides the finished bar.
+        if self.hwc_bar.as_ref().is_some_and(|b| matches!(b.state, hwc::State::Done(p) if p != doc.current)) {
+            self.hwc_bar = None;
+        }
         let hwc_out = match &self.hwc_bar {
             Some(bar) if bar.doc == doc.id => bar.ui(ui, ui.max_rect(), now),
             _ => None,
         };
         match hwc_out {
-            Some(hwc::Out::Cancel) => {
-                self.send(Cmd::AbortConvert);
-                self.hwc_bar = None;
-            }
+            Some(hwc::Out::Cancel) => self.hwc_cancel(),
             Some(hwc::Out::Undo(page)) => {
                 // onUndo: DocumentController.deletePages(id, [newPage]), then goToPage(newPage - 1).
                 let id = doc.id.clone();
@@ -1675,6 +1685,13 @@ impl App {
                 self.hwc_bar = None;
             }
             None => {}
+        }
+    }
+
+    /// hwcFullPage's onCancel: Recognizer.abortRecognitionJob(), then hide().
+    fn hwc_cancel(&mut self) {
+        if self.hwc_bar.take().is_some() {
+            self.send(Cmd::AbortConvert);
         }
     }
 
@@ -1713,9 +1730,7 @@ impl App {
         let Some(doc) = self.document.as_mut().filter(|d| d.id == id) else { return };
         let paper = doc.scene().map_or(crate::scene::DEFAULT_PAPER, |s| s.paper());
         let paper = (paper.0.round() as u32, paper.1.round() as u32);
-        // Worker mode 1; doAddPage takes the previous page's mode when it has root text
-        // (FUN_1408aa280, not traced).
-        if self.page_op("addPage", |lib| crate::pageedit::add_converted(lib, &id, new_page, paper, 1, &blocks)).is_some() {
+        if self.page_op("addPage", |lib| crate::pageedit::add_converted(lib, &id, new_page, paper, &blocks)).is_some() {
             if let Some(d) = self.document.as_mut() {
                 d.reload(new_page);
                 d.go_to_page(new_page, now);

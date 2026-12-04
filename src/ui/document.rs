@@ -48,6 +48,9 @@ pub struct DocumentView {
     pub invalid_password: bool,
     tex: Option<(TextureHandle, (usize, u64, [i64; 4]))>,
     label_until: f64,
+    /// The height of a notification bar along the bottom (hwcFullPage), which the page label
+    /// sits above (DocumentView.qml 412).
+    pub bottom_bar: f32,
     viewport: Rect,
     /// The PageOverview sheet while it is visible.
     pub overview: Option<super::overview::PageOverview>,
@@ -74,6 +77,7 @@ impl DocumentView {
             invalid_password: false,
             tex: None,
             label_until: now + PAGE_LABEL_MS,
+            bottom_bar: 0.0,
             viewport: Rect::NOTHING,
             overview: None,
         };
@@ -428,7 +432,7 @@ impl DocumentView {
         let wide = now < self.label_until;
         let text = format!("Page {} of {}", self.current + 1, self.doc.pages.len());
         let tw = if wide { 110.0 } else { 0.0 };
-        let r = Rect::from_min_size(Pos2::new(view.min.x + 24.0, view.max.y - 24.0 - 44.0), Vec2::new(84.0 + tw, 44.0));
+        let r = Rect::from_min_size(Pos2::new(view.min.x + 24.0, view.max.y - self.bottom_bar - 24.0 - 44.0), Vec2::new(84.0 + tw, 44.0));
         let p = ui.painter();
         p.rect(r, 4.0, pal().button_face, Stroke::new(1.0, pal().toolbar_gray), egui::StrokeKind::Inside);
         let prev = Rect::from_min_size(r.min + Vec2::new(2.0, 2.0), Vec2::new(40.0, 40.0));

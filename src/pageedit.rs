@@ -113,32 +113,58 @@ pub fn add(lib: &Library, id: &str, pos: usize) -> Result<usize> {
 /// addPageWithTemplateAndPageSize with template Blank and an explicit paper size, as
 /// createNewAction and the handwriting conversion call it (doAddPage, page-edits.md 3.1).
 pub fn add_sized(lib: &Library, id: &str, pos: usize, paper: (u32, u32)) -> Result<usize> {
-    add_page(lib, id, pos, &|author| Ok(blank_page_sized(author, LAYER_1, paper)))
+    add_page(lib, id, pos, &|author, mode| Ok(blank_page_layout(author, LAYER_1, paper, mode)))
 }
 
 /// The handwriting conversion's add (DocumentView.qml hwcFullPage): the Blank page at `pos`,
 /// whose `.rm` is the blank page with the converted root text already in it, since
 /// applyFormattedText runs on the in-memory scene before the store timer writes it
 /// (root-text-edit.md 4.3, inferred).
-pub fn add_converted(lib: &Library, id: &str, pos: usize, paper: (u32, u32), mode: i32, blocks: &[crate::hwc::Block]) -> Result<usize> {
-    add_page(lib, id, pos, &|author| crate::hwc::apply::converted_page(author, LAYER_1, paper, mode, blocks))
+pub fn add_converted(lib: &Library, id: &str, pos: usize, paper: (u32, u32), blocks: &[crate::hwc::Block]) -> Result<usize> {
+    add_page(lib, id, pos, &|author, mode| crate::hwc::apply::converted_page(author, LAYER_1, paper, mode, blocks))
 }
 
-fn add_page(lib: &Library, id: &str, pos: usize, rm: &dyn Fn(&[u8; 16]) -> Result<Vec<u8>>) -> Result<usize> {
+/// doAddPage's layout mode (G:928891-928950): the worker's 1, or, when the page before `pos`
+/// loads and has root text, 2 for its width 1152, 1 for 936 (FUN_140558120, 1872 x 0.5) and
+/// 0 for 740; another width keeps 1.
+fn layout_mode(folder: &Path, before: Option<&str>) -> i32 {
+    let Some(page) = before else { return WORKER_MODE };
+    let Ok(bytes) = std::fs::read(folder.join(format!("{page}.rm"))) else { return WORKER_MODE };
+    let Ok(f) = crate::lines::File::read(&bytes) else { return WORKER_MODE };
+    let Some(rt) = f.blocks.iter().find_map(|b| match &b.body {
+        crate::lines::BlockBody::RootText(rt) => Some(rt),
+        _ => None,
+    }) else {
+        return WORKER_MODE;
+    };
+    // FUN_1408aa280: the text item's +0x500 layout width.
+    match crate::text::Doc::from_root(rt, &|_| [0; 16]).width {
+        w if w == 1152.0 => 2,
+        w if w == 1872.0 * 0.5 => 1,
+        w if w == 740.0 => 0,
+        _ => WORKER_MODE,
+    }
+}
+
+/// Worker config +0x10 (page-edits-open.md C).
+const WORKER_MODE: i32 = 1;
+
+fn add_page(lib: &Library, id: &str, pos: usize, rm: &dyn Fn(&[u8; 16], i32) -> Result<Vec<u8>>) -> Result<usize> {
     if !enough_space(lib.dir) {
         bail!("Cannot add page, running out of disk space..");
     }
     let mut d = Open::new(lib, id).context("Cannot add page, unable to ensure correct format version")?;
     let n = d.edit.live().len();
     let pos = if pos > n { n } else { pos };
+    let folder = d.folder(lib);
+    let mode = layout_mode(&folder, pos.checked_sub(1).and_then(|i| d.edit.live().get(i).map(|p| p.to_string())).as_deref());
     let page = uuid::Uuid::new_v4().to_string();
     log::info!("Adding page {page} to {id} at pos {pos}");
     d.edit.insert(pos, &page, "Blank", -1);
-    let folder = d.folder(lib);
     std::fs::create_dir_all(&folder).with_context(|| format!("Could not create directory {}", folder.display()))?;
     // The app's store timer writes the empty page about 10 s later (page-edits-open.md B);
     // here it is written with the add.
-    crate::sync::write_atomic(&folder.join(format!("{page}.rm")), &rm(&lib.author)?)?;
+    crate::sync::write_atomic(&folder.join(format!("{page}.rm")), &rm(&lib.author, mode)?)?;
     d.finish(lib, true, pos as i64)
 }
 
@@ -341,6 +367,11 @@ pub const DEFAULT_PAPER: (u32, u32) = (1404, 1872);
 /// size differs from the default, and preferredLayout then takes 0:15. The writer FUN_1409f92f0
 /// derives paperSize (field 5, rounded) and paperSizeF (field 7) from the same value.
 pub fn blank_page_sized(author: &[u8; 16], label: &str, paper: (u32, u32)) -> Vec<u8> {
+    blank_page_layout(author, label, paper, WORKER_MODE)
+}
+
+/// The blank page with preferredLayout = `mode` (doAddPage's FUN_1408aab00).
+pub fn blank_page_layout(author: &[u8; 16], label: &str, paper: (u32, u32), mode: i32) -> Vec<u8> {
     fn h(s: &str) -> Vec<u8> {
         hex::decode(s.replace(' ', "")).expect("hex")
     }
@@ -373,7 +404,8 @@ pub fn blank_page_sized(author: &[u8; 16], label: &str, paper: (u32, u32)) -> Ve
     info.extend(&size);
     info.extend(h(if sized { "8c01 18000000 1f000e 2c 10000000" } else { "8c01 18000000 1f0000 2c 10000000" }));
     info.extend(&size);
-    info.extend(h(if sized { "9c01 09000000 1f000f 2c 01000000 01" } else { "9c01 09000000 1f000e 2c 01000000 01" }));
+    info.extend(h(if sized { "9c01 09000000 1f000f 2c 01000000" } else { "9c01 09000000 1f000e 2c 01000000" }));
+    info.push(mode as u8);
     block(&mut out, 0x0d, 0, 1, &info);
     block(&mut out, 0x01, 1, 1, &h("1f000b 2f0000 3101 4c 03000000 1f0001"));
     block(&mut out, 0x02, 1, 2, &h("1f0001 2c 0a000000 1f0000 2c 02000000 0001 3c 05000000 1f0000 2101"));
@@ -482,6 +514,40 @@ mod tests {
 
     fn live(dir: &Path) -> Vec<String> {
         crate::content::pages(&std::fs::read(dir.join("D.content")).unwrap(), "").into_iter().map(|p| p.0).collect()
+    }
+
+    fn hello() -> Vec<crate::hwc::Block> {
+        let w = crate::hwc::Word { rect: crate::hwc::Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, text: "Hello".into(), brk: false };
+        vec![crate::hwc::Block { kind: crate::hwc::Kind::Paragraph, lines: vec![vec![w]] }]
+    }
+
+    #[test]
+    fn a_page_added_after_root_text_takes_its_layout_mode() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        // B has a wide (1152) root text; a page added after it is laid out wide too.
+        let wide = crate::hwc::apply::converted_page(&author, "Layer 1", DEFAULT_PAPER, 2, &hello()).unwrap();
+        std::fs::write(t.0.join("D").join("B.rm"), &wide).unwrap();
+        assert_eq!(add_converted(&lib, "D", 2, DEFAULT_PAPER, &hello()).unwrap(), 2);
+        let l = live(&t.0);
+        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[2]))).unwrap(), wide);
+        // After A, whose file has no root text, the worker's mode 1 holds.
+        assert_eq!(add(&lib, "D", 1).unwrap(), 1);
+        let l = live(&t.0);
+        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[1]))).unwrap(), blank_page(&author, "Layer 1"));
+    }
+
+    #[test]
+    fn undoing_a_conversion_deletes_its_page() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        let before = live(&t.0);
+        let page = add_converted(&lib, "D", 2, DEFAULT_PAPER, &hello()).unwrap();
+        let new = live(&t.0)[page].clone();
+        assert!(t.0.join("D").join(format!("{new}.rm")).exists());
+        assert_eq!(delete(&lib, "D", &[page], page - 1).unwrap(), 1);
+        assert_eq!(live(&t.0), before);
+        assert!(!t.0.join("D").join(format!("{new}.rm")).exists());
     }
 
     #[test]

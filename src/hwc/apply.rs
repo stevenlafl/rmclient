@@ -96,7 +96,7 @@ pub fn root_text(blocks: &[Block], clock: Id, width: f64) -> (RootText, Id, u64)
 /// written into its root text: RootText between the SceneTreeMove and SceneTreeNode blocks,
 /// and PageStats textChars and textLines refreshed as FUN_1408a9050 does before the store.
 pub fn converted_page(author: &[u8; 16], label: &str, paper: (u32, u32), mode: i32, blocks: &[Block]) -> Result<Vec<u8>> {
-    let blank = crate::pageedit::blank_page_sized(author, label, paper);
+    let blank = crate::pageedit::blank_page_layout(author, label, paper, mode);
     let mut f = lines::File::read(&blank).context("blank page")?;
     // The clock after doAddPage and initPage: 1:14, or 1:15 when the paper size was stamped
     // (page-edits-open.md C), the desktop's author at index 1.
