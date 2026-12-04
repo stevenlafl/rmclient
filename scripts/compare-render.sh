@@ -14,7 +14,7 @@
 # of its pixels off than the file's ceiling in scripts/render-ceilings.tsv for that size (1.5
 # percent where it has none; QTEXT_RENDER_CEILING overrides both). QTEXT_DIRECTION=rtl lays the
 # book out right to left on both sides (ceilings keyed <size>/rtl). Modes: QTEXT_MODES="B" by default. Keeps every image under a mktemp dir it prints, for a
-# second look; delete it when done.
+# second look; delete it when done (QTEXT_RENDER_CLEAN=1 deletes it on exit).
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 root=$(cd "$here/.." && pwd)
@@ -27,6 +27,7 @@ key=${QTEXT_ORACLE_RENDER_SIZE:-page}${QTEXT_ORACLE_RENDER_TILE:+@$QTEXT_ORACLE_
 failed=()
 work=$(mktemp -d)
 echo "work dir $work"
+[[ ${QTEXT_RENDER_CLEAN:-0} == 1 ]] && trap 'rm -r -- "${work:?}"' EXIT
 (cd "$here" && cargo build -q --release --example render_compare)
 # The images the files name, served to both sides (corpus-images.py).
 "$here/scripts/corpus-images.py" "$work/images" "${files[@]}"

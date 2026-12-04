@@ -203,7 +203,9 @@ fn blend_glyph(pm: &mut Pixmap, path: &tiny_skia::Path, t: Transform, color: u32
                 let ia = 0xffff - div255(0xffff * cov);
                 let mut o = [0u32; 3];
                 for k in 0..3 {
+                    // RGB16's fetch: the stored 5-6-5 value widened to 8 bits (convertPixelToRGB32).
                     let q = u32::from(d[k]);
+                    let q = if k == 1 { ((q >> 2) << 2) | (q >> 6) } else { ((q >> 3) << 3) | (q >> 5) };
                     let dl = trc(&g.to_linear, widen(q));
                     let v = (div255(u32::from(src_lin[k]) * cov) + div65535(u32::from(dl) * ia)) & 0xffff;
                     o[k] = u32::from(trc(&g.from_linear, v as u16));
@@ -267,24 +269,24 @@ fn draw_decoration(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), width: f64, k:
     }
 }
 
-/// drawListItem's bullets on a painter with Antialiasing set, in black: fillRect for a square,
+/// drawListItem's bullets on a painter with Antialiasing set, in the pen's colour: fillRect for a square,
 /// drawEllipse with a cosmetic pen and no brush for a circle, drawEllipse with the pen's brush
 /// and no pen for a disc. APPROX: tiny-skia's antialiased fill and hairline stand in for Qt's
 /// gray rasterizer and antialiased cosmetic stroker, and its oval for Qt's four-curve ellipse,
 /// so edge pixels are close, not identical.
 fn draw_bullet(pm: &mut Pixmap, b: &qtext::paint::Bullet, k: f64, (ox, oy): (f64, f64), top: f64) {
     use qtext::paint::Bullet;
-    let (r, fill) = match *b {
-        Bullet::Square(x, y, w, h) => ((x, y, w, h), Some(false)),
-        Bullet::Circle(x, y, w, h) => ((x, y, w, h), None),
-        Bullet::Disc(x, y, w, h) => ((x, y, w, h), Some(true)),
+    let (r, fill, c) = match *b {
+        Bullet::Square(x, y, w, h, c) => ((x, y, w, h), Some(false), c),
+        Bullet::Circle(x, y, w, h, c) => ((x, y, w, h), None, c),
+        Bullet::Disc(x, y, w, h, c) => ((x, y, w, h), Some(true), c),
     };
     let dev = |x: f64, y: f64| ((x * k - ox) as f32, ((y - top) * k - oy) as f32);
     let (x0, y0) = dev(r.0, r.1);
     let (x1, y1) = dev(r.0 + r.2, r.1 + r.3);
     let Some(rect) = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1) else { return };
     let mut paint = Paint::default();
-    paint.set_color_rgba8(0, 0, 0, 255);
+    paint.set_color_rgba8((c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8);
     paint.anti_alias = true;
     match fill {
         Some(false) => pm.fill_rect(rect, &paint, Transform::identity(), None),

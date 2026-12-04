@@ -37,8 +37,8 @@ fn main() -> anyhow::Result<()> {
     let mut db = fonts()?;
     let layout = qtext::layout::layout(&doc, &mut db).map_err(|e| anyhow::anyhow!("layout: {e:?}"))?;
     // A drawn page with more than this share of pixels off fails the run (QTEXT_RENDER_CEILING,
-    // percent). The default sits above what rules, borders and list markers, not drawn yet,
-    // leave on the corpus. A page not drawn yet is reported and does not count.
+    // percent; compare-render.sh passes each file's from scripts/render-ceilings.tsv). A page
+    // the port refuses (Unsupported) is reported and does not count.
     let ceiling: f64 = std::env::var("QTEXT_RENDER_CEILING").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5);
     let mut over = Vec::new();
     // QTEXT_RENDER_IMAGES=<dir>: an image named n is <dir>/n, as the oracle's resources serve it;

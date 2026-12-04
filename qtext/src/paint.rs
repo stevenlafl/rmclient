@@ -184,6 +184,8 @@ mod tests {
         assert_eq!(text_style(0, Some(&f)).unwrap().4, None);
         f.set(prop::FOREGROUND_BRUSH, Value::Other("QBrush".into()));
         assert!(text_style(0, Some(&f)).is_err());
+        f.set(prop::FOREGROUND_BRUSH, Value::Brush(0x800a141e));
+        assert!(text_style(0, Some(&f)).is_err());
     }
 }
 
@@ -191,14 +193,27 @@ mod tests {
 /// qtextengine.cpp:3928-3942: TextUnderlineStyle when set, else the FontUnderline flag).
 /// Refused: a non-solid brush or a colour Color::rgba8 lacks, and underline styles other than
 /// single.
-fn text_style(index: usize, f: Option<&crate::format::Format>) -> Result<(u32, bool, bool, bool, Option<u32>), Unsupported> {
+/// A format's foreground as the pen draws it: its solid brush's colour, else the palette's
+/// text colour (black).
+fn foreground(index: usize, f: &crate::format::Format) -> Result<u32, Unsupported> {
     use crate::format::Value;
-    let Some(f) = f else { return Ok((BLACK, false, false, false, None)) };
     let color = match f.get(prop::FOREGROUND_BRUSH) {
         None => BLACK,
         Some(Value::Brush(c)) => *c,
         Some(_) => return Err(Unsupported::Text(index, "a text brush without a solid colour")),
     };
+    // A translucent pen takes another branch of alphamapblend_generic (a plain blend with the
+    // colour, then the gamma-corrected one; qdrawhelper.cpp:5459-5476), not ported.
+    if color >> 24 != 0xff {
+        return Err(Unsupported::Text(index, "a translucent text colour"));
+    }
+    Ok(color)
+}
+
+fn text_style(index: usize, f: Option<&crate::format::Format>) -> Result<(u32, bool, bool, bool, Option<u32>), Unsupported> {
+    use crate::format::Value;
+    let Some(f) = f else { return Ok((BLACK, false, false, false, None)) };
+    let color = foreground(index, f)?;
     let underline = if f.has(prop::TEXT_UNDERLINE_STYLE) {
         match f.int(prop::TEXT_UNDERLINE_STYLE) {
             0 => false,
@@ -242,9 +257,10 @@ pub struct Rule {
 /// disc filled, all antialiased. Numbered markers come out as glyph runs instead.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Bullet {
-    Square(f64, f64, f64, f64),
-    Circle(f64, f64, f64, f64),
-    Disc(f64, f64, f64, f64),
+    /// (x, y, width, height, colour): drawListItem's pen, the block char format's foreground.
+    Square(f64, f64, f64, f64, u32),
+    Circle(f64, f64, f64, f64, u32),
+    Disc(f64, f64, f64, f64, u32),
 }
 
 /// A rectangle drawBorder fills through qDrawEdge, `QPainter::drawRect` with no pen and a
@@ -470,7 +486,7 @@ fn block(doc: &Document, layout: &DocumentLayout, i: usize, dy: f64, top: f64, b
             d.y += dy;
         }
         for bu in &mut part.bullets {
-            let (Bullet::Square(_, y, _, _) | Bullet::Circle(_, y, _, _) | Bullet::Disc(_, y, _, _)) = bu;
+            let (Bullet::Square(_, y, _, _, _) | Bullet::Circle(_, y, _, _, _) | Bullet::Disc(_, y, _, _, _)) = bu;
             *y += dy;
         }
     }
@@ -1065,16 +1081,17 @@ fn qround(d: f64) -> f64 {
     if d >= 0.0 { (d + 0.5).trunc() } else { (d - 0.5).trunc() }
 }
 
-/// drawListItem (qtextdocumentlayout.cpp:2099-2235) for a left-to-right block: pos is the
-/// block's position rounded to whole pixels plus the first line's naturalTextRect top left,
-/// also rounded; the marker is `size` wide, one space plus its width left of pos, centred on
-/// the font height (integer halves where Qt has ints). A numbered marker's text is drawn with
+/// drawListItem (qtextdocumentlayout.cpp:2099-2235): pos is the block's position rounded to
+/// whole pixels plus the first line's naturalTextRect top left, also rounded (plus its width
+/// right to left); the marker is `size` wide, one space plus its width left of pos (one space
+/// right of it, right to left), centred on the font height (integer halves where Qt has ints).
+/// It is drawn with the block char format's foreground, else the palette's text colour. A numbered marker's text is drawn with
 /// its own layout at (r.left, pos.y), so its baseline is pos.y plus that line's ascent.
 fn marker(index: usize, b: &crate::document::Block, bl: &BlockLayout, m: &crate::layout::ListMarker, out: &mut Page) -> Result<(), Unsupported> {
     use crate::html::list_style as ls;
     let rtl = crate::layout::text_direction(b);
     let Some(line) = bl.lines.first() else { return Ok(()) };
-    let space = justify(b, &bl.items, line);
+    let space = justify(index, b, &bl.items, line)?;
     let tx = (Fixed::from_real(line.x) + align(b, line, space.is_some())).to_real();
     let ty = line.y - bl.y;
     let mut pos = (qround(bl.rect.0) + qround(tx), qround(bl.rect.1) + qround(ty));
@@ -1088,10 +1105,11 @@ fn marker(index: usize, b: &crate::document::Block, bl: &BlockLayout, m: &crate:
     };
     let x = if rtl { pos.0 + f64::from(m.space) } else { pos.0 - f64::from(m.space) - w };
     let y = pos.1 + f64::from(m.height / 2) - h / 2.0;
+    let color = foreground(index, &b.char_format)?;
     match m.style {
-        ls::SQUARE => out.bullet(Bullet::Square(x, y, w, h)),
-        ls::CIRCLE => out.bullet(Bullet::Circle(x + 0.5, y + 0.5, w, h)),
-        ls::DISC => out.bullet(Bullet::Disc(x, y, w, h)),
+        ls::SQUARE => out.bullet(Bullet::Square(x, y, w, h, color)),
+        ls::CIRCLE => out.bullet(Bullet::Circle(x + 0.5, y + 0.5, w, h, color)),
+        ls::DISC => out.bullet(Bullet::Disc(x, y, w, h, color)),
         _ => {
             // Its own QTextLayout with AlignLeft | AlignAbsolute in the block's direction: items
             // in visual order from r.left, a right-to-left item's glyphs placed from its right.
@@ -1120,7 +1138,7 @@ fn marker(index: usize, b: &crate::document::Block, bl: &BlockLayout, m: &crate:
                     }
                 }
                 if !glyphs.is_empty() {
-                    out.run(Run { block: index, font: it.font, glyphs, color: BLACK });
+                    out.run(Run { block: index, font: it.font, glyphs, color });
                 }
             }
         }
@@ -1136,7 +1154,7 @@ pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &
     let from = line.text_start;
     // Trailing spaces draw nothing, and QTextLine::glyphRuns leaves them out.
     let end = from + line.length;
-    let space = justify(b, items, line);
+    let space = justify(index, b, items, line)?;
     let mut x = Fixed::from_real(bl.rect.0 + line.x) + align(b, line, space.is_some());
     let baseline = bl.rect.1 + (line.y - bl.y) + line.ascent;
     let mut runs = Vec::new();
@@ -1326,17 +1344,17 @@ fn align(b: &crate::document::Block, line: &Line, justified: bool) -> Fixed {
 /// justified (another alignment, the end of the paragraph, a line ended by a separator, or
 /// nothing to justify), which leaves alignLine to align it; Some (possibly all zero) once it is,
 /// which makes alignLine return 0.
-fn justify(b: &crate::document::Block, items: &[Item], line: &Line) -> Option<Vec<Vec<Fixed>>> {
+fn justify(index: usize, b: &crate::document::Block, items: &[Item], line: &Line) -> Result<Option<Vec<Vec<Fixed>>>, Unsupported> {
     if visual_alignment(b) & 0x1f != 8 {
-        return None;
+        return Ok(None);
     }
     let from = line.text_start;
     let end = from + line.text_length;
     if end == b.text.len() {
-        return None;
+        return Ok(None);
     }
     if end > 0 && items[find_item(items, end - 1)].kind == ItemKind::LineOrParagraphSeparator {
-        return None;
+        return Ok(None);
     }
     // Trailing white space off, then one more character: no justification after the last.
     let mut line_length = line.length as isize;
@@ -1345,7 +1363,7 @@ fn justify(b: &crate::document::Block, items: &[Item], line: &Line) -> Option<Ve
     }
     line_length -= 1;
     if line_length <= 0 {
-        return None;
+        return Ok(None);
     }
     let line_length = line_length as usize;
     let first = find_item(items, from);
@@ -1381,7 +1399,7 @@ fn justify(b: &crate::document::Block, items: &[Item], line: &Line) -> Option<Ve
             let len = items.get(k + 1).map_or(b.text.len(), |n| n.position) - it.position;
             match it.kind {
                 ItemKind::Object => leading = leading + it.width,
-                ItemKind::Tab => return None,
+                ItemKind::Tab => return Err(Unsupported::Tab(index)),
                 _ => {
                     let (gs, ge) = glyph_range(it, len, ts.max(it.position) - it.position, te.min(it.position + len) - it.position);
                     for g in gs..ge {
@@ -1395,7 +1413,7 @@ fn justify(b: &crate::document::Block, items: &[Item], line: &Line) -> Option<Ve
     }
     let mut need = Fixed::from_real(line.width) - Fixed::from_real(line.natural_text_width) - leading;
     if need < Fixed::ZERO {
-        return Some(space);
+        return Ok(Some(space));
     }
     let mut ty = max_justify.min(4);
     while need != Fixed::ZERO && ty > 0 {
@@ -1412,7 +1430,7 @@ fn justify(b: &crate::document::Block, items: &[Item], line: &Line) -> Option<Ve
         }
         ty -= 1;
     }
-    Some(space)
+    Ok(Some(space))
 }
 
 /// QTextEngine::bidiReorder (qtextengine.cpp:1141): rule L2 over the items' levels. Element v

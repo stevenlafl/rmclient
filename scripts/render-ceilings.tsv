@@ -2,7 +2,8 @@
 # off by more than 64 in any colour channel. Each is the worst page of the run on 2026-12-04
 # (gamma-corrected text in its colours, decorations, backgrounds, list markers, table borders and repeated headers
 # drawn) plus 0.05 (0.01 where the run was exact), so a regression in placement, hinting,
-# emboldening or decoration fails. Lower one when a fix lands. Images are served by
+# emboldening or decoration fails. Regenerate with scripts/render-ceilings.sh; lower one by
+# hand when a fix lands. Images are served by
 # corpus-images.py. A light background (#eee) is under the threshold, so it needs its own check
 # (docs/epub-port.md section 7).
 # size (page, <w>x<h>, or <w>x<h>@<tile> for QTEXT_ORACLE_RENDER_TILE; /rtl for QTEXT_DIRECTION=rtl)
