@@ -836,63 +836,84 @@ fn tombstone_name(name: &str) -> String {
 
 /// One file's resolution: FUN_1402b9100 (rules FUN_1402b9dc0, then adjustResourceResolution
 /// FUN_1402b7930 for resources). `page` is the last `.rm` before the file in the entry's
-/// child order (FUN_1402b8e70 passes it along).
-pub fn resolve_file(name: &str, page: Option<&str>, server: Option<&str>, local: Option<&str>, prev: Option<&str>, tombstone: bool, entry_removed_locally: bool) -> Res {
+/// child order (FUN_1402b8e70 passes it along) and `page_res` that page's resolution in this
+/// run: handleResolution has already marked its node (case 5 ForServerRemove 8, Download
+/// ForDownload 2, Conflict 0x20), since `x.rm` sorts before `x/...`.
+pub fn resolve_file(name: &str, page: Option<&str>, server: Option<&str>, local: Option<&str>, prev: Option<&str>, tombstone: bool, page_res: Option<Res>) -> Res {
+    resolve_full(name, page, server, local, prev, tombstone, page_res).res
+}
+
+/// A resolution with what adjustResourceResolution reported and whether checkImageDeletion
+/// set the page's stale resource marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resolved {
+    pub res: Res,
+    /// The report's type and detail, path the resource (lines 85/95/105, and 64).
+    pub report: Option<(u8, &'static str)>,
+    /// checkImageDeletion fired: `<page minus .rm>.staleresources` is to be written.
+    pub stale_page: bool,
+}
+
+pub fn resolve_full(name: &str, page: Option<&str>, server: Option<&str>, local: Option<&str>, prev: Option<&str>, tombstone: bool, page_res: Option<Res>) -> Resolved {
+    use crate::sync_report::error::{IMMUTABLE_FILE_DELETED, IMMUTABLE_FILE_MODIFIED};
+    let plain = |res| Resolved { res, report: None, stale_page: false };
     // FUN_1402b7d30: when both sides have the file and exactly one copy is empty, the non-empty
     // copy wins, for .metadata, .content and .rm.
     if let (Some(s), Some(l)) = (server, local)
         && (s == EMPTY_SHA) != (l == EMPTY_SHA)
         && [".metadata", ".content", ".rm"].iter().any(|x| name.ends_with(x))
     {
-        return if l == EMPTY_SHA { Res::Download } else { Res::Upload };
+        return plain(if l == EMPTY_SHA { Res::Download } else { Res::Upload });
     }
     let r = resolve(server, local, prev);
     if !is_resource(name) {
-        return r;
+        return plain(r);
     }
+    let rep = |res, t, d| Resolved { res, report: Some((t, d)), stale_page: false };
     match r {
         Res::Conflict => {
-            log::info!("Resource {name} is marked as conflict, indicating a corrupt file, re-download from server");
-            Res::Download
+            log::error!("Resource {name} is marked as conflict, indicating a corrupt file, re-download from server");
+            return rep(Res::Download, IMMUTABLE_FILE_MODIFIED, "Resource modified locally and on server");
         }
         Res::Upload if server.is_some() => {
-            log::info!("Resource {name} has changed locally, resolution changed: Local -> Server");
-            Res::Download
+            log::warn!("Resource {name} has changed locally, resolution changed: Local -> Server");
+            return rep(Res::Download, IMMUTABLE_FILE_MODIFIED, "Resource modified locally");
         }
         Res::Download if local.is_some() => {
-            log::info!("Resource {name} has changed on server, resolution changed: Server -> Local");
-            Res::Upload
+            log::warn!("Resource {name} has changed on server, resolution changed: Server -> Local");
+            return rep(Res::Upload, IMMUTABLE_FILE_MODIFIED, "Resource modified on server");
         }
-        // Any other resolution needs a page: the resource's path must start with the page's
-        // minus ".rm" (chopped(3), no slash added), else it is removed locally.
-        _ if !page.and_then(|p| p.strip_suffix(".rm")).is_some_and(|p| name.starts_with(p)) => {
-            log::warn!("Resource {name} does not belong to any page!");
-            Res::RemoveLocally
-        }
-        // checkImageDeletion FUN_1402b7780, when the entry itself is not being removed.
-        Res::RemoveOnServer if !tombstone && !entry_removed_locally => {
-            log::info!("Resource {name} is deleted locally, but without tombstone marker, resolution changed: RemoveServer -> Server");
-            Res::Download
-        }
-        r => r,
+        _ => {}
     }
-}
-
-/// The resolver's reports for a resource whose resolution was changed (adjustResourceResolution
-/// FUN_1402b7930, lines 85/95/105; checkImageDeletion FUN_1402b7780, line 64): the type and the
-/// detail, path the resource. Given the plain resolution and the adjusted one.
-pub fn resource_report(name: &str, plain: Res, adjusted: Res) -> Option<(u8, &'static str)> {
-    use crate::sync_report::error::{IMMUTABLE_FILE_DELETED, IMMUTABLE_FILE_MODIFIED};
-    if !is_resource(name) {
-        return None;
+    // Any other resolution needs a page: the resource's path must start with the page's minus
+    // ".rm" (chopped(3), no slash added), else it is removed locally.
+    if !page.and_then(|p| p.strip_suffix(".rm")).is_some_and(|p| name.starts_with(p)) {
+        log::error!("Resource {name} does not belong to any page!");
+        return plain(Res::RemoveLocally);
     }
-    match (plain, adjusted) {
-        (Res::Conflict, Res::Download) => Some((IMMUTABLE_FILE_MODIFIED, "Resource modified locally and on server")),
-        (Res::Upload, Res::Download) => Some((IMMUTABLE_FILE_MODIFIED, "Resource modified locally")),
-        (Res::Download, Res::Upload) => Some((IMMUTABLE_FILE_MODIFIED, "Resource modified on server")),
-        (Res::RemoveOnServer, Res::Download) => Some((IMMUTABLE_FILE_DELETED, "Resource deleted without tombstone")),
+    // checkImageDeletion FUN_1402b7780 (0x1402b77aa-0x1402b780e): RemoveOnServer, the page not
+    // marked ForServerRemove, and no tombstone.
+    let image = r == Res::RemoveOnServer && page_res != Some(Res::RemoveOnServer) && !tombstone;
+    // checkServerOverride FUN_1402b75a0: a page marked ForDownload or Conflict (0x22) wins.
+    // Its third case, an Either resource with `.deleted`, needs a local hash, which a
+    // soft-deleted file no longer has (entry_files), so it is left out.
+    let server_wins = matches!(page_res, Some(Res::Download | Res::Conflict));
+    let over = match r {
+        Res::RemoveOnServer if server_wins => {
+            log::debug!("Server wins for resource {name}, resolution changed: RemoveServer -> Server");
+            Some(Res::Download)
+        }
+        Res::Upload if server_wins => {
+            log::debug!("Server wins for resource {name}, resolution changed: Local -> RemoveLocal");
+            Some(Res::RemoveLocally)
+        }
         _ => None,
+    };
+    if image {
+        log::warn!("Resource {name} is deleted locally, but without tombstone marker, resolution changed: RemoveServer -> Server");
+        return Resolved { res: Res::Download, report: Some((IMMUTABLE_FILE_DELETED, "Resource deleted without tombstone")), stale_page: true };
     }
+    plain(over.unwrap_or(r))
 }
 
 /// What overrideRemoveOfEntry needs to know about one file.
@@ -2022,18 +2043,42 @@ impl Syncer {
                     .collect()
             };
             let mut resource_reports: Vec<(u8, String, &str)> = Vec::new();
+            let mut stale_pages: Vec<&str> = Vec::new();
+            let resolve_one = |n: &str| {
+                let tomb = self.library.join(tombstone_name(n)).is_file();
+                let (sv, lv, pv) = (s.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), local.get(n).map(|l| l.0.as_str()), p.and_then(|e| e.get(n)).map(|f| f.hash.as_str()));
+                (tomb, sv, lv, pv)
+            };
+            // Each page's own resolution, which its resources read (page node flags).
+            let page_res: BTreeMap<&str, Res> = names
+                .iter()
+                .filter(|n| n.ends_with(".rm"))
+                .map(|n| {
+                    let (tomb, sv, lv, pv) = resolve_one(n);
+                    (n.as_str(), resolve_full(n, pages[n.as_str()], sv, lv, pv, tomb, None).res)
+                })
+                .collect();
             let mut res: Vec<(String, Res)> = names
                 .iter()
                 .map(|n| {
-                    let tomb = self.library.join(tombstone_name(n)).is_file();
-                    let (sv, lv, pv) = (s.and_then(|e| e.get(n)).map(|f| f.hash.as_str()), local.get(n).map(|l| l.0.as_str()), p.and_then(|e| e.get(n)).map(|f| f.hash.as_str()));
-                    let r = resolve_file(n, pages[n.as_str()], sv, lv, pv, tomb, !local_entry);
-                    if let Some(rep) = resource_report(n, resolve(sv, lv, pv), r) {
+                    let (tomb, sv, lv, pv) = resolve_one(n);
+                    let page = pages[n.as_str()];
+                    let r = resolve_full(n, page, sv, lv, pv, tomb, page.and_then(|p| page_res.get(p).copied()));
+                    if let Some(rep) = r.report {
                         resource_reports.push((rep.0, n.clone(), rep.1));
                     }
-                    (n.clone(), r)
+                    if r.stale_page && let Some(p) = page {
+                        stale_pages.push(p);
+                    }
+                    (n.clone(), r.res)
                 })
                 .collect();
+            // checkImageDeletion writes the page's marker before its report (0x1402b7896); no
+            // sync step clears it, so the entry rolls back on later runs until the library-load
+            // cleanup (page-edits.md 10).
+            for p in stale_pages {
+                crate::pageedit::set_stale_marker(&self.library, p.strip_suffix(".rm").unwrap_or(p));
+            }
             for (kind, n, detail) in resource_reports {
                 self.reports.log(crate::sync_report::Kind::Error(kind), &n, detail);
             }
@@ -2107,6 +2152,12 @@ impl Syncer {
                     self.progress.finish(1, self.t.session.throttled());
                 }
                 continue;
+            }
+            // removeLocalFiles (FUN_1402740a0) runs before the entry's transfers: resources go
+            // through softDeleteEntryResources, in name order.
+            let soft: Vec<&str> = res.iter().filter(|(n, r)| *r == Res::RemoveLocally && is_resource(n)).map(|(n, _)| n.as_str()).collect();
+            if !soft.is_empty() {
+                soft_delete_entry_resources(&self.library, id, &soft);
             }
             for i in order {
                 let (n, r) = &res[i];
@@ -2190,7 +2241,13 @@ impl Syncer {
                     }
                     Res::RemoveLocally => {
                         log::info!(" - resolve: remove locally: {n}");
-                        remove_file(&self.library, n)?;
+                        // A resource was soft-deleted above. Another file is removed; a failure
+                        // is logged and the run goes on (transfers-and-removal.cpp:272).
+                        if !is_resource(n)
+                            && let Err(e) = remove_file(&self.library, n)
+                        {
+                            log::warn!("Failed to remove file: {n}: {e:#}");
+                        }
                         cache.remove(n);
                         // handleResolution case 4 only marks ForLocalRemove: no final hash, so
                         // the entry's next schema leaves the file out. The server holds it until
@@ -2749,6 +2806,64 @@ fn resource_tombstones(library: &Path, id: &str) -> Vec<String> {
     v
 }
 
+/// softDeleteEntryResources FUN_1402745d0 (from removeLocalFiles): each resource keeps its
+/// file and gets an empty `<name>.deleted` (setDeletedMarker FUN_14084bed0), so the local
+/// listing drops it (entry_files). Each page's writes are bracketed by its stale resource
+/// marker, set when absent and cleared after only if set here; failures are logged and passed
+/// over. The library-load cleanup later deletes or restores what the page's `.rm` does not or
+/// does reference (page-edits.md 10).
+fn soft_delete_entry_resources(library: &Path, id: &str, names: &[&str]) {
+    let clear = |page: &str| {
+        log::debug!("clear stale resource marker for page: {page}");
+        let m = library.join(id).join(format!("{page}.staleresources"));
+        if let Err(e) = std::fs::remove_file(&m)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::error!("Failed to clear stale resource marker for path {}: {e}", m.display());
+        }
+    };
+    let mut cur: Option<&str> = None;
+    let mut had = false;
+    for &n in names {
+        // FUN_14084c340: exactly two slashes, non-empty parts, the doc being this entry.
+        let parts: Vec<&str> = n.split('/').collect();
+        let [doc, page, file] = parts[..] else {
+            log::warn!("Invalid resource path: {n} for entry {id}");
+            continue;
+        };
+        if doc.is_empty() || file.is_empty() || doc != id || safe_name(n).is_err() {
+            log::warn!("Invalid resource path: {n} for entry {id}");
+            continue;
+        }
+        if cur != Some(page) {
+            if let Some(c) = cur
+                && !had
+            {
+                clear(c);
+            }
+            cur = Some(page);
+            had = library.join(id).join(format!("{page}.staleresources")).exists();
+            if !had {
+                log::debug!("set stale resource marker for page: {page}");
+                crate::pageedit::set_stale_marker(library, &format!("{id}/{page}"));
+            }
+            log::debug!("Soft-deleting resources for page: {page}");
+        }
+        log::debug!("- soft-deleting resource file: {n}");
+        let d = library.join(format!("{n}.deleted"));
+        if !d.exists()
+            && let Err(e) = std::fs::write(&d, b"")
+        {
+            log::error!("Failed to set deleted marker for {}: {e}", d.display());
+        }
+    }
+    if let Some(c) = cur
+        && !had
+    {
+        clear(c);
+    }
+}
+
 /// An entry's local files, as findFilesInEntry (FUN_1402d3510) gathers them, sorted by
 /// name: `<id>.<ext>` beside the entry, the `.rm` and `.json` files in its folders, and each
 /// page's resources.
@@ -2784,8 +2899,17 @@ pub(crate) fn entry_files(library: &Path, id: &str) -> Vec<String> {
         let rel = format!("{id}{d}");
         for n in files_in(&rel).into_iter().filter(|n| n.ends_with(".rm") || n.ends_with(".json")) {
             if let Some(page) = n.strip_suffix(".rm") {
+                // A page's resources (FUN_1408403c0 -> FUN_14083d1e0): `<uuid>.<ext>` names only,
+                // the last `.` at 36 (FUN_1408426e0), and none with a `.deleted` marker
+                // (findResourcesForPage's filter FUN_1402d2880).
                 let res = format!("{id}/{page}");
-                v.extend(files_in(&res).into_iter().map(|r| format!("{res}/{r}")));
+                v.extend(
+                    files_in(&res)
+                        .into_iter()
+                        .filter(|r| r.rfind('.') == Some(36) && crate::content::parse_uuid(&r[..36]).is_some())
+                        .filter(|r| !library.join(&res).join(format!("{r}.deleted")).exists())
+                        .map(|r| format!("{res}/{r}")),
+                );
             }
             v.push(format!("{rel}/{n}"));
         }
@@ -3096,7 +3220,8 @@ mod tests {
         for f in [
             "e.metadata", "e.content", "e.local", "e.epubindex", "e.other",
             "e/p.rm", "e/p.rm.remote", "e/p.rm.tombstone", "e/q.json", "e/notes.txt",
-            "e/p/img.png", "e/x/stray.png", "e/p/deeper/a.png", "e/.hidden.rm", "e/p/.img.png",
+            "e/p/img.png", "e/p/0b5f5c3e-0a3e-4c47-9a36-3a1ae8a3a6d1.png", "e/p/1c6f6d4f-1b4f-4d58-8b47-4b2bf9b4b7e2.png", "e/p/1c6f6d4f-1b4f-4d58-8b47-4b2bf9b4b7e2.png.deleted", "e/p/0b5f5c3e-0a3e-4c47-9a36-3a1ae8a3a6d1.png.tombstone",
+            "e/x/stray.png", "e/p/deeper/a.png", "e/.hidden.rm", "e/p/.img.png",
             "e.highlights/p.json", "e.highlights/p.json.remote", "e.textconversion/p.json",
             "e.thumbnails/p.png",
         ] {
@@ -3105,7 +3230,8 @@ mod tests {
         }
         assert_eq!(
             entry_files(&lib, id),
-            ["e.content", "e.highlights/p.json", "e.metadata", "e.textconversion/p.json", "e/p.rm", "e/p/img.png", "e/q.json"]
+            // Only `<uuid>.<ext>` resources, and none marked `.deleted`.
+            ["e.content", "e.highlights/p.json", "e.metadata", "e.textconversion/p.json", "e/p.rm", "e/p/0b5f5c3e-0a3e-4c47-9a36-3a1ae8a3a6d1.png", "e/q.json"]
         );
         std::fs::remove_dir_all(&lib).ok();
     }
@@ -3182,27 +3308,37 @@ mod tests {
     fn file_rules() {
         let (a, e) = (Some("a"), Some(EMPTY_SHA));
         // An empty copy loses to a non-empty one.
-        assert_eq!(resolve_file("x.metadata", None, a, e, a, false, false), Res::Download);
-        assert_eq!(resolve_file("x/p.rm", None, e, a, None, false, false), Res::Upload);
-        assert_eq!(resolve_file("x.pdf", None, e, a, Some(EMPTY_SHA), false, false), Res::Upload, "plain table for other files");
+        assert_eq!(resolve_file("x.metadata", None, a, e, a, false, None), Res::Download);
+        assert_eq!(resolve_file("x/p.rm", None, e, a, None, false, None), Res::Upload);
+        assert_eq!(resolve_file("x.pdf", None, e, a, Some(EMPTY_SHA), false, None), Res::Upload, "plain table for other files");
         // Resources (two slashes) are not edited in place.
-        assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, Some("b"), a, false, false), Res::Download);
-        assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, None, a, false, false), Res::Download, "no tombstone");
-        assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, None, a, true, false), Res::RemoveOnServer);
-        assert_eq!(resolve_file("x/p.rm", None, a, None, a, false, false), Res::RemoveOnServer, "pages need no tombstone");
+        assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, Some("b"), a, false, None), Res::Download);
+        assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, None, a, false, None), Res::Download, "no tombstone");
+        assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, None, a, true, None), Res::RemoveOnServer);
+        assert_eq!(resolve_file("x/p.rm", None, a, None, a, false, None), Res::RemoveOnServer, "pages need no tombstone");
         // A resource must follow its page: otherwise it is removed locally, whatever else
         // changed, except the three adjustments that come first.
-        assert_eq!(resolve_file("x/r/i.png", None, a, a, a, false, false), Res::RemoveLocally);
-        assert_eq!(resolve_file("x/r/i.png", Some("x/q.rm"), None, a, None, false, false), Res::RemoveLocally, "new local, no page");
-        assert_eq!(resolve_file("x/r/i.png", Some("x/q.rm"), a, Some("b"), a, false, false), Res::Download, "changed locally comes first");
-        assert_eq!(resolve_file("x/r2/i.png", Some("x/r.rm"), a, a, a, false, false), Res::Either, "a bare prefix, no slash");
-        assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, a, a, false, false), Res::Either);
+        assert_eq!(resolve_file("x/r/i.png", None, a, a, a, false, None), Res::RemoveLocally);
+        assert_eq!(resolve_file("x/r/i.png", Some("x/q.rm"), None, a, None, false, None), Res::RemoveLocally, "new local, no page");
+        assert_eq!(resolve_file("x/r/i.png", Some("x/q.rm"), a, Some("b"), a, false, None), Res::Download, "changed locally comes first");
+        assert_eq!(resolve_file("x/r2/i.png", Some("x/r.rm"), a, a, a, false, None), Res::Either, "a bare prefix, no slash");
+        assert_eq!(resolve_file("x/r/i.png", Some("x/r.rm"), a, a, a, false, None), Res::Either);
         // The resolver's reports follow the adjusted resolution of a resource only.
-        let rr = |n: &str, l: Option<&str>, t: bool| resource_report(n, resolve(a, l, a), resolve_file(n, Some("x/r.rm"), a, l, a, t, false));
+        let rr = |n: &str, l: Option<&str>, t: bool| resolve_full(n, Some("x/r.rm"), a, l, a, t, None).report;
         assert_eq!(rr("x/r/i.png", None, false), Some((crate::sync_report::error::IMMUTABLE_FILE_DELETED, "Resource deleted without tombstone")));
         assert_eq!(rr("x/r/i.png", None, true), None, "a tombstone makes it a real delete");
         assert_eq!(rr("x/r/i.png", Some("b"), false), Some((crate::sync_report::error::IMMUTABLE_FILE_MODIFIED, "Resource modified locally")));
-        assert_eq!(resource_report("x/p.rm", Res::RemoveOnServer, Res::Download), None, "pages are not resources");
+        assert_eq!(resolve_full("x/p.rm", None, a, None, a, false, None).report, None, "pages are not resources");
+        assert!(resolve_full("x/r/i.png", Some("x/r.rm"), a, None, a, false, None).stale_page, "checkImageDeletion marks the page");
+        // The page's own resolution (its node's markers): a page removed on the server takes its
+        // resources with it; a page the server wins (Download or Conflict) overrides them.
+        let on = |page: Res, l: Option<&str>, sv: Option<&str>| resolve_full("x/r/i.png", Some("x/r.rm"), sv, l, a, false, Some(page));
+        assert_eq!(on(Res::RemoveOnServer, None, a), Resolved { res: Res::RemoveOnServer, report: None, stale_page: false });
+        assert_eq!(on(Res::Download, None, a), Resolved { res: Res::Download, report: Some((crate::sync_report::error::IMMUTABLE_FILE_DELETED, "Resource deleted without tombstone")), stale_page: true }, "checkImageDeletion wins");
+        assert_eq!(resolve_full("x/r/i.png", Some("x/r.rm"), a, None, a, true, Some(Res::Download)), Resolved { res: Res::Download, report: None, stale_page: false }, "server wins, no report");
+        let new_local = |page| resolve_full("x/r/i.png", Some("x/r.rm"), None, a, None, false, page).res;
+        assert_eq!(new_local(Some(Res::Conflict)), Res::RemoveLocally, "server wins: Local -> RemoveLocal");
+        assert_eq!(new_local(Some(Res::Either)), Res::Upload);
     }
 
     #[test]

@@ -308,6 +308,14 @@ pub fn set_template(lib: &Library, id: &str, index: usize, name: &str) -> Result
     Ok(changed)
 }
 
+/// setStaleResourceMarker FUN_14084c220 for `<doc>/<page>` (a `.rm` suffix already chopped):
+/// the empty file `<library>/<doc>/<page>.staleresources`, written when absent. A failure is
+/// logged ("Failed to set stale resource marker for {}") and returned.
+pub(crate) fn set_stale_marker(library: &std::path::Path, page: &str) -> bool {
+    let marker = library.join(format!("{page}.staleresources"));
+    marker.exists() || std::fs::write(&marker, b"").map_err(|e| log::error!("Failed to set stale resource marker for {}: {e}", marker.display())).is_ok()
+}
+
 /// deletePageFiles FUN_14083f0d0. First the stale resource marker for `<id>/<pageId>`: the
 /// empty file `<id>/<pageId>.staleresources` (setStaleResourceMarker FUN_14084c220, name from
 /// FUN_14084c510: a `.rm` suffix chopped, `.staleresources` added), written when absent. Then
@@ -318,7 +326,7 @@ fn delete_page_files(lib: &Library, doc: &str, page: &str) -> Result<()> {
     let page = safe(page)?;
     let folder = lib.dir.join(doc);
     let marker = folder.join(format!("{page}.staleresources"));
-    let marked = marker.exists() || std::fs::write(&marker, b"").map_err(|e| log::warn!("Failed to set stale resource marker for {}: {e}", marker.display())).is_ok();
+    let marked = set_stale_marker(&lib.dir, &format!("{doc}/{page}"));
     if !marked {
         log::warn!("Failed to set stale marker for page {page}");
     }

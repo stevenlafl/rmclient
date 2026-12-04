@@ -490,7 +490,9 @@ async fn local_edits_upload() {
     // Resources: one under page p1 comes down; one with no page (no zz.rm) is removed locally,
     // so the entry's schema goes up without it and the server drops it (handleResolution case 4
     // leaves no final hash). The next run is clean.
-    let (owned, orphan) = (format!("{doc}/p1/img.png"), format!("{doc}/zz/img.png"));
+    // Resource names are `<uuid>.<ext>`: the app's listing keeps no other (FUN_1408426e0).
+    let img = "0b5f5c3e-0a3e-4c47-9a36-3a1ae8a3a6d1.png";
+    let (owned, orphan) = (format!("{doc}/p1/{img}"), format!("{doc}/zz/{img}"));
     docs.get_mut(doc).unwrap().push((owned.clone(), b"image".to_vec()));
     docs.get_mut(doc).unwrap().push((orphan.clone(), b"stray".to_vec()));
     w.publish(&docs).await;
@@ -991,27 +993,104 @@ async fn page_folder_tombstones_follow_begin_entry() {
             (format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()),
             (format!("{doc}.metadata"), meta("Notes", "DocumentType", "")),
             (format!("{doc}/p.rm"), b"page".to_vec()),
-            (format!("{doc}/p/a.png"), b"image a".to_vec()),
-            (format!("{doc}/p/b.png"), b"image b".to_vec()),
+            (format!("{doc}/p/aaaaaaaa-0a3e-4c47-9a36-3a1ae8a3a6d1.png"), b"image a".to_vec()),
+            (format!("{doc}/p/bbbbbbbb-0a3e-4c47-9a36-3a1ae8a3a6d1.png"), b"image b".to_vec()),
         ],
     );
     w.publish(&docs).await;
     a.run(&user).await.unwrap();
     let lib = a.library.clone();
     let path = |n: &str| lib.join(format!("{doc}/p/{n}"));
-    assert!(path("a.png").is_file() && path("b.png").is_file());
-    std::fs::write(path("gone.png.tombstone"), b"").unwrap();
-    std::fs::write(path("b.png.tombstone"), b"").unwrap();
-    std::fs::remove_file(path("a.png")).unwrap();
-    std::fs::write(path("a.png.tombstone"), b"").unwrap();
+    assert!(path("aaaaaaaa-0a3e-4c47-9a36-3a1ae8a3a6d1.png").is_file() && path("bbbbbbbb-0a3e-4c47-9a36-3a1ae8a3a6d1.png").is_file());
+    std::fs::write(path("cccccccc-0a3e-4c47-9a36-3a1ae8a3a6d1.png.tombstone"), b"").unwrap();
+    std::fs::write(path("bbbbbbbb-0a3e-4c47-9a36-3a1ae8a3a6d1.png.tombstone"), b"").unwrap();
+    std::fs::remove_file(path("aaaaaaaa-0a3e-4c47-9a36-3a1ae8a3a6d1.png")).unwrap();
+    std::fs::write(path("aaaaaaaa-0a3e-4c47-9a36-3a1ae8a3a6d1.png.tombstone"), b"").unwrap();
     let o = a.run(&user).await.unwrap();
-    assert!(!path("gone.png.tombstone").exists(), "no server copy: deleted");
-    assert!(path("b.png.tombstone").exists(), "the server has b.png: kept");
-    assert!(!path("a.png.tombstone").exists(), "a.png removed on the server, its tombstone cleared");
+    assert!(!path("cccccccc-0a3e-4c47-9a36-3a1ae8a3a6d1.png.tombstone").exists(), "no server copy: deleted");
+    assert!(path("bbbbbbbb-0a3e-4c47-9a36-3a1ae8a3a6d1.png.tombstone").exists(), "the server has b.png: kept");
+    assert!(!path("aaaaaaaa-0a3e-4c47-9a36-3a1ae8a3a6d1.png.tombstone").exists(), "aaaaaaaa-0a3e-4c47-9a36-3a1ae8a3a6d1.png removed on the server, its tombstone cleared");
     assert_eq!(o.files_uploaded, 0, "no tombstone goes up: {o:?}");
     let o = a.run(&user).await.unwrap();
-    assert!(!path("a.png").exists(), "not downloaded again: {o:?}");
-    assert!(path("b.png").is_file());
+    assert!(!path("aaaaaaaa-0a3e-4c47-9a36-3a1ae8a3a6d1.png").exists(), "not downloaded again: {o:?}");
+    assert!(path("bbbbbbbb-0a3e-4c47-9a36-3a1ae8a3a6d1.png").is_file());
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
+/// The resource rules that follow the page (agent trace of checkImageDeletion FUN_1402b7780,
+/// checkServerOverride and softDeleteEntryResources FUN_1402745d0; page-edits.md 10):
+/// - an image deleted locally with no tombstone comes back, reports ImmutableFileDeleted and
+///   marks its page stale, so later runs roll the document back;
+/// - a page deleted locally (its .rm and folder gone, no tombstones) takes its images off the
+///   server with it;
+/// - an image the server dropped is soft-deleted: the file stays with a `.deleted` beside it
+///   and drops out of the local tree.
+#[tokio::test]
+async fn resource_removals_follow_the_page() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-R", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-rr", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("resrm-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let syncer = |n: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(n), tree_file: tmp.join(format!("{n}.json")), reports: Default::default(), progress: Default::default() };
+    let c = reqwest::Client::new();
+    let reports = || {
+        let (c, u) = (c.clone(), base.join("/bench/v1/sync/reports").unwrap());
+        async move { c.get(u).send().await.unwrap().json::<Vec<serde_json::Value>>().await.unwrap() }
+    };
+    let (d1, d2, d3) = ("51111111-1111-4111-8111-111111111111", "52222222-2222-4222-8222-222222222222", "53333333-3333-4333-8333-333333333333");
+    let img = "0b5f5c3e-0a3e-4c47-9a36-3a1ae8a3a6d1.png";
+    let doc = |d: &str| {
+        vec![
+            (format!("{d}.content"), br#"{"fileType":"notebook"}"#.to_vec()),
+            (format!("{d}.metadata"), meta(d, "DocumentType", "")),
+            (format!("{d}/p.rm"), b"page".to_vec()),
+            (format!("{d}/p/{img}"), b"image".to_vec()),
+        ]
+    };
+    let mut docs = BTreeMap::new();
+    for d in [d1, d2, d3] {
+        docs.insert(d.to_owned(), doc(d));
+    }
+    w.publish(&docs).await;
+    let mut a = syncer("a");
+    a.run(&user).await.unwrap();
+    let lib = a.library.clone();
+    let res = |d: &str| lib.join(format!("{d}/p/{img}"));
+    assert!([d1, d2, d3].iter().all(|d| res(d).is_file()));
+    let before = reports().await.len();
+
+    // d1: the image goes with no tombstone; d2: the whole page goes, as deletePageFiles leaves it.
+    std::fs::remove_file(res(d1)).unwrap();
+    std::fs::remove_file(lib.join(format!("{d2}/p.rm"))).unwrap();
+    std::fs::remove_dir_all(lib.join(format!("{d2}/p"))).unwrap();
+    a.run(&user).await.unwrap();
+    assert_eq!(read(&lib, &format!("{d1}/p/{img}")), b"image", "downloaded again");
+    assert!(lib.join(format!("{d1}/p.staleresources")).is_file(), "the page is marked stale");
+    let r = reports().await;
+    let msgs: Vec<&serde_json::Value> = r[before..].iter().flat_map(|x| x["body"]["messages"].as_array().unwrap()).collect();
+    let deleted: Vec<_> = msgs.iter().filter(|m| m["type"] == "syncerror:ImmutableFileDeleted").map(|m| (m["path"].as_str().unwrap(), m["detail"].as_str().unwrap())).collect();
+    let p1 = format!("{d1}/p/{img}");
+    assert_eq!(deleted, vec![(p1.as_str(), "Resource deleted without tombstone")], "none for d2's image: {msgs:?}");
+    assert!(!lib.join(format!("{d2}/p")).exists(), "d2's image not downloaded again");
+    let mut m = syncer("m");
+    m.run(&user).await.unwrap();
+    assert!(!m.library.join(format!("{d2}/p.rm")).exists() && !m.library.join(format!("{d2}/p/{img}")).exists(), "the server dropped d2's page and image");
+    assert!(m.library.join(format!("{d1}/p/{img}")).is_file());
+
+    // d3: the server drops the image; ours is soft-deleted and the next run is clean.
+    docs.get_mut(d3).unwrap().retain(|(n, _)| !n.ends_with(".png"));
+    docs.remove(d2);
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    assert_eq!(read(&lib, &format!("{d3}/p/{img}")), b"image", "the file stays");
+    assert!(lib.join(format!("{d3}/p/{img}.deleted")).is_file());
+    assert!(!lib.join(format!("{d3}/p.staleresources")).exists(), "the marker only brackets the writes");
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.files_fetched), (0, 0), "{o:?}");
     std::fs::remove_dir_all(&tmp).ok();
 }
 
