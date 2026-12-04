@@ -4,7 +4,8 @@
 //!
 //! Exact where the trace is: palette, which tool takes which pipeline, widths, joins and caps,
 //! the coverage ramps, the noise textures and the blends. Looks-only approximations are marked
-//! APPROX with what the app does instead; docs/app/document.md lists them as open.
+//! APPROX with what the app does instead; `grep -n APPROX` lists them, and ink-rendering.md
+//! carries each one where its section is.
 
 use crate::lines::{Line, Point};
 
@@ -144,20 +145,13 @@ fn noise(x: f32, y: f32) -> u32 {
     ((n00 * (255 - fx) + n10 * fx) * (255 - fy) + (n01 * (255 - fx) + n11 * fx) * fy) >> 16
 }
 
-/// Edge coverage of the antialiased fills: d = |v1|, r = half width in pixels.
+/// The antialiased fills' edge ramp, d = |v1|, r the half width in pixels: r3 = r - 0.75, then
+/// 0 below r3, 1 above r, else (d - r3) / (r - r3), all in f32. SolidAa 0x140b15c00-0x140b15c31
+/// (0.75 at 0x14102b6f0), the highlighters 0x140b14e60-0x140b14e90 (0.75 from fill field +0,
+/// set only by the constructor, 0x140b0d373 / 0x140b0d3b2), FillBallpointAA
+/// 0x140b12c18-0x140b12c49. For r of at least 0.375 and below 2^21, r - 0.75 is exact in f32,
+/// so the divisor equals 0.75 bit for bit.
 fn edge_t(d: f32, r: f32) -> f32 {
-    if d < r - 0.75 {
-        0.0
-    } else if d > r {
-        1.0
-    } else {
-        (d - (r - 0.75)) / 0.75
-    }
-}
-
-/// FillBallpointAA's edge ramp (0x140b12c18-0x140b12c49): r3 = r - 0.75, then 0 below r3, 1
-/// above r, else (d - r3) / (r - r3), all in f32.
-fn edge_t_ballpoint(d: f32, r: f32) -> f32 {
     let r3 = r - 0.75;
     if r3 > d {
         0.0
@@ -403,31 +397,38 @@ struct V {
     v: [f32; 4],
 }
 
-/// One fed point: pixel position, pixel width and the per-point values the fill reads.
+/// One fed point: pixel position, pixel width and the per-point values the pipeline writes
+/// before the add.
 #[derive(Clone, Copy)]
 struct P {
     x: f32,
     y: f32,
     w: f32,
-    /// Pencil: threshold. Ballpoint: lo, hi. Shader: m. Legacy: T.
+    /// Ballpoint: lo, hi; Shader: base, pres (both fill-object fields, so `Fill`). Pencil: the
+    /// generator's threshold; Markerv2 / Paintbrushv2: T at tessellator +0x50 (both read when
+    /// a point's record is made, so varyings).
     a: [f32; 2],
 }
 
-/// The fill object's per-point state at the time a triangle is emitted: FillBallpointAA's lo,
-/// hi and r_aa (renderer +0x700, +0x6fc, +0x704), written by the pipeline before each fed point
-/// reaches the tessellator (0x140b333e9-0x140b333f9) and read by the span for every pixel.
+/// The fill object's per-point state at the time a triangle is emitted, read by the span for
+/// every pixel: FillBallpointAA's lo, hi, r_aa (renderer +0x700, +0x6fc, +0x704; written
+/// 0x140b333e9-0x140b333f9) or FillShaderAA's base, pres (pipeline +0x70, +0x74, written by
+/// FUN_140b334d0; read 0x140b2f160-0x140b2f173), as the pipeline wrote them before the add.
 type Fill = [f32; 3];
 
 /// How the varyings are generated from (arc length, half width, side, point values).
 #[derive(Clone, Copy, PartialEq)]
 enum Vary {
-    /// VaryingGenerator_AA (FUN_140b2cd30): (r, r side).
+    /// VaryingGenerator_AA (FUN_140b2cd30): (r, r side). Also stands for the VaryingNoop
+    /// tessellators (Shader, MaskedEraser, Eraser, the legacy painters), whose fills read none.
     Aa,
     /// VaryingGenerator_WidthLength (FUN_140b2cda0) with (0.01f / S, 1): (len (0.01f / S), r side).
     WidthLength,
-    /// VaryingGenerator_ThresholdAndWidth (0.02, 1.5): (len 0.02, 1.5 r side, threshold, 1.5 r).
+    /// VaryingGenerator_ThresholdAndWidth (FUN_140b2cd60; 0.02, 1.5): (len 0.02, r side 1.5,
+    /// threshold, 1.5 r), the threshold being the generator's field when the record is made.
     ThresholdAndWidth,
-    /// Legacy tessellator: (len 0.02 / S, 1.5 / S r side, T, 1.5 / S r).
+    /// FUN_140b31390 / FUN_140b355b0 inline: (len lf, wf r side, T, wf r) with lf = 0.02f / S and
+    /// wf = 1.5f / S as f32 (FUN_140b38780 / FUN_140b389a0) and T at tessellator +0x50.
     Legacy,
     /// VaryingGenerator_WidthLength (1 / first width, 0) for the ants: (len f0, 0).
     Ants { f0: f32 },
@@ -463,6 +464,14 @@ struct Quill {
     len: f32,
 }
 
+impl Quill {
+    fn new(len0: f32) -> Quill {
+        let z = Rec { x: 0.0, y: 0.0, w: 0.0, vp: [0.0; 4], vm: [0.0; 4] };
+        let e = [(0.0, 0.0); 2];
+        Quill { state: 0, prev: z, first: z, minus: e, plus: e, first_minus: e, first_plus: e, start_done: false, len: len0 }
+    }
+}
+
 struct Tess {
     vary: Vary,
     join: Join,
@@ -470,188 +479,91 @@ struct Tess {
     s: f32,
     /// Each triangle with the fill state it was emitted under.
     out: Vec<([V; 3], Fill)>,
-    /// A stroke ending on its first point gets a join there. The legacy finish's closing join
-    /// (FUN_140b2c0f0) runs between the same edges and is exactly degenerate for one width, so
-    /// the legacy painters leave it out.
-    close: bool,
-    /// The stroke tessellator FUN_140b320f0 (renderer +0x478), shared by SolidAa, both
-    /// highlighters, Ballpoint and the ants: fed point by point in the app's order, with its own
-    /// segment, join and cap arithmetic. False for the tessellators not traced to that level
-    /// (Pencil's FUN_140b326a0, the legacy FUN_140b31390, the VaryingNoop FUN_140b32cc0 of
-    /// Shader and MaskedEraser, the legacy painters' stack tessellator).
-    quill: bool,
-    /// The current fill state (lo, hi, r_aa) and tessellator +4, the last fed point's width.
+    /// The current fill state (lo, hi, r_aa or base, pres) and tessellator +4, the last fed
+    /// point's width.
     fill: Fill,
     wcur: f32,
 }
 
+/// The app's stroke tessellators are one template (section 3): FUN_140b320f0 (Varying2D:
+/// SolidAa, highlighters, Ballpoint, ants), FUN_140b326a0 (Varying4D: Pencil), FUN_140b32cc0
+/// (VaryingNoop: Shader, MaskedEraser), FUN_140b31390 (inline Varying4D: Markerv2,
+/// Paintbrushv2), FUN_140b318b0 (Eraser) and FUN_140b31cd0 (the legacy painters' stack
+/// tessellator). Same segment, join (FUN_140b30170 / 30590 / 30ba0 / 2f340 / 2fd60) and cap
+/// (FUN_140b23b70 / 240c0 / 24610 / 22c60 / 231b0 / 23690) arithmetic; they differ in the
+/// varyings and in how they are driven: `run` (the pipelines) or `run_painter` (the painters).
 impl Tess {
-    fn new(vary: Vary, join: Join, cap: Cap, s: f32, quill: bool) -> Tess {
-        Tess { vary, join, cap, s, out: Vec::new(), close: true, quill, fill: [0.0; 3], wcur: 0.0 }
+    fn new(vary: Vary, join: Join, cap: Cap, s: f32) -> Tess {
+        Tess { vary, join, cap, s, out: Vec::new(), fill: [0.0; 3], wcur: 0.0 }
     }
 
     fn vary_of(&self, len: f32, r: f32, side: f32, a: [f32; 2]) -> [f32; 4] {
         let s = self.s;
         match self.vary {
-            Vary::Aa => [r, r * side, a[0], a[1]],
+            Vary::Aa => [r, r * side, 0.0, 0.0],
             // The factory stores 0.01f / S (0x140b2b050-0x140b2b05c); the generator multiplies.
             Vary::WidthLength => [len * (0.01 / s), r * side, 0.0, 0.0],
-            Vary::ThresholdAndWidth => [len * 0.02, 1.5 * r * side, a[0], 1.5 * r],
-            Vary::Legacy => [len * 0.02 / s, 1.5 / s * r * side, a[0], 1.5 / s * r],
+            // FUN_140b2cd60: param_4 * param_5 * 1.5 and 1.5 * param_4.
+            Vary::ThresholdAndWidth => [len * 0.02, r * side * 1.5, a[0], 1.5 * r],
+            // 0x140b31612-0x140b31624 (and FUN_140b355b0): len * lf, wf * r, (-r) * wf.
+            Vary::Legacy => {
+                let (lf, wf) = (0.02 / s, 1.5 / s);
+                [len * lf, wf * r * side, a[0], wf * r]
+            }
             Vary::Ants { f0 } => [len * f0, 0.0, 0.0, 0.0],
         }
-    }
-
-    fn vert(&self, x: f32, y: f32, len: f32, r: f32, side: f32, a: [f32; 2]) -> V {
-        V { x, y, v: self.vary_of(len, r, side, a) }
     }
 
     fn emit(&mut self, t: [V; 3]) {
         self.out.push((t, self.fill));
     }
 
-    /// Triangles for a polyline (section 3). `len0` is S x starting length.
+    /// The pipelines' driver (section 3), as FUN_140b31300, FUN_140b33210, FUN_140b33270,
+    /// FUN_140b33470, FUN_140b334d0 and FUN_140b33440 feed their tessellator: for every fed
+    /// point, duplicates included, the fill state and tessellator +4 are set, the point is
+    /// added, then the start cap gets its chance (FUN_140b2cb90 / 2cc10 / 2cca0). The finish is
+    /// FUN_140b2c1d0 / 2c310 / 2c490. `len0` is S x starting length. APPROX: atan2f, cosf and
+    /// sinf are Rust's (the platform libm), not the app's C runtime imports, so rim points can
+    /// differ in the last bit.
     fn run(&mut self, pts: &[P], len0: f32) {
-        if self.quill {
-            return self.run_quill(pts, len0);
-        }
-        let mut p: Vec<P> = Vec::with_capacity(pts.len());
-        for q in pts {
-            if p.last().is_some_and(|l: &P| l.x == q.x && l.y == q.y) {
-                continue;
-            }
-            p.push(*q);
-        }
-        if p.len() < 2 {
-            return;
-        }
-        let closed = p.len() > 2 && p[0].x == p[p.len() - 1].x && p[0].y == p[p.len() - 1].y;
-        let mut len = len0;
-        let mut lens = vec![len0];
-        for i in 1..p.len() {
-            len += ((p[i].x - p[i - 1].x).hypot(p[i].y - p[i - 1].y)).max(0.0);
-            lens.push(len);
-        }
-        for i in 1..p.len() {
-            let (a, b) = (p[i - 1], p[i]);
-            let (dx, dy) = (b.x - a.x, b.y - a.y);
-            let l = dx.hypot(dy);
-            let (ux, uy) = (-dy / l, dx / l);
-            let (ra, rb) = (a.w / 2.0, b.w / 2.0);
-            let am = self.vert(a.x - ra * ux, a.y - ra * uy, lens[i - 1], ra, -1.0, b.a);
-            let ap = self.vert(a.x + ra * ux, a.y + ra * uy, lens[i - 1], ra, 1.0, b.a);
-            let bm = self.vert(b.x - rb * ux, b.y - rb * uy, lens[i], rb, -1.0, b.a);
-            let bp = self.vert(b.x + rb * ux, b.y + rb * uy, lens[i], rb, 1.0, b.a);
-            self.emit([am, bm, ap]);
-            self.emit([ap, bm, bp]);
-            if i + 1 < p.len() {
-                self.join(a, b, p[i + 1], lens[i]);
-            }
-        }
-        if closed {
-            if self.close {
-                self.join(p[p.len() - 2], p[0], p[1], lens[0]);
-            }
-        } else if p[0].w > 0.0 {
-            self.cap(p[1], p[0], lens[0], true);
-            self.cap(p[p.len() - 2], p[p.len() - 1], lens[p.len() - 1], false);
-        }
-    }
-
-    /// Join at b between segments a->b and b->c.
-    fn join(&mut self, a: P, b: P, c: P, len: f32) {
-        let r = b.w / 2.0;
-        let n1 = (-(b.y - a.y), b.x - a.x);
-        let n2 = (-(c.y - b.y), c.x - b.x);
-        let a1 = n1.1.atan2(n1.0);
-        let a2 = n2.1.atan2(n2.0);
-        let mut turn = a2 - a1;
-        while turn > std::f32::consts::PI {
-            turn -= 2.0 * std::f32::consts::PI;
-        }
-        while turn < -std::f32::consts::PI {
-            turn += 2.0 * std::f32::consts::PI;
-        }
-        let centre = self.vert(b.x, b.y, len, r, 0.0, b.a);
-        // The outer side of the turn is the one the edges open on.
-        let side = if turn > 0.0 { -1.0 } else { 1.0 };
-        let base = if side > 0.0 { a1 } else { a1 + std::f32::consts::PI };
-        let rim = |t: &Tess, ang: f32| t.vert(b.x + r * ang.cos(), b.y + r * ang.sin(), len, r, 1.0, b.a);
-        let fan = self.join == Join::Round && turn.abs() >= 0.1 * std::f32::consts::PI;
-        let n = if fan { ((r * turn.abs() / std::f32::consts::PI).ceil() as i32).clamp(1, 30) } else { 1 };
-        let _ = side;
-        for k in 0..n {
-            let t0 = base + turn * k as f32 / n as f32;
-            let t1 = base + turn * (k + 1) as f32 / n as f32;
-            let tri = [centre, rim(self, t0), rim(self, t1)];
-            self.emit(tri);
-        }
-    }
-
-    /// Cap at `end`, the segment coming from `from`.
-    fn cap(&mut self, from: P, end: P, len: f32, start: bool) {
-        let r = end.w / 2.0;
-        if r <= 0.0 || self.cap == Cap::Butt {
-            return;
-        }
-        let (dx, dy) = (end.x - from.x, end.y - from.y);
-        let l = dx.hypot(dy);
-        let (tx, ty) = (dx / l, dy / l);
-        let (ux, uy) = (-ty, tx);
-        let _ = start;
-        match self.cap {
-            Cap::Square => {
-                let m = self.vert(end.x - r * ux, end.y - r * uy, len, r, -1.0, end.a);
-                let p = self.vert(end.x + r * ux, end.y + r * uy, len, r, 1.0, end.a);
-                let m2 = self.vert(end.x - r * ux + r * tx, end.y - r * uy + r * ty, len, r, -1.0, end.a);
-                let p2 = self.vert(end.x + r * ux + r * tx, end.y + r * uy + r * ty, len, r, 1.0, end.a);
-                self.emit([m, m2, p]);
-                self.emit([p, m2, p2]);
-            }
-            Cap::Round => {
-                let n = ((r.ceil() as i32).min(30) / 2).max(1) * 2;
-                let centre = self.vert(end.x, end.y, len, r, 0.0, end.a);
-                let a0 = uy.atan2(ux);
-                for k in 0..n {
-                    // Half disc from +u through +t to -u.
-                    let t0 = a0 - std::f32::consts::PI * k as f32 / n as f32;
-                    let t1 = a0 - std::f32::consts::PI * (k + 1) as f32 / n as f32;
-                    let rim = |t: f32| self.vert(end.x + r * t.cos(), end.y + r * t.sin(), len, r, 1.0, end.a);
-                    let tri = [centre, rim(t0), rim(t1)];
-                    self.emit(tri);
-                }
-            }
-            Cap::Butt => {}
-        }
-    }
-
-    /// The FUN_140b320f0 path (section 3), fed as the pipelines feed it (FUN_140b31300,
-    /// FUN_140b33210, FUN_140b33270): for every fed point, duplicates included, the fill state
-    /// and tessellator +4 are set, the point is added, then the start cap gets its chance
-    /// (FUN_140b2cb90). The finish is FUN_140b2c1d0. APPROX: atan2f, cosf and sinf are Rust's
-    /// (the platform libm), not the app's C runtime imports, so rim points can differ in the
-    /// last bit.
-    fn run_quill(&mut self, pts: &[P], len0: f32) {
-        let z = Rec { x: 0.0, y: 0.0, w: 0.0, vp: [0.0; 4], vm: [0.0; 4] };
-        let e = [(0.0, 0.0); 2];
-        let mut q = Quill { state: 0, prev: z, first: z, minus: e, plus: e, first_minus: e, first_plus: e, start_done: false, len: len0 };
+        let mut q = Quill::new(len0);
         for p in pts {
             self.fill = [p.a[0], p.a[1], p.w * 0.5];
             self.wcur = p.w;
             self.add_quill(&mut q, p);
             self.start_cap(&mut q);
         }
+        self.finish(&mut q);
+    }
+
+    /// The painters' driver (FUN_140b09370, FUN_140b09660, renderEraserSolid FUN_140b37da0 and
+    /// the legacy painters' sub-strokes): tessellator +4 (and T) set per point, the first point
+    /// moved to (FUN_140b355b0, which records it as the add does at state 0), the rest added,
+    /// then the finish (FUN_140b2be80 / 2c010 / 2c0f0). No start cap until the finish, so a
+    /// closed stroke has no caps at all.
+    fn run_painter(&mut self, pts: &[P], len0: f32) {
+        let mut q = Quill::new(len0);
+        for p in pts {
+            self.fill = [p.a[0], p.a[1], p.w * 0.5];
+            self.wcur = p.w;
+            self.add_quill(&mut q, p);
+        }
+        self.finish(&mut q);
+    }
+
+    /// The finish, state 2 only: when the last kept point equals the first (closed), the first
+    /// point is added again and skipped as equal, then the join between the last segment's end
+    /// edges and the first segment's start corners, with the last point's record (pipelines
+    /// 0x140b2c1e6-0x140b2c262). Otherwise the start cap (if not yet drawn) and the end cap.
+    fn finish(&mut self, q: &mut Quill) {
         if q.state != 2 {
             return;
         }
         if q.prev.x == q.first.x && q.prev.y == q.first.y {
-            // Closed (0x140b2c1e6-0x140b2c262): the first point is added again and skipped as
-            // equal, then the join between the last segment's end edges and the first
-            // segment's start corners. The start cap has already been drawn; no end cap.
             let (m, pl, nm, np) = (q.minus, q.plus, q.first_minus[0], q.first_plus[0]);
             self.join_quill(q.prev, m, pl, nm, np);
         } else {
-            self.start_cap(&mut q);
+            self.start_cap(q);
             self.cap_quill(q.minus, q.plus, q.prev, false);
         }
     }
@@ -950,10 +862,19 @@ impl<'a> Renderer<'a> {
             Pipe::Markerv2 | Pipe::Paintbrushv2 => (Vary::Legacy, Join::Round, Cap::Round),
             _ => (Vary::Aa, Join::Round, Cap::Round),
         };
-        // SolidAa, the highlighters and Ballpoint run on FUN_140b320f0 (section 3).
-        let quill = matches!(pipe, Pipe::SolidAa | Pipe::Highlighter { .. } | Pipe::Ballpoint);
-        let mut t = Tess::new(vary, join, cap, s, quill);
-        t.run(&pts, s * line.starting_length.unwrap_or(0.0));
+        let mut t = Tess::new(vary, join, cap, s);
+        // S x starting length: the pipelines' tessellator +0x44 (FUN_140b03c60), the painters'
+        // +0x60 (FUN_140b38780 / FUN_140b389a0, mode 1).
+        let len0 = s * line.starting_length.unwrap_or(0.0);
+        if matches!(pipe, Pipe::Markerv2 | Pipe::Paintbrushv2 | Pipe::Eraser) {
+            // FUN_140b2bdd0: drawing starts at the last of the points equal to the first.
+            let Some(k) = painter_start(&points) else { return };
+            t.run_painter(&pts[k..], len0);
+        } else {
+            // APPROX: Paintbrush (0) with a colour other than 1 is QPainter in the app
+            // (FUN_140b2cdf0); it is tessellated here like SolidAa.
+            t.run(&pts, len0);
+        }
         // The span's Y scale, 1.0f / S (renderer +0x708, factory 0x140b2b0ce-0x140b2b0d2).
         let inv_s = 1.0 / s;
         let (w, h) = (self.canvas.w, self.canvas.h);
@@ -962,9 +883,11 @@ impl<'a> Renderer<'a> {
             Pipe::Shader => {
                 // Accumulate the per-pixel max, composite at the stroke's end (section 4.5).
                 let mut acc: std::collections::HashMap<usize, u8> = Default::default();
-                for (tri, _) in &t.out {
-                    raster(tri, w, h, |x, y, v| {
-                        let m = (v[2].min(1.0) * 255.0) as i32 as u8;
+                for (tri, fill) in &t.out {
+                    // base and pres are the fill object's when the triangle was emitted
+                    // (0x140b2f160-0x140b2f183): (int)(min(pres 0.3 + base, 1) 255).
+                    let m = ((fill[1] * 0.3 + fill[0]).min(1.0) * 255.0) as i32 as u8;
+                    raster(tri, w, h, |x, y, _| {
                         let e = acc.entry(y * w + x).or_insert(0);
                         *e = (*e).max(m);
                     });
@@ -1023,7 +946,7 @@ impl<'a> Renderer<'a> {
                                 let n = noise(v[0], v[1] * inv_s) as f32 / 255.0;
                                 let [lo, hi, r_aa] = *fill;
                                 let t1 = if lo > n { 0.0 } else if n > hi { 1.0 } else { (n - lo) / (hi - lo) };
-                                let t2 = edge_t_ballpoint(v[1].abs(), r_aa);
+                                let t2 = edge_t(v[1].abs(), r_aa);
                                 let c = ((1.0 - t2) * (1.0 - t1) * 255.0) as i32 as u32;
                                 srcover(&mut px[i], col, c);
                             }
@@ -1107,9 +1030,11 @@ impl<'a> Renderer<'a> {
                 })
                 .collect();
             let cap = if first == 1 { Cap::Round } else { Cap::Butt };
-            let mut t = Tess::new(Vary::Aa, Join::Bevel, cap, s, false);
-            t.close = false;
-            t.run(&pts, 0.0);
+            // moveTo, add, finish (FUN_140b357a0, FUN_140b31cd0, FUN_140b2c0f0). A closed
+            // Pencil or Marker sub-stroke (P[i] = P[i-2]) gets the closing join, which is
+            // exactly degenerate for one width and paints nothing.
+            let mut t = Tess::new(Vary::Aa, Join::Bevel, cap, s);
+            t.run_painter(&pts, 0.0);
             let grid = self.canvas.grid;
             let px = &mut self.canvas.px;
             for (tri, _) in &t.out {
@@ -1139,7 +1064,7 @@ impl<'a> Renderer<'a> {
                 P { x: x as f32, y: y as f32, w: (1.0 / s) * (q.width as f32 * 0.25 * s + 0.75), a: [0.0, 0.0] }
             })
             .collect();
-        let mut t = Tess::new(Vary::Ants { f0 }, Join::Round, Cap::Round, s, true);
+        let mut t = Tess::new(Vary::Ants { f0 }, Join::Round, Cap::Round, s);
         t.run(&pts, s * line.starting_length.unwrap_or(0.0));
         let (w, h) = (self.canvas.w, self.canvas.h);
         let mut done = vec![false; w * h];
@@ -1164,7 +1089,8 @@ impl<'a> Renderer<'a> {
         let p = q.pressure as f32 / 255.0;
         let sp = q.speed as f32 * 0.25;
         let a = match pipe {
-            Pipe::Pencil => [35.0 + 165.0 * q.pressure as f32 / 255.0, 0.0],
+            // (p / 255) 165 + 35 (FUN_140b33470, 0x140b3348d-0x140b3349d; case 3 inline).
+            Pipe::Pencil => [q.pressure as f32 / 255.0 * 165.0 + 35.0, 0.0],
             Pipe::Ballpoint => {
                 let a = if p <= 0.7 { smoothstep(p / 0.7) } else { 1.0 };
                 let b = if sp < 5.0 { 0.0 } else if sp <= 30.0 { smoothstep((sp - 5.0) / 25.0) } else { 1.0 };
@@ -1175,7 +1101,7 @@ impl<'a> Renderer<'a> {
             Pipe::Shader => {
                 let g = if sp < 2.0 { 0.0 } else if sp <= 10.0 { smoothstep((sp - 2.0) * 0.125) } else { 1.0 };
                 let base = (1.0 - g) * 0.2 + 0.8;
-                [0.0, p * 0.3 + base]
+                [base, p]
             }
             Pipe::Markerv2 => {
                 let g = if sp < 3.0 { 0.0 } else if sp <= 100.0 { smoothstep((sp - 3.0) / 97.0) } else { 1.0 };
@@ -1190,10 +1116,16 @@ impl<'a> Renderer<'a> {
             }
             _ => [0.0, 0.0],
         };
-        // The shader's value rides in varying 2 (Vary::Aa puts a[0], a[1] in v2, v3).
-        let a = if pipe == Pipe::Shader { [a[1], 0.0] } else { a };
         P { x: x as f32, y: y as f32, w, a }
     }
+}
+
+/// FUN_140b2bdd0: the index of the first point whose scene x or y differs from point 0's, so
+/// the painters start at the one before it (the last of the leading repeats, whose width and T
+/// make the first record). None when every point equals the first: nothing is drawn.
+fn painter_start(points: &[Point]) -> Option<usize> {
+    let p0 = points.first()?;
+    points.iter().skip(1).position(|q| q.x != p0.x || q.y != p0.y)
 }
 
 /// Composed highlighter blend from the original pixel (section 4.2).
@@ -1366,27 +1298,21 @@ mod tests {
         assert!(row.iter().enumerate().all(|(i, &w)| w == ((i + 10 + 1 + 10) % 2 == 0)), "{row:?}");
     }
 
-    /// A legacy Pencil sub-stroke that ends on its start draws no closing join: [a, b, a] paints
-    /// what the two segments paint.
+    /// A legacy Pencil sub-stroke that ends on its start, [a, b, a], gets the closing join
+    /// (FUN_140b2c0f0), whose corners pair up exactly for one width: its triangles have no area
+    /// and the legacy rasteriser paints nothing for them.
     #[test]
-    fn closed_legacy_substroke_adds_nothing() {
-        if legacy_masks().is_none() {
-            eprintln!("skipping: no app images");
-            return;
-        }
-        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
-        let mut c = Canvas::new(200, 200, 0xffffffff);
-        Renderer::new(&mut c, xf).line(&legacy(1, 0, None, &[(50.0, 100.0), (150.0, 60.0), (50.0, 100.0)], 255, 80), 1, 0);
-        let mut t = Tess::new(Vary::Aa, Join::Bevel, Cap::Butt, 1.0, false);
-        t.close = false;
+    fn closed_legacy_substroke_join_paints_nothing() {
         let p = |x, y| P { x, y, w: 20.0, a: [0.0, 0.0] };
-        t.run(&[p(50.0, 100.0), p(150.0, 60.0), p(50.0, 100.0)], 0.0);
-        let open = t.out.len();
-        t.close = true;
-        t.out.clear();
-        t.run(&[p(50.0, 100.0), p(150.0, 60.0), p(50.0, 100.0)], 0.0);
-        assert!(t.out.len() > open, "the pipeline stroke closes with a join");
-        assert!(c.px.iter().any(|&p| p != 0xffffffff));
+        let mut t = Tess::new(Vary::Aa, Join::Bevel, Cap::Butt, 1.0);
+        t.run_painter(&[p(50.0, 100.0), p(150.0, 60.0), p(50.0, 100.0)], 0.0);
+        // Segment, bevel join, segment, closing join.
+        assert_eq!(t.out.len(), 2 + 2 + 2 + 2);
+        for (tri, _) in &t.out[6..] {
+            let area = (tri[1].x - tri[0].x) * (tri[2].y - tri[0].y) - (tri[2].x - tri[0].x) * (tri[1].y - tri[0].y);
+            assert_eq!(area, 0.0, "{tri:?}");
+            raster_legacy(tri, 200, 200, |x, y| panic!("painted ({x}, {y})"));
+        }
     }
 
     /// Pencil (1) at pressure 0 paints exactly where pencil<k>-light is 0, k from the point.
@@ -1460,7 +1386,7 @@ mod tests {
     /// a right angle: 2 join steps; end r 2: n = 3, 1 step).
     #[test]
     fn quill_fill_state_follows_the_feed_order() {
-        let mut t = Tess::new(Vary::WidthLength, Join::Round, Cap::Round, 1.0, true);
+        let mut t = Tess::new(Vary::WidthLength, Join::Round, Cap::Round, 1.0);
         let pts = [
             qp(10.0, 20.0, 8.0, [0.1, 0.2]),
             qp(30.0, 20.0, 6.0, [0.3, 0.4]),
@@ -1488,7 +1414,7 @@ mod tests {
     /// start cap gives v+ to the plus corner P0 + r0 u, the opposite of the segment.
     #[test]
     fn quill_v1_signs_follow_the_app() {
-        let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0, true);
+        let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0);
         t.run(&[qp(10.0, 20.0, 8.0, [0.0; 2]), qp(30.0, 20.0, 8.0, [0.0; 2])], 0.0);
         // u = (0, 1): the minus corner of P0 is (10, 16).
         let seg = t.out[0].0;
@@ -1508,7 +1434,7 @@ mod tests {
     /// its swap): (A_j-1, A_j, B_j) with A on the circle at +r and B = 2 b - A at -r.
     #[test]
     fn quill_round_join_crosses_the_joint() {
-        let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Butt, 1.0, true);
+        let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Butt, 1.0);
         t.run(&[qp(10.0, 20.0, 10.0, [0.0; 2]), qp(30.0, 20.0, 10.0, [0.0; 2]), qp(30.0, 40.0, 10.0, [0.0; 2])], 0.0);
         // Segment, join (r 5, a right angle: n = ceil(2.5) = 3 steps of two), segment.
         assert_eq!(t.out.len(), 2 + 6 + 2);
@@ -1526,7 +1452,7 @@ mod tests {
     #[test]
     fn quill_round_cap_steps() {
         let end_cap = |w: f32| {
-            let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0, true);
+            let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0);
             t.run(&[qp(10.0, 20.0, w, [0.0; 2]), qp(30.0, 20.0, w, [0.0; 2])], 0.0);
             let n = t.out.len();
             t.out[n - (n - 2) / 2..].iter().map(|(t, _)| *t).collect::<Vec<_>>()
@@ -1553,12 +1479,12 @@ mod tests {
     /// the first segment); the finish adds the closing join instead of the end cap.
     #[test]
     fn quill_closed_stroke_keeps_its_start_cap() {
-        let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0, true);
+        let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0);
         let p = |x, y| qp(x, y, 8.0, [0.0; 2]);
         t.run(&[p(10.0, 20.0), p(30.0, 20.0), p(20.0, 40.0), p(10.0, 20.0)], 0.0);
         let cap = t.out[2].0;
         assert_eq!((cap[0].x, cap[0].y), (10.0, 24.0), "the start cap follows the first segment");
-        let mut open = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0, true);
+        let mut open = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0);
         open.run(&[p(10.0, 20.0), p(30.0, 20.0), p(20.0, 40.0), p(10.0, 21.0)], 0.0);
         assert_eq!(open.out[2].0[0].y, 24.0, "the same start cap");
         // The closed stroke ends with the join at P0: rim-to-rim quads on its circle.
@@ -1575,7 +1501,7 @@ mod tests {
     /// B = (prev plus end, new plus start); B pointing against A, the emitter swaps its ends.
     #[test]
     fn quill_bevel_join_is_one_crossing_quad() {
-        let mut t = Tess::new(Vary::Aa, Join::Bevel, Cap::Butt, 1.0, true);
+        let mut t = Tess::new(Vary::Aa, Join::Bevel, Cap::Butt, 1.0);
         t.run(&[qp(10.0, 20.0, 10.0, [0.0; 2]), qp(30.0, 20.0, 10.0, [0.0; 2]), qp(30.0, 40.0, 10.0, [0.0; 2])], 0.0);
         assert_eq!(t.out.len(), 2 + 2 + 2);
         let corners = |k: usize| t.out[k].0.map(|v| (v.x, v.y, v.v[1]));
@@ -1587,7 +1513,7 @@ mod tests {
     /// point's width: P1's for the start cap, a trailing duplicate's for the end cap.
     #[test]
     fn quill_square_cap_takes_the_current_width() {
-        let mut t = Tess::new(Vary::Aa, Join::Bevel, Cap::Square, 1.0, true);
+        let mut t = Tess::new(Vary::Aa, Join::Bevel, Cap::Square, 1.0);
         t.run(&[qp(10.0, 20.0, 4.0, [0.0; 2]), qp(30.0, 20.0, 4.0, [0.0; 2]), qp(30.0, 20.0, 10.0, [0.0; 2])], 0.0);
         assert_eq!(t.out.len(), 2 + 2 + 2);
         let corners = |k: usize| t.out[k].0.map(|v| (v.x, v.y, v.v[1]));
@@ -1597,6 +1523,129 @@ mod tests {
         // End: pushed by 10 / 2, the record's own width (4) only sets the varyings.
         assert_eq!(corners(4), [(30.0, 18.0, 2.0), (35.0, 18.0, 2.0), (30.0, 22.0, -2.0)]);
         assert_eq!(corners(5), [(30.0, 22.0, -2.0), (35.0, 18.0, 2.0), (35.0, 22.0, -2.0)]);
+    }
+
+    /// The app's ramp divides by r - (r - 0.75); for the radii a stroke can have (width_px is at
+    /// least 0.75, so r at least 0.375) that is 0.75 bit for bit.
+    #[test]
+    fn edge_ramp_divisor_is_exactly_0_75() {
+        let mut r = 0.375f32;
+        while r < 4096.0 {
+            assert_eq!(r - (r - 0.75), 0.75, "r = {r}");
+            for k in 0..8 {
+                let d = r - 0.75 + 0.75 * k as f32 / 7.0;
+                assert_eq!(edge_t(d, r), if d > r { 1.0 } else { ((d - (r - 0.75)) / 0.75).max(0.0) }, "r {r} d {d}");
+            }
+            r = r * 1.0371 + 0.001;
+        }
+    }
+
+    /// FUN_140b326a0 bakes the generator's threshold into each record (FUN_140b2cd60 reads it
+    /// when the point is added): a segment's P(k-1) corners carry P(k-1)'s, its Pk corners
+    /// Pk's, the join at P(k-1) P(k-1)'s, each cap its point's. v1 = r side 1.5, v3 = 1.5 r.
+    #[test]
+    fn pencil_threshold_rides_each_record() {
+        let mut t = Tess::new(Vary::ThresholdAndWidth, Join::Round, Cap::Round, 1.0);
+        t.run(&[qp(10.0, 20.0, 8.0, [40.0, 0.0]), qp(30.0, 20.0, 8.0, [120.0, 0.0]), qp(30.0, 40.0, 8.0, [200.0, 0.0])], 0.0);
+        let th = |k: usize| t.out[k].0.map(|v| v.v[2]);
+        // Segment P0 -> P1: (m0, m1, p0), (p0, m1, p1).
+        assert_eq!(th(0), [40.0, 120.0, 40.0]);
+        assert_eq!(th(1), [40.0, 120.0, 120.0]);
+        assert_eq!(t.out[0].0.map(|v| (v.v[1], v.v[3])), [(6.0, 6.0), (6.0, 6.0), (-6.0, 6.0)]);
+        // Start cap (r 4: n = 5, 2 steps): P0's.
+        assert!(t.out[2..6].iter().all(|(tri, _)| tri.iter().all(|v| v.v[2] == 40.0)));
+        // Join at P1 (r 4, a right angle: f32(r turn) / pi rounds up past 2, so 3 steps), then
+        // the segment P1 -> P2 and the end cap (2 steps).
+        let j = t.out.len() - 2 - 4 - 2 - 4;
+        assert_eq!(j, 6);
+        assert!(t.out[6..6 + j].iter().all(|(tri, _)| tri.iter().all(|v| v.v[2] == 120.0)));
+        assert_eq!(th(6 + j), [120.0, 200.0, 120.0]);
+        // End cap: P2's.
+        assert!(t.out[8 + j..].iter().all(|(tri, _)| tri.iter().all(|v| v.v[2] == 200.0)));
+    }
+
+    /// The pixel effect: a Pencilv2 (14) segment from pressure 0 (T 35) to 255 (T 200) fills
+    /// little grain near its start and most of it near its end, where a threshold taken from
+    /// the end point alone would fill both alike.
+    #[test]
+    fn pencil_threshold_ramps_along_a_segment() {
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        let mut c = Canvas::new(240, 40, 0xffffffff);
+        let mut l = line(14, 0, &[(10.0, 20.0), (230.0, 20.0)]);
+        if let Some(Sub { v: Points::V2(p), .. }) = &mut l.points {
+            (p[0].pressure, p[1].pressure) = (0, 255);
+            p.iter_mut().for_each(|q| q.width = 40);
+        }
+        Renderer::new(&mut c, xf).line(&l, 14, 0);
+        let count = |x0: usize, x1: usize| (14..27).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| c.px[y * 240 + x] != 0xffffffff).count();
+        let (near_start, near_end) = (count(12, 52), count(188, 228));
+        assert!(near_start * 3 < near_end, "{near_start} vs {near_end}");
+    }
+
+    /// ShadingMarker (23) fills with the fill object's base and pres as they stand when a
+    /// triangle is emitted: the start cap, emitted while P1 is added, takes P1's (m 255 here),
+    /// not P0's (0.3 x 0 + 0.8: 204). Black on white, speed 50 (base 0.8).
+    #[test]
+    fn shader_start_cap_takes_the_second_point_state() {
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        let mut c = Canvas::new(80, 40, 0xffffffff);
+        let mut l = line(23, 0, &[(20.0, 20.0), (60.0, 20.0)]);
+        if let Some(Sub { v: Points::V2(p), .. }) = &mut l.points {
+            (p[0].pressure, p[1].pressure) = (0, 255);
+            p.iter_mut().for_each(|q| (q.width, q.speed) = (40, 200));
+        }
+        Renderer::new(&mut c, xf).line(&l, 23, 0);
+        let mid = c.px[20 * 80 + 40];
+        assert_eq!(c.px[20 * 80 + 16], mid, "start cap {:x} vs segment {mid:x}", c.px[20 * 80 + 16]);
+        assert_eq!(mid, 0xff000000);
+    }
+
+    /// FUN_140b2bdd0: the painters start at the last of the points equal to the first.
+    #[test]
+    fn painter_start_skips_leading_repeats() {
+        let pts = |v: &[(f32, f32)]| v.iter().map(|&(x, y)| Point { x, y, speed: 0, width: 0, direction: 0, pressure: 0 }).collect::<Vec<_>>();
+        assert_eq!(painter_start(&pts(&[(1.0, 1.0), (1.0, 1.0), (1.0, 1.0), (2.0, 1.0)])), Some(2));
+        assert_eq!(painter_start(&pts(&[(1.0, 1.0), (1.0, 2.0)])), Some(0));
+        assert_eq!(painter_start(&pts(&[(1.0, 1.0), (1.0, 1.0)])), None);
+        assert_eq!(painter_start(&pts(&[(1.0, 1.0)])), None);
+        assert_eq!(painter_start(&[]), None);
+    }
+
+    /// FUN_140b31390's varyings at S = 3: (len lf, wf r side, T, wf r) with lf = 0.02f / 3 and
+    /// wf = 1.5f / 3 as f32, the running length starting at S x starting length; T is each
+    /// point's own (tessellator +0x50 when it was added).
+    #[test]
+    fn legacy_v2_varyings_follow_the_app() {
+        let s = 3.0f32;
+        let (lf, wf) = (0.02f32 / s, 1.5f32 / s);
+        let mut t = Tess::new(Vary::Legacy, Join::Round, Cap::Round, s);
+        t.run_painter(&[qp(10.0, 20.0, 6.0, [255.0, 0.0]), qp(40.0, 20.0, 10.0, [153.0, 0.0])], 7.5);
+        let seg = t.out[0].0;
+        assert_eq!(seg[0].v, [7.5 * lf, wf * 3.0, 255.0, wf * 3.0], "P0's minus corner");
+        assert_eq!(seg[1].v, [(30.0 + 7.5) * lf, wf * 5.0, 153.0, wf * 5.0], "P1's minus corner");
+        assert_eq!(seg[2].v, [7.5 * lf, -(wf * 3.0), 255.0, wf * 3.0], "P0's plus corner");
+    }
+
+    /// The painters (Markerv2, Paintbrushv2, Eraser, the legacy painters) draw no start cap
+    /// until the finish (FUN_140b2be80: start cap FUN_140b2ca20, then end cap FUN_140b2c760), and
+    /// a closed stroke gets the closing join and no caps at all.
+    #[test]
+    fn painter_caps_wait_for_the_finish() {
+        let p = |x, y| qp(x, y, 8.0, [0.0; 2]);
+        let mut t = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0);
+        t.run_painter(&[p(10.0, 20.0), p(30.0, 20.0), p(30.0, 40.0)], 0.0);
+        // Segment, join (3 steps, as above), segment, start cap (n 5: 2 steps), end cap.
+        assert_eq!(t.out.len(), 2 + 6 + 2 + 4 + 4);
+        assert_eq!((t.out[0].0[0].x, t.out[0].0[0].y), (10.0, 16.0), "the first segment comes first");
+        assert_eq!((t.out[10].0[0].x, t.out[10].0[0].y), (10.0, 24.0), "the start cap after the last segment");
+        let mut closed = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0);
+        closed.run_painter(&[p(10.0, 20.0), p(30.0, 20.0), p(20.0, 40.0), p(10.0, 20.0)], 0.0);
+        let mut pipe = Tess::new(Vary::Aa, Join::Round, Cap::Round, 1.0);
+        pipe.run(&[p(10.0, 20.0), p(30.0, 20.0), p(20.0, 40.0), p(10.0, 20.0)], 0.0);
+        assert_eq!(pipe.out.len() - closed.out.len(), 4, "only the pipeline keeps its start cap");
+        for v in &closed.out.last().unwrap().0 {
+            assert!(((v.x - 10.0).hypot(v.y - 20.0) - 4.0).abs() < 1e-4, "{v:?}");
+        }
     }
 
     #[test]
