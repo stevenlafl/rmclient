@@ -398,6 +398,8 @@ fn copy_page_files(lib: &Library, src: &str, page: &str, dst: &str, new: &str) -
     if !free_space(lib.dir).is_some_and(|f| f >= size + COPY_MARGIN) {
         bail!("Not enough space to copy page {page} in document {src}");
     }
+    let src_stale = lib.dir.join(src).join(format!("{page}.staleresources")).exists();
+    let has_resources = from[0].0.is_dir();
     let work = lib.dir.join(".workarea").join(safe(new)?);
     std::fs::create_dir_all(&work).with_context(|| format!("Unable to create temporary directory {}", work.display()))?;
     let res = (|| -> Result<()> {
@@ -406,6 +408,20 @@ fn copy_page_files(lib: &Library, src: &str, page: &str, dst: &str, new: &str) -
             let w = work.join(k.to_string());
             copy_tree(s, &w).with_context(|| format!("Failed to copy page {page} in document {src} to work area"))?;
             staged.push((w, t));
+        }
+        // cleanupResources FUN_14057a120 -> cleanupResourcesForDuplicatedPage FUN_14083e310 on
+        // the copy's resource folder: every `<r>.tombstone` goes (clearTombstoneMarker), and
+        // unless the source page has a stale marker (which the copy then gets too), every
+        // `<r>.deleted` goes with its resource `<r>` (clearDeletedMarker after the remove).
+        if let Some((w, _)) = staged.iter().find(|(_, t)| **t == from[0].1) {
+            clean_duplicated_resources(w, src_stale).with_context(|| format!("Could not cleanup resources for page {new} in document copy {dst}"))?;
+        }
+        // renameEntries FUN_14057af50: when the source page has a resource folder, the new page
+        // is marked stale (the target folder made first) before anything moves; after the
+        // moves the mark is cleared unless the source page was stale.
+        let stale = lib.dir.join(dst).join(format!("{}.staleresources", safe(new)?));
+        if has_resources {
+            std::fs::create_dir_all(lib.dir.join(dst)).and_then(|_| if stale.exists() { Ok(()) } else { std::fs::write(&stale, b"") }).with_context(|| format!("Could not set stale resource marker for page {page} in document {dst}"))?;
         }
         // renameEntries FUN_14057af50: the page copy marker, the empty file
         // `.workarea/<dst>.<new>.copypage` (pageCopyMarkerAbsolutePath FUN_14084b990,
@@ -422,12 +438,40 @@ fn copy_page_files(lib: &Library, src: &str, page: &str, dst: &str, new: &str) -
         if let Err(e) = std::fs::remove_file(&marker) {
             log::warn!("Failed to remove page copy marker for page {new} in document {dst}: {e}");
         }
+        if !src_stale && stale.exists() {
+            if let Err(e) = std::fs::remove_file(&stale) {
+                log::warn!("Failed to clear stale resource marker for path {}: {e}", stale.display());
+            }
+        }
         Ok(())
     })();
     if std::fs::remove_dir_all(&work).is_err() {
         log::warn!("Unable to remove temporary directory {}", work.display());
     }
     res
+}
+
+/// cleanupResourcesForDuplicatedPage FUN_14083e310: the folder's regular files ending in
+/// `.tombstone`, plus `.deleted` when the page is not stale; `<r>` is the name before the last
+/// `.`.
+fn clean_duplicated_resources(dir: &Path, stale: bool) -> Result<()> {
+    for f in std::fs::read_dir(dir)?.flatten() {
+        if !f.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Some(name) = f.file_name().to_str().map(str::to_owned) else { continue };
+        let base = &name[..name.rfind('.').unwrap_or(name.len())];
+        if name.ends_with(".tombstone") {
+            std::fs::remove_file(f.path()).with_context(|| format!("Failed to cleanup resource markers for path {}", dir.display()))?;
+        } else if !stale && name.ends_with(".deleted") {
+            let r = dir.join(base);
+            if r.exists() {
+                std::fs::remove_file(&r)?;
+            }
+            std::fs::remove_file(f.path()).with_context(|| format!("Failed to clear deleted marker for {}", f.path().display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn tree_size(p: &Path) -> u64 {
@@ -875,6 +919,32 @@ mod tests {
         assert!(t.0.join("D/C").is_dir(), "the .rm removal failed: resources stay");
         assert_eq!(std::fs::read(t.0.join("D/C.staleresources")).unwrap(), b"", "and so does the empty marker");
         assert!(!crate::sync::entry_files(&t.0, "D").iter().any(|f| f.contains("staleresources")), "never synced");
+    }
+
+    /// cleanupResources and renameEntries on a page copy: tombstones go, `.deleted` resources go
+    /// unless the source page is stale, and only a stale source leaves the copy marked.
+    #[test]
+    fn a_page_copy_cleans_its_resources() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        for f in ["img.png", "old.png", "old.png.deleted", "gone.png.tombstone"] {
+            std::fs::create_dir_all(t.0.join("D/A")).unwrap();
+            std::fs::write(t.0.join("D/A").join(f), b"x").unwrap();
+        }
+        let names = |p: &Path| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(p).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        copy_page_files(&lib, "D", "A", "D", "N1").unwrap();
+        assert_eq!(names(&t.0.join("D/N1")), ["img.png"]);
+        assert!(!t.0.join("D/N1.staleresources").exists());
+
+        std::fs::write(t.0.join("D/A.staleresources"), b"").unwrap();
+        copy_page_files(&lib, "D", "A", "D", "N2").unwrap();
+        assert_eq!(names(&t.0.join("D/N2")), ["img.png", "old.png", "old.png.deleted"]);
+        assert!(t.0.join("D/N2.staleresources").exists(), "a stale source leaves the copy stale");
+        assert_eq!(names(&t.0.join("D/A")).len(), 4, "the source is untouched");
     }
 
     #[test]
