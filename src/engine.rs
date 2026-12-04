@@ -289,8 +289,11 @@ impl Engine {
                 // when loud, whatever the reply.
                 log::info!("join-active failed: {err:#}");
                 if loud {
+                    // FUN_140067fa0 emits roomNotFound inside the room-held branch and again
+                    // after it, so the toast is shown twice in that case.
                     if self.room.is_some() {
                         self.disconnect("Room was not found", 0);
+                        self.emit(Event::RoomNotFound);
                     }
                     self.emit(Event::RoomNotFound);
                 }
