@@ -33,6 +33,16 @@ pub fn library_candidates() -> Vec<PathBuf> {
 
 static PDFIUM: OnceLock<std::result::Result<Pdfium, String>> = OnceLock::new();
 
+/// Held from a document load to its FPDF_GetLastError. The thread_safe feature locks each call
+/// on its own, and pdfium's last error is process-wide, so without this a load on another
+/// thread (an export, a render, a password retry) can change the code read in between: a
+/// broken file was then taken for a locked one ("incorrect password") and imported.
+static LOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn load_lock() -> std::sync::MutexGuard<'static, ()> {
+    LOAD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The process-wide pdfium, loaded on first use. pdfium is initialised once per process.
 pub fn pdfium() -> Result<&'static Pdfium> {
     PDFIUM
@@ -71,6 +81,7 @@ pub fn import_info(bytes: &[u8], password: Option<&str>) -> Result<ImportInfo> {
     let b = pdfium()?.bindings();
     // SAFETY: the document is closed before returning; pages are closed after each read.
     unsafe {
+        let _guard = load_lock();
         let doc = b.FPDF_LoadMemDocument(bytes, password);
         if doc.is_null() {
             return Err(match b.FPDF_GetLastError() {
@@ -118,7 +129,10 @@ pub struct Raster {
 
 /// Page sizes in PDF points (1/72 inch), in page order.
 pub fn page_sizes(bytes: &[u8]) -> Result<Vec<(f32, f32)>> {
-    let doc = pdfium()?.load_pdf_from_byte_slice(bytes, None).context("open pdf")?;
+    let doc = {
+        let _guard = load_lock();
+        pdfium()?.load_pdf_from_byte_slice(bytes, None).context("open pdf")?
+    };
     Ok(doc.pages().iter().map(|p| (p.width().value, p.height().value)).collect())
 }
 
@@ -157,6 +171,7 @@ impl OpenPage {
         let b = pdfium()?.bindings();
         // SAFETY: the bytes outlive the document (held in `_bytes`); handles are closed in Drop.
         unsafe {
+            let _guard = load_lock();
             let doc = b.FPDF_LoadMemDocument(&bytes, password);
             if doc.is_null() {
                 // FPDF_ERR_PASSWORD (4) gives the app's result 2, anything else 3.
@@ -275,5 +290,31 @@ pub(crate) mod tests {
             assert_eq!(e.to_string(), "incorrect password");
         }
         assert!(OpenPage::open(b, 0, Some("secret")).is_ok());
+    }
+
+    #[test]
+    fn a_broken_file_is_never_taken_for_a_locked_one_while_another_thread_loads() {
+        // pdfium's last error is process-wide: without the load lock, the locked file's
+        // FPDF_ERR_PASSWORD on one thread was read for the broken file on the other.
+        pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        let locked = std::sync::Arc::new(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pdf/locked-secret.pdf")).unwrap());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let other = {
+            let (locked, stop) = (locked.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = OpenPage::open(locked.clone(), 0, None);
+                }
+            })
+        };
+        let mut wrong = 0;
+        for _ in 0..300 {
+            if import_info(b"%PDF", None).err().is_some_and(|e| e.to_string() == "incorrect password") {
+                wrong += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        other.join().unwrap();
+        assert_eq!(wrong, 0, "a broken file read as locked {wrong} times in 300");
     }
 }
