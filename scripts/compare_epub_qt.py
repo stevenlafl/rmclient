@@ -235,6 +235,10 @@ def jpeg_cases():
               sos(ss=1), sos(se=64), sos(a=0xFF), sos(extra=b"\0"), jpeg_seg(0xDA, b"\1\1"), jpeg_seg(0xDA, b""),
               b"\xff\xda\0\1", b"\xff\xda"):
         out.append(jpeg(DQT, sof(), DHT, s))
+    # get_sos looks a component up by its index into the scan slots, so the scan order matters
+    three = ((1, 0x11, 0), (2, 0x11, 0), (3, 0x11, 0))
+    for order in ((1, 2, 3), (2, 1), (3, 1), (1, 3), (3, 2, 1), (2, 3), (1, 2), (3,)):
+        out.append(jpeg(DQT, sof(comps=three), DHT, sos(comps=tuple((c, 0) for c in order))))
     # tables
     for t in (jpeg_seg(0xDB, b""), jpeg_seg(0xDB, b"\0" + b"\1" * 63), jpeg_seg(0xDB, b"\x04" + b"\1" * 64),
               jpeg_seg(0xDB, b"\x10" + b"\0\1" * 64), jpeg_seg(0xDB, b"\0" + b"\0" * 64), jpeg_seg(0xDB, b"\x20" + b"\1" * 64),
@@ -394,7 +398,10 @@ def other_cases():
         out.append(head + b"\0" * 12)
     out.append(b"/* XPM */\nstatic char *x[] = {\n\"4 3 2 1\",\n\"a c #000000\",\n\"b c None\",\n\"abab\",\n\"baba\",\n\"abab\"};\n")
     for hdr in (b"4 3 2 1", b"4 3 2", b"0 3 2 1", b"4 3 2 16", b"32767 32767 1 1", b"32768 1 1 1", b"-4 3 2 1",
-                b"  4   3 2 1 extra", b"4 3 16777216 1", b"4 3 16777217 1", b"x 3 2 1", b"99999999999 3 1 1", b"4 3 2 1\0 9"):
+                b"  4   3 2 1 extra", b"4 3 16777216 1", b"4 3 16777217 1", b"x 3 2 1", b"99999999999 3 1 1", b"4 3 2 1\0 9",
+                # sscanf's %d on overflow (the UCRT's, not glibc's)
+                b"4294967300 3 1 1", b"-4294967292 3 1 1", b"2147483648 3 1 1", b"18446744073709551620 3 1 1",
+                b"+4 3 2 1", b"4\n3\n2\n1", b"\t4 3 2 1", b"4 3 2 1x", b"4,3,2,1"):
         out.append(b"/* XPM */\n\"" + hdr + b"\"\n")
     out.append(b"/* XPM */")
     out.append(b"/* XPM */ no quote")
@@ -409,6 +416,24 @@ def other_cases():
     out.append(b"#define  x_width\t40000\n#define x_height 3\n0x00\n")
     out.append(b"#define x_width 4\n")
     out.append(b"#x\n0x00")
+    # read_xbm_header's line rules (readLine of at most 299 bytes, 4 KB of header) and
+    # QByteArray::toInt on what follows the name
+    for w in (b"4 ", b"4x", b"+4", b"-4", b" 4", b"4\0zz", b"4\t", b"0x4", b"2147483648", b"32767"):
+        out.append(b"#define x_width " + w + b"\n#define x_height 3\n0x00\n")
+    out.append(b"/*" + b"x" * 300 + b"*/\n" + xbm)
+    out.append(b"/" * 297 + b"\n" + xbm)
+    out.append(b"/" * 298 + b"\n" + xbm)
+    out.append(b"//\n" * 1400 + xbm)
+    out.append(b"\n" + xbm)
+    out.append(b"#define x_width 9\n#define x_height 2\n0x01,0x02,\n0x03,0x04\n")
+    out.append(b"#define x_width 9\n#define x_height 2\n0x01,0x02,0x03,0x0\n")
+    out.append(b"#define x_width 4\n#define x_height 3\n0x\n0x01\n")
+    out.append(b"#define x_width 4\n#define x_height 3\n0x0")
+    out.append(b"#define x_width 4\n#define x_height 3\n0x00x1,\n")
+    out.append(b"#define x_width 4\n#define x_height 3\nstatic\0 0x01\n0x02\n")
+    for body in (b"2147483647 3 255\n", b"2147483648 3 255\n", b"4 3 2147483648\n", b"4#c\n3 255\n", b"4 3 255#\n"):
+        out.append(b"P2\n" + body)
+    out.append(b"P5 4 3 255\n" + b"\0" * 12)
     # ICO and CUR
     def ico(t=1, n=1, w=16, h=16, planes=1, bits=32, size=40, off=22, res=0, reserved=0, body=b""):
         return struct.pack("<HHH", reserved, t, n) + struct.pack("<BBBBHHII", w, h, 0, res, planes, bits, size, off) + body
