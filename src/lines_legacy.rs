@@ -140,6 +140,83 @@ fn read_line(r: &mut R, version: u32, page_points: u64) -> Result<Line> {
     Ok(Line { tool, color, thickness_scale, starting_length, points: Points::V1(v1).v2() })
 }
 
+/// The version 6 scene the app makes of a legacy notebook page (not one on a PDF or EPUB
+/// page): FUN_140a817a0 appends each kept line to its layer with the next clock ID (left the
+/// previous item, right 0), one layer group per layer past the first, then migratePage
+/// (FUN_1405648a0) runs migrateFromOrientation (FUN_1408a8490) with the notebook's size:
+/// 1404 x 1872 Vertical, or 1872 x 1404 Horizontal for a landscape document. That transform is
+/// scale(1 / s), then translate, then (Horizontal) rotate by 90, and each line takes it through
+/// FUN_140b3d4d0: points mapped, thickness and width times sqrt|det|, direction kept
+/// (docs/traces/formats.md row 10). Built for drawing: the IDs' author and the layer label are
+/// not traced, so this is not what the app would write.
+pub fn scene_file(page: &Page, landscape: bool) -> Result<crate::lines::File> {
+    use crate::lines::{Block, BlockBody, Group, Id, Item, ItemValue, Line as L, MoveParent, Sub, TreeMove, TreeNode};
+    let size = if landscape { (1872.0, 1404.0) } else { (1404.0, 1872.0) };
+    let (rw, rh) = if size.0 > size.1 { (1872.0, 1404.0) } else { (1404.0, 1872.0) };
+    let s = if rw / rh <= size.0 / size.1 { rw / size.0 } else { rh / size.1 };
+    let k = 1.0 / s;
+    let map = |x: f64, y: f64| -> (f64, f64) {
+        let (x, y) = (x * k, y * k);
+        if landscape {
+            let y = y - size.0 * 0.5;
+            (-y, x)
+        } else {
+            (x - size.0 * 0.5, y)
+        }
+    };
+    let mut f = crate::lines::File::read(&crate::pageedit::blank_page(&[0; 16], "Layer 1"))?;
+    let block = |tag: u8, version: u8, min_version: u8, body: BlockBody| Block { tag, version, min_version, extra_header: Vec::new(), body };
+    let mut clock = 16u64;
+    let mut tick = || {
+        clock += 1;
+        Id { author: 1, counter: clock }
+    };
+    let root = Id { author: 0, counter: 1 };
+    let mut last_group = Id { author: 0, counter: 13 };
+    for (n, lines) in page.scene_layers().into_iter().enumerate() {
+        let layer = if n == 0 {
+            Id { author: 0, counter: 11 }
+        } else {
+            let node = tick();
+            f.blocks.push(block(0x01, 1, 1, BlockBody::TreeMove(TreeMove { tree_id: Some(node), node_id: Some(Id::default()), is_update: Some(1), parent: Some(MoveParent { id: Some(root), extra: vec![] }), extra: vec![] })));
+            f.blocks.push(block(0x02, 2, 1, BlockBody::TreeNode(TreeNode { id: Some(node), label: None, visible: None, anchor_old: None, anchor_type_old: None, anchor_threshold_old: None, anchor_id: None, anchor_type: None, anchor_threshold: None, anchor_origin_x: None, extra: vec![] })));
+            let g = tick();
+            let item = Item { parent: Some(root), id: Some(g), left: Some(last_group), right: Some(Id::default()), deleted_length: None, value: Some(Sub { v: ItemValue::Group(Group { node_id: Some(node) }), extra: vec![] }), extra: vec![] };
+            f.blocks.push(block(0x04, 1, 1, BlockBody::Item(item)));
+            last_group = g;
+            node
+        };
+        let mut left = Id::default();
+        for l in lines {
+            let id = tick();
+            let points = l
+                .points
+                .iter()
+                .map(|p| {
+                    let (x, y) = map(f64::from(p.x), f64::from(p.y));
+                    let width = (f32::from(p.width) * 0.25 * k as f32 * 4.0).round() as i32 as u16;
+                    Point { x: x as f32, y: y as f32, width, ..*p }
+                })
+                .collect();
+            let line = L {
+                tool: Some(l.tool),
+                color: Some(l.color),
+                thickness_scale: Some(l.thickness_scale * k),
+                starting_length: Some(l.starting_length),
+                points: Some(Sub { v: Points::V2(points), extra: vec![] }),
+                last_change_id: None,
+                move_id: None,
+                argb: None,
+                source_id: None,
+            };
+            let item = Item { parent: Some(layer), id: Some(id), left: Some(left), right: Some(Id::default()), deleted_length: None, value: Some(Sub { v: ItemValue::Line(line), extra: vec![] }), extra: vec![] };
+            f.blocks.push(block(0x05, 2, 2, BlockBody::Item(item)));
+            left = id;
+        }
+    }
+    Ok(f)
+}
+
 /// The whole-document `<id>.lines` headers legacydocument.cpp converts (0x140e9e6a8, 0x140e9e6d8):
 /// version 1 and version 2 of the notebook format, which predates per-page files.
 pub const NOTEBOOK_V1: &[u8; 43] = b"reMarkable lines with selections and layers";
@@ -537,6 +614,35 @@ mod tests {
                 b.extend(f.to_le_bytes());
             }
         }
+    }
+
+    /// A legacy notebook page drawn as the app migrates it: dropped tools gone, layers in order,
+    /// portrait x - 702, landscape rotated by 90 about the translated origin, width kept.
+    #[test]
+    fn a_notebook_page_is_drawn_as_migrated() {
+        let mut b = header(5);
+        b.extend(2i32.to_le_bytes());
+        b.extend(2i32.to_le_bytes());
+        line(&mut b, 5, 15, 2);
+        line(&mut b, 5, 9, 3);
+        b.extend(1i32.to_le_bytes());
+        line(&mut b, 5, 2, 1);
+        let page = read(&b).unwrap();
+        let drawn = |landscape: bool| {
+            let scene = crate::scene::Scene::from_file(&scene_file(&page, landscape).unwrap());
+            let mut out = Vec::new();
+            scene.walk(&mut |v, _| {
+                if let crate::lines::ItemValue::Line(l) = v
+                    && let Some(crate::lines::Sub { v: Points::V2(p), .. }) = &l.points
+                {
+                    out.push((l.tool.unwrap(), p.iter().map(|q| (q.x, q.y, q.width)).collect::<Vec<_>>()));
+                }
+            });
+            out
+        };
+        let w = page.layers[0][0].points[0].width;
+        assert_eq!(drawn(false), vec![(15, vec![(-702.0, 2.0, w), (-701.0, 2.0, w)]), (2, vec![(-702.0, 2.0, w)])]);
+        assert_eq!(drawn(true), vec![(15, vec![(934.0, 0.0, w), (934.0, 1.0, w)]), (2, vec![(934.0, 0.0, w)])]);
     }
 
     #[test]

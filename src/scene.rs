@@ -386,7 +386,14 @@ impl Doc {
                 Some(b) => b.clone(),
                 None => std::fs::read(self.dir.join(&self.id).join(format!("{pid}.rm"))).ok()?,
             };
-            match crate::lines::File::read(&bytes) {
+            // A legacy notebook page goes through the app's migration (lines_legacy::scene_file).
+            // One on a PDF or EPUB page takes the external path, which is not built.
+            let read = match crate::lines_legacy::legacy_version(&bytes) {
+                Some(_) if self.source_index(i).is_none() => crate::lines_legacy::read(&bytes)
+                    .and_then(|p| crate::lines_legacy::scene_file(&p, crate::export::is_landscape(&self.dir, &self.id))),
+                _ => crate::lines::File::read(&bytes),
+            };
+            match read {
                 Ok(f) => {
                     let mut s = Scene::from_file(&f);
                     s.images.dir = Some(crate::images::resource_dir(&self.dir, &self.id, pid));
