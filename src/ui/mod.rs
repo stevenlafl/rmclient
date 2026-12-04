@@ -1107,6 +1107,12 @@ impl App {
                 }
             }
             AuthEvent::LoggedOut => {
+                // Logout step 1 (FUN_1404ca160, sync-cloud.md row 12): every open document's
+                // worker has its export cancel token (+0x6d8) tripped, without abortExport, so
+                // running exports stop before their next page and finish as cancelled ones do.
+                for j in &self.exports {
+                    j.cancel.store(true, Ordering::SeqCst);
+                }
                 self.logged_in = false;
                 self.device_missing = false;
                 self.email.clear();
@@ -3048,7 +3054,11 @@ mod tests {
 
         app.settings.show();
         app.entries.push(crate::library::parse_metadata("x", br#"{"visibleName":"old"}"#).unwrap());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, done) = std::sync::mpsc::channel();
+        app.exports.push(ExportJob { id: "x".into(), name: "old".into(), format: crate::export::Format::Pdf, progress: Arc::new(std::sync::atomic::AtomicU64::new(0)), cancel: cancel.clone(), aborted: false, done });
         app.auth_event(&ctx, AuthEvent::LoggedOut);
+        assert!(cancel.load(Ordering::SeqCst), "logout trips the running export's cancel token");
         assert!(!app.logged_in && !app.settings.open());
         assert!(app.entries.is_empty(), "the old user's library is gone");
         assert_eq!(app.wizard.page, login::Page::Intro);
