@@ -341,6 +341,144 @@ fn delete_page_files(lib: &Library, doc: &str, page: &str) -> Result<()> {
     Ok(())
 }
 
+/// The library-load stale resource cleanup (docs/traces/page-edits.md, Stale resources).
+/// buildCache (FUN_14069b7e0) marks every entry folder holding a `<uuid>.staleresources` file
+/// (the name before the last `.` a UUID, FUN_14069caa0); Metadata::postload ends in
+/// cleanupNextStaleResource (FUN_1404cbe00), which takes one id at a time ("Signalling cleanup
+/// of next stale doc: {} ({} remaining)"). An id that is not a document stops the chain ("stale
+/// resource marker on a non-document uuid={}. Ignored"). For a document, each page with a
+/// marker (pagesWithStaleResources FUN_140841c70) is cleaned when it is live, i.e. in the
+/// PageMap (FUN_140565720); a page that is not keeps its marker ("Failed to find page number
+/// for page UUID = {}"). The app walks its unordered_set in hash order; rmclient sorts the ids,
+/// which only matters when a non-document id stops the chain.
+pub fn cleanup_stale_resources(dir: &Path, entries: &[crate::library::Entry]) {
+    let mut stale: Vec<String> = Vec::new();
+    for d in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Some(id) = d.file_name().to_str().map(str::to_owned) else { continue };
+        if !d.path().is_dir() {
+            continue;
+        }
+        if !stale_pages(&d.path()).is_empty() {
+            stale.push(id);
+        }
+    }
+    stale.sort();
+    let total = stale.len();
+    for (n, id) in stale.iter().enumerate() {
+        log::info!("Signalling cleanup of next stale doc: {id} ({} remaining)", total - n - 1);
+        let Some(e) = entries.iter().find(|e| e.id == *id).filter(|e| e.kind == crate::library::Kind::Document) else {
+            log::warn!("stale resource marker on a non-document uuid={id}. Ignored");
+            return;
+        };
+        let folder = dir.join(&e.id);
+        let pages = stale_pages(&folder);
+        log::info!("Collected {} page(s) in need of stale resource adjustment", pages.len());
+        let live = &e.page_ids;
+        // The AND of the pages' results goes out in cleanupStaleResourcesCompleted, which
+        // nothing found listens to; the chain moves on either way.
+        for page in pages {
+            if !live.contains(&page) {
+                log::warn!("Failed to find page number for page UUID = {page}");
+                continue;
+            }
+            clean_page(&folder, id, &page);
+        }
+    }
+}
+
+/// The page ids of `<folder>/<uuid>.staleresources` files.
+fn stale_pages(folder: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| f.file_name().to_str()?.strip_suffix(".staleresources").map(str::to_owned))
+        .filter(|p| crate::content::parse_uuid(p).is_some())
+        .collect();
+    v.sort();
+    v
+}
+
+/// FUN_140556210 for one live page of document `doc` (folder `<doc>/`). Returns false when a
+/// resource operation failed; the marker then stays.
+fn clean_page(folder: &Path, doc: &str, page: &str) -> bool {
+    let marker = folder.join(format!("{page}.staleresources"));
+    if page.is_empty() {
+        return false;
+    }
+    if !marker.exists() {
+        log::warn!("Signalled non-existing stale marker for page={page}: {}", marker.display());
+        return true;
+    }
+    if folder.join(format!("{page}.rm.remote")).exists() {
+        log::info!("Page {page} has a conflict marker. Will not cleanup resources");
+        return true;
+    }
+    // Candidates: `<uuid>.<ext>` files in the page's resource folder (the last `.` at index
+    // 36, FUN_1408426e0), sorted and deduplicated.
+    let res = folder.join(page);
+    let mut candidates: Vec<String> = Vec::new();
+    if res.is_dir() {
+        match std::fs::read_dir(&res) {
+            Ok(rd) => {
+                for f in rd.flatten() {
+                    let Some(n) = f.file_name().to_str().map(str::to_owned) else { continue };
+                    if f.path().is_file() && n.rfind('.') == Some(36) && crate::content::parse_uuid(&n[..36]).is_some() {
+                        candidates.push(n);
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!("Oh no! Failed to retrieve resources for page={page}: {e}");
+                return false;
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    // The names the page's first SceneImagesTable lists (resourcesFromLockedPage
+    // FUN_14056e9e0); a `.rm` that is missing or does not parse lists none, so every candidate
+    // goes.
+    let referenced: Vec<String> = std::fs::read(folder.join(format!("{page}.rm")))
+        .ok()
+        .and_then(|b| crate::lines::File::read(&b).ok())
+        .and_then(|f| {
+            f.blocks.into_iter().find_map(|b| match b.body {
+                crate::lines::BlockBody::Raw(body) if b.tag == crate::lines::tag::SCENE_IMAGES_TABLE => Some(body),
+                _ => None,
+            })
+        })
+        .and_then(|body| crate::lines::images_table(&body).ok())
+        .map(|t| t.into_iter().map(|(_, n)| n).collect())
+        .unwrap_or_default();
+    let rm = |p: &Path| !p.exists() || std::fs::remove_file(p).is_ok();
+    let mut ok = true;
+    for c in &candidates {
+        let path = res.join(c);
+        let (deleted, tombstone) = (res.join(format!("{c}.deleted")), res.join(format!("{c}.tombstone")));
+        if referenced.contains(c) {
+            ok &= rm(&deleted) & rm(&tombstone);
+        } else {
+            // deleteResource FUN_14083f4a0: the tombstone first, so sync removes it on the
+            // server; then the file and its .deleted marker.
+            let r = (tombstone.exists() || std::fs::write(&tombstone, b"").is_ok()) && rm(&path) && rm(&deleted);
+            ok &= r;
+            log::info!("Deleted resource {c} on page {page}: {ok} (was not referenced)");
+        }
+    }
+    let dangling: Vec<&String> = referenced.iter().filter(|n| !candidates.contains(n)).collect();
+    if !dangling.is_empty() {
+        log::warn!("Dangling image references ({}) discovered in doc={doc}, page={page}", dangling.len());
+    }
+    if ok {
+        let cleared = rm(&marker);
+        log::info!("Clearing stale marker for page={page}: {cleared}");
+    } else {
+        log::warn!("Some resource operations failed on page={page}. Keeping stale marker");
+    }
+    ok
+}
+
 /// The first layer's label, `tr("Layer %1").arg(1)` in rmclient's one language.
 const LAYER_1: &str = "Layer 1";
 
@@ -699,6 +837,66 @@ mod tests {
             assert!(safe(bad).is_err(), "{bad}");
         }
         assert!(safe("6f0d6a6e-0000-4000-8000-000000000000").is_ok());
+    }
+
+    /// The library-load stale resource cleanup (FUN_1404cbe00, FUN_140556210): live page A's
+    /// unreferenced image goes with a tombstone, the referenced one stays, a non-UUID name and
+    /// deleted page B are left alone.
+    #[test]
+    fn stale_resources_are_cleaned_on_live_pages_only() {
+        let a = "aaaaaaaa-0000-4000-8000-000000000001";
+        let b = "bbbbbbbb-0000-4000-8000-000000000002";
+        let u1 = "11111111-0000-4000-8000-000000000001.png";
+        let u2 = "22222222-0000-4000-8000-000000000002.jpg";
+        let d = "dddddddd-0000-4000-8000-00000000000d";
+        let coll = "00000000-0000-4000-8000-00000000000c";
+        let setup = |rm: Option<Vec<u8>>| {
+            let t = tempdir::Dir::new();
+            std::fs::write(t.0.join(format!("{d}.content")), serde_json::to_vec(&json!({"fileType": "notebook", "pages": [a]})).unwrap()).unwrap();
+            std::fs::write(t.0.join(format!("{d}.metadata")), br#"{"visibleName":"d","type":"DocumentType","lastModified":"1"}"#).unwrap();
+            let res = t.0.join(d).join(a);
+            std::fs::create_dir_all(&res).unwrap();
+            if let Some(rm) = rm {
+                std::fs::write(t.0.join(d).join(format!("{a}.rm")), rm).unwrap();
+            }
+            for f in [u1.to_owned(), format!("{u1}.tombstone"), u2.to_owned(), format!("{u2}.deleted"), "notauuid.png".into()] {
+                std::fs::write(res.join(f), b"x").unwrap();
+            }
+            for p in [a, b] {
+                std::fs::write(t.0.join(d).join(format!("{p}.staleresources")), b"").unwrap();
+            }
+            t
+        };
+        let page = crate::images::page_with(&[([7; 16], u1.to_owned())], &[]);
+        let t = setup(Some(page.clone()));
+        let entries = crate::library::load(&t.0);
+        cleanup_stale_resources(&t.0, &entries);
+        let res = t.0.join(d).join(a);
+        assert!(res.join(u1).exists() && !res.join(format!("{u1}.tombstone")).exists(), "referenced: kept, tombstone cleared");
+        assert!(!res.join(u2).exists() && !res.join(format!("{u2}.deleted")).exists());
+        assert_eq!(std::fs::read(res.join(format!("{u2}.tombstone"))).unwrap(), b"", "unreferenced: an empty tombstone");
+        assert!(res.join("notauuid.png").exists());
+        assert!(!t.0.join(d).join(format!("{a}.staleresources")).exists(), "live page: marker cleared");
+        assert!(t.0.join(d).join(format!("{b}.staleresources")).exists(), "deleted page: marker kept");
+
+        // A conflict copy of the page: nothing is touched.
+        let t = setup(Some(page));
+        std::fs::write(t.0.join(d).join(format!("{a}.rm.remote")), b"x").unwrap();
+        cleanup_stale_resources(&t.0, &crate::library::load(&t.0));
+        assert!(t.0.join(d).join(a).join(u2).exists() && t.0.join(d).join(format!("{a}.staleresources")).exists());
+
+        // A .rm that does not parse lists no images, so every candidate goes (as in the app).
+        let t = setup(Some(b"garbage".to_vec()));
+        cleanup_stale_resources(&t.0, &crate::library::load(&t.0));
+        assert!(!t.0.join(d).join(a).join(u1).exists() && !t.0.join(d).join(a).join(u2).exists());
+
+        // A marker under a collection that sorts first stops the chain before D.
+        let t = setup(None);
+        std::fs::write(t.0.join(format!("{coll}.metadata")), br#"{"visibleName":"c","type":"CollectionType","lastModified":"1"}"#).unwrap();
+        std::fs::create_dir_all(t.0.join(coll)).unwrap();
+        std::fs::write(t.0.join(coll).join(format!("{a}.staleresources")), b"").unwrap();
+        cleanup_stale_resources(&t.0, &crate::library::load(&t.0));
+        assert!(t.0.join(d).join(a).join(u2).exists(), "D was never reached");
     }
 
     fn library() -> (tempdir::Dir, [u8; 16]) {
