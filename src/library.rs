@@ -869,9 +869,8 @@ pub mod edit {
     /// (ensureDocumentRendererAvailable FUN_140560130), and the writer falls back to the v1
     /// fields, whose constructor default for originalPageCount is -1 (FUN_14064f3c0 +0x408,
     /// FUN_140663050). Its pages come with the first unlocked load (`set_pdf_pages`). Any other
-    /// failure removes the copy ("Failed to read imported document"). `source` stays "" (the file dialog and drops pass no options). Not done:
-    /// the free-space check (FUN_14049f9f0: the library folder must have more than 512 MiB
-    /// free, else "Not enough free space to download"; docs/traces/import.md). documentMetadata is
+    /// failure removes the copy ("Failed to read imported document"). `source` stays "" (the file dialog and drops pass no options). The
+    /// free-space check (FUN_14049f9f0) runs first, in import_files. documentMetadata is
     /// written as `{}` when the PDF has neither title nor author (inferred).
     pub fn import_pdf(dir: &Path, file: &Path, parent: &str, visual_name: &str) -> Result<String> {
         ensure!(file.exists(), "Dropped non-existent file");

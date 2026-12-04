@@ -140,6 +140,9 @@ async fn send(api: &mut Api, lang: &str, strokes: &[Stroke]) -> Sent {
             }
             continue;
         }
+        if crate::api::redirect_refused(status) {
+            return Sent::Transport(3);
+        }
         return match r.text().await {
             Ok(t) => Sent::Reply(status, t),
             // After the status line any failure is http::Error 5, and setNetworkError drops

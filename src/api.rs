@@ -158,7 +158,9 @@ fn json_body(rb: reqwest::RequestBuilder, body: &Value) -> reqwest::RequestBuild
 
 impl Api {
     pub fn new(cloud: Cloud, device_id: String, device_token: Option<String>) -> Result<Self> {
-        let http = reqwest::Client::builder().user_agent(user_agent()).build()?;
+        // Qt's own redirect policy is off (setRedirectPolicy(0), FUN_140329200); http's
+        // handleRedirect decides, and these requests keep the Request default, mode 0.
+        let http = reqwest::Client::builder().user_agent(user_agent()).redirect(reqwest::redirect::Policy::none()).build()?;
         Ok(Self { http, cloud, device_id, device_token, user: None, webapp: None, shared: None, refresh: None })
     }
 
@@ -252,6 +254,7 @@ impl Api {
         }
         let body = json!({"deviceID": self.device_id, "deviceDesc": desc, "code": code, "secret": ""});
         let (status, text, err) = match json_body(self.http.post(u), &body).send().await {
+            Ok(r) if redirect_refused(r.status().as_u16()) => (None, String::new(), Some(3)),
             Ok(r) => {
                 let status = r.status().as_u16();
                 match r.text().await {
@@ -311,6 +314,7 @@ impl Api {
         log::info!("POSTing user/new request");
         let r = self.http.post(u).bearer_auth(dt).send().await?;
         let status = r.status().as_u16();
+        ensure!(!redirect_refused(status), "{}", http_error_text(3));
         let migrate = r.headers().contains_key("rm-migrate-auth-v2");
         Ok((status, r.text().await?, migrate))
     }
@@ -485,6 +489,15 @@ pub enum Pairing {
     Failed { result: LoginResult, message: String },
 }
 
+/// handleRedirect (FUN_14031ef20) for a request in the Request constructor's redirect mode 0
+/// (FUN_1403041f0 zeroes +0x4c): any 3xx but 304 fails the reply with http::Error 3 and no
+/// status. Only the sync blob, root hash and schema jobs set mode 2 (FUN_1403051a0), which
+/// follows 302 and 303 (sync.rs). Observed in the disassembly; the decompile drops the mode 0
+/// branch.
+pub fn redirect_refused(status: u16) -> bool {
+    (300..400).contains(&status) && status != 304
+}
+
 /// http::Error text (FUN_140309410).
 pub fn http_error_text(code: u8) -> &'static str {
     match code {
@@ -646,6 +659,30 @@ mod tests {
         assert!(e.is_timeout());
         assert_eq!(net_error(&e.into()), 10);
         drop(l);
+    }
+
+    /// A request in the default redirect mode does not follow a 302: the reply is http::Error 3
+    /// with no status, so pairing shows "Redirection error" (FUN_14031ef20).
+    #[tokio::test]
+    async fn device_new_does_not_follow_a_redirect() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = c.read(&mut buf).unwrap();
+            let reply = format!("HTTP/1.1 302 Found\r\nlocation: http://{addr}/again\r\ncontent-length: 0\r\n\r\n");
+            c.write_all(reply.as_bytes()).unwrap();
+            l.set_nonblocking(true).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            l.accept().is_ok()
+        });
+        let mut a = Api::new(Cloud::Bench(base), "d".into(), None).unwrap();
+        let out = a.device_new("abcdefgh", "desktop-windows").await;
+        assert!(matches!(&out, Pairing::Failed { result: LoginResult::Ok, message } if message == "Redirection error"), "{out:?}");
+        assert!(!server.join().unwrap(), "the client followed the redirect");
     }
 
     #[tokio::test]

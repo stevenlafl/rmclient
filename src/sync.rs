@@ -33,8 +33,9 @@ const RETRY_AFTER_MAX: u64 = 180;
 /// Inferred: the app's per-request attempt limit and its delay without Retry-After were not
 /// traced (the request carries a retry policy at +0x48, not a count).
 const MAX_RETRIES: u32 = 3;
-/// handleRedirect FUN_14031ef20.
-const MAX_REDIRECTS: u32 = 5;
+/// handleRedirect FUN_14031ef20 pushes each Location onto a list that starts empty and follows
+/// only while the list holds at most 4 (cmp $0x4 at 0x14031f0c1), so the 5th redirect fails.
+const MAX_REDIRECTS: u32 = 4;
 
 /// NetworkJob::requestFailed's ErrorCode for a failed reply (sync.md, Errors).
 #[derive(Debug, Clone, PartialEq, Eq)]
