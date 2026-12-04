@@ -258,8 +258,11 @@ impl Auth {
             log::warn!("Device token rejected ({status}); the app would log out and delete this device. Not done on the real cloud.");
             self.refreshing = false;
         } else if status == 401 || status == 403 {
+            // ILogout::logout on +0x10 (FUN_14007e700, vtable 0x140ffb798 slot 1): only
+            // Authentication::logout. The library, the sync helper and Screen Share stay, as
+            // loggedOutFromCloud has no handler (sync-cloud.md row 12).
             log::info!("Device token timed out");
-            self.logout().await;
+            self.auth_logout().await;
             self.refreshing = false;
         } else {
             self.try_retry();
@@ -309,6 +312,11 @@ impl Auth {
             }
             Err(e) => log::warn!("{e:#}"),
         }
+        self.auth_logout().await;
+    }
+
+    /// Authentication::logout (FUN_14007cde0): the tokens, loggedInChanged and device/delete.
+    async fn auth_logout(&mut self) {
         let old = self.api.device_token.take();
         self.profile.device_token = None;
         if let Err(e) = store::save(&self.cloud, &self.profile) {

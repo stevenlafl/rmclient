@@ -1126,6 +1126,9 @@ impl App {
                 self.settings.hide();
                 self.library = library::Library::with_settings();
                 // Logout clears the library on disk (auth.rs); drop the old user's entries too.
+                // APPROX: a 401/403 on user/new runs only Authentication::logout, which leaves
+                // the library, exports and sync helper alone; this one event resets the UI for
+                // both (ISSUES.md Sync).
                 self.entries.clear();
                 self.dialog = None;
             }

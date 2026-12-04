@@ -175,3 +175,34 @@ async fn logout_clears_the_token_stops_the_engine_and_deletes_the_device() {
     let mut api = Api::new(Cloud::Bench(base.clone()), "login-out".into(), Some(token)).unwrap();
     assert_eq!(api.user_new().await.unwrap().0, 401);
 }
+
+/// A 401 on user/new runs only Authentication::logout (FUN_14007e700 through vtable 0x140ffb798
+/// slot 1): the tokens go and device/delete is sent, but the library and tree.json stay and the
+/// engine is not stopped, unlike a Logout.
+#[tokio::test]
+async fn a_rejected_device_token_logs_out_without_clearing_the_library() {
+    let base = bench().await;
+    let mut s = start(&base, fresh("login-401"));
+    s.req.send(Request::Login(otc(&base).await)).unwrap();
+    while !matches!(s.next().await, Event::UserToken(_)) {}
+    drop(s);
+    let token = store::load(&Cloud::Bench(base.clone())).unwrap().device_token.unwrap();
+    let mut api = Api::new(Cloud::Bench(base.clone()), "login-401".into(), Some(token.clone())).unwrap();
+    api.device_delete(&token).await.unwrap();
+    let data = store::data_dir(&Cloud::Bench(base.clone())).unwrap();
+    std::fs::create_dir_all(data.join("library")).unwrap();
+    std::fs::write(data.join("library/doc.metadata"), b"{}").unwrap();
+    std::fs::write(data.join("tree.json"), b"{}").unwrap();
+
+    let p = Profile { device_id: "login-401".into(), device_token: Some(token), user_token: None };
+    let mut s = start(&base, p);
+    loop {
+        if s.next().await == Event::LoggedOut {
+            break;
+        }
+    }
+    assert!(data.join("tree.json").exists() && data.join("library/doc.metadata").exists());
+    assert!(!s.switches.lock().unwrap().contains(&false), "the engine was stopped");
+    let p = store::load(&Cloud::Bench(base.clone())).unwrap();
+    assert!(p.device_token.is_none() && p.user_token.is_none());
+}
