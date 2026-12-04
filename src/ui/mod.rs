@@ -300,7 +300,7 @@ pub struct App {
     /// `export:<id>` selects it and opens the Export dialog instead; `select:<id>` only selects
     /// its tile; `view-export:<id>` opens it and then Export (page mode); `overview:<id>` opens
     /// it and its page overview with page 1 selected; `overview-dup:<id>` then duplicates that
-    /// page and `overview-delete:<id>` asks to delete it.
+    /// page and `overview-delete:<id>` asks to delete it. `settings` opens the Settings sheet.
     auto_open: Option<String>,
 }
 
@@ -1390,7 +1390,10 @@ impl App {
     fn main_window(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let hook = self.auto_open.clone();
-        if let Some(h) = hook {
+        if hook.as_deref() == Some("settings") {
+            self.auto_open = None;
+            self.settings.show();
+        } else if let Some(h) = hook {
             let (mode, id) = match h.split_once(':') {
                 Some((m @ ("export" | "select" | "view-export" | "overview" | "overview-dup" | "overview-delete"), i)) => (m, i.to_owned()),
                 _ => ("open", h.clone()),

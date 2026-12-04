@@ -299,9 +299,28 @@ fn cell_row(ui: &mut egui::Ui, label: &str, status: &str) -> bool {
     let fill = if resp.hovered() { Color32::from_rgb(0xe7, 0xe1, 0xd5) } else { pal().gray6 };
     ui.painter().rect_filled(rect, 4.0, fill);
     let font = egui::FontId::proportional(16.0);
-    ui.painter().text(rect.left_center() + Vec2::new(16.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), pal().dark);
+    let label_rect = ui.painter().text(rect.left_center() + Vec2::new(16.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), pal().dark);
+    let room = rect.right() - 16.0 - (label_rect.right() + 24.0);
+    let status = fit_from_left(ui, status, &font, room);
     ui.painter().text(rect.right_center() - Vec2::new(16.0, 0.0), egui::Align2::RIGHT_CENTER, status, font, pal().dark);
     resp.clicked()
+}
+
+/// `text` as is when it fits in `room` points, else its end after "…", so a long folder path
+/// keeps its last parts and never runs into the row's label.
+fn fit_from_left(ui: &egui::Ui, text: &str, font: &egui::FontId, room: f32) -> String {
+    let width = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_owned(), font.clone(), Color32::BLACK).size().x);
+    if width(text) <= room {
+        return text.to_owned();
+    }
+    let mut start = 0;
+    for (i, _) in text.char_indices().skip(1) {
+        start = i;
+        if width(&format!("…{}", &text[i..])) <= room {
+            break;
+        }
+    }
+    format!("…{}", &text[start..])
 }
 
 /// InfoMessage: a gray6 box with a bold title and a message.
@@ -635,5 +654,11 @@ mod tests {
         assert!(t.iter().any(|x| x == "Windows fonts") && t.iter().any(|x| x == "Not set"), "{t:?}");
         v.windows_fonts = "/fonts/here";
         assert!(general_texts(&v).iter().any(|x| x == "/fonts/here"));
+        // A real folder path is wider than the row: it keeps its end, after an ellipsis.
+        let long = "/home/someone/.local/share/wineprefixes/windows-11/drive_c/windows/Fonts";
+        v.windows_fonts = long;
+        let t = general_texts(&v);
+        let shown = t.iter().find(|x| x.starts_with('…')).unwrap_or_else(|| panic!("{t:?}"));
+        assert!(long.ends_with(&shown['…'.len_utf8()..]) && shown.len() < long.len(), "{shown}");
     }
 }
