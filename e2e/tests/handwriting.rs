@@ -110,3 +110,15 @@ async fn no_tasks_and_no_text_are_errors() {
     let out = run(&mut api, "en_US", tasks(1), true, |_| {}).await.unwrap();
     assert_eq!((out.status, out.error), (Status::Error, ConvertError::NoText));
 }
+
+#[tokio::test]
+async fn no_reply_at_all_is_a_network_error() {
+    let (_b, mut api) = Bench::new().await;
+    // A loopback port nobody listens on: the request fails with no HTTP status.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    api.cloud = Cloud::Bench(url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap());
+    let out = run(&mut api, "en_US", tasks(1), true, |_| {}).await.unwrap();
+    assert_eq!((out.status, out.error), (Status::Error, ConvertError::NetworkError));
+}

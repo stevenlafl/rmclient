@@ -6,14 +6,16 @@ fn stroke(top: f32, bottom: f32) -> Stroke {
 
 #[test]
 fn the_body_is_compact_sorted_and_truncates_toward_zero() {
-    let s = Stroke { points: vec![(-1.25, 2.99), (702.0, -0.04)] };
+    // 0.7f is 0.69999998..., widened to double before the multiply (cvtps2pd, mulsd, cvttsd2si
+    // at 0x1401a56a9), so it gives 6; a float multiply would round to 7.0 and give 7.
+    let s = Stroke { points: vec![(-1.25, 2.99), (702.0, -0.04), (0.7, 0.7)] };
     assert_eq!(
         body("en_US", &[&s]),
         concat!(
             r#"{"configuration":{"export":{"jiix":{"strokes":false,"text":{"chars":false,"words":true}}},"#,
             r#""lang":"en_US","raw-content":{"recognition":{"shape":false,"text":true}}},"#,
             r#""contentType":"Raw Content","height":18720,"#,
-            r#""strokeGroups":[{"strokes":[{"x":[-12,7020],"y":[29,0]}]}],"#,
+            r#""strokeGroups":[{"strokes":[{"x":[-12,7020,6],"y":[29,0,6]}]}],"#,
             r#""width":14040,"xDPI":2280,"yDPI":2280}"#
         )
     );
