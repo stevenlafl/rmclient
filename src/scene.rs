@@ -381,17 +381,40 @@ impl Doc {
     /// docs/traces/document-open.md section 5) with whatever did load.
     pub fn page(&self, i: usize) -> (Page, Option<String>) {
         let mut err = None;
+        // Opened first, since a legacy page takes its size; its error still wins.
+        let mut pdf_err = None;
+        let pdf = match (self.source_index(i), &self.pdf) {
+            (Some(n), Some(b)) => match crate::pdf::OpenPage::open(b.clone(), n, self.password.as_deref()) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    pdf_err = Some(format!("{e:#}"));
+                    None
+                }
+            },
+            _ => None,
+        };
         let scene = self.pages.get(i).and_then(|(pid, _)| {
             let bytes = match self.pending.get(pid) {
                 Some(b) => b.clone(),
                 None => std::fs::read(self.dir.join(&self.id).join(format!("{pid}.rm"))).ok()?,
             };
-            // A legacy notebook page goes through the app's migration (lines_legacy::scene_file).
-            // One on a PDF or EPUB page takes the external path, which is not built.
+            // A legacy page goes through the app's migration (lines_legacy::scene_file) at the
+            // size migratePage passes: the PDF page's scene size, 1404 x 1872 for an EPUB page,
+            // else the notebook's.
             let read = match crate::lines_legacy::legacy_version(&bytes) {
-                Some(_) if self.source_index(i).is_none() => crate::lines_legacy::read(&bytes)
-                    .and_then(|p| crate::lines_legacy::scene_file(&p, crate::export::is_landscape(&self.dir, &self.id))),
-                _ => crate::lines::File::read(&bytes),
+                Some(_) => {
+                    let size = match (self.source_index(i), &pdf) {
+                        (Some(_), Some(p)) => Some(p.scene_size()),
+                        (Some(_), None) if self.is_epub => Some(crate::lines_legacy::notebook_size(false)),
+                        (Some(_), None) => None,
+                        (None, _) => Some(crate::lines_legacy::notebook_size(crate::export::is_landscape(&self.dir, &self.id))),
+                    };
+                    match size {
+                        Some(size) => crate::lines_legacy::read(&bytes).and_then(|p| crate::lines_legacy::scene_file(&p, size)),
+                        None => Err(anyhow::anyhow!("legacy page {pid} has no source page size")),
+                    }
+                }
+                None => crate::lines::File::read(&bytes),
             };
             match read {
                 Ok(f) => {
@@ -410,16 +433,9 @@ impl Doc {
         } else {
             None
         };
-        let pdf = match (self.source_index(i), &self.pdf) {
-            (Some(n), Some(b)) => match crate::pdf::OpenPage::open(b.clone(), n, self.password.as_deref()) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    err = Some(format!("{e:#}"));
-                    None
-                }
-            },
-            _ => None,
-        };
+        if pdf_err.is_some() {
+            err = pdf_err;
+        }
         // The template is loaded once the page's paper size is known (FUN_140558ea0 sets the
         // size, then FUN_140562980 loads the page and its template).
         let paper = scene.as_ref().map(|s| s.paper()).unwrap_or(DEFAULT_PAPER);

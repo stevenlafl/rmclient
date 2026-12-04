@@ -140,24 +140,32 @@ fn read_line(r: &mut R, version: u32, page_points: u64) -> Result<Line> {
     Ok(Line { tool, color, thickness_scale, starting_length, points: Points::V1(v1).v2() })
 }
 
-/// The version 6 scene the app makes of a legacy notebook page (not one on a PDF or EPUB
-/// page): FUN_140a817a0 appends each kept line to its layer with the next clock ID (left the
-/// previous item, right 0), one layer group per layer past the first, then migratePage
-/// (FUN_1405648a0) runs migrateFromOrientation (FUN_1408a8490) with the notebook's size:
-/// 1404 x 1872 Vertical, or 1872 x 1404 Horizontal for a landscape document. That transform is
-/// scale(1 / s), then translate, then (Horizontal) rotate by 90, and each line takes it through
-/// FUN_140b3d4d0: points mapped, thickness and width times sqrt|det|, direction kept
-/// (docs/traces/formats.md row 10). Built for drawing: the IDs' author and the layer label are
-/// not traced, so this is not what the app would write.
-pub fn scene_file(page: &Page, landscape: bool) -> Result<crate::lines::File> {
+/// The size migratePage (FUN_1405648a0) passes for a page: a notebook page 1404 x 1872, or
+/// 1872 x 1404 in a landscape document; a page on a PDF page its scene size (PdfRenderer's slot
+/// +0xb8, points x 227/72); an EPUB page 1404 x 1872 (EPubRenderer). Vertical when the width is
+/// at most the height (lines-format.md, Legacy versions 3 to 5).
+pub fn notebook_size(landscape: bool) -> (f64, f64) {
+    if landscape { (1872.0, 1404.0) } else { (1404.0, 1872.0) }
+}
+
+/// The version 6 scene the app makes of a legacy page: the scene reset (FUN_1408a5060) leaves
+/// layer 1 as node 0:11 and group item 0:13; FUN_140a817a0 appends each kept line to its layer
+/// with the next clock ID, author 0, from 0:14 (left the previous item, right 0), and each
+/// further layer takes a node then a group item (parent 0:1, empty label). migratePage then runs
+/// migrateFromOrientation (FUN_1408a8490) with `size`: scale(1 / s), translate, and for a
+/// Horizontal size a rotation by 90, taking one more ID, M; each line takes it through
+/// FUN_140b3d4d0 (points mapped, thickness and width times sqrt|det|, direction kept) and M as
+/// its last change ID (docs/traces/formats.md row 10). Built for drawing; the bytes the app
+/// would write differ in block order, the authors table and SceneInfo.
+pub fn scene_file(page: &Page, size: (f64, f64)) -> Result<crate::lines::File> {
     use crate::lines::{Block, BlockBody, Group, Id, Item, ItemValue, Line as L, MoveParent, Sub, TreeMove, TreeNode};
-    let size = if landscape { (1872.0, 1404.0) } else { (1404.0, 1872.0) };
-    let (rw, rh) = if size.0 > size.1 { (1872.0, 1404.0) } else { (1404.0, 1872.0) };
+    let horizontal = size.0 > size.1;
+    let (rw, rh) = if horizontal { (1872.0, 1404.0) } else { (1404.0, 1872.0) };
     let s = if rw / rh <= size.0 / size.1 { rw / size.0 } else { rh / size.1 };
     let k = 1.0 / s;
     let map = |x: f64, y: f64| -> (f64, f64) {
         let (x, y) = (x * k, y * k);
-        if landscape {
+        if horizontal {
             let y = y - size.0 * 0.5;
             (-y, x)
         } else {
@@ -166,12 +174,14 @@ pub fn scene_file(page: &Page, landscape: bool) -> Result<crate::lines::File> {
     };
     let mut f = crate::lines::File::read(&crate::pageedit::blank_page(&[0; 16], "Layer 1"))?;
     let block = |tag: u8, version: u8, min_version: u8, body: BlockBody| Block { tag, version, min_version, extra_header: Vec::new(), body };
-    let mut clock = 16u64;
+    let mut clock = 13u64;
     let mut tick = || {
         clock += 1;
-        Id { author: 1, counter: clock }
+        Id { author: 0, counter: clock }
     };
     let root = Id { author: 0, counter: 1 };
+    // The line blocks, to stamp with M once every ID is taken.
+    let mut pending = Vec::new();
     let mut last_group = Id { author: 0, counter: 13 };
     for (n, lines) in page.scene_layers().into_iter().enumerate() {
         let layer = if n == 0 {
@@ -189,6 +199,7 @@ pub fn scene_file(page: &Page, landscape: bool) -> Result<crate::lines::File> {
         let mut left = Id::default();
         for l in lines {
             let id = tick();
+            pending.push(f.blocks.len());
             let points = l
                 .points
                 .iter()
@@ -206,12 +217,18 @@ pub fn scene_file(page: &Page, landscape: bool) -> Result<crate::lines::File> {
                 points: Some(Sub { v: Points::V2(points), extra: vec![] }),
                 last_change_id: None,
                 move_id: None,
-                argb: None,
+                argb: (l.color == 9).then_some(0xff000000),
                 source_id: None,
             };
             let item = Item { parent: Some(layer), id: Some(id), left: Some(left), right: Some(Id::default()), deleted_length: None, value: Some(Sub { v: ItemValue::Line(line), extra: vec![] }), extra: vec![] };
             f.blocks.push(block(0x05, 2, 2, BlockBody::Item(item)));
             left = id;
+        }
+    }
+    let m = tick();
+    for i in pending {
+        if let BlockBody::Item(Item { value: Some(Sub { v: ItemValue::Line(l), .. }), .. }) = &mut f.blocks[i].body {
+            l.last_change_id = Some(m);
         }
     }
     Ok(f)
@@ -629,7 +646,7 @@ mod tests {
         line(&mut b, 5, 2, 1);
         let page = read(&b).unwrap();
         let drawn = |landscape: bool| {
-            let scene = crate::scene::Scene::from_file(&scene_file(&page, landscape).unwrap());
+            let scene = crate::scene::Scene::from_file(&scene_file(&page, notebook_size(landscape)).unwrap());
             let mut out = Vec::new();
             scene.walk(&mut |v, _| {
                 if let crate::lines::ItemValue::Line(l) = v
@@ -643,6 +660,37 @@ mod tests {
         let w = page.layers[0][0].points[0].width;
         assert_eq!(drawn(false), vec![(15, vec![(-702.0, 2.0, w), (-701.0, 2.0, w)]), (2, vec![(-702.0, 2.0, w)])]);
         assert_eq!(drawn(true), vec![(15, vec![(934.0, 0.0, w), (934.0, 1.0, w)]), (2, vec![(934.0, 0.0, w)])]);
+    }
+
+    /// On a US Letter PDF page (612 x 792 pt) the scale is 1404 / scene width and the origin moves
+    /// to -W/2; lines take IDs 0:14 up, author 0, and M (the next ID) as their last change.
+    #[test]
+    fn a_pdf_page_scales_to_its_scene_size() {
+        let mut b = header(5);
+        b.extend(1i32.to_le_bytes());
+        b.extend(1i32.to_le_bytes());
+        line(&mut b, 5, 15, 2);
+        let page = read(&b).unwrap();
+        let size = (612.0 * crate::pdf::SCENE_PER_POINT, 792.0 * crate::pdf::SCENE_PER_POINT);
+        let f = scene_file(&page, size).unwrap();
+        let line = f
+            .blocks
+            .iter()
+            .find_map(|b| match &b.body {
+                crate::lines::BlockBody::Item(i) => match &i.value {
+                    Some(crate::lines::Sub { v: crate::lines::ItemValue::Line(l), .. }) => Some((i.id, l.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        let id = |c| Some(crate::lines::Id { author: 0, counter: c });
+        assert_eq!((line.0, line.1.last_change_id), (id(14), id(15).unwrap().into()));
+        let k = size.0 / 1404.0;
+        let Some(crate::lines::Sub { v: Points::V2(p), .. }) = &line.1.points else { panic!() };
+        assert_eq!(p[0].x, (0.0 * k - size.0 / 2.0) as f32);
+        assert_eq!(p[0].y, (2.0 * k) as f32);
+        assert_eq!(line.1.thickness_scale, Some(2.0 * k));
     }
 
     #[test]
