@@ -767,7 +767,10 @@ impl App {
     }
 
     /// Runs a library edit, reloads the entries and asks for a sync run so the change goes up.
-    /// When the app syncs after a local edit was not traced (inferred: soon after).
+    /// The app's edit methods set the entry's store-on-unlock flag; the unlock runs
+    /// storeChangesAndUpload, whose 0 ms entryUploadTimer emits Entry::uploadRequested, which
+    /// Backend and Library forward as entryUploadRequested(id) to requestEntrySync
+    /// (docs/traces/document-open.md 4). So an edit is synced on the next event-loop pass.
     fn edit(&mut self, what: &str, f: impl FnOnce(&std::path::Path, &[crate::library::Entry]) -> anyhow::Result<()>) {
         let Some(dir) = self.library_dir.clone() else { return };
         if !self.writable {
@@ -785,7 +788,7 @@ impl App {
         self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
         self.library_notifications(&before);
         // An entry sync for the entries the edit changed, added or removed (requestEntrySync
-        // FUN_140137620; that the app asks one per library edit is inferred, see ISSUES.md).
+        // FUN_140137620, reached through entryUploadRequested as above).
         let mut ids: Vec<String> = self.entries.iter().filter(|e| !before.contains(e)).map(|e| e.id.clone()).collect();
         ids.extend(before.iter().filter(|b| !self.entries.iter().any(|e| e.id == b.id)).map(|b| b.id.clone()));
         if let Some(tx) = self.sync_kick.as_ref().and_then(|k| k.lock().unwrap().clone())
