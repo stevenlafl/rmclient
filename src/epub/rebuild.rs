@@ -251,27 +251,9 @@ fn lay_out(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, book_css:
     let (mut first_block, mut first_page) = (0, 0);
     for idref in &book.spine {
         let href = book.manifest.get(idref).map(|i| i.href.clone()).unwrap_or_default();
-        let Some(bytes) = book.archive.open(&href) else {
-            log::warn!("Missing file {href} referenced in TOC");
-            continue;
-        };
-        let mut resource = |p: &str| book.archive.open(p).map(<[u8]>::to_vec);
-        let mut lb = load::Book { stylesheets: &styles.list, page, resource: &mut resource };
-        let loaded = match load::load(bytes, &href, &mut lb) {
-            Ok(l) => l,
-            Err(LoadError::Failed(e)) => {
-                log::warn!("Parsing EPub failed {e}");
-                continue;
-            }
-            Err(LoadError::UnsupportedEncoding) => return Err(anyhow!("{href}: an encoding the app's Qt decodes with ICU")),
-        };
-        let html = String::from_utf8(loaded.html).context("writer output")?;
-        let res = Resources { base: Url::parse(&href), styles: &styles };
-        let metrics = qtext::css_glue::AppMetrics::new(base_db().context("app fonts")?);
-        let mut doc = qtext::app::build_document(&html, &res, &settings, Box::new(metrics)).map_err(|e| anyhow!("{href}: setHtml: {e:?}"))?;
-        doc.image_sizes = image_sizes(&doc, book, &href, &loaded.svgs, page).map_err(|e| anyhow!("{href}: {e}"))?;
-        let layout = qtext::layout::layout(&doc, &mut db);
-        observe(&Chapter { href: &href, html: &html, doc: &doc, layout: &layout, stylesheets: &styles.by_href, fonts: &styles.font_paths, db: &db });
+        let Some(c) = chapter(book, &href, &settings, &styles, page, base_db, &mut db)? else { continue };
+        let (doc, layout) = (c.doc, c.layout);
+        observe(&Chapter { href: &href, html: &c.html, doc: &doc, layout: &layout, stylesheets: &styles.by_href, fonts: &styles.font_paths, db: &db });
         let layout = layout.map_err(|e| anyhow!("{href}: layout: {e:?}"))?;
         let block_count = doc.blocks.len() as i32;
         let page_count = layout.page_count;
@@ -294,6 +276,61 @@ fn lay_out(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, book_css:
         first_page += page_count;
     }
     Ok(index)
+}
+
+/// A spine item loaded and laid out: what setHtml got, the document and its layout.
+struct Loaded {
+    html: String,
+    doc: qtext::document::Document,
+    layout: std::result::Result<qtext::layout::DocumentLayout, qtext::layout::Unsupported>,
+}
+
+/// One spine item through FUN_140712990's load, setHtml and layout. None when the item is
+/// skipped as the app skips it (a missing file, a parse failure), with the app's warning.
+fn chapter(book: &Book, href: &str, settings: &qtext::app::Settings, styles: &Styles, page: Page, base_db: &dyn Fn() -> std::io::Result<FontDb>, db: &mut FontDb) -> Result<Option<Loaded>> {
+    let Some(bytes) = book.archive.open(href) else {
+        log::warn!("Missing file {href} referenced in TOC");
+        return Ok(None);
+    };
+    let mut resource = |p: &str| book.archive.open(p).map(<[u8]>::to_vec);
+    let mut lb = load::Book { stylesheets: &styles.list, page, resource: &mut resource };
+    let loaded = match load::load(bytes, href, &mut lb) {
+        Ok(l) => l,
+        Err(LoadError::Failed(e)) => {
+            log::warn!("Parsing EPub failed {e}");
+            return Ok(None);
+        }
+        Err(LoadError::UnsupportedEncoding) => return Err(anyhow!("{href}: an encoding the app's Qt decodes with ICU")),
+    };
+    let html = String::from_utf8(loaded.html).context("writer output")?;
+    let res = Resources { base: Url::parse(href), styles };
+    let metrics = qtext::css_glue::AppMetrics::new(base_db().context("app fonts")?);
+    let mut doc = qtext::app::build_document(&html, &res, settings, Box::new(metrics)).map_err(|e| anyhow!("{href}: setHtml: {e:?}"))?;
+    doc.image_sizes = image_sizes(&doc, book, href, &loaded.svgs, page).map_err(|e| anyhow!("{href}: {e}"))?;
+    let layout = qtext::layout::layout(&doc, db);
+    Ok(Some(Loaded { html, doc, layout }))
+}
+
+/// One fragment as the worker's renderer lays it out to draw (loadFragment FUN_1406e8340 with
+/// the context of display_with: no book stylesheets or fonts).
+pub struct Display {
+    pub doc: qtext::document::Document,
+    pub layout: qtext::layout::DocumentLayout,
+    pub db: FontDb,
+}
+
+/// The fragment at `href` laid out as display_with lays it out. None when the app would find no
+/// such item to load.
+pub fn display_chapter(book: &Book, href: &str, base_db: &dyn Fn() -> std::io::Result<FontDb>) -> Result<Option<Display>> {
+    let settings = qtext::app::Settings {
+        direction: language_direction(book.metadata.get("language").map_or("", String::as_str)),
+        ..Default::default()
+    };
+    let styles = Styles { by_url: Vec::new(), list: Vec::new(), by_href: Vec::new(), font_paths: Vec::new() };
+    let mut db = base_db().context("app fonts")?;
+    let Some(c) = chapter(book, href, &settings, &styles, Page::DESKTOP, base_db, &mut db)? else { return Ok(None) };
+    let layout = c.layout.map_err(|e| anyhow!("{href}: layout: {e:?}"))?;
+    Ok(Some(Display { doc: c.doc, layout, db }))
 }
 
 #[cfg(test)]

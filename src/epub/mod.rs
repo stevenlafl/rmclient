@@ -10,6 +10,7 @@ pub mod imagesize;
 pub mod index;
 pub mod load;
 pub mod matcher;
+pub mod pages;
 pub mod path;
 pub mod rebuild;
 pub mod svg;

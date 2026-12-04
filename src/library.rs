@@ -963,9 +963,7 @@ pub mod edit {
     /// rebuilt and written to `<id>.epubindex`, the title replacing the name, and the paginated
     /// page count stored as the worker's first load would. Not like the app: a book qtext cannot
     /// lay out the way Qt would (an unported layout feature), or no app fonts to lay out with,
-    /// fails the import instead of storing a page count that would differ; and the page 0
-    /// thumbnail is only the book's cover image (thumbs::extract_cover), since a book without
-    /// one needs its page 0 drawn, which is not wired yet.
+    /// fails the import instead of storing a page count that would differ.
     pub fn import_epub(dir: &Path, file: &Path, parent: &str, visual_name: &str) -> Result<String> {
         use crate::epub::{book, rebuild};
         ensure!(file.exists(), "Dropped non-existent file");
@@ -983,20 +981,7 @@ pub mod edit {
             .and_then(|b| book::Archive::from_zip(&b))
             .and_then(|a| book::Book::open(a).map_err(|e| anyhow::anyhow!("The document was not loaded: {e}")));
         let b = opened.map_err(fail)?;
-        let qrc = crate::text::resources_dir();
-        let index = match &qrc {
-            Some(q) => {
-                let sys = crate::store::load_settings().windows_fonts.map(std::path::PathBuf::from);
-                rebuild::rebuild(&b, &|| {
-                    let mut db = qtext::fontdb::FontDb::app_fonts(q, qtext::font::Mode::B, qtext::fontdb::Platform::Wine)?;
-                    if let Some(d) = &sys {
-                        db.add_system_dir(d)?;
-                    }
-                    Ok(db)
-                })
-            }
-            None => Err(anyhow::anyhow!("no app fonts to lay the book out with")),
-        };
+        let index = crate::epub::pages::app_fonts().and_then(|fonts| rebuild::rebuild(&b, &fonts));
         let index = index.map_err(fail)?;
         crate::sync::write_atomic(&dir.join(format!("{id}.epubindex")), &index.write()).map_err(fail)?;
         let n = index.page_count();
@@ -1070,11 +1055,10 @@ pub mod edit {
         write_json(&dir.join(format!("{id}.metadata")), &m)?;
         set_pdf_pages(dir, &id, n as usize)?;
         // The page 0 StoreThumbnail request (FUN_14049dd90 sends it for every type): the book's
-        // cover when it has one. Without one the app draws page 0, which is not wired yet.
-        let cover = crate::thumbs::folder(dir, &id).join("cover.png");
-        match crate::thumbs::extract_cover(&dst, &cover) {
-            Ok(()) => log::info!("EPUB {id}: {n} pages"),
-            Err(e) => log::warn!("failed extracting cover: {e:#}; EPUB {id}: {n} pages, page 0 not drawn (not built)"),
+        // cover when it has one, else page 0 drawn (thumbs::generate).
+        log::info!("EPUB {id}: {n} pages");
+        if let Err(e) = crate::thumbs::generate(&crate::scene::Doc::open(dir, &id), 0) {
+            log::warn!("thumbnail of page 0: {e:#}");
         }
         store_size(dir, &id)?;
         log::info!("returning document");

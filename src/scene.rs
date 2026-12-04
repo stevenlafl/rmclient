@@ -368,10 +368,22 @@ impl Page {
     /// around it), the template, root text (not drawn yet), then the tree.
     pub fn draw(&self, tile: &mut Canvas, xf: Xform) -> anyhow::Result<()> {
         tile.px.fill(0xffffffff);
-        let bg = self.scene.as_ref().is_none_or(|s| s.background_visible);
-        if bg && let Some(p) = &self.pdf {
+        if self.background_visible() && let Some(p) = &self.pdf {
             p.render_tile(tile, xf)?;
         }
+        self.draw_over(tile, xf);
+        Ok(())
+    }
+
+    /// Whether the scene shows its background (the document page and the template).
+    pub fn background_visible(&self) -> bool {
+        self.scene.as_ref().is_none_or(|s| s.background_visible)
+    }
+
+    /// The phases after the paper: the template, root text, then the tree, over whatever the
+    /// tile already holds (white, or the document renderer's raster).
+    pub fn draw_over(&self, tile: &mut Canvas, xf: Xform) {
+        let bg = self.background_visible();
         if bg && let Some(t) = &self.template {
             let paper = self.scene.as_ref().map(|s| s.paper()).unwrap_or(DEFAULT_PAPER);
             t.draw(tile, xf, paper);
@@ -383,7 +395,6 @@ impl Page {
             }
             s.draw_tree(tile, xf);
         }
-        Ok(())
     }
 }
 

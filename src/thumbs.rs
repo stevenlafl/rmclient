@@ -47,8 +47,12 @@ fn scaled(w: usize, h: usize, tw: usize, th: usize, expand: bool) -> (usize, usi
 /// Draws page `index` and writes it as `<pageId>.png` through `<pageId>.tmp.png`
 /// (doGenerateThumbnail FUN_14055d170, document-open.md section 6). A page with a template name
 /// or content renders its scene at paper size (transposed for landscape) over its paper rect,
-/// or the PDF page when there is one, then scales smoothly with KeepAspectRatioByExpanding; any
-/// other page is the source page's raster fitted into the thumbnail size, or white. APPROX: the
+/// or the PDF or EPUB page when there is one, then scales smoothly with
+/// KeepAspectRatioByExpanding; any other page is the source page's raster fitted into the
+/// thumbnail size, or white. An imported EPUB's pages all have the "Blank" template (its
+/// `.pagedata` lines are empty, and the format 1 conversion gives those "Blank"), so they take
+/// the scene branch: the book page drawn at paper size (epub::pages::render), then scaled.
+/// APPROX: the
 /// app renders the scene with antialiasing off and rmclient's ink renderer has only the
 /// antialiased path; the smooth scale is a box filter. Root text bounds do not count as content
 /// yet (no root text layout of its rect).
@@ -62,11 +66,7 @@ pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
             Err(e) => log::warn!("failed extracting cover: {e:#}"),
         }
     }
-    // Every other EPUB thumbnail has the book's page as its picture (renderToImage, or the
-    // scene's background), and drawing that is not wired yet: write nothing, so no white file
-    // outlives the day it is.
-    anyhow::ensure!(!doc.is_epub, "EPUB page {index} not drawn (EPUB page drawing is not wired)");
-    let (pid, _) = doc.pages.get(index).with_context(|| format!("no page {index}"))?;
+    let (pid, redir) = doc.pages.get(index).with_context(|| format!("no page {index}"))?;
     let (page, err) = doc.page(index);
     if let Some(e) = err {
         log::debug!("thumbnail of {} page {index}: {e}", doc.id);
@@ -74,7 +74,53 @@ pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
     let template = doc.templates.get(index).map(|t| t.strip_suffix(" variant").unwrap_or(t)).unwrap_or("");
     let content = page.scene.as_ref().and_then(crate::export::content_bounds).is_some();
     let landscape = crate::export::is_landscape(&doc.dir, &doc.id);
-    let out = if !template.is_empty() || content {
+    // An EPUB page's source page through the renderer (renderToImage, slot 0x70) at `size`, with
+    // no offset and the size as the target; None for the renderer's null image or no source page.
+    let epub_page = |size: (u32, u32)| -> Result<Option<tiny_skia::Pixmap>> {
+        match redir {
+            Some(n) if *n >= 0 => crate::epub::pages::render(&doc.dir, &doc.id, i32::try_from(*n).unwrap_or(i32::MAX), size),
+            _ => Ok(None),
+        }
+    };
+    let out = if doc.is_epub && (!template.is_empty() || content) {
+        // The scene branch over the book's page. The scene's background image comes from the
+        // document renderer as for a PDF (document-open.md, Tiles step 1): the EPUB page drawn
+        // into the paper-size image, offset 0, target the page rect at the render scale (the
+        // renderer's 1404 x 1872 over a 1404-wide note rect, so scale 1; inferred from the PDF
+        // path, the EPUB background call itself was not read). begin draws it at (0, 0) over
+        // white, then the template, root text and ink follow, and the image is scaled smoothly
+        // to cover the thumbnail size. A landscape book page is not handled.
+        anyhow::ensure!(!landscape, "EPUB page {index}: a landscape page is not drawn");
+        let (pw, ph) = page.scene.as_ref().map(|s| s.paper()).unwrap_or(scene::DEFAULT_PAPER);
+        let mut c = Canvas::new(pw as usize, ph as usize, 0xffffffff);
+        if page.background_visible()
+            && let Some(pm) = epub_page((pw as u32, ph as u32))?
+        {
+            for (y, row) in pm.data().chunks_exact(4 * pm.width() as usize).enumerate().take(c.h) {
+                for (x, p) in row.chunks_exact(4).enumerate().take(c.w) {
+                    c.px[y * c.w + x] = 0xff00_0000 | u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]);
+                }
+            }
+        }
+        let s = 1.0;
+        page.draw_over(&mut c, Xform { m11: s, m22: s, dx: pw / 2.0 * s, dy: 0.0 });
+        let (ow, oh) = scaled(c.w, c.h, WIDTH as usize, HEIGHT as usize, true);
+        resize(&c, ow, oh)
+    } else if doc.is_epub {
+        // The direct branch through the EPUB renderer: the page size (1404 x 1872) fitted into
+        // the thumbnail size, drawn at that size with no offset (renderToImage, slot 0x70); the
+        // source index is the page's redir, through the page data as for a PDF. A null image
+        // or no source page gives white.
+        let page_size = crate::epub::matcher::Page::DESKTOP;
+        let (ow, oh) = scaled(page_size.width as usize, page_size.height as usize, WIDTH as usize, HEIGHT as usize, false);
+        match epub_page((ow as u32, oh as u32))? {
+            Some(pm) => {
+                let px = pm.data().chunks_exact(4).map(|p| 0xff00_0000 | u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2])).collect();
+                Canvas { w: pm.width() as usize, h: pm.height() as usize, px }
+            }
+            None => Canvas::new(WIDTH as usize, HEIGHT as usize, 0xffffffff),
+        }
+    } else if !template.is_empty() || content {
         let (pw, ph) = page.scene.as_ref().map(|s| s.paper()).unwrap_or(scene::DEFAULT_PAPER);
         let (iw, ih) = if landscape { (ph, pw) } else { (pw, ph) };
         // The render rect: the primary content override (the PDF page) when set, else the
@@ -216,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn an_epub_page_0_thumbnail_is_its_cover_at_full_size() {
+    fn an_epub_page_0_thumbnail_is_its_cover_and_a_page_without_source_is_white() {
         use std::io::Write;
         let t = std::env::temp_dir().join(format!("rmcover-{}", std::process::id()));
         std::fs::create_dir_all(&t).unwrap();
@@ -243,9 +289,13 @@ mod tests {
         let (w, h, px) = load(&p).unwrap();
         assert_eq!((w, h, &px[..4]), (600, 900, &[200, 10, 10, 255][..]));
         assert!(!folder(&t, id).join("cover.png.tmp").exists());
-        // Other pages are not drawn yet, and leave no file behind.
-        assert!(generate(&doc, 1).is_err());
-        assert!(existing(&t, id, 1, Some("p1"), true).is_none());
+        // Page 1 has the "Blank" template the format 1 conversion gives, so the scene branch,
+        // and no source page (no redirection map): white at the thumbnail size.
+        let p1 = generate(&doc, 1).unwrap();
+        assert_eq!(existing(&t, id, 1, Some("p1"), true).as_deref(), Some(p1.as_path()));
+        let (w, h, px) = load(&p1).unwrap();
+        assert_eq!((w, h), (384, 512));
+        assert!(px.iter().all(|&b| b == 255));
         std::fs::remove_dir_all(&t).unwrap();
     }
 

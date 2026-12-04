@@ -336,9 +336,8 @@ oracle's Wine has too.
 
 With QTEXT_EPUB_DISPLAY=1 (the layout a drawn page comes from, no book stylesheets or fonts)
 and QTEXT_ORACLE_GLYPHS=1, the same run also checks every glyph position. Last run
-(2026-12-03), mode B: every text chapter's model, layout and glyphs identical. One image-only
-chapter per book (Elements of Style has none) had its one line refused then; paint.rs now
-places images, and that run has not been repeated.
+(2026-12-03), mode B: every chapter's model, layout and glyphs identical, the image-only one
+in each book included (Elements of Style has none), and no line refused.
 
     Book                    Chapters   Pages Qt   Pages qtext
     Alice in Wonderland           15         86            86
