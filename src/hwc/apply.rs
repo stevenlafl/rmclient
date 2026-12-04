@@ -75,8 +75,15 @@ pub fn root_text(blocks: &[Block], clock: Id, width: f64) -> (RootText, Id, u64)
         last = Some(Id { author, counter: first.counter + n - 1 });
         units += n;
     }
-    // The map is written in its list order; with one entry per key, inserted in order, the
-    // order of more than one entry is inferred (root-text-edit.md Open).
+    // The map (text +0x228) is an MSVC unordered_map keyed by `author << 48 | counter`,
+    // std::hash<uint64_t> (FNV-1a over the 8 little-endian bytes), and the writer
+    // (FUN_1409103b0) walks its list, so the entries go out in that list's order.
+    let key = |e: &FormatEntry| crate::content::fnv1a(&(((e.char_id.author as u64) << 48) | e.char_id.counter as u64).to_le_bytes());
+    let (mut ordered, mut buckets) = (Vec::with_capacity(entries.len()), 8usize);
+    for e in entries {
+        crate::content::msvc_insert(&mut ordered, &mut buckets, e, key);
+    }
+    let entries = ordered;
     let rt = RootText {
         id: Some(Id { author: 0, counter: 0 }),
         text: Some(Text {

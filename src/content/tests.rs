@@ -265,6 +265,19 @@ fn the_author_table_keeps_the_msvc_list_order() {
 }
 
 #[test]
+fn a_rehash_moves_each_node_to_the_front_of_its_bucket() {
+    // Identity hash: 0 and 64 share bucket 0 of 8, so 64 goes in front of 0. The ninth insert
+    // grows the table to 64 buckets; _Forced_rehash keeps 64 where it is (its bucket was
+    // empty) and splices 0 in front of it.
+    let (mut list, mut buckets) = (Vec::new(), 8usize);
+    for k in [0u64, 64, 1, 2, 3, 4, 5, 6, 7] {
+        msvc_insert(&mut list, &mut buckets, k, |k| *k);
+    }
+    assert_eq!(buckets, 64);
+    assert_eq!(list, [0, 64, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
 fn uuids_compare_in_string_order() {
     assert_eq!(uuid_text(&parse_uuid(U3).unwrap()), U3);
     assert!(parse_uuid(U1).unwrap() < parse_uuid(U2).unwrap());

@@ -158,6 +158,20 @@ fn a_converted_page_writes_the_root_text_the_trace_derives() {
     assert_eq!(stats.unwrap()[2..4], [Some(12), Some(3)]);
 }
 
+/// The format map's list order (docs/traces/root-text-edit.md section 6): five one-letter
+/// bullets from clock 1:14 key their styles 0:0, 1:16, 1:19, 1:22, 1:25, in buckets 5, 4, 7, 2
+/// and 5 of 8, so 1:25 goes in front of 0:0.
+#[test]
+fn format_entries_go_out_in_the_maps_list_order() {
+    let blocks: Vec<Block> = ["a", "b", "c", "d", "e"]
+        .iter()
+        .map(|t| Block { kind: Kind::Bullet, lines: vec![vec![word("-", 0.0, 0.0, 1.0, 1.0), word(" ", 0.0, 0.0, 0.0, 0.0), word(t, 0.0, 0.0, 1.0, 1.0)]] })
+        .collect();
+    let (rt, _, _) = apply::root_text(&blocks, crate::lines::Id { author: 1, counter: 14 }, 936.0);
+    let keys: Vec<(u16, u64)> = rt.text.unwrap().formats.unwrap().entries.iter().map(|e| (e.char_id.author, e.char_id.counter)).collect();
+    assert_eq!(keys, [(1, 25), (0, 0), (1, 16), (1, 19), (1, 22)]);
+}
+
 #[test]
 fn text_is_normalised_before_the_insert() {
     assert_eq!(apply::normalise("a\r\nb\rc\u{2029}d\u{feff}e\u{fffe}"), "a\nb\nc\nde");

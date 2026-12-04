@@ -342,9 +342,7 @@ fn uuid_text(u: &[u8; 16]) -> String {
 }
 
 /// The author table: an MSVC std::unordered_map keyed by UUID (FNV-1a over the 16 bytes), whose
-/// list order is the order `uuids` is written in (FUN_140a976f0). A new node goes before the
-/// first node of its bucket, or last if the bucket is empty (FUN_140a94d00); a rehash regroups
-/// the list by bucket in order of first appearance (FUN_140531e50).
+/// list order is the order `uuids` is written in (FUN_140a976f0); see `msvc_insert`.
 #[derive(Debug, Clone)]
 struct Authors {
     list: Vec<([u8; 16], u16)>,
@@ -352,7 +350,7 @@ struct Authors {
     last: u16,
 }
 
-fn fnv1a(b: &[u8]) -> u64 {
+pub(crate) fn fnv1a(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x100_0000_01b3))
 }
 
@@ -377,31 +375,46 @@ impl Authors {
     }
 
     fn insert(&mut self, u: [u8; 16], i: u16) {
-        let n = self.list.len() + 1;
-        if n as f32 / self.buckets as f32 > 1.0 {
-            let want = n.max(8);
-            let mut nb = self.buckets;
-            if nb < want {
-                nb = if nb <= 0x1ff && nb * 8 >= want { nb * 8 } else { want };
-            }
-            self.buckets = nb.next_power_of_two();
-            let mut groups: Vec<(u64, Vec<([u8; 16], u16)>)> = Vec::new();
-            for e in std::mem::take(&mut self.list) {
-                let b = self.bucket(&e.0);
-                match groups.iter_mut().find(|g| g.0 == b) {
-                    Some(g) => g.1.push(e),
-                    None => groups.push((b, vec![e])),
-                }
-            }
-            self.list = groups.into_iter().flat_map(|g| g.1).collect();
-        }
-        let b = self.bucket(&u);
-        match self.list.iter().position(|e| self.bucket(&e.0) == b) {
-            Some(p) => self.list.insert(p, (u, i)),
-            None => self.list.push((u, i)),
-        }
+        msvc_insert(&mut self.list, &mut self.buckets, (u, i), |e| fnv1a(&e.0));
     }
+}
 
+/// Insert into an MSVC std::unordered_map's list (max load factor 1.0, 8 buckets to start),
+/// keeping the list order its iterators walk. A new node goes before the first node of its
+/// bucket, or last if the bucket is empty (FUN_140a94d00, FUN_14092ab60). When the size would
+/// pass the bucket count, the table grows (x8 below 512 buckets, else to the size, a power of
+/// two) and _Forced_rehash (FUN_140531e50) walks the list: a node whose new bucket is empty
+/// stays where it is and takes that bucket; any other is spliced before its bucket's first
+/// node. Keys are unique, so no equal-key placement is needed.
+pub(crate) fn msvc_insert<T>(list: &mut Vec<T>, buckets: &mut usize, item: T, hash: impl Fn(&T) -> u64) {
+    let n = list.len() + 1;
+    if n as f32 / *buckets as f32 > 1.0 {
+        let want = n.max(8);
+        let mut nb = *buckets;
+        if nb < want {
+            nb = if nb <= 0x1ff && nb * 8 >= want { nb * 8 } else { want };
+        }
+        *buckets = nb.next_power_of_two();
+        let mask = *buckets as u64 - 1;
+        let mut out: Vec<T> = Vec::with_capacity(list.len());
+        for e in std::mem::take(list) {
+            let b = hash(&e) & mask;
+            match out.iter().position(|x| hash(x) & mask == b) {
+                Some(p) => out.insert(p, e),
+                None => out.push(e),
+            }
+        }
+        *list = out;
+    }
+    let mask = *buckets as u64 - 1;
+    let b = hash(&item) & mask;
+    match list.iter().position(|e| hash(e) & mask == b) {
+        Some(p) => list.insert(p, item),
+        None => list.push(item),
+    }
+}
+
+impl Authors {
     /// Merge a file's table into this one (FUN_140a973a0) and return the index map. The file's
     /// indexes are walked in ascending order: the zero UUID maps to 0, a known UUID to our index,
     /// a new one to our last index plus one.
