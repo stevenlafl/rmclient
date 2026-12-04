@@ -1250,7 +1250,8 @@ pub mod edit {
     /// setEntryTags(id, tags, keepTags) (FUN_1404e1f30, merge FUN_14087fa00): an existing tag
     /// stays if it is in `tags` or `keep`, keeping its timestamp; a tag in `tags` not present
     /// is added with timestamp now; then lastModified = now (FUN_1406840c0) and the entry is
-    /// dirty. Tags live in `.content` (a missing one is started as `{}`, inferred).
+    /// dirty. Tags live in `.content`; a folder with none gets one started as `{}` (the merge's
+    /// change callback marks its CollectionContentFile dirty, docs/app/document.md 10.2).
     pub fn set_entry_tags(dir: &Path, id: &str, tags: &[String], keep: &[String]) -> Result<()> {
         let mut meta = read_meta(dir, id).with_context(|| format!("entry {id} does not exist"))?;
         let cp = dir.join(format!("{id}.content"));
