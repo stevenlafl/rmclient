@@ -264,13 +264,16 @@ struct Style {
 }
 
 /// A paragraph format value (FUN_140917460): with field 2 = 0 the field 1 byte is an older
-/// paragraph code (FUN_140a92600); otherwise the style is (kind = field 2, level = field 1,
-/// props = field 3), inferred from the field order (anchors.md 5).
+/// paragraph code (FUN_140a92600); otherwise the style is (kind = field 2, props = field 3) and
+/// field 1 is ignored (root-text.md 2.3).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Para {
     Old(u8),
-    New { kind: u8, level: u8, props: u32 },
+    New { kind: u8, props: u32 },
 }
+
+/// U+FFFC, the one character of a format -1 item (FUN_140940440): an inline object.
+const OBJECT: u16 = 0xfffc;
 
 /// FUN_140a92600's list props for old codes 4 to 11: indent | kind << 4 | state << 8.
 fn old_list(code: u8) -> u32 {
@@ -302,8 +305,10 @@ fn style(p: Option<Para>, h_plain: f64) -> Style {
         Some(Para::Old(3)) => text(2),
         Some(Para::Old(c @ 4..=11)) => list(old_list(c)),
         Some(Para::Old(12)) => image,
-        Some(Para::New { kind: 2, level, props }) => Style { indent: ((props >> 8) & 0xf) as u8, ..text(level) },
-        Some(Para::New { kind: 3, props, .. }) => list(props),
+        // Kind 2's level is props byte 0 (FUN_1408b5b40).
+        Some(Para::New { kind: 2, props }) => Style { indent: ((props >> 8) & 0xf) as u8, ..text(props as u8) },
+        // Only list kinds 0 to 2 are lists (FUN_1408b5e30); any other kind 3 is plain.
+        Some(Para::New { kind: 3, props }) if (props >> 4) & 0xf <= 2 => list(props),
         Some(Para::New { kind: 4, .. }) => image,
         _ => plain,
     }
@@ -383,14 +388,16 @@ impl Doc {
         let units_of = |it: &lines::TextItem| -> Vec<u16> {
             it.value.as_ref().map(|v| v.text.text().encode_utf16().collect()).unwrap_or_default()
         };
-        // Run lengths: deleted length if set, else 1 for a format item, else the string length.
+        // An item's format code (value field 2, FUN_140917c70): 0 a string, -1 one inline
+        // object, anything else a marker of one ID and no character (root-text.md 2.2).
+        let code = |it: &lines::TextItem| it.value.as_ref().and_then(|v| v.format).unwrap_or(0) as i32;
+        // Run lengths: deleted length if set, else the string length for code 0, else 1.
         let mut entries = Vec::new();
         let mut idx = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let Some(id) = it.id else { continue };
             let del = u64::from(it.deleted_length.unwrap_or(0));
-            let n = units_of(it).len() as u64;
-            let len = if del > 0 { del } else if n == 0 { 1 } else { n };
+            let len = if del > 0 { del } else if code(it) == 0 { units_of(it).len() as u64 } else { 1 };
             idx.push(i);
             entries.push(Entry { id, left: it.left.unwrap_or_default(), right: it.right.unwrap_or_default(), len, deleted: del > 0 });
         }
@@ -412,20 +419,25 @@ impl Doc {
         for s in segs {
             let e = entries[s.entry];
             let it = items[idx[s.entry]];
-            let text = units_of(it);
-            if !e.deleted && text.is_empty() {
-                match it.value.as_ref().and_then(|v| v.format) {
-                    Some(1) => bold += 1,
-                    Some(2) => bold -= 1,
-                    Some(3) => italic += 1,
-                    Some(4) => italic -= 1,
+            let c = code(it);
+            let text = match c {
+                0 => units_of(it),
+                -1 => vec![OBJECT],
+                _ => Vec::new(),
+            };
+            if !e.deleted {
+                match c {
+                    1 => bold += 1,
+                    2 => bold -= 1,
+                    3 => italic += 1,
+                    4 => italic -= 1,
                     _ => {}
                 }
             }
             for k in s.off..s.off + s.len {
                 let id = Id { author: e.id.author, counter: e.id.counter + k };
-                // Format items hold no character (inferred: findVisualPositions' non-string
-                // branch was not read).
+                // A marker or deleted ID sits at the live count before it (findVisualPositions
+                // FUN_140aad2a0).
                 if e.deleted || text.is_empty() {
                     pos.insert(id, units.len());
                 } else if let Some(&u) = text.get(k as usize) {
@@ -436,24 +448,31 @@ impl Doc {
                 }
             }
         }
-        // Paragraph formats name the '\n' that starts their block; the first block is 0:0
-        // (inferred from the fixtures).
-        let mut paras: HashMap<Id, Para> = HashMap::new();
-        for e in rt.text.as_ref().and_then(|t| t.formats.as_ref()).map(|f| f.entries.as_slice()).unwrap_or_default() {
-            if let Some(f) = &e.format {
-                let p = match f.field2.unwrap_or(0) {
-                    0 => f.style.map(Para::Old),
-                    kind => Some(Para::New { kind, level: f.style.unwrap_or(0), props: f.field3.unwrap_or(0) }),
-                };
-                if let Some(p) = p {
-                    paras.insert(e.char_id, p);
-                }
-            }
-        }
-        let mut blocks = vec![(0, paras.get(&Id::default()).copied())];
+        let mut blocks: Vec<(usize, Option<Para>)> = vec![(0, None)];
         for (i, &u) in units.iter().enumerate() {
             if u == u16::from(b'\n') {
-                blocks.push((i + 1, paras.get(&ids[i]).copied()));
+                blocks.push((i + 1, None));
+            }
+        }
+        // The load replay (FUN_140aac180, root-text.md 2.3): the reader keeps a key's first
+        // entry (try_emplace), then each entry formats the block at position 0 for 0:0, else
+        // at its key's visual index + 1, where an unknown key's index is -1. A position past
+        // the end formats nothing; a later entry on the same block wins. The map's list order
+        // is taken as file order (not traced; it matters only when two entries meet).
+        let mut seen = std::collections::HashSet::new();
+        for e in rt.text.as_ref().and_then(|t| t.formats.as_ref()).map(|f| f.entries.as_slice()).unwrap_or_default() {
+            if !seen.insert(e.char_id) {
+                continue;
+            }
+            let Some(f) = &e.format else { continue };
+            let p = match f.field2.unwrap_or(0) {
+                0 => Para::Old(f.style.unwrap_or(0)),
+                kind => Para::New { kind, props: f.field3.unwrap_or(0) },
+            };
+            let at = if e.char_id == Id::default() { 0 } else { pos.get(&e.char_id).map_or(0, |&i| i + 1) };
+            if at <= units.len() {
+                let b = blocks.partition_point(|&(s, _)| s <= at) - 1;
+                blocks[b].1 = Some(p);
             }
         }
         let width = match rt.field5.as_ref().and_then(|f| f.value.as_ref()).and_then(|v| v.value) {
@@ -528,6 +547,12 @@ impl Doc {
             for &(a, e, file) in &runs {
                 let v = PaintFont::get(file)?.face.advances(&text[a..e], st.px);
                 adv[a..e].copy_from_slice(&v);
+            }
+            // An inline object has no handler here, so no width (inline images not built).
+            for (k, &u) in text.iter().enumerate() {
+                if u == OBJECT {
+                    adv[k] = 0.0;
+                }
             }
             let indent = 48.0 * f64::from(st.indent);
             let base = &PaintFont::get(face_file(&st, false, false))?.face;
@@ -619,7 +644,7 @@ impl Doc {
                     if a >= e {
                         continue;
                     }
-                    let s = String::from_utf16_lossy(&text[a..e]);
+                    let s: String = String::from_utf16_lossy(&text[a..e]).chars().filter(|&c| c != '\u{fffc}').collect();
                     if s.trim().is_empty() {
                         continue;
                     }
@@ -859,6 +884,90 @@ fn wrap_lines(text: &[u16], adv: &[f64], width: f64) -> Vec<(usize, usize)> {
 mod tests {
     use super::*;
 
+    /// A root text from (string, format code, deleted length) items typed in order, author 1,
+    /// and (key, field 1, field 2, field 3) paragraph formats.
+    fn root(items: &[(&str, u32, u32)], formats: &[(Id, u8, u8, u32)]) -> lines::RootText {
+        let mut c = 16;
+        let mut left = Id::default();
+        let mut out = Vec::new();
+        for &(t, code, del) in items {
+            let id = Id { author: 1, counter: c };
+            let n = if del > 0 { del as u64 } else if code == 0 { t.len() as u64 } else { 1 };
+            out.push(lines::TextItem {
+                tag: 0,
+                id: Some(id),
+                left: Some(left),
+                right: Some(Id::default()),
+                deleted_length: (del > 0).then_some(del),
+                value: (del == 0).then(|| lines::TextValue { text: lines::Str { encoding: 1, bytes: t.as_bytes().to_vec() }, format: (code != 0).then_some(code), extra: vec![] }),
+                extra: vec![],
+            });
+            left = Id { author: 1, counter: c + n - 1 };
+            c += n;
+        }
+        let entries = formats
+            .iter()
+            .map(|&(char_id, f1, f2, f3)| lines::FormatEntry { char_id, timestamp: None, format: Some(lines::Format { style: Some(f1), field2: Some(f2), field3: Some(f3), extra: vec![] }) })
+            .collect();
+        lines::RootText {
+            id: None,
+            text: Some(lines::Text { items: Some(lines::TextItems { items: out, inner_extra: vec![], extra: vec![] }), formats: Some(lines::Formats { entries, inner_extra: vec![], extra: vec![] }), extra: vec![] }),
+            pos: None,
+            width: None,
+            field5: None,
+            extra: vec![],
+        }
+    }
+
+    fn doc(items: &[(&str, u32, u32)], formats: &[(Id, u8, u8, u32)]) -> Doc {
+        Doc::from_root(&root(items, formats), &|_| [0; 16])
+    }
+
+    fn id(counter: u64) -> Id {
+        Id { author: 1, counter }
+    }
+
+    /// Items are classed by format code (root-text.md 2.2): -1 is one U+FFFC whatever its
+    /// string, a marker's string is no text, and codes 7 and up change no format.
+    #[test]
+    fn items_follow_their_format_code() {
+        let d = doc(&[("ab", 0, 0), ("01234567-89ab-cdef-0123-456789abcdef", 0xffff_ffff, 0), ("https://x", 5, 0), ("", 7, 0), ("", 1, 0), ("c", 0, 0), ("", 2, 0), ("d", 0, 0)], &[]);
+        assert_eq!(String::from_utf16_lossy(&d.units), "ab\u{fffc}cd");
+        assert_eq!(d.fmt, vec![(false, false), (false, false), (false, false), (true, false), (false, false)]);
+        // IDs: a=16 b=17 object=18 link=19 7=20 bold=21 c=22 end=23 d=24.
+        assert_eq!(d.pos[&id(18)], 2);
+        assert_eq!(d.pos[&id(21)], 3);
+        assert_eq!(d.pos[&id(22)], 3);
+        assert_eq!(d.pos[&id(24)], 4);
+    }
+
+    /// Kind 2's level is props byte 0, not field 1; list kinds above 2 are plain.
+    #[test]
+    fn new_styles_read_props() {
+        let h = 40.0;
+        assert_eq!(style(Some(Para::New { kind: 2, props: 1 }), h).px, 64.0);
+        assert_eq!(style(Some(Para::New { kind: 2, props: 4 }), h).px, 32.0);
+        let d = doc(&[("a", 0, 0)], &[(Id::default(), 1, 2, 4)]);
+        assert_eq!(d.blocks[0].1, Some(Para::New { kind: 2, props: 4 }));
+        let odd = style(Some(Para::New { kind: 3, props: 3 << 4 }), h);
+        assert_eq!((odd.list, odd.indent), (None, 0));
+    }
+
+    /// The load replay (FUN_140aac180): a key formats the block at its visual index + 1, an
+    /// unknown key the first block, a deleted ID's key the block its live count + 1 falls in;
+    /// a key's first entry is the one kept and a later entry on the same block wins.
+    #[test]
+    fn paragraph_formats_replay_by_position() {
+        // Text "a\nb\nc": a=16 \n=17 b=18, 19 deleted (live count 3), \n=20 c=21.
+        let items = [("a\n", 0, 0), ("b", 0, 0), ("", 0, 1), ("\nc", 0, 0)];
+        let blocks = |f: &[(Id, u8, u8, u32)]| doc(&items, f).blocks.iter().map(|b| b.1).collect::<Vec<_>>();
+        // 17 -> position 2, block 1; its second entry is dropped. 99 is unknown -> block 0.
+        assert_eq!(blocks(&[(id(17), 2, 0, 0), (id(17), 3, 0, 0), (id(99), 3, 0, 0)]), vec![Some(Para::Old(3)), Some(Para::Old(2)), None]);
+        // Deleted 19 -> position 4, block 2; then 20 (the newline) lands on block 2 and wins.
+        assert_eq!(blocks(&[(id(19), 4, 0, 0)]), vec![None, None, Some(Para::Old(4))]);
+        assert_eq!(blocks(&[(id(19), 4, 0, 0), (id(20), 5, 0, 0)]), vec![None, None, Some(Para::Old(5))]);
+    }
+
     #[test]
     fn list_labels() {
         assert_eq!(list_number(1, 0), "1");
@@ -894,7 +1003,7 @@ mod tests {
         let l = style(Some(Para::Old(9)), h);
         assert_eq!((l.indent, l.list.unwrap().checked()), (2, true));
         assert_eq!(style(Some(Para::Old(10)), h).list, Some(List { kind: 2, level: 0, state: 0 }));
-        assert_eq!(style(Some(Para::New { kind: 3, level: 0, props: 0x21 }), h).indent, 2);
+        assert_eq!(style(Some(Para::New { kind: 3, props: 0x21 }), h).indent, 2);
     }
 
     /// FUN_140943ca0's numbering over levels, and the drawn labels. Needs the app's fonts.
@@ -904,7 +1013,7 @@ mod tests {
             eprintln!("skipped: no app fonts");
             return;
         }
-        let num = |level: u32| Some(Para::New { kind: 3, level: 0, props: 2 << 4 | level });
+        let num = |level: u32| Some(Para::New { kind: 3, props: 2 << 4 | level });
         let paras = [num(0), num(0), num(1), num(1), num(0), None, num(0)];
         let text: String = paras.iter().map(|_| "x").collect::<Vec<_>>().join("\n");
         let units: Vec<u16> = text.encode_utf16().collect();
