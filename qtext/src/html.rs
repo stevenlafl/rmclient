@@ -239,7 +239,9 @@ pub struct Node {
     /// style, and whether the brush is not Qt::NoBrush.
     pub table_cell_border: [f64; 4],
     pub table_cell_border_style: [i32; 4],
-    pub table_cell_border_brush: [bool; 4],
+    /// Each edge's border brush, when it has a style: its QRgb, or None for a colour spec whose
+    /// rgba() is not ported.
+    pub table_cell_border_brush: [Option<Option<u32>>; 4],
     pub user_state: i32,
     pub css_list_indent: i32,
     pub wsm: WhiteSpace,
@@ -288,7 +290,7 @@ impl Default for Node {
             border_style: 10,
             table_cell_border: [0.0; 4],
             table_cell_border_style: [0; 4],
-            table_cell_border_brush: [false; 4],
+            table_cell_border_brush: [None; 4],
             user_state: -1,
             css_list_indent: 0,
             wsm: WhiteSpace::Undefined,

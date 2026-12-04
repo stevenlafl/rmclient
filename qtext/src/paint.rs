@@ -239,13 +239,18 @@ fn lighter(color: u32) -> Option<u32> {
     Some((color & 0xff00_0000) | (c << 16) | (c << 8) | c)
 }
 
-/// QTextDocumentLayoutPrivate::drawBorder (qtextdocumentlayout.cpp:860-933): per page the rect
-/// covers (BorderPaginator, clipped to that page's margins when it spans pages), qDrawEdge for
-/// the left, top, right and bottom edges, `border` thick. qDrawEdge (qcssutil.cpp:149-195) with
-/// no corner widths fills each edge's rect; inset and outset lighten the bottom and right, or
-/// the top and left, edges. `style` is QTextFrameFormat::BorderStyle.
-#[allow(clippy::too_many_arguments)]
-fn draw_border(doc: &Document, t: usize, rect: (f64, f64, f64, f64), top_margin: f64, bottom_margin: f64, border: f64, color: u32, style: i32, out: &mut Vec<Fill>) -> Result<(), Unsupported> {
+// QCss::Edge.
+const TOP: usize = 0;
+const RIGHT: usize = 1;
+const BOTTOM: usize = 2;
+const LEFT: usize = 3;
+// Where each QCss::Edge's cell border property sits in format.rs's top, bottom, left, right arrays.
+const TBLR: [usize; 4] = [0, 3, 1, 2];
+
+/// qDrawEdge (qcssutil.cpp:149-195) with no corner widths: the edge's rect filled, inset and
+/// outset lightening the bottom and right, or the top and left, edges. `style` is
+/// QTextFrameFormat::BorderStyle (QCss's minus one); none draws nothing.
+fn q_draw_edge(t: usize, (x1, y1, x2, y2): (f64, f64, f64, f64), edge: usize, style: i32, color: u32, out: &mut Vec<Fill>) -> Result<(), Unsupported> {
     const NONE: i32 = 0;
     const SOLID: i32 = 3;
     const INSET: i32 = 9;
@@ -255,6 +260,26 @@ fn draw_border(doc: &Document, t: usize, rect: (f64, f64, f64, f64), top_margin:
     }
     if !matches!(style, SOLID | INSET | OUTSET) {
         return Err(Unsupported::Table(t, "a border style other than solid, inset and outset"));
+    }
+    let light = (style == OUTSET && (edge == TOP || edge == LEFT)) || (style == INSET && (edge == BOTTOM || edge == RIGHT));
+    let c = if light { lighter(color).ok_or(Unsupported::Table(t, "an inset or outset border that is not grey"))? } else { color };
+    // drawRects normalizes and skips an empty rect.
+    let (rx, ry, rw, rh) = (x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs());
+    if rw > 0.0 && rh > 0.0 {
+        out.push(Fill { rect: (rx, ry, rw, rh), color: c });
+    }
+    Ok(())
+}
+
+/// QTextDocumentLayoutPrivate::drawBorder (qtextdocumentlayout.cpp:860-933): per page the rect
+/// covers (BorderPaginator, clipped to that page's margins when it spans pages), qDrawEdge for
+/// the left, top, right and bottom edges, `border` thick. qDrawEdge (qcssutil.cpp:149-195) with
+/// no corner widths fills each edge's rect; inset and outset lighten the bottom and right, or
+/// the top and left, edges. `style` is QTextFrameFormat::BorderStyle.
+#[allow(clippy::too_many_arguments)]
+fn draw_border(doc: &Document, t: usize, rect: (f64, f64, f64, f64), top_margin: f64, bottom_margin: f64, border: f64, color: u32, style: i32, out: &mut Vec<Fill>) -> Result<(), Unsupported> {
+    if style == 0 {
+        return Ok(());
     }
     let ph = doc.page_height;
     let (top_page, bottom_page) = if ph > 0.0 { ((rect.1 / ph) as i32, ((rect.1 + rect.3 + border) / ph) as i32) } else { (0, 0) };
@@ -273,49 +298,342 @@ fn draw_border(doc: &Document, t: usize, rect: (f64, f64, f64, f64), top_margin:
             continue;
         }
         let (l, tp, r, bt) = (x, y, x + w, y + h);
-        // (edge, x1, y1, x2, y2), edge 0 left, 1 top, 2 right, 3 bottom.
-        for (edge, x1, y1, x2, y2) in [(0, l, tp, l + border, bt + border), (1, l + border, tp, r + border, tp + border), (2, r, tp + border, r + border, bt), (3, l + border, bt, r + border, bt + border)] {
-            let light = (style == OUTSET && (edge == 0 || edge == 1)) || (style == INSET && (edge == 2 || edge == 3));
-            let c = if light { lighter(color).ok_or(Unsupported::Table(t, "an inset or outset border that is not grey"))? } else { color };
-            let (rx, ry, rw, rh) = (x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs());
-            if rw > 0.0 && rh > 0.0 {
-                out.push(Fill { rect: (rx, ry, rw, rh), color: c });
-            }
+        // (edge, x1, y1, x2, y2) in drawBorder's order: left, top, right, bottom.
+        for (edge, x1, y1, x2, y2) in [(LEFT, l, tp, l + border, bt + border), (TOP, l + border, tp, r + border, tp + border), (RIGHT, r, tp + border, r + border, bt), (BOTTOM, l + border, bt, r + border, bt + border)] {
+            q_draw_edge(t, (x1, y1, x2, y2), edge, style, color, out)?;
         }
     }
     Ok(())
 }
 
+/// EdgeData (qtextdocumentlayout.cpp:127-160): an edge's width, the cell it belongs to, which
+/// edge, and its class (0 invalid, 1 none, 2 grid, 3 table border, 4 explicit), ordered by
+/// width, then class, then top below bottom and left below right.
+#[derive(Clone, Copy, Debug)]
+struct EdgeData {
+    width: f64,
+    cell: Option<usize>,
+    edge: usize,
+    class: u8,
+}
+
+const INVALID_EDGE: EdgeData = EdgeData { width: 0.0, cell: None, edge: 4, class: 0 };
+
+fn edge_lt(a: &EdgeData, b: &EdgeData) -> bool {
+    if a.width != b.width {
+        return a.width < b.width;
+    }
+    if a.class != b.class {
+        return a.class < b.class;
+    }
+    (a.edge == TOP && b.edge == BOTTOM) || (a.edge == LEFT && b.edge == RIGHT)
+}
+
+fn edge_max(a: EdgeData, b: EdgeData) -> EdgeData {
+    if edge_lt(&a, &b) { b } else { a }
+}
+
+fn adjacent_edge(e: usize) -> usize {
+    (e + 2) % 4
+}
+
+fn vertical(e: usize) -> bool {
+    e % 2 > 0
+}
+
+/// One table's cells as drawTableCellBorder walks them.
+struct Cells<'a> {
+    ti: usize,
+    t: &'a crate::layout::TableDraw,
+}
+
+impl Cells<'_> {
+    fn cell(&self, i: usize) -> &crate::layout::CellDraw {
+        &self.t.cells[i]
+    }
+
+    fn at(&self, row: i32, col: i32) -> usize {
+        self.t.grid[(row * self.t.cols + col) as usize]
+    }
+
+    /// adjacentCell.
+    fn adjacent(&self, i: usize, edge: usize) -> Option<usize> {
+        let c = self.cell(i);
+        let (dr, dc) = match edge {
+            LEFT => (0, -1),
+            RIGHT => (0, c.col_span),
+            TOP => (-1, 0),
+            _ => (c.row_span, 0),
+        };
+        let (row, col) = (c.row + dr, c.col + dc);
+        (col >= 0 && row >= 0 && col < self.t.cols && row < self.t.rows).then(|| self.at(row, col))
+    }
+
+    /// sharesAxis.
+    fn shares_axis(&self, i: usize, edge: usize, j: usize, competing: usize) -> bool {
+        let (c, o) = (self.cell(i), self.cell(j));
+        match edge {
+            TOP => c.row == o.row + if competing == BOTTOM { o.row_span } else { 0 },
+            BOTTOM => c.row + c.row_span == o.row + if competing == TOP { 0 } else { o.row_span },
+            LEFT => c.col == o.col + if competing == RIGHT { o.col_span } else { 0 },
+            _ => c.col + c.col_span == o.col + if competing == LEFT { 0 } else { o.col_span },
+        }
+    }
+
+    /// cellEdgeData.
+    fn cell_edge(&self, i: Option<usize>, edge: usize) -> EdgeData {
+        let Some(i) = i else { return INVALID_EDGE };
+        let c = self.cell(i);
+        let f = &c.format;
+        if f.has(prop::TABLE_CELL_BORDER_STYLE_TBLR[TBLR[edge]]) {
+            let p = prop::TABLE_CELL_BORDER_TBLR[TBLR[edge]];
+            let width = f.get(p).map_or(3.0, |v| v.to_real());
+            EdgeData { width, cell: Some(i), edge, class: 4 }
+        } else if self.t.draw_grid {
+            let outermost = (edge == LEFT && c.col == 0) || (edge == TOP && c.row == 0) || (edge == RIGHT && c.col + c.col_span >= self.t.cols) || (edge == BOTTOM && c.row + c.row_span >= self.t.rows);
+            let border = self.t.format.double(prop::FRAME_BORDER);
+            if outermost && border > 1.0 {
+                return EdgeData { width: border, cell: Some(i), edge, class: 3 };
+            }
+            EdgeData { width: 1.0, cell: Some(i), edge, class: 2 }
+        } else {
+            EdgeData { width: 0.0, cell: Some(i), edge, class: 1 }
+        }
+    }
+
+    /// axisEdgeData.
+    fn axis_edge(&self, i: usize, edge: usize) -> EdgeData {
+        let mut r = self.cell_edge(Some(i), edge);
+        if !self.t.border_collapse {
+            return r;
+        }
+        let ac = self.adjacent(i, edge);
+        r = edge_max(r, self.cell_edge(ac, adjacent_edge(edge)));
+        if let Some(ac) = ac {
+            let must = if edge == TOP || edge == BOTTOM { !self.shares_axis(i, LEFT, ac, LEFT) } else { !self.shares_axis(i, TOP, ac, TOP) };
+            if must {
+                r = edge_max(r, self.cell_edge(self.adjacent(ac, adjacent_edge(edge)), edge));
+            }
+        }
+        r
+    }
+
+    /// checkJoinedEdge.
+    fn check_joined(&self, i: usize, competing: usize, ed: &EdgeData, could_continue: bool, max_comp: &mut EdgeData, max_orth: Option<&mut EdgeData>) {
+        let c = self.axis_edge(i, competing);
+        if edge_lt(ed, &c) {
+            *max_comp = c;
+        } else if c.width == ed.width && ((((ed.edge == competing) || ed.edge == adjacent_edge(competing)) && could_continue) || (!vertical(ed.edge) && vertical(competing))) {
+            *max_comp = c;
+        }
+        if let Some(mo) = max_orth
+            && c.width > mo.width
+        {
+            *mo = c;
+        }
+    }
+
+    /// prioritizedEdgeAnchorOffset.
+    fn anchor_offset(&self, i: usize, ed: &EdgeData, orth: usize, could_continue: bool, ignore_above: bool) -> f64 {
+        let (mut max_comp, mut max_orth) = (INVALID_EDGE, INVALID_EDGE);
+        self.check_joined(i, orth, ed, false, &mut max_comp, Some(&mut max_orth));
+        if self.t.border_collapse {
+            if (!vertical(ed.edge) || !ignore_above)
+                && let Some(cc) = self.adjacent(i, orth)
+            {
+                self.check_joined(cc, ed.edge, ed, could_continue, &mut max_comp, None);
+            }
+            if (ed.edge != TOP || !ignore_above)
+                && let Some(cc) = self.adjacent(i, ed.edge)
+                && self.shares_axis(i, orth, cc, orth)
+            {
+                self.check_joined(cc, orth, ed, false, &mut max_comp, Some(&mut max_orth));
+            }
+        }
+        let priority = edge_lt(&max_comp, ed);
+        if self.t.border_collapse {
+            let o = max_orth.width / 2.0;
+            if priority { -o } else { o }
+        } else if priority {
+            0.0
+        } else {
+            max_orth.width
+        }
+    }
+
+    /// The brush colour of a cell edge's QBrush property: black when there is none.
+    fn edge_brush(&self, f: &crate::format::Format, p: u32) -> Result<u32, Unsupported> {
+        match f.get(p) {
+            None => Ok(0xff00_0000),
+            Some(crate::format::Value::Brush(c)) => Ok(*c),
+            Some(_) => Err(Unsupported::Table(self.ti, "a cell border brush without a colour")),
+        }
+    }
+
+    /// drawCellBorder (qtextdocumentlayout.cpp:1557-1695) for one edge of cell `i` in
+    /// `br` (x, y, width, height).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cell_border(&self, i: usize, br: (f64, f64, f64, f64), edge: usize, force_header_row: i32, adjust_top: bool, adjust_bottom: bool, ignore_above: bool, out: &mut Vec<Fill>) -> Result<(), Unsupported> {
+        let ed = self.axis_edge(i, edge);
+        if ed.width == 0.0 {
+            return Ok(());
+        }
+        let owner = ed.cell.expect("an edge with a width has a cell");
+        let f = &self.cell(owner).format;
+        let (style, color) = if ed.class != 4 && self.t.draw_grid {
+            let c = match self.t.format.get(prop::FRAME_BORDER_BRUSH) {
+                Some(crate::format::Value::Brush(c)) => *c,
+                _ => return Err(Unsupported::Table(self.ti, "a border brush without a colour")),
+            };
+            (self.t.format.int(prop::FRAME_BORDER_STYLE), c)
+        } else {
+            let k = TBLR[ed.edge];
+            (f.int(prop::TABLE_CELL_BORDER_STYLE_TBLR[k]), self.edge_brush(f, prop::TABLE_CELL_BORDER_BRUSH_TBLR[k])?)
+        };
+        if style == 0 {
+            return Ok(());
+        }
+        let header = if force_header_row != -1 { self.at(force_header_row, self.cell(i).col) } else { i };
+        let (x, y, w, h) = br;
+        let (mut wh, mut wv) = (0.0, 0.0);
+        let (mut p1, mut p2);
+        match edge {
+            TOP => {
+                wv = ed.width;
+                p1 = (x + self.anchor_offset(i, &ed, LEFT, false, ignore_above).floor(), y);
+                p2 = (x + w - self.anchor_offset(i, &ed, RIGHT, true, ignore_above).ceil(), y);
+            }
+            BOTTOM => {
+                wv = ed.width;
+                p1 = (x + self.anchor_offset(i, &ed, LEFT, false, false).floor(), y + h - wv);
+                p2 = (x + w - self.anchor_offset(i, &ed, RIGHT, true, false).ceil(), y + h - wv);
+            }
+            _ => {
+                wh = ed.width;
+                let left = if edge == LEFT { x } else { x + w - wh };
+                let top_anchor = if force_header_row != -1 { BOTTOM } else { TOP };
+                p1 = (left, y + if adjust_top { self.anchor_offset(header, &ed, top_anchor, false, ignore_above).floor() } else { 0.0 });
+                p2 = (left, y + h + if adjust_bottom { -self.anchor_offset(i, &ed, BOTTOM, true, false).ceil() } else { 0.0 });
+            }
+        }
+        if self.t.border_collapse {
+            let o = ed.width / 2.0;
+            let d = match edge {
+                TOP => (0.0, -o.ceil()),
+                BOTTOM => (0.0, o.floor()),
+                LEFT => (-o.ceil(), 0.0),
+                _ => (o.floor(), 0.0),
+            };
+            p1 = (p1.0 + d.0, p1.1 + d.1);
+            p2 = (p2.0 + d.0, p2.1 + d.1);
+        }
+        if style == 4 {
+            let width = if edge == TOP || edge == BOTTOM { wv } else { wh };
+            if width > 2.0 {
+                return Err(Unsupported::Table(self.ti, "a double border"));
+            }
+        }
+        q_draw_edge(self.ti, (p1.0, p1.1, p2.0 + wh, p2.1 + wv), edge, if style == 4 { 3 } else { style }, color, out)
+    }
+
+    /// drawTableCellBorder (qtextdocumentlayout.cpp:1697-1791): cell `i` at `cr` on every page it
+    /// spans, its top and bottom edges suppressed and its side anchors left alone where a page
+    /// break cuts the row.
+    fn table_cell_border(&self, doc: &Document, i: usize, cr: (f64, f64, f64, f64), out: &mut Vec<Fill>) -> Result<(), Unsupported> {
+        let t = self.t;
+        let c = self.cell(i);
+        let ph = doc.page_height;
+        let mut top_after = t.effective_top_margin + t.cell_spacing + t.border;
+        let bottom_margin = t.effective_bottom_margin + t.cell_spacing + t.border;
+        let hrc = t.format.int(prop::TABLE_HEADER_ROW_COUNT);
+        if hrc.min(t.rows - 1) > 0 && c.row >= hrc.min(t.rows - 1) {
+            top_after += t.header_height;
+        }
+        let pages = |r: (f64, f64, f64, f64)| if ph > 0.0 { ((r.1 / ph) as i32, ((r.1 + r.3) / ph) as i32) } else { (0, 0) };
+        let (tp, bp) = pages(cr);
+        let offset = cr.1 - t.row_positions[c.row as usize];
+        let rect_of = |j: usize| {
+            let r = self.cell(j).rect;
+            (r.0, r.1 + offset, r.2, r.3)
+        };
+        let last_header_row = hrc - 1;
+        let has_header = hrc > 0;
+        let is_header = c.row < hrc;
+        let is_first = c.row == last_header_row + 1;
+        let is_last = c.row + c.row_span >= t.rows;
+        for page in tp..=bp {
+            let (x, mut y, w, mut h) = to_rect(cr);
+            if tp != bp {
+                let t0 = y.max(page as f64 * ph + top_after);
+                let b0 = (y + h).min((page + 1) as f64 * ph - bottom_margin);
+                if b0 <= t0 {
+                    continue;
+                }
+                (y, h) = (t0, b0 - t0);
+            }
+            if !(w > 0.0 && h > 0.0) {
+                continue;
+            }
+            let prev_on_prev = !is_first && !is_header && self.adjacent(i, TOP).is_some_and(|j| pages(rect_of(j)).1 < page);
+            let next_on_next = !is_last && self.adjacent(i, BOTTOM).is_some_and(|j| pages(rect_of(j)).0 > page);
+            let (starts, ends) = (page == tp, page == bp);
+            let starts_top = !has_header && starts && prev_on_prev;
+            let starts_below_header = has_header && starts && prev_on_prev;
+            let collapse = t.border_collapse;
+            let suppress_top = if collapse { !is_header && (!starts || starts_below_header) } else { !starts };
+            let suppress_bottom = if collapse { !is_header && (!ends || next_on_next) } else { !ends };
+            let no_adjust_top = if collapse { !has_header && !starts } else { !starts };
+            let r = (x, y, w, h);
+            if !suppress_top {
+                self.draw_cell_border(i, r, TOP, -1, true, true, starts_top, out)?;
+            }
+            let fhr = if suppress_top { last_header_row } else { -1 };
+            self.draw_cell_border(i, r, LEFT, fhr, !no_adjust_top, !suppress_bottom, starts_top, out)?;
+            self.draw_cell_border(i, r, RIGHT, fhr, !no_adjust_top, !suppress_bottom, starts_top, out)?;
+            if !suppress_bottom {
+                self.draw_cell_border(i, r, BOTTOM, -1, true, true, false, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// cellClipTest's rect: grown by half the collapsed edges, or by the table border.
+    fn clip_rect(&self, i: usize, (x, y, w, h): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+        if self.t.border_collapse {
+            let (l, tp, r, b) = (self.axis_edge(i, LEFT).width / 2.0, self.axis_edge(i, TOP).width / 2.0, self.axis_edge(i, RIGHT).width / 2.0, self.axis_edge(i, BOTTOM).width / 2.0);
+            (x - l, y - tp, w + l + r, h + tp + b)
+        } else {
+            let b = self.t.border;
+            (x - b, y - b, w + 2.0 * b, h + 2.0 * b)
+        }
+    }
+}
+
 /// The borders drawFrame and drawTableCell paint for the tables that meet the band [top,
-/// bottom): for a table without border-collapse, drawFrameDecoration's border around the frame
-/// (margins inside, `border` thick) and, when the table has a border and the cell sets none of
-/// its own, a 1 px border round each cell in the opposite style (inset for outset, ridge for
-/// groove), both in the table's border brush (qtextdocumentlayout.cpp:935-978, 1793-1853). Cells
-/// that miss the clip once grown by the border are skipped (cellClipTest). Header rows are
-/// drawn again, borders and text, at the top of each later page the table reaches
-/// (qtextdocumentlayout.cpp:1117-1138). Refused: collapsed borders, cell borders, a border brush
-/// without a colour, and repeated headers of a nested table.
+/// bottom) (qtextdocumentlayout.cpp:1043-1172, 1793-1916): without border-collapse,
+/// drawFrameDecoration's border around the frame (margins inside, `border` thick) and, for a
+/// cell that sets no border of its own, a 1 px border in the opposite style (inset for outset,
+/// ridge for groove), both in the table's border brush; then drawTableCellBorder for a cell
+/// with its own borders, or every cell of a collapsed table with a border. Cells are those of
+/// the rows the clip reaches that pass cellClipTest. Header rows are drawn again, borders and
+/// text, at the top of each later page the table reaches. Refused: border styles other than
+/// solid, inset and outset (a double border 2 px or less is solid), a brush without a colour,
+/// and repeated headers of a nested table.
 fn table_borders(doc: &Document, layout: &DocumentLayout, top: f64, bottom: f64, page: &mut Page) -> Result<(), Unsupported> {
     let offsets = table_offsets(layout);
     let ph = if doc.page_height > 0.0 { doc.page_height } else { f64::MAX };
     for (ti, (t, off)) in layout.tables.iter().zip(&offsets).enumerate() {
-        if off.1 > bottom || off.1 + t.size.1 < top {
+        if off.1 > bottom || off.1 + t.size.1 < top || off.0 > doc.page_width || off.0 + t.size.0 < 0.0 {
             continue;
         }
-        let configured = |f: &crate::format::Format| prop::TABLE_CELL_BORDER_TBLR.iter().any(|&p| f.has(p));
-        if t.border_collapse && (t.border != 0.0 || t.cells.iter().any(|c| configured(&c.format))) {
-            return Err(Unsupported::Table(ti, "collapsed borders"));
-        }
-        if t.cells.iter().any(|c| configured(&c.format)) {
-            return Err(Unsupported::Table(ti, "cell borders"));
-        }
-        let color = match t.format.get(prop::FRAME_BORDER_BRUSH) {
-            Some(crate::format::Value::Brush(c)) => *c,
-            _ if t.border == 0.0 => 0,
-            _ => return Err(Unsupported::Table(ti, "a border brush without a colour")),
-        };
+        let cells = Cells { ti, t };
         let style = t.format.int(prop::FRAME_BORDER_STYLE);
-        // Absolute y of the table's own frame data (absYPos), for the page range.
+        let border = t.border;
+        let table_brush = || match t.format.get(prop::FRAME_BORDER_BRUSH) {
+            Some(crate::format::Value::Brush(c)) => Ok(*c),
+            _ => Err(Unsupported::Table(ti, "a border brush without a colour")),
+        };
+        // absYPos, for the pages the table covers.
         let abs_y = {
             let mut y = t.position.1;
             let mut p = t.parent;
@@ -327,15 +645,12 @@ fn table_borders(doc: &Document, layout: &DocumentLayout, top: f64, bottom: f64,
         };
         let header_rows = t.format.int(prop::TABLE_HEADER_ROW_COUNT).min(t.rows - 1);
         let (start_page, end_page) = ((abs_y / ph) as i32, ((abs_y + t.size.1) / ph) as i32);
-        let border = t.border;
-        // drawFrameDecoration.
-        if border != 0.0 {
+        if !t.border_collapse && border != 0.0 {
             let (lm, rm, tm, bm) = (t.left_margin, t.right_margin, t.top_margin, t.bottom_margin);
             let w = t.size.0 - 2.0 * border - lm - rm;
             let h = t.size.1 - 2.0 * border - tm - bm;
-            draw_border(doc, ti, (off.0 + lm, off.1 + tm, w + border, h + border), t.effective_top_margin, t.effective_bottom_margin, border, color, style, &mut page.fills)?;
+            draw_border(doc, ti, (off.0 + lm, off.1 + tm, w + border, h + border), t.effective_top_margin, t.effective_bottom_margin, border, table_brush()?, style, &mut page.fills)?;
         }
-        // drawTableCell's default cell border.
         let cell_style = match style {
             9 => 10,
             10 => 9,
@@ -344,22 +659,28 @@ fn table_borders(doc: &Document, layout: &DocumentLayout, top: f64, bottom: f64,
             s => s,
         };
         let bottom_margin = t.effective_bottom_margin + t.cell_spacing + border;
-        let mut cells: Vec<(usize, &crate::layout::CellDraw)> = t.cells.iter().enumerate().collect();
-        cells.sort_by_key(|(_, c)| (c.row, c.col));
-        // cellClipTest: the rect grown by the border must meet the clip (x from 0 to the page
-        // width, y the band).
-        let visible = |(x, y, w, h): (f64, f64, f64, f64)| x - border < doc.page_width && x + w + border > 0.0 && y - border < bottom && y + h + border > top;
-        // drawTableCell's default border, and its top margin after a page break.
-        let cell_border = |c: &crate::layout::CellDraw, (x, y, w, h): (f64, f64, f64, f64), out: &mut Vec<Fill>| {
-            if border == 0.0 {
-                return Ok(());
-            }
-            let mut top_margin = t.effective_top_margin + t.cell_spacing + border;
-            if c.row >= header_rows {
-                top_margin += t.header_height;
-            }
-            draw_border(doc, ti, (x - 1.0, y - 1.0, w + 1.0, h + 1.0), top_margin, bottom_margin, 1.0, color, cell_style, out)
+        let visible = |i: usize, r: (f64, f64, f64, f64)| {
+            let (x, y, w, h) = cells.clip_rect(i, r);
+            w > 0.0 && h > 0.0 && x < doc.page_width && x + w > 0.0 && y < bottom && y + h > top
         };
+        // drawTableCell's borders for cell i at r.
+        let draw_cell = |i: usize, r: (f64, f64, f64, f64), out: &mut Vec<Fill>| -> Result<(), Unsupported> {
+            let c = cells.cell(i);
+            let configured = prop::TABLE_CELL_BORDER_TBLR.iter().any(|&p| c.format.has(p));
+            if !t.border_collapse && border != 0.0 && !configured {
+                let mut top_margin = t.effective_top_margin + t.cell_spacing + border;
+                if c.row >= header_rows {
+                    top_margin += t.header_height;
+                }
+                draw_border(doc, ti, (r.0 - 1.0, r.1 - 1.0, r.2 + 1.0, r.3 + 1.0), top_margin, bottom_margin, 1.0, table_brush()?, cell_style, out)?;
+            }
+            if configured || (t.border_collapse && border != 0.0) {
+                cells.table_cell_border(doc, i, r, out)?;
+            }
+            Ok(())
+        };
+        let mut anchors: Vec<usize> = (0..t.cells.len()).collect();
+        anchors.sort_by_key(|&i| (t.cells[i].row, t.cells[i].col));
         // The repeated header rows, on the page being drawn when it is a later page of the table.
         let here = (top / ph).round() as i32;
         if header_rows > 0 && here > start_page && here <= end_page {
@@ -368,25 +689,40 @@ fn table_borders(doc: &Document, layout: &DocumentLayout, top: f64, bottom: f64,
             }
             let page_top = f64::from(here) * ph + t.effective_top_margin + t.cell_spacing + border;
             let header_offset = page_top - t.row_positions[0];
-            for &(ci, c) in cells.iter().filter(|(_, c)| c.row < header_rows) {
+            for &i in anchors.iter().filter(|&&i| t.cells[i].row < header_rows) {
+                let c = &t.cells[i];
                 let r = (c.rect.0 + off.0, c.rect.1 + header_offset, c.rect.2, c.rect.3);
-                if !visible(r) {
+                if !visible(i, r) {
                     continue;
                 }
-                cell_border(c, r, &mut page.fills)?;
-                if layout.tables.iter().any(|n| n.parent == Some((ti, ci))) {
+                draw_cell(i, r, &mut page.fills)?;
+                if layout.tables.iter().any(|n| n.parent == Some((ti, i))) {
                     return Err(Unsupported::Table(ti, "a table inside a repeated header cell"));
                 }
                 let dy = header_offset - off.1;
-                for b in (0..doc.blocks.len()).filter(|&b| layout.owners[b] == Some((ti, ci))) {
+                for b in (0..doc.blocks.len()).filter(|&b| layout.owners[b] == Some((ti, i))) {
                     block(doc, layout, b, dy, top, bottom, page)?;
                 }
             }
         }
-        for &(_, c) in &cells {
+        // The rows the clip reaches (QFixed comparisons of the row positions).
+        let fx = |v: f64| (v * 64.0).round() as i64;
+        let rows: Vec<i64> = t.row_positions.iter().map(|&v| fx(v)).collect();
+        let lo = rows.partition_point(|&v| v < fx(top - off.1));
+        let mut first_row = if lo != rows.len() && lo != 0 { lo as i32 - 1 } else { 0 };
+        let hi = rows.partition_point(|&v| v <= fx(bottom - off.1));
+        let last_row = if hi != rows.len() { hi as i32 + 1 } else { t.rows };
+        for col in 0..t.cols {
+            first_row = first_row.min(t.cells[cells.at(first_row, col)].row);
+        }
+        for &i in &anchors {
+            let c = &t.cells[i];
+            if c.row < first_row || c.row >= last_row {
+                continue;
+            }
             let r = (c.rect.0 + off.0, c.rect.1 + off.1, c.rect.2, c.rect.3);
-            if visible(r) {
-                cell_border(c, r, &mut page.fills)?;
+            if visible(i, r) {
+                draw_cell(i, r, &mut page.fills)?;
             }
         }
     }

@@ -1293,8 +1293,8 @@ impl<'p, 'r> Importer<'p, 'r> {
             }
         }
         for &(e, tblr) in &edges {
-            if n.table_cell_border_brush[e] {
-                fmt.set(prop::TABLE_CELL_BORDER_BRUSH_TBLR[tblr], Value::Other("QBrush".into()));
+            if let Some(c) = n.table_cell_border_brush[e] {
+                fmt.set(prop::TABLE_CELL_BORDER_BRUSH_TBLR[tblr], c.map_or(Value::Other("QBrush".into()), Value::Brush));
             }
         }
         fmt.clear(prop::OBJECT_INDEX);

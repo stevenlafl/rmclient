@@ -464,7 +464,7 @@ pub fn apply_css_declarations(p: &mut Parser, n: usize, decls: &[Declaration]) {
         if hit.is_err() {
             refused = Some("table cell border brush");
         }
-        (node.table_cell_border, node.table_cell_border_style, node.table_cell_border_brush) = (w, st, br.map(|b| b.style != BrushStyle::NoBrush));
+        (node.table_cell_border, node.table_cell_border_style, node.table_cell_border_brush) = (w, st, br.map(|b| (b.style != BrushStyle::NoBrush).then(|| b.color.rgba8())));
     }
 
     for decl in decls {

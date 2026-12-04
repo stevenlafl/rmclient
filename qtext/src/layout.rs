@@ -126,7 +126,12 @@ pub struct TableDraw {
     pub cell_spacing: f64,
     pub border_collapse: bool,
     pub header_height: f64,
+    /// QTextTableData::drawGrid: border-collapse with a table border of at least 1.
+    pub draw_grid: bool,
     pub rows: i32,
+    pub cols: i32,
+    /// cellAt(row, column) as an index into `cells`, row by row.
+    pub grid: Vec<usize>,
     pub row_positions: Vec<f64>,
     /// Every cell once, in document order.
     pub cells: Vec<CellDraw>,
@@ -1735,7 +1740,10 @@ pub fn layout(doc: &Document, db: &mut FontDb) -> Result<DocumentLayout, Unsuppo
                 cell_spacing: td.cell_spacing.to_real(),
                 border_collapse: td.border_collapse,
                 header_height: td.header_height.to_real(),
+                draw_grid: td.draw_grid,
                 rows: tb.rows,
+                cols: tb.cols,
+                grid: tb.grid.clone(),
                 row_positions: td.row_positions.iter().map(|v| v.to_real()).collect(),
                 cells,
             }
