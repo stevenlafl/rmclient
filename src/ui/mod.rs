@@ -1433,6 +1433,8 @@ impl App {
 
     /// Where sync writes the library; its entries load now and after each run.
     pub fn with_library(mut self, dir: std::path::PathBuf) -> Self {
+        // The load timer's cleanupIntermediateFiles, before requestLoadLibrary.
+        crate::pageedit::cleanup_intermediate_files(&dir);
         self.entries = crate::library::load(&dir);
         // Metadata::postload after the library's load (LoadWorker::loadLibrary, once per
         // session): the stale resource cleanup. Later reloads of the entry list do not run it.

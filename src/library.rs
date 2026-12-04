@@ -1,5 +1,6 @@
-//! The local library as the app's entry loader sees it: one entry per `<uuid>.metadata` in the
-//! library folder (populateEntries rejects other names), with the keys MetadataFile reads
+//! The local library as the app's entry loader sees it: one entry per `*.metadata` in the
+//! library folder, its id the name up to the first dot (sync's populateEntries is what rejects
+//! non-UUID names; the loader does not), with the keys MetadataFile reads
 //! (../../cloud/docs/api/sync.md, Per-document files).
 
 use std::collections::BTreeMap;
@@ -108,7 +109,10 @@ pub fn parse_metadata(id: &str, text: &[u8]) -> Option<Entry> {
     Some(Entry {
         file_type: FileType::Undefined,
         page_count: 0,
-        last_opened_page: v["lastOpenedPage"].as_i64().unwrap_or(0),
+        // QJsonValue::toInt(0): a whole number in int range, else 0. APPROX: the app's
+        // default when the key is absent is -1 (loadEntryWithCache); which value its subtext
+        // and cover read was not settled, so absent stays 0 here.
+        last_opened_page: v["lastOpenedPage"].as_f64().filter(|f| f.fract() == 0.0 && *f >= f64::from(i32::MIN) && *f <= f64::from(i32::MAX)).map_or(0, |f| f as i64),
         id: id.to_owned(),
         name: v["visibleName"].as_str().unwrap_or_default().to_owned(),
         kind: Kind::parse(v["type"].as_str().unwrap_or_default()),
@@ -308,14 +312,32 @@ pub fn page_count(c: &Value) -> i64 {
 pub fn load(dir: &Path) -> Vec<Entry> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    // enumerateUnderLock (FUN_1404b5bf0): every `*.metadata` regular file in the root, not a
+    // dot-name; the id is the name up to the first dot, with no UUID check, and the entry
+    // reads `<id>.metadata` (loadEntryWithCache FUN_1404b6d50).
     for f in rd.flatten() {
         let name = f.file_name().to_string_lossy().into_owned();
-        let Some(id) = name.strip_suffix(".metadata") else { continue };
-        if uuid::Uuid::parse_str(id).is_err() {
-            log::warn!("Invalid metadata name: {name}");
+        if !name.ends_with(".metadata") || name.starts_with('.') || !f.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
-        match std::fs::read(f.path()).ok().and_then(|b| parse_metadata(id, &b)) {
+        let id = name.split('.').next().unwrap_or_default().to_string();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let id = id.as_str();
+        let path = dir.join(format!("{id}.metadata"));
+        // Over 10 MiB, empty, missing or bad JSON: "could not load json from file".
+        let bytes = std::fs::read(&path).ok().filter(|b| !b.is_empty() && b.len() <= 10 << 20);
+        let Some(bytes) = bytes else {
+            log::warn!("could not load json from file: {}", path.display());
+            continue;
+        };
+        match parse_metadata(id, &bytes) {
+            Some(e) if e.kind == Kind::Unknown => {
+                let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                log::warn!("Could not load entry {id} with type {}", v["type"].as_str().unwrap_or_default());
+            }
             Some(mut e) => {
                 let c = std::fs::read(dir.join(format!("{id}.content"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
                 let c = c.unwrap_or_default();
@@ -1435,6 +1457,25 @@ pub mod edit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// enumerateUnderLock and loadEntryWithCache: the id is the name up to the first dot with
+    /// no UUID check, an unknown type makes no entry, and toInt takes 3.0 but not "3".
+    #[test]
+    fn the_loader_follows_the_apps_listing() {
+        let t = std::env::temp_dir().join(format!("rmlib-load-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let meta = |n: &str, ty: &str, page: &str| std::fs::write(t.join(n), format!(r#"{{"type":"{ty}","visibleName":"x","parent":"","lastOpenedPage":{page}}}"#)).unwrap();
+        meta("a.b.metadata", "DocumentType", "1");
+        meta("plain.metadata", "DocumentType", "3.0");
+        meta("odd.metadata", "Foo", "1");
+        meta("str.metadata", "DocumentType", "\"3\"");
+        let mut ids: Vec<(String, i64)> = load(&t).into_iter().map(|e| (e.id, e.last_opened_page)).collect();
+        ids.sort();
+        assert_eq!(ids, vec![("plain".to_string(), 3), ("str".to_string(), 0)], "a.b reads a.metadata, which is missing");
+        meta("a.metadata", "DocumentType", "1");
+        assert!(load(&t).iter().filter(|e| e.id == "a").count() == 1);
+        std::fs::remove_dir_all(&t).ok();
+    }
 
     fn ent(id: &str, name: &str, kind: Kind, ft: FileType, parent: &str, lm: i64, pinned: bool) -> Entry {
         Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), index_thumbnails: true, cover_page_number: -1, locked_by_password: false }

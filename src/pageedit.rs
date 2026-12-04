@@ -322,6 +322,106 @@ pub(crate) fn set_stale_marker(library: &std::path::Path, page: &str) -> bool {
 /// the page's thumbnail, metadata and lines files. Only when the marker was set and the `.rm`
 /// removal did not fail does the resource folder go, and then the marker is removed
 /// (clearStaleResourceMarker FUN_14084a9e0); otherwise both stay.
+/// cleanupIntermediateFiles (FUN_1404cb810), run once from the load timer before the library
+/// loads (library.md 2 step 3): regular files directly in the library (not dot-names) ending in
+/// `.zip`, `.glyphs`, `.downloading` or `.uploading` go; a `*.failure` goes only when the entry
+/// its name up to the first dot names has no `.metadata`; then workAreaCleanup (FUN_1404d7380)
+/// recovers interrupted document and page copies from `.workarea` and removes it.
+/// Not built: directoryCleanup (FUN_1404cee30), which recursively removes every non-dot folder
+/// whose first-dot name has no `.metadata` (ISSUES.md Library).
+pub fn cleanup_intermediate_files(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let files: Vec<String> = rd
+        .flatten()
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+        .map(|f| f.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    // QDir name filters match without case on Windows.
+    let ends = |n: &str, ext: &str| n.len() >= ext.len() && n[n.len() - ext.len()..].eq_ignore_ascii_case(ext);
+    for n in &files {
+        if [".zip", ".glyphs", ".downloading", ".uploading"].iter().any(|e| ends(n, e)) {
+            let _ = std::fs::remove_file(dir.join(n));
+        }
+    }
+    for n in &files {
+        let base = n.split('.').next().unwrap_or_default();
+        if ends(n, ".failure") && !dir.join(format!("{base}.metadata")).exists() {
+            let _ = std::fs::remove_file(dir.join(n));
+        }
+    }
+    let work = dir.join(".workarea");
+    if !work.exists() {
+        return;
+    }
+    let markers: Vec<String> = std::fs::read_dir(&work)
+        .map(|rd| rd.flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_file())).map(|f| f.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    let has_files = |p: &Path| walk_files(p).is_some_and(|v| !v.is_empty());
+    // Document copies (documentcopyhelper.cpp cleanUpAfterInterruptedRename, FUN_1406b29a0).
+    for m in &markers {
+        let Some(x) = m.strip_suffix(".copydoc") else { continue };
+        let d = work.join(x);
+        if !d.exists() || !has_files(&d) {
+            log::warn!("All files already moved for document {x}");
+        } else if let Ok(rd) = std::fs::read_dir(dir) {
+            for f in rd.flatten() {
+                let n = f.file_name().to_string_lossy().into_owned();
+                if !n.starts_with(x) {
+                    continue;
+                }
+                let p = f.path();
+                let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                match r {
+                    Ok(()) => log::info!("Removed unfinished document entry {n}"),
+                    Err(_) => log::warn!("Failed to remove unfinished document entry {n}"),
+                }
+            }
+        }
+        if d.exists() && std::fs::remove_dir_all(&d).is_err() {
+            log::warn!("Failed to remove left over path {}", d.display());
+        }
+    }
+    // Page copies (pagecopyhelper.cpp cleanUpAfterInterruptedRename, FUN_1405799a0), markers
+    // `<doc>.<page>.copypage` as copy_page_files writes them.
+    for m in &markers {
+        let Some((doc, page)) = m.strip_suffix(".copypage").and_then(|s| s.split_once('.')) else { continue };
+        let p = work.join(page);
+        if !p.exists() {
+            log::warn!("No leftover path for marked document {doc} and page {page}");
+            continue;
+        }
+        if !has_files(&p) {
+            log::warn!("All files already moved to document {doc} for page {page}");
+        } else {
+            match delete_page_files(&Library { dir, author: [0; 16] }, doc, page) {
+                Ok(()) => log::info!("Removed unfinished page files to document {doc} for page {page}"),
+                Err(_) => log::warn!("Failed to remove unfinished page files to document {doc} for page {page}"),
+            }
+        }
+        if std::fs::remove_dir_all(&p).is_err() {
+            log::warn!("Failed to remove leftover path {}", p.display());
+        }
+    }
+    if std::fs::remove_dir_all(&work).is_err() {
+        log::warn!("Unable to clear work area {}", work.display());
+    }
+}
+
+/// Every regular file under `p`, recursively (FileSystem list with flags 0x101).
+fn walk_files(p: &Path) -> Option<Vec<std::path::PathBuf>> {
+    let mut out = Vec::new();
+    for f in std::fs::read_dir(p).ok()?.flatten() {
+        let path = f.path();
+        if path.is_dir() {
+            out.extend(walk_files(&path)?);
+        } else {
+            out.push(path);
+        }
+    }
+    Some(out)
+}
+
 fn delete_page_files(lib: &Library, doc: &str, page: &str) -> Result<()> {
     let page = safe(page)?;
     let folder = lib.dir.join(doc);
@@ -798,6 +898,33 @@ pub const X500: [u8; 16] = [0x6b, 0xa7, 0xb8, 0x14, 0x9d, 0xad, 0x11, 0xd1, 0x80
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cleanupIntermediateFiles: the four kinds go from the root only, an orphan `.failure`
+    /// goes, and an interrupted page copy is undone before `.workarea` goes.
+    #[test]
+    fn intermediate_files_are_cleaned_before_the_load() {
+        let t = tempdir::Dir::new();
+        let d = &t.0;
+        for n in ["x.zip", "X.ZIP", "a.glyphs", "b.downloading", "c.uploading", "A.failure", "B.failure", "A.metadata", ".h.zip"] {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        std::fs::create_dir_all(d.join("A")).unwrap();
+        std::fs::write(d.join("A/p.zip"), b"x").unwrap();
+        // A half-moved page copy into A: staged files, the marker, and one file already moved.
+        std::fs::create_dir_all(d.join(".workarea/N")).unwrap();
+        std::fs::write(d.join(".workarea/N/0"), b"x").unwrap();
+        std::fs::write(d.join(".workarea/A.N.copypage"), b"").unwrap();
+        std::fs::write(d.join("A/N.rm"), b"half").unwrap();
+        cleanup_intermediate_files(d);
+        for n in ["x.zip", "X.ZIP", "a.glyphs", "b.downloading", "c.uploading", "B.failure"] {
+            assert!(!d.join(n).exists(), "{n} kept");
+        }
+        for n in ["A.failure", "A.metadata", ".h.zip", "A/p.zip"] {
+            assert!(d.join(n).exists(), "{n} removed");
+        }
+        assert!(!d.join("A/N.rm").exists(), "the unfinished page is removed");
+        assert!(!d.join(".workarea").exists());
+    }
     use serde_json::json;
 
     #[test]
