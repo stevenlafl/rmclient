@@ -778,8 +778,8 @@ pub mod edit {
     /// importFromUrls (FUN_1404a0b30): each unsupported file logs "unsupported file type: {}"
     /// and is skipped; each supported one is imported into `parent`, after the import job's
     /// first check (FUN_14049f9f0, import.md): more than 512 MiB free on the library's volume
-    /// (that the path asked is the library folder is inferred). EPUB import is not built (it
-    /// needs the app's pagination). Returns one result per supported file.
+    /// (that the path asked is the library folder is inferred). Returns one result per
+    /// supported file.
     pub fn import_files(dir: &Path, files: &[std::path::PathBuf], parent: &str) -> Vec<Result<String>> {
         let mut out = Vec::new();
         for f in files {
@@ -799,7 +799,7 @@ pub mod edit {
             } else if pdf {
                 import_pdf(dir, f, parent, "").inspect_err(|e| log::warn!("Something went wrong when importing {}: {e:#}", f.display()))
             } else {
-                Err(anyhow::anyhow!("EPUB import is not built yet: {}", f.display()))
+                import_epub(dir, f, parent, "").inspect_err(|e| log::warn!("Something went wrong when importing {}: {e:#}", f.display()))
             });
         }
         out
@@ -952,6 +952,114 @@ pub mod edit {
                 log::warn!("import thumbnail for {id}: {e:#}");
             }
         }
+        store_size(dir, &id)?;
+        log::info!("returning document");
+        Ok(id)
+    }
+
+    /// The import job for an EPUB (FUN_14049e600 with EPubRenderer::initialize FUN_14058eb90,
+    /// import.md 7, epub.md 1): the file copied to `<id>.epub`, the book opened ("The document
+    /// was not loaded" removes the copy), its metadata read (FUN_14058f400), the layout index
+    /// rebuilt and written to `<id>.epubindex`, the title replacing the name, and the paginated
+    /// page count stored as the worker's first load would. Not like the app: a book qtext cannot
+    /// lay out the way Qt would (an unported layout feature), or no app fonts to lay out with,
+    /// fails the import instead of storing a page count that would differ; and no page 0
+    /// thumbnail is written, since drawing EPUB pages is not built.
+    pub fn import_epub(dir: &Path, file: &Path, parent: &str, visual_name: &str) -> Result<String> {
+        use crate::epub::{book, rebuild};
+        ensure!(file.exists(), "Dropped non-existent file");
+        let id = uuid::Uuid::new_v4().to_string();
+        let dst = dir.join(format!("{id}.epub"));
+        std::fs::copy(file, &dst).context("Unable to copy in new file")?;
+        log::info!("copy '{}' -> '{}'", file.display(), dst.display());
+        let fail = |e: anyhow::Error| {
+            std::fs::remove_file(&dst).ok();
+            std::fs::remove_file(dir.join(format!("{id}.epubindex"))).ok();
+            e.context(format!("Failed to read imported document {}", dst.display()))
+        };
+        let opened = std::fs::read(&dst)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| book::Archive::from_zip(&b))
+            .and_then(|a| book::Book::open(a).map_err(|e| anyhow::anyhow!("The document was not loaded: {e}")));
+        let b = opened.map_err(fail)?;
+        let qrc = crate::text::resources_dir();
+        let index = match &qrc {
+            Some(q) => rebuild::rebuild(&b, &|| qtext::fontdb::FontDb::app_fonts(q, qtext::font::Mode::B, qtext::fontdb::Platform::Wine)),
+            None => Err(anyhow::anyhow!("no app fonts to lay the book out with")),
+        };
+        let index = index.map_err(fail)?;
+        crate::sync::write_atomic(&dir.join(format!("{id}.epubindex")), &index.write()).map_err(fail)?;
+        let n = index.page_count();
+        let get = |k: &str| b.metadata.get(k).filter(|v| !v.is_empty());
+        let mut dm = Map::new();
+        if let Some(t) = get("title") {
+            dm.insert("title".into(), json!(t));
+        }
+        if !b.creators.is_empty() {
+            dm.insert("authors".into(), json!(b.creators));
+        }
+        for (k, key) in [("publisher", "publisher"), ("date", "publicationDate"), ("language", "language")] {
+            if let Some(v) = get(k) {
+                dm.insert(key.into(), json!(v));
+            }
+        }
+        log::debug!("Parsed Epub metadata: {}", Value::Object(dm.clone()));
+        let mut name = if visual_name.is_empty() {
+            let n = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            n.rsplit_once('.').map_or(n.clone(), |(b, _)| b.to_owned())
+        } else {
+            visual_name.to_owned()
+        };
+        if let Some(t) = get("title") {
+            log::debug!("Replacing document name {name:?} with title {t:?}");
+            name = t.clone();
+        }
+        let c = json!({
+            "coverPageNumber": 0,
+            "customZoomCenterX": 0,
+            "customZoomCenterY": 936,
+            "customZoomOrientation": "portrait",
+            "customZoomPageHeight": 1872,
+            "customZoomPageWidth": 1404,
+            "customZoomScale": 1,
+            "documentMetadata": dm,
+            "extraMetadata": {},
+            "fileType": "epub",
+            "fontName": "",
+            "formatVersion": 1,
+            "lineHeight": 100,
+            "orientation": "portrait",
+            "originalPageCount": 0,
+            "pageCount": 0,
+            "pageTags": [],
+            "redirectionPageMap": [],
+            "sizeInBytes": "0",
+            "tags": [],
+            "textAlignment": "justify",
+            "textScale": 1,
+            "zoomMode": "bestFit",
+        });
+        let Value::Object(c) = c else { unreachable!() };
+        write_json(&dir.join(format!("{id}.content")), &c)?;
+        let is_collection = read_meta(dir, parent).is_ok_and(|m| m.get("type").and_then(Value::as_str) == Some("CollectionType"));
+        let parent = if parent == TRASH_ID || is_collection { parent } else { "" };
+        let now = now_ms();
+        let m = json!({
+            "createdTime": now,
+            "lastModified": now,
+            "lastOpened": "0",
+            "lastOpenedPage": 0,
+            "new": false,
+            "parent": parent,
+            "pinned": false,
+            "source": "",
+            "type": "DocumentType",
+            "visibleName": name,
+        });
+        let Value::Object(m) = m else { unreachable!() };
+        write_json(&dir.join(format!("{id}.metadata")), &m)?;
+        set_pdf_pages(dir, &id, n as usize)?;
+        log::info!("EPUB {id}: {n} pages; no thumbnail (EPUB page drawing is not built)");
         store_size(dir, &id)?;
         log::info!("returning document");
         Ok(id)
@@ -1264,6 +1372,54 @@ mod tests {
         std::fs::write(&bad, b"not a pdf").unwrap();
         let before = std::fs::read_dir(&lib).unwrap().count();
         assert!(edit::import_pdf(&lib, &bad, "", "").is_err());
+        assert_eq!(std::fs::read_dir(&lib).unwrap().count(), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_epub_import_writes_what_the_app_writes() {
+        if crate::text::resources_dir().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rmclient-epubimport-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let src = dir.join("in/book.file.epub");
+        {
+            use std::io::Write;
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&src).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            let para = "<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor.</p>".repeat(80);
+            for (n, b) in [
+                ("mimetype", "application/epub+zip".to_string()),
+                ("META-INF/container.xml", r#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#.to_string()),
+                ("content.opf", r#"<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:title>The Title</dc:title><dc:creator>A</dc:creator><dc:creator>B</dc:creator><dc:date>2001-02-03</dc:date><dc:language>en</dc:language></metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#.to_string()),
+                ("c.xhtml", format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{para}</body></html>"#)),
+            ] {
+                z.start_file(n, o).unwrap();
+                z.write_all(b.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let id = edit::import_epub(&lib, &src, "", "").unwrap();
+        let read = |x: &str| serde_json::from_slice::<Value>(&std::fs::read(lib.join(format!("{id}{x}"))).unwrap()).unwrap();
+        assert_eq!(std::fs::read(lib.join(format!("{id}.epub"))).unwrap(), std::fs::read(&src).unwrap());
+        assert_eq!(read(".metadata")["visibleName"], "The Title");
+        let c = read(".content");
+        assert_eq!(c["fileType"], "epub");
+        assert_eq!(c["documentMetadata"], serde_json::json!({"title": "The Title", "authors": ["A", "B"], "publicationDate": "2001-02-03", "language": "en"}));
+        let index = crate::epub::index::Index::read(&std::fs::read(lib.join(format!("{id}.epubindex"))).unwrap(), (1404.0, 1872.0)).unwrap();
+        let n = index.page_count();
+        assert!(n > 1);
+        assert_eq!((c["pageCount"].as_i64(), c["originalPageCount"].as_i64()), (Some(n as i64), Some(n as i64)));
+        assert_eq!(std::fs::read(lib.join(format!("{id}.pagedata"))).unwrap().len(), n as usize);
+        // A zip that is not a book leaves nothing behind.
+        let bad = dir.join("in/bad.epub");
+        std::fs::write(&bad, b"not a zip").unwrap();
+        let before = std::fs::read_dir(&lib).unwrap().count();
+        assert!(edit::import_epub(&lib, &bad, "", "").is_err());
         assert_eq!(std::fs::read_dir(&lib).unwrap().count(), before);
         std::fs::remove_dir_all(&dir).ok();
     }
