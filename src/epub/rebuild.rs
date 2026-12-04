@@ -1,0 +1,227 @@
+//! EPubContext::rebuildIndex, FUN_1406ea660 (docs/traces/epub.md 2.3): the book's stylesheets
+//! rewritten once (FUN_1406e94b0, 3.4), then every spine item copied (load.rs), handed to qtext's
+//! setHtml and laid out, giving each fragment's block and page counts and each table of contents
+//! entry's page. The result is the `.epubindex` the app writes for a desktop import.
+
+use anyhow::{Context, Result, anyhow};
+use qtext::fontdb::FontDb;
+use qtext::format::{prop, Format, Value};
+
+use super::book::Book;
+use super::css::{self, LoadedFont};
+use super::index::{Fragment, Index, TocEntry};
+use super::load::{self, LoadError};
+use super::matcher::Page;
+use super::url::Url;
+
+/// FUN_1405e3e60: the language's direction, right to left (1) when its primary subtag, after
+/// trimmed() and toLower(), section('-', 0) and section('_', 0), is in the app's set
+/// (DAT_140cf9bc8 to DAT_140cf9c38).
+pub fn language_direction(language: &str) -> i32 {
+    const RTL: [&str; 15] = ["ar", "he", "fa", "ur", "ps", "dv", "syr", "yi", "iw", "ara", "heb", "fas", "urd", "pus", "div"];
+    let l = language.trim().to_lowercase();
+    let primary = l.split('-').next().unwrap_or("").split('_').next().unwrap_or("");
+    (!primary.is_empty() && RTL.contains(&primary)) as i32
+}
+
+/// The rewritten stylesheets: by manifest URL (context +0x80) and as a list (+0xc8).
+struct Styles {
+    by_url: Vec<(Url, String)>,
+    list: Vec<String>,
+}
+
+/// FUN_1406e94b0 with FUN_1406e7440 per stylesheet: read as fromLocal8Bit, its @font-face fonts
+/// loaded from the book into `db`, the seven rewrites, then, when any font loaded, the aliases
+/// replaced in every stylesheet. A stylesheet missing from the book is cached as empty
+/// (inferred: readAll on no device is not traced).
+fn styles(book: &Book, text_scale: f64, db: &mut FontDb) -> Styles {
+    let mut fonts: Vec<LoadedFont> = Vec::new();
+    let mut texts = Vec::new();
+    for href in &book.stylesheets {
+        let mut text = book.archive.open(href).map(css::from_local_8bit).unwrap_or_default();
+        for face in css::font_faces(&text) {
+            let path = css::font_path(href, &face.src);
+            let Some(data) = book.archive.open(&path) else {
+                log::warn!("Failed to open {path}");
+                continue;
+            };
+            if data.is_empty() {
+                log::warn!("Could not read any data from {path}");
+                continue;
+            }
+            match db.add_data(data.to_vec()) {
+                Ok(family) if family.is_empty() => log::warn!("Empty font family found for {path}"),
+                Ok(family) => {
+                    log::debug!("Loading font {} at: {path}", face.alias);
+                    fonts.push(LoadedFont { alias: face.alias, path, family: css::quote_family(&family) });
+                }
+                Err(e) => log::warn!("Failed to add {path}: {e:?}"),
+            }
+        }
+        css::preprocess(&mut text, text_scale);
+        texts.push(text);
+    }
+    if !fonts.is_empty() {
+        let n: i32 = texts.iter_mut().map(|t| css::replace_aliases(t, &fonts)).sum();
+        log::debug!("fonts loaded, replaced {n} occurences in {} css", texts.len());
+    }
+    Styles { by_url: book.stylesheets.iter().map(|h| Url::parse(h)).zip(texts.iter().cloned()).collect(), list: texts }
+}
+
+/// The fragment's QTextDocument resources: loadResource(StyleSheetResource) (FUN_140713f70)
+/// looks baseUrl.resolved(href) up in the stylesheet cache, empty when absent. The key compare
+/// is on the parsed URLs; QUrl compares its stored, partly decoded form, which differs only for
+/// percent escapes (not checked).
+struct Resources<'a> {
+    base: Url,
+    styles: &'a Styles,
+}
+
+impl qtext::html::Resources for Resources<'_> {
+    fn style_sheet(&self, url: &str) -> Option<String> {
+        let u = self.base.resolved(&Url::parse(url));
+        Some(self.styles.by_url.iter().find(|(k, _)| *k == u).map(|(_, t)| t.clone()).unwrap_or_default())
+    }
+}
+
+fn names(f: &Format) -> Option<&Vec<String>> {
+    match f.get(prop::ANCHOR_NAME) {
+        Some(Value::StrList(v)) if f.bool(prop::IS_ANCHOR) => Some(v),
+        _ => None,
+    }
+}
+
+/// FUN_1406e5e60 reduced to the block findBlock(pos) gives: the first block whose char format,
+/// or one of whose fragments, is an anchor naming `name` (case-sensitive).
+fn anchor_block(doc: &qtext::document::Document, name: &str) -> Option<usize> {
+    doc.blocks.iter().position(|b| {
+        let hit = |f: &Format| names(f).is_some_and(|n| n.iter().any(|x| x == name));
+        hit(&b.char_format) || b.ranges.iter().any(|(_, _, f)| hit(f))
+    })
+}
+
+/// The `#fragment` of a TOC href: QUrl's first '#' on. PrettyDecoded would decode some percent
+/// escapes; taken raw here (not checked).
+fn url_fragment(href: &str) -> Option<&str> {
+    href.split_once('#').map(|(_, f)| f)
+}
+
+/// FUN_1406ea660 for a desktop import. `db` holds the app's fonts (FontDb::app_fonts); the
+/// book's @font-face fonts are added to it. Err when qtext cannot lay out a fragment the way Qt
+/// would (an unported feature), since the page count would then be wrong.
+pub fn rebuild(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>) -> Result<Index> {
+    let settings = qtext::app::Settings {
+        direction: language_direction(book.metadata.get("language").map_or("", String::as_str)),
+        ..Default::default()
+    };
+    let page = Page::DESKTOP;
+    let mut db = base_db().context("app fonts")?;
+    let styles = styles(book, settings.text_scale, &mut db);
+    let toc = book.toc().unwrap_or_default();
+    let mut index = Index {
+        page_size: (page.width, page.height),
+        text_scale: settings.text_scale,
+        margins: settings.side_margin,
+        line_height: 100.0,
+        alignment: settings.alignment,
+        font_name: None,
+        toc: Vec::new(),
+        fragments: Vec::new(),
+    };
+    let (mut first_block, mut first_page) = (0, 0);
+    for idref in &book.spine {
+        let href = book.manifest.get(idref).map(|i| i.href.clone()).unwrap_or_default();
+        let Some(bytes) = book.archive.open(&href) else {
+            log::warn!("Missing file {href} referenced in TOC");
+            continue;
+        };
+        let mut resource = |p: &str| book.archive.open(p).map(<[u8]>::to_vec);
+        let mut lb = load::Book { stylesheets: &styles.list, page, resource: &mut resource };
+        let loaded = match load::load(bytes, &href, &mut lb) {
+            Ok(l) => l,
+            Err(LoadError::Failed(e)) => {
+                log::warn!("Parsing EPub failed {e}");
+                continue;
+            }
+            Err(LoadError::UnsupportedEncoding) => return Err(anyhow!("{href}: an encoding the app's Qt decodes with ICU")),
+        };
+        let html = String::from_utf8(loaded.html).context("writer output")?;
+        let res = Resources { base: Url::parse(&href), styles: &styles };
+        let metrics = qtext::css_glue::AppMetrics::new(base_db().context("app fonts")?);
+        let doc = qtext::app::build_document(&html, &res, &settings, Box::new(metrics)).map_err(|e| anyhow!("{href}: setHtml: {e:?}"))?;
+        let layout = qtext::layout::layout(&doc, &mut db).map_err(|e| anyhow!("{href}: layout: {e:?}"))?;
+        let block_count = doc.blocks.len() as i32;
+        let page_count = layout.page_count;
+        for node in toc.values() {
+            let Some(th) = node.href.as_deref() else { continue };
+            if Url::parse(th).path_fully_decoded() != href {
+                continue;
+            }
+            let p = match url_fragment(th) {
+                Some(name) => match anchor_block(&doc, name) {
+                    Some(b) => first_page + (layout.blocks[b].rect.1 / page.height).floor() as i32,
+                    None => index.toc.last().map_or(first_page, |e| e.page),
+                },
+                None => first_page,
+            };
+            index.toc.push(TocEntry { title: node.title.clone(), href: node.href.clone(), page: p, level: node.depth });
+        }
+        index.fragments.push(Fragment { href: Some(href.clone()), first_block, block_count, first_page, page_count });
+        first_block += block_count;
+        first_page += page_count;
+    }
+    Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direction() {
+        assert_eq!(language_direction(" AR-eg "), 1);
+        assert_eq!(language_direction("he_IL"), 1);
+        assert_eq!(language_direction("syr"), 1);
+        assert_eq!(language_direction("en"), 0);
+        assert_eq!(language_direction(""), 0);
+        assert_eq!(language_direction("arab"), 0);
+    }
+
+    /// A small book through the whole pipeline, with the app's fonts (skipped without them).
+    #[test]
+    fn small_book() {
+        let Some(qrc) = crate::text::resources_dir() else { return };
+        let container = br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#;
+        let opf = br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:title>T</dc:title><dc:language>en</dc:language></metadata>
+<manifest><item id="ncx" href="toc.ncx"/><item id="a" href="Text/a.xhtml" media-type="application/xhtml+xml"/><item id="b" href="Text/b.xhtml" media-type="application/xhtml+xml"/><item id="s" href="Styles/s.css" media-type="text/css"/></manifest>
+<spine><itemref idref="a"/><itemref idref="gone"/><itemref idref="b"/></spine></package>"#;
+        let ncx = br#"<ncx><navMap><navPoint><navLabel><text>A</text></navLabel><content src="Text/a.xhtml"/></navPoint><navPoint><navLabel><text>B2</text></navLabel><content src="Text/b.xhtml#two"/></navPoint><navPoint><navLabel><text>X</text></navLabel><content src="Text/b.xhtml#nowhere"/></navPoint></navMap></ncx>"#;
+        let para = "<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p>".repeat(60);
+        let a = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="../Styles/s.css"/></head><body>{para}</body></html>"#);
+        let b = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{para}<h1 id="two">Two</h1>{para}</body></html>"#);
+        let css = b"p { margin: 1em 0; }";
+        let archive = super::super::book::Archive::from_files(&[
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", container),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/toc.ncx", ncx),
+            ("OEBPS/Text/a.xhtml", a.as_bytes()),
+            ("OEBPS/Text/b.xhtml", b.as_bytes()),
+            ("OEBPS/Styles/s.css", css),
+        ]);
+        let book = Book::open(archive).unwrap();
+        let db = || FontDb::app_fonts(&qrc, qtext::font::Mode::B, qtext::fontdb::Platform::Wine);
+        let index = rebuild(&book, &db).unwrap();
+        let f = &index.fragments;
+        assert_eq!(f.len(), 2);
+        assert_eq!((f[0].first_block, f[0].first_page), (0, 0));
+        assert_eq!((f[1].first_block, f[1].first_page), (f[0].block_count, f[0].page_count));
+        assert!(f[0].page_count > 1 && f[1].page_count > f[0].page_count, "{f:?}");
+        let pages: Vec<_> = index.toc.iter().map(|e| (e.title.clone().unwrap(), e.page)).collect();
+        let two = pages[1].1;
+        assert!(two > f[1].first_page && two < index.page_count(), "{pages:?}");
+        assert_eq!(pages, [("A".into(), 0), ("B2".into(), two), ("X".into(), two)]);
+        // The index round-trips through its file format.
+        assert_eq!(Index::read(&index.write(), index.page_size).unwrap(), index);
+    }
+}

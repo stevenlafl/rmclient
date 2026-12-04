@@ -10,5 +10,6 @@ pub mod index;
 pub mod load;
 pub mod matcher;
 pub mod path;
+pub mod rebuild;
 pub mod url;
 pub mod xhtml;

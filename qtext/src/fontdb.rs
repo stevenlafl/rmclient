@@ -155,6 +155,16 @@ impl FontDb {
         Ok(())
     }
 
+    /// QFontDatabase::addApplicationFontFromData for a file's first face; returns its family,
+    /// applicationFontFamilies(id)[0] (epub-svg-toc.md 5.2). A collection's later faces are not
+    /// registered.
+    pub fn add_data(&mut self, data: Vec<u8>) -> Result<String, read_fonts::ReadError> {
+        let face = Face::new(data)?;
+        let family = face.family.clone();
+        self.faces.push(Registered { family: family.clone(), weight: face.weight, italic: face.italic, face: Arc::new(face) });
+        Ok(family)
+    }
+
     /// QFontDatabase::addApplicationFont for a file: family, weight and style as DWrite reads them.
     pub fn add_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         let face = Face::new(std::fs::read(path)?).map_err(|e| std::io::Error::other(format!("{}: {e:?}", path.display())))?;
