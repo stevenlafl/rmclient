@@ -2469,7 +2469,7 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
 /// An entry's local files, as findFilesInEntry (FUN_1402d3510) gathers them, sorted by
 /// name: `<id>.<ext>` beside the entry, the `.rm` and `.json` files in its folders, and each
 /// page's resources.
-fn entry_files(library: &Path, id: &str) -> Vec<String> {
+pub(crate) fn entry_files(library: &Path, id: &str) -> Vec<String> {
     // findFilesInEntry (local-tree-builder.cpp FUN_1402d3510): the suffix table at
     // 0x14101bbb0 without .local and .epubindex, then the directories `<id>`,
     // `<id>.textconversion`, `<id>.highlights` (the table at 0x141013620 without

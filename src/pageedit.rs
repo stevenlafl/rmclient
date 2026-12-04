@@ -310,20 +310,35 @@ pub fn set_template(lib: &Library, id: &str, index: usize, name: &str) -> Result
     Ok(changed)
 }
 
-/// deletePageFiles FUN_14083f0d0. The stale resource marker is not modelled (how it is stored
-/// was not traced): the resource folder goes when the `.rm` removal did not fail.
+/// deletePageFiles FUN_14083f0d0. First the stale resource marker for `<id>/<pageId>`: the
+/// empty file `<id>/<pageId>.staleresources` (setStaleResourceMarker FUN_14084c220, name from
+/// FUN_14084c510: a `.rm` suffix chopped, `.staleresources` added), written when absent. Then
+/// the page's thumbnail, metadata and lines files. Only when the marker was set and the `.rm`
+/// removal did not fail does the resource folder go, and then the marker is removed
+/// (clearStaleResourceMarker FUN_14084a9e0); otherwise both stay.
 fn delete_page_files(lib: &Library, doc: &str, page: &str) -> Result<()> {
     let page = safe(page)?;
     let folder = lib.dir.join(doc);
+    let marker = folder.join(format!("{page}.staleresources"));
+    let marked = marker.exists() || std::fs::write(&marker, b"").map_err(|e| log::warn!("Failed to set stale resource marker for {}: {e}", marker.display())).is_ok();
+    if !marked {
+        log::warn!("Failed to set stale marker for page {page}");
+    }
     let _ = std::fs::remove_file(lib.dir.join(format!("{doc}.thumbnails")).join(format!("{page}.png")));
     let _ = std::fs::remove_file(folder.join(format!("{page}-metadata.json")));
     let rm = folder.join(format!("{page}.rm"));
     let rm_ok = !rm.exists() || std::fs::remove_file(&rm).map_err(|e| log::warn!("Failed to remove lines file {e}")).is_ok();
     let _ = std::fs::remove_file(folder.join(format!("{page}.rm.tmp")));
     let _ = std::fs::remove_file(folder.join(format!("{page}.rm.backup")));
+    if !(marked && rm_ok) {
+        return Ok(());
+    }
     let res = folder.join(page);
-    if rm_ok && res.is_dir() {
+    if res.is_dir() {
         std::fs::remove_dir_all(&res).with_context(|| format!("Failed to delete resources for page {page} at {}", res.display()))?;
+    }
+    if let Err(e) = std::fs::remove_file(&marker) {
+        log::warn!("Failed to clear stale marker for page {page}: {e}");
     }
     Ok(())
 }
@@ -392,11 +407,20 @@ fn copy_page_files(lib: &Library, src: &str, page: &str, dst: &str, new: &str) -
             copy_tree(s, &w).with_context(|| format!("Failed to copy page {page} in document {src} to work area"))?;
             staged.push((w, t));
         }
+        // renameEntries FUN_14057af50: the page copy marker, the empty file
+        // `.workarea/<dst>.<new>.copypage` (pageCopyMarkerAbsolutePath FUN_14084b990,
+        // "{}/{}.{}{}"), is written before the moves and removed after they all succeed; a
+        // failed move leaves it.
+        let marker = lib.dir.join(".workarea").join(format!("{}.{}.copypage", safe(dst)?, safe(new)?));
+        std::fs::write(&marker, b"").with_context(|| format!("Failed to create page copy marker for page {new} in document {dst}"))?;
         for (w, t) in staged {
             if let Some(p) = t.parent() {
                 std::fs::create_dir_all(p)?;
             }
             std::fs::rename(&w, t).with_context(|| format!("Failed to move page {page} to document {dst} from work area"))?;
+        }
+        if let Err(e) = std::fs::remove_file(&marker) {
+            log::warn!("Failed to remove page copy marker for page {new} in document {dst}: {e}");
         }
         Ok(())
     })();
@@ -831,6 +855,26 @@ mod tests {
         let l = live(&t.0);
         assert_eq!(l.len(), 1);
         assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", l[0]))).unwrap(), blank_page(&author, "Layer 1"));
+    }
+
+    /// deletePageFiles' stale resource marker: set before the removals, cleared with the
+    /// resource folder, and both kept when the `.rm` cannot be removed.
+    #[test]
+    fn page_resources_go_under_a_stale_marker() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        std::fs::create_dir_all(t.0.join("D/B")).unwrap();
+        std::fs::write(t.0.join("D/B/img.png"), b"x").unwrap();
+        delete_page_files(&lib, "D", "B").unwrap();
+        assert!(!t.0.join("D/B").exists() && !t.0.join("D/B.staleresources").exists());
+
+        std::fs::create_dir_all(t.0.join("D/C")).unwrap();
+        std::fs::remove_file(t.0.join("D/C.rm")).ok();
+        std::fs::create_dir_all(t.0.join("D/C.rm")).unwrap();
+        delete_page_files(&lib, "D", "C").unwrap();
+        assert!(t.0.join("D/C").is_dir(), "the .rm removal failed: resources stay");
+        assert_eq!(std::fs::read(t.0.join("D/C.staleresources")).unwrap(), b"", "and so does the empty marker");
+        assert!(!crate::sync::entry_files(&t.0, "D").iter().any(|f| f.contains("staleresources")), "never synced");
     }
 
     #[test]
