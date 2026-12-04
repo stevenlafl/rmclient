@@ -262,6 +262,40 @@ pub fn store_lines(lib: &Library, id: &str, pages: &[(String, Vec<u8>)]) -> Resu
     Ok(size)
 }
 
+/// templateForPage (QmlDocumentWrapper method 43, FUN_1406694b0): the page's PageMap template
+/// as stored ("" for a page createDocument made), or "" for an invalid page.
+pub fn template_for_page(lib: &Library, id: &str, index: usize) -> String {
+    let Ok(d) = Open::new(lib, id) else { return String::new() };
+    match d.edit.live().get(index) {
+        Some(p) => d.edit.template(p),
+        None => {
+            log::warn!("Asked for template for invalid page {index}");
+            String::new()
+        }
+    }
+}
+
+/// hasContentsOnPage (FUN_14065fbf0, docs/traces/new-notebook.md 5): the page's `.rm` exists;
+/// else, with the view's scene held, the scene content test FUN_1408a6a30 (root text with
+/// items, or anything in the scene tree); else false. A page the open view never loaded
+/// (status None, which the app counts as content) is not told apart here.
+pub fn has_contents_on_page(lib: &Library, id: &str, index: usize, held: &Held) -> bool {
+    let Ok(d) = Open::new(lib, id) else { return false };
+    let Some(page) = d.edit.live().get(index).cloned() else { return false };
+    if d.folder(lib).join(format!("{page}.rm")).is_file() {
+        return true;
+    }
+    let Some(bytes) = held.get(&page) else { return false };
+    let Ok(f) = crate::lines::File::read(bytes) else { return true };
+    let text = f.blocks.iter().any(|b| match &b.body {
+        crate::lines::BlockBody::RootText(rt) => !crate::text::Doc::from_root(rt, &|_| [0; 16]).is_empty(),
+        _ => false,
+    });
+    let mut items = 0;
+    crate::scene::Scene::from_file(&f).walk(&mut |_, _| items += 1);
+    text || items > 0
+}
+
 /// setTemplateForPage's task (SetPageTemplateTask, docs/traces/new-notebook.md 3): the worker's
 /// Request(SetTemplate) sets the page's template register when the name differs, and the
 /// finish handler merges it (lastModified = now) and stores. Returns whether it changed, which

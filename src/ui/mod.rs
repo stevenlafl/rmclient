@@ -1339,6 +1339,7 @@ impl App {
                 self.naming_cover = -1;
                 self.dialog = Some(Dialog::Naming("New notebook"));
             }
+            A::CreateQuicksheet => self.create_quicksheet(ctx),
             A::Export => {
                 // While viewing, DocumentView's onExportFiles opens page mode on the current
                 // page (main.qml's handler is off then); else open(selection, []). None selected
@@ -2124,9 +2125,7 @@ impl App {
 
     /// NamingDialog's createNewNotebook (docs/traces/new-notebook.md 1): createDocument with
     /// setOrientation and setCoverPageNumber (one store, one upload request, as the app's
-    /// collapsed timer gives), then the view opens, then the template task: the first page's
-    /// template set to Blank (its own store and upload) and its scene, loaded with no file and
-    /// stamped with Settings.paperSize, held and deferred like an added page.
+    /// collapsed timer gives), then the view opens, then the template task on the first page.
     /// `documentView.textMode = true` is not applied: rmclient has no text mode.
     fn create_notebook(&mut self, ctx: &egui::Context, name: &str, parent: &str, cover: i64) {
         let author = self.author;
@@ -2135,25 +2134,128 @@ impl App {
             made = Some(crate::library::edit::create_notebook(d, parent, name, cover, author)?);
             Ok(())
         });
-        let Some((id, page)) = made else { return };
+        let Some((id, _)) = made else { return };
+        log::info!("Setting orientation on {id} to portrait; cover page number {cover}");
         self.open_document(ctx, &id, None);
-        let mut changed = false;
-        self.edit("setTemplateForPage", |dir, _| {
-            changed = crate::pageedit::set_template(&crate::pageedit::Library { dir, author }, &id, 0, "Blank")?;
-            Ok(())
-        });
-        if let Some(d) = self.document.as_mut().filter(|d| d.id == id) {
-            d.reload(0);
-            // FUN_1408aa520 stamps only a size other than the scene's 1404 x 1872.
-            let bytes = crate::pageedit::blank_page_layout(&author, "Layer 1", self.paper, 1);
-            d.doc.pending.insert(page, bytes);
-            if changed {
-                // doSetPageTemplate's modified -> onModified -> FUN_140565180.
-                let now = ctx.input(|i| i.time);
-                self.defer_page(0, now);
-            }
-            log::info!("document view: text mode is not built; the new notebook opens in the normal view");
+        let paper = self.paper;
+        self.template_task(ctx, &id, 0, "Blank", Some(paper));
+        log::info!("document view: text mode is not built; the new notebook opens in the normal view");
+    }
+
+    /// DocumentController.setTemplateForPage's task (SetPageTemplateTask, new-notebook.md 3 and
+    /// 5), run after the view opened as the app's task runs after its pass: the template set
+    /// when it differs, then storeChangesAndUpload, which requests an upload whether or not
+    /// anything changed. With the document open, the page's scene comes into memory (a page
+    /// with no file loads blank at the worker's layout mode 1), stamped with `paper` when that
+    /// differs from 1404 x 1872, and a changed template defers its store and thumbnail.
+    fn template_task(&mut self, ctx: &egui::Context, id: &str, index: usize, name: &str, paper: Option<(u32, u32)>) {
+        if !self.writable {
+            log::info!("setTemplateForPage: skipped, cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            return;
         }
+        let author = self.author;
+        let mut changed = false;
+        self.edit_upload(
+            "setTemplateForPage",
+            |dir, _| {
+                changed = crate::pageedit::set_template(&crate::pageedit::Library { dir, author }, id, index, name)?;
+                Ok(())
+            },
+            false,
+        );
+        self.request_upload(id);
+        let Some(dir) = self.library_dir.clone() else { return };
+        let Some(d) = self.document.as_mut().filter(|d| d.id == id) else { return };
+        let cur = d.current;
+        d.reload(cur);
+        let Some(page) = d.doc.pages.get(index).map(|p| p.0.clone()) else { return };
+        let file = dir.join(id).join(format!("{page}.rm"));
+        if !d.doc.pending.contains_key(&page) && !file.is_file() {
+            let paper = paper.unwrap_or(crate::pageedit::DEFAULT_PAPER);
+            d.doc.pending.insert(page, crate::pageedit::blank_page_layout(&author, "Layer 1", paper, 1));
+        } else if paper.is_some_and(|p| p != crate::pageedit::DEFAULT_PAPER) {
+            // Not built: FUN_1408aa520 on a scene that already has content.
+            log::warn!("setTemplateForPage: stamping paper size {paper:?} on a loaded page is not built");
+        }
+        if changed {
+            // doSetPageTemplate's modified -> onModified -> FUN_140565180.
+            let now = ctx.input(|i| i.time);
+            self.defer_page(index, now);
+        }
+    }
+
+    /// LibraryHelpers.createNewQuicksheet (new-notebook.md 5): the quick sheets document, made
+    /// when there is none; a page added at its end when its last page has contents, else (one
+    /// page) its paper size stamped; then openNotebookInEditMode.
+    fn create_quicksheet(&mut self, ctx: &egui::Context) {
+        let author = self.author;
+        let name = "Quick sheets";
+        let find = |all: &[crate::library::Entry]| {
+            all.iter()
+                .filter(|e| e.kind == crate::library::Kind::Document && e.name == name && !crate::library::trashed(all, e))
+                .map(|e| e.id.clone())
+                .min()
+        };
+        let mut id = find(&self.entries);
+        if id.is_none() {
+            self.edit("createDocument", |d, _| {
+                id = Some(crate::library::edit::create_notebook(d, "", name, -1, author)?.0);
+                Ok(())
+            });
+        }
+        let Some(id) = id else { return };
+        let Some(e) = self.entries.iter().find(|e| e.id == id).cloned() else { return };
+        if self.is_exporting(&id) {
+            self.toast = Some(("Unable to add page while file is being exported".into(), 0.0));
+            self.toast_pending = true;
+            return;
+        }
+        // isDownloading ("Unable to add page while file is being downloaded") is not modelled:
+        // rmclient has no per-document download state (ISSUES.md, Library).
+        let Some(dir) = self.library_dir.clone() else { return };
+        let lib = crate::pageedit::Library { dir: &dir, author };
+        let held = self.document.as_ref().filter(|d| d.id == id).map(|d| d.doc.pending.clone()).unwrap_or_default();
+        let count = e.page_count.max(0) as usize;
+        let last = count.saturating_sub(1);
+        let mut stamp = None;
+        let mut added = None;
+        if crate::pageedit::has_contents_on_page(&lib, &id, last, &held) {
+            // addPageWithTemplateAndPaperSizeFromPage(id, -1, "Blank", pageCount - 1).
+            added = self.page_op("addPage", |lib| crate::pageedit::add(lib, &id, count, last, &held));
+            if added.is_none() {
+                return;
+            }
+        } else if count == 1 {
+            stamp = Some(crate::pageedit::template_for_page(&lib, &id, 0));
+        }
+        self.open_notebook_in_edit_mode(ctx, &id, stamp, added);
+    }
+
+    /// LibraryHelpers.openNotebookInEditMode: notebooks only; setLastOpenedPage on the last
+    /// page, the view opened there, then the queued template tasks: the quick sheet's stamp
+    /// (`stamp`: page 0 with its own template and Settings.paperSize) and "Blank" on the last
+    /// page. A page just added is held by the view and deferred, as in an open document.
+    fn open_notebook_in_edit_mode(&mut self, ctx: &egui::Context, id: &str, stamp: Option<String>, added: Option<crate::pageedit::Added>) {
+        let Some(e) = self.entries.iter().find(|e| e.id == id) else { return };
+        if e.file_type != crate::library::FileType::Notebook {
+            return;
+        }
+        let last = (e.page_count.max(1) - 1) as usize;
+        let author = self.author;
+        self.local_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, id, last));
+        self.open_document(ctx, id, None);
+        if let Some(a) = added {
+            let now = ctx.input(|i| i.time);
+            let page = a.current;
+            self.hold_scene(a);
+            self.defer_page(page, now);
+        }
+        if let Some(t) = stamp {
+            let paper = self.paper;
+            self.template_task(ctx, id, 0, &t, Some(paper));
+        }
+        self.template_task(ctx, id, last, "Blank", None);
+        log::info!("document view: text mode is not built; the quick sheet opens in the normal view");
     }
 
     /// doAddPage's new scene, held by the open view until the store set writes it.
@@ -3340,6 +3442,71 @@ mod tests {
         let bytes = d.doc.pending[&d.doc.pages[0].0].clone();
         let (w, h) = crate::scene::Scene::from_file(&crate::lines::File::read(&bytes).unwrap()).paper();
         assert_eq!((w.round(), h.round()), (954.0, 1696.0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// createNewQuicksheet (docs/traces/new-notebook.md 5). With none: createDocument "Quick
+    /// sheets" in the root (cover -1), then the stamp task on page 0, setLastOpenedPage, the
+    /// Blank task, the view: three upload requests, the page held stamped with
+    /// Settings.paperSize and deferred. Once its page is stored, the next press adds a page at
+    /// the end with the last page's paper size and opens it: the add's request and the Blank
+    /// task's, which requests an upload though the template is already Blank.
+    #[test]
+    fn quick_sheets_follow_create_new_quicksheet() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (ktx, mut krx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-quick-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_sync_kick(Arc::new(Mutex::new(Some(ktx))));
+        app.paper = (954, 1696);
+        app.client_edit = true;
+        let mut uploads = |krx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::sync::Request>| {
+            let mut n = 0;
+            while krx.try_recv().is_ok() {
+                n += 1;
+            }
+            n
+        };
+        // A trashed "Quick sheets" does not count.
+        let trashed = "00000000-0000-4000-8000-000000000000";
+        std::fs::write(dir.join(format!("{trashed}.metadata")), br#"{"visibleName":"Quick sheets","type":"DocumentType","parent":"trash","lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{trashed}.content")), br#"{"fileType":"notebook","formatVersion":1,"pages":["p"],"pageCount":1}"#).unwrap();
+        app.entries = crate::library::load(&dir);
+        app.run(&ctx, A::CreateQuicksheet);
+        let d = app.document.as_ref().expect("the view opens");
+        let (id, page) = (d.id.clone(), d.doc.pages[0].0.clone());
+        assert_ne!(id, trashed);
+        assert_eq!(uploads(&mut krx), 3, "createDocument, the stamp task, the Blank task");
+        let read = |f: &str| -> serde_json::Value { serde_json::from_slice(&std::fs::read(dir.join(f)).unwrap()).unwrap() };
+        let c = read(&format!("{id}.content"));
+        assert_eq!((c["coverPageNumber"].as_i64(), c["pageCount"].as_i64()), (Some(-1), Some(1)));
+        assert_eq!(c["cPages"]["pages"][0]["template"], serde_json::json!({"timestamp": "1:1", "value": "Blank"}));
+        let m = read(&format!("{id}.metadata"));
+        assert_eq!((m["visibleName"].as_str(), m["parent"].as_str(), m["lastOpenedPage"].as_i64()), (Some("Quick sheets"), Some(""), Some(0)));
+        let d = app.document.as_ref().unwrap();
+        let (w, h) = crate::scene::Scene::from_file(&crate::lines::File::read(&d.doc.pending[&page]).unwrap()).paper();
+        assert_eq!((w.round(), h.round(), d.stores.as_slice()), (954.0, 1696.0, std::slice::from_ref(&page)));
+        let due = d.stores_due.unwrap();
+        app.document_timers(&ctx, due);
+        assert!(dir.join(&id).join(format!("{page}.rm")).is_file());
+        uploads(&mut krx);
+        app.release_document();
+        app.document = None;
+        uploads(&mut krx);
+        // The last page has contents (its file): a page is added after it and opened.
+        app.run(&ctx, A::CreateQuicksheet);
+        let d = app.document.as_ref().expect("the view opens");
+        assert_eq!((d.id.as_str(), d.doc.pages.len(), d.current), (id.as_str(), 2, 1));
+        let added = d.doc.pages[1].0.clone();
+        assert!(d.doc.pending.contains_key(&added) && d.stores.contains(&added));
+        let (w, h) = crate::scene::Scene::from_file(&crate::lines::File::read(&d.doc.pending[&added]).unwrap()).paper();
+        assert_eq!((w.round(), h.round()), (954.0, 1696.0), "the last page's paper size");
+        assert!(!dir.join(&id).join(format!("{added}.rm")).exists());
+        assert_eq!(uploads(&mut krx), 2, "the add, then the Blank task");
+        assert_eq!(read(&format!("{id}.metadata"))["lastOpenedPage"].as_i64(), Some(1));
         std::fs::remove_dir_all(&dir).ok();
     }
 
