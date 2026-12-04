@@ -84,9 +84,10 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
 - src/paint.rs: where drawing puts each glyph (QTextLine::draw_internal and glyphRuns): the
   line's x plus alignLine, justify with the glyph justification classes shapeText marks, items
   in bidiReorder's visual order, right-to-left items placed as getGlyphPositions places them,
-  trailing spaces left out and a soft hyphen at a line break shown. Layout keeps each block's
-  shaped items for it and reads nothing back. Right-to-left blocks, inline objects and tabs
-  return Unsupported; glyph offsets from shaping are not kept yet.
+  each glyph moved by its shaping offset (mark positioning; x rounded in mode A as shapeText
+  rounds it), trailing spaces left out and a soft hyphen at a line break shown. Layout keeps
+  each block's shaped items for it and reads nothing back. Right-to-left blocks, inline objects
+  and tabs return Unsupported.
 - src/css/: QCss (qcssscanner.cpp, qcssparser.cpp), the CSS engine qtexthtmlparser uses: the
   scanner, the parser with @import, @media and @page, StyleSheet and its indexes, selector
   matching and the cascade (StyleSelectorState with a StyleSelector trait for the node tree),
@@ -228,7 +229,8 @@ and every table's frameBoundingRect, which catch cell and table positions. css.h
 fixture aimed at the parser, CSS and importer, lists.html the one for lists, blocks.html the one
 for pre and hr, images.html and floats.html the ones for images, lazy.html the one for the lazy
 layout steps, spacing.html for letter and word spacing, caps.html for small caps and
-text-transform, and the four table files the
+text-transform, marks.html for combining marks the font positions with GPOS (glyph offsets,
+which only the glyph check below sees), and the four table files the
 ones for tables (table-edges.html reaches the paths the other three miss: a table or its header
 dropped to the next page, right alignment, a collapsed header, vertical alignment),
 hyphens.html the one for soft hyphens (101 of its 210 line breaks fall on one), and bidi.html the
@@ -271,12 +273,16 @@ and in the layout:
     spacing.html    B          12      56       2        0
     caps.html       A           8      35       1        0
     caps.html       B           8      35       1        0
+    marks.html      A           3       6       1        0
+    marks.html      B           3       6       1        0
 
 With QTEXT_ORACLE_GLYPHS=1 the oracle also dumps every glyph's id and position from
 QTextLine::glyphRuns, and compare_import checks src/paint.rs against them line by line (as sets
 of positioned glyphs, since Qt lists a right-to-left run's glyphs in logical order). Last run
 (2026-12-03), left to right, both modes: every line of every corpus file identical, apart from
 the lines that hold an image (13 in images.html and 13 in floats.html), which paint.rs refuses.
+marks.html is the one corpus file with nonzero glyph offsets; without them its first line
+differs from the macron on.
 
 scripts/compare-fallback.sh runs compare-import.sh on ../../scripts/qtext-oracle/fonts/ with a
 known set of Windows system fonts: the oracle gets its own Wine prefix whose system fonts are

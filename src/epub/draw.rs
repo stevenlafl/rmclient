@@ -6,7 +6,7 @@
 //!
 //! Drawn: text, in black. Not yet: text colours and decorations, backgrounds, list markers,
 //! rules and table borders, images, right-to-left blocks, DirectWrite's bold and oblique
-//! simulations, glyph offsets from shaping (mark positioning). Lines qtext::paint refuses come back as an error.
+//! simulations. Lines qtext::paint refuses come back as an error.
 
 use anyhow::{Result, anyhow};
 use qtext::document::Document;

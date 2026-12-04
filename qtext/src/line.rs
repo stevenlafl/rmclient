@@ -51,6 +51,9 @@ pub struct Item {
     pub advances: Vec<Fixed>,
     pub dont_print: Vec<bool>,
     pub cluster_start: Vec<bool>,
+    /// QGlyphLayout::offsets (HarfBuzz x_offset, y_offset; y down), x rounded when the engine
+    /// has no subpixel positions. Only drawing (getGlyphPositions) reads them.
+    pub offsets: Vec<(Fixed, Fixed)>,
     /// logClusters for this item's characters: glyph index (within the item) per UTF-16 unit.
     pub log_clusters: Vec<u16>,
     /// QGlyphAttributes::justification per glyph (qt_getJustificationOpportunities): 0
@@ -702,6 +705,7 @@ mod tests {
             glyphs: s.iter().map(|&c| c as u32).collect(),
             advances: vec![adv; n],
             dont_print: vec![false; n],
+            offsets: vec![(Fixed::ZERO, Fixed::ZERO); n],
             cluster_start: vec![true; n],
             log_clusters: (0..n as u16).collect(),
             justification: vec![0; n],

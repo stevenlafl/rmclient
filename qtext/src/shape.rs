@@ -208,11 +208,12 @@ pub fn shape_text(s: &[u16], si: &ScriptItem, len: usize, db: &mut FontDb, multi
     let mut advances = Vec::new();
     let mut cluster_start = Vec::new();
     let mut dont_print = Vec::new();
+    let mut offsets = Vec::new();
     let mut log_clusters = vec![0u16; len];
     for (r, &(run_start, x)) in runs.iter().enumerate() {
         let run_end = runs.get(r + 1).map_or(end, |n| n.0);
         let engine = db.engine(db.multi_engine(multi, x).expect("loaded"));
-        shape_run(s, si, start, run_start, run_end, engine, x, spacing.letter != Fixed::ZERO, &mut glyphs, &mut advances, &mut cluster_start, &mut dont_print, &mut log_clusters)?;
+        shape_run(s, si, start, run_start, run_end, engine, x, spacing.letter != Fixed::ZERO, &mut glyphs, &mut advances, &mut cluster_start, &mut dont_print, &mut offsets, &mut log_clusters)?;
     }
     let justification = justification_classes(s, si, start, len, advances.len(), &cluster_start, &log_clusters);
     apply_spacing(s, si, start, len, spacing, &mut advances, &cluster_start, &log_clusters);
@@ -230,6 +231,7 @@ pub fn shape_text(s: &[u16], si: &ScriptItem, len: usize, db: &mut FontDb, multi
         glyphs,
         advances,
         dont_print,
+        offsets,
         cluster_start,
         log_clusters,
         justification,
@@ -296,6 +298,7 @@ fn shape_run(
     advances: &mut Vec<Fixed>,
     cluster_start: &mut Vec<bool>,
     dont_print: &mut Vec<bool>,
+    offsets: &mut Vec<(Fixed, Fixed)>,
     log_clusters: &mut [u16],
 ) -> Result<(), Unsupported> {
     let len = end - start;
@@ -360,6 +363,7 @@ fn shape_run(
         // Harfbuzz gave no glyph: a placeholder.
         glyphs.push(0);
         advances.push(Fixed::ZERO);
+        offsets.push((Fixed::ZERO, Fixed::ZERO));
         cluster_start.push(true);
         dont_print.push(true);
         for l in log.iter_mut() {
@@ -372,6 +376,7 @@ fn shape_run(
         for (gi, (info, pos)) in infos.iter().zip(positions).enumerate() {
             glyphs.push(info.glyph_id);
             advances.push(Fixed(pos.x_advance));
+            offsets.push((Fixed(pos.x_offset), Fixed(pos.y_offset)));
             dont_print.push(false);
             let cluster = info.cluster;
             if last_cluster != cluster {
@@ -405,6 +410,9 @@ fn shape_run(
     if !engine.supports_sub_pixel_positions() {
         for a in &mut advances[first..] {
             *a = a.round();
+        }
+        for o in &mut offsets[first..] {
+            o.0 = o.0.round();
         }
     }
     Ok(())

@@ -106,13 +106,13 @@ pub fn line_runs(_doc: &Document, index: usize, b: &crate::document::Block, bl: 
             let mut xpos = x + total;
             for g in (gs..ge).filter(|&g| printed(g)) {
                 xpos = xpos - it.advances[g];
-                glyphs.push(Glyph { id: it.glyphs[g], x: xpos.to_real(), y: baseline });
+                glyphs.push(placed(it, g, xpos, baseline));
                 xpos = xpos - just(g);
             }
             x = x + total;
         } else {
             for g in (gs..ge).filter(|&g| printed(g)) {
-                glyphs.push(Glyph { id: it.glyphs[g], x: x.to_real(), y: baseline });
+                glyphs.push(placed(it, g, x, baseline));
                 x = x + it.advances[g] + just(g);
             }
         }
@@ -121,6 +121,13 @@ pub fn line_runs(_doc: &Document, index: usize, b: &crate::document::Block, bl: 
         }
     }
     Ok(runs)
+}
+
+/// A glyph at pen position x on the baseline, moved by its shaping offset (getGlyphPositions:
+/// xpos + offsets[i].x, ypos + offsets[i].y; qfontengine.cpp:299-300, 351-352).
+fn placed(it: &Item, g: usize, x: Fixed, baseline: f64) -> Glyph {
+    let (dx, dy) = it.offsets[g];
+    Glyph { id: it.glyphs[g], x: (x + dx).to_real(), y: baseline + dy.to_real() }
 }
 
 /// The glyphs of characters [s, e) of an item (logClusters; a cluster belongs to the character

@@ -460,6 +460,7 @@ fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_c
         glyphs: vec![],
         advances: vec![],
         dont_print: vec![],
+        offsets: vec![],
         cluster_start: vec![],
         log_clusters: vec![prev_log_cluster],
         justification: vec![],
