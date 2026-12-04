@@ -1603,6 +1603,7 @@ impl App {
         }
         self.quiet_edit("updateLastOpened", |d| crate::library::edit::document_opened(d, id));
         let now = ctx.input(|i| i.time);
+        self.release_document();
         let mut view = document::DocumentView::open(&dir, id, &e.name, last, now, password);
         view.user_id = self.user_id.clone();
         self.document = Some(view);
@@ -1850,7 +1851,8 @@ impl App {
         // is passed and the page is an unstamped 1404 x 1872 (docs/traces/handwriting.md 6).
         let paper = crate::scene::DEFAULT_PAPER;
         let paper = (paper.0.round() as u32, paper.1.round() as u32);
-        if let Some(added) = self.page_op("addPage", |lib| crate::pageedit::add_converted(lib, &id, new_page, paper, &blocks)) {
+        let held = self.document.as_ref().map(|d| d.doc.pending.clone()).unwrap_or_default();
+        if let Some(added) = self.page_op("addPage", |lib| crate::pageedit::add_converted(lib, &id, new_page, paper, &blocks, &held)) {
             // applyFormattedText writes into the new page's scene in memory; the store set
             // writes it with the text (root-text-edit.md 4.3).
             self.hold_scene(added);
@@ -2078,6 +2080,20 @@ impl App {
         }
     }
 
+    /// The open view goes without its Close (another document opened over it, the app
+    /// quitting): the worker still completes its deferred work (clearDocumentAndWorker on a
+    /// document change, ~DocumentWorker FUN_1405500f0 at shutdown), so held scenes are stored
+    /// and the deferred thumbnails drawn. The upload request follows the store, as at close.
+    fn release_document(&mut self) {
+        let Some(id) = self.document.as_ref().map(|d| d.id.clone()) else { return };
+        let stored = self.flush_stores();
+        self.flush_deferred_now();
+        self.document = None;
+        if !stored.is_empty() {
+            self.request_upload(&id);
+        }
+    }
+
     /// doAddPage's new scene, held by the open view until the store set writes it.
     fn hold_scene(&mut self, added: crate::pageedit::Added) {
         if let Some(d) = self.document.as_mut() {
@@ -2162,7 +2178,8 @@ impl App {
         let pos = sel.last().map_or(count, |l| l + 1);
         // The paper size comes from the highest selected page, or the last page.
         let from = sel.iter().max().copied().unwrap_or(count.saturating_sub(1));
-        let Some(added) = self.page_op("addPage", |lib| crate::pageedit::add(lib, &id, pos, from)) else { return };
+        let held = self.document.as_ref().map(|d| d.doc.pending.clone()).unwrap_or_default();
+        let Some(added) = self.page_op("addPage", |lib| crate::pageedit::add(lib, &id, pos, from, &held)) else { return };
         let cur = added.current;
         // doAddPage keeps the new scene in memory and defers the page.
         self.hold_scene(added);
@@ -2643,6 +2660,11 @@ fn self_screenshot(ctx: &egui::Context, frames: &mut u32) {
 }
 
 impl eframe::App for App {
+    /// Shutdown: the open document's worker completes its deferred work.
+    fn on_exit(&mut self) {
+        self.release_document();
+    }
+
     /// Runs before every pass and also while the main window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         palette::follow(ctx);
@@ -3091,6 +3113,73 @@ mod tests {
         app.library.selection = vec![a.clone()];
         app.run(&ctx, A::Restore);
         assert_eq!(app.entries.iter().find(|e| e.id == a).unwrap().parent, "trash");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The uploads an added page causes (document-open.md 4): one from the add's own store,
+    /// none from the line store while the document is open, one at the lock manager's
+    /// timeout, and one from the store at close or at shutdown.
+    #[test]
+    fn deferred_stores_upload_like_the_app() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d1";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (ktx, mut krx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-stores-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_sync_kick(Arc::new(Mutex::new(Some(ktx))));
+        let mut uploads = |krx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::sync::Request>| {
+            let mut n = 0;
+            while let Ok(r) = krx.try_recv() {
+                assert_eq!(r.entries, [D]);
+                n += 1;
+            }
+            n
+        };
+        app.open_document(&ctx, D, None);
+        uploads(&mut krx);
+        let add = |app: &mut App| {
+            app.document.as_mut().unwrap().overview = Some(overview::PageOverview::open(0));
+            app.page_add(&ctx);
+            let d = app.document.as_ref().unwrap();
+            d.doc.pages.last().unwrap().0.clone()
+        };
+        let rm = |p: &str| dir.join(D).join(format!("{p}.rm"));
+        let p1 = add(&mut app);
+        assert_eq!(uploads(&mut krx), 1, "the add's store uploads at once, without the page file");
+        assert!(!rm(&p1).exists());
+        app.document_timers(&ctx, 10.0);
+        assert!(rm(&p1).exists());
+        assert_eq!(uploads(&mut krx), 0, "a store while open waits for the lock manager");
+        app.document_timers(&ctx, 189.0);
+        assert_eq!(uploads(&mut krx), 0);
+        app.document_timers(&ctx, 190.0);
+        assert_eq!(uploads(&mut krx), 1, "the lock manager's timeout");
+        // Close (Escape): the held page is stored and the store requests the upload.
+        let p2 = add(&mut app);
+        uploads(&mut krx);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        for events in [vec![], vec![esc]] {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        }
+        assert!(app.document.is_none(), "closed");
+        assert!(rm(&p2).exists());
+        // The add already made the new page lastOpenedPage, so close's setLastOpenedPage
+        // changes nothing; the one request is the line store's.
+        assert_eq!(uploads(&mut krx), 1);
+        // Quitting with a page held stores it too.
+        app.open_document(&ctx, D, None);
+        let p3 = add(&mut app);
+        uploads(&mut krx);
+        eframe::App::on_exit(&mut app);
+        assert!(app.document.is_none() && rm(&p3).exists());
+        assert_eq!(uploads(&mut krx), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 
