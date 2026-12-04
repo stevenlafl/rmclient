@@ -1,42 +1,43 @@
 # Per-file render ceilings for compare-render.sh: the share of pixels (percent) a page may have
-# off by more than 64 grey levels. Each is the worst page of the run on 2026-12-03 plus 0.05
-# (0.01 where the run was exact), so a regression in placement or hinting fails. Lower one
-# when a fix lands. Images are served by corpus-images.py.
-# size (page or <w>x<h>)  file  ceiling
+# off by more than 64 grey levels. Each is the worst page of the run on 2026-12-04 (bold drawn
+# as Wine emboldens it) plus 0.05 (0.01 where the run was exact), so a regression in placement,
+# hinting or emboldening fails. Lower one when a fix lands. Images are served by
+# corpus-images.py. What is left is mostly rules, borders and list markers, not drawn yet.
+# size (page, <w>x<h>, or <w>x<h>@<tile> for QTEXT_ORACLE_RENDER_TILE)  file  ceiling
 page	bidi	0.074
 page	blocks	0.399
-page	caps	0.177
-page	css	0.427
-page	headings	0.788
+page	caps	0.051
+page	css	0.244
+page	floats	0.01
+page	headings	0.051
 page	hyphens	0.01
+page	images	0.061
 page	lazy	0.01
 page	lists	0.185
-page	marks	0.071
-page	mixed	1.23
-page	spacing	0.14
-page	table-edges	1.297
+page	marks	0.01
+page	mixed	0.01
+page	spacing	0.01
+page	table-edges	1.122
 page	table-pages	1.261
 page	table-spans	0.635
 page	tables	0.45
 384x512	bidi	0.078
 384x512	blocks	1.307
-384x512	caps	0.212
-384x512	css	0.481
-384x512	headings	0.838
+384x512	caps	0.01
+384x512	css	0.247
+384x512	floats	0.01
+384x512	headings	0.051
 384x512	hyphens	0.01
+384x512	images	0.094
 384x512	lazy	0.01
 384x512	lists	0.241
-384x512	marks	0.071
-384x512	mixed	1.284
-384x512	spacing	0.168
-384x512	table-edges	0.717
+384x512	marks	0.01
+384x512	mixed	0.01
+384x512	spacing	0.058
+384x512	table-edges	0.622
 384x512	table-pages	0.173
 384x512	table-spans	0.01
 384x512	tables	0.527
-page	images	0.163
-page	floats	0.01
-384x512	images	0.21
-384x512	floats	0.01
-1024x1024@300.3,700.7,2808	headings	0.852
-1024x1024@300.3,700.7,2808	images	0.554
-1024x1024@300.3,700.7,2808	mixed	2.377
+1024x1024@300.3,700.7,2808	headings	0.052
+1024x1024@300.3,700.7,2808	images	0.051
+1024x1024@300.3,700.7,2808	mixed	0.053

@@ -5,8 +5,8 @@
 //! outlines through tiny-skia, so they are close to Qt's DirectWrite rendering, not identical.
 //!
 //! Drawn: text, in black, and images. Not yet: text colours and decorations, backgrounds, list
-//! markers, rules and table borders, right-to-left blocks, DirectWrite's bold and oblique
-//! simulations. Lines qtext::paint refuses come back as an error.
+//! markers, rules and table borders, right-to-left blocks, DirectWrite's oblique simulation.
+//! Bold simulation is Wine's (embolden.rs). Lines qtext::paint refuses come back as an error.
 
 use anyhow::{Result, anyhow};
 use qtext::document::Document;
@@ -187,6 +187,8 @@ struct Outlines<'a> {
     glyphs: skrifa::outline::OutlineGlyphCollection<'a>,
     hinting: Option<skrifa::outline::HintingInstance>,
     size: skrifa::instance::Size,
+    /// DWRITE_FONT_SIMULATIONS_BOLD on this engine: the strength to embolden by (embolden.rs).
+    bold: Option<i64>,
 }
 
 impl<'a> Outlines<'a> {
@@ -196,10 +198,12 @@ impl<'a> Outlines<'a> {
         let glyphs = font.outline_glyphs();
         let size = skrifa::instance::Size::new(engine.pixel_size as f32);
         let hinting = skrifa::outline::HintingInstance::new(&glyphs, size, skrifa::instance::LocationRef::default(), skrifa::outline::Target::default()).ok();
-        Some(Outlines { glyphs, hinting, size })
+        let bold = engine.bold_simulation.then(|| super::embolden::strength(engine.pixel_size));
+        Some(Outlines { glyphs, hinting, size, bold })
     }
 
-    /// The glyph's outline in pixels, y down, origin on the baseline.
+    /// The glyph's outline in pixels, y down, origin on the baseline; emboldened as Wine does
+    /// when the engine simulates bold.
     fn path(&self, id: u16) -> Option<tiny_skia::Path> {
         use skrifa::outline::DrawSettings;
         let glyph = self.glyphs.get(skrifa::GlyphId::new(u32::from(id)))?;
@@ -208,6 +212,13 @@ impl<'a> Outlines<'a> {
             Some(h) => DrawSettings::hinted(h, false),
             None => DrawSettings::unhinted(self.size, skrifa::instance::LocationRef::default()),
         };
+        if let Some(strength) = self.bold {
+            let mut raw = super::embolden::RawPen::default();
+            glyph.draw(settings, &mut raw).ok()?;
+            let mut o = raw.finish();
+            super::embolden::embolden_xy(&mut o, strength, 0);
+            return super::embolden::to_path(&o);
+        }
         glyph.draw(settings, &mut pen).ok()?;
         pen.0.finish()
     }
