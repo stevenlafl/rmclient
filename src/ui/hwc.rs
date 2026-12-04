@@ -32,6 +32,9 @@ pub struct HwcBar {
     started: f64,
     pub state: State,
     finished_at: Option<f64>,
+    /// hwcFullPage.newPage: set when the converted page was opened (not from the overview),
+    /// for goToPage's hide.
+    pub new_page: Option<usize>,
 }
 
 /// HandwritingLanguageModel.languageWithRegion (FUN_140399e40): nine codes have a region name,
@@ -70,7 +73,7 @@ pub const BAR_H: f32 = 56.0;
 
 impl HwcBar {
     pub fn new(doc: &str, pages: Vec<usize>, lang: &str, tasks: usize, now: f64) -> HwcBar {
-        HwcBar { doc: doc.into(), pages, lang: lang.into(), tasks, started: now, state: State::Processing, finished_at: None }
+        HwcBar { doc: doc.into(), pages, lang: lang.into(), tasks, started: now, state: State::Processing, finished_at: None, new_page: None }
     }
 
     pub fn finish(&mut self, state: State, now: f64) {

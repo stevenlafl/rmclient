@@ -45,6 +45,8 @@ pub enum Out {
     DeleteAsked,
     /// PageDragItem.droppedAt(index): movePageAction, then moveTo(index, false).
     Drop(usize),
+    /// convertPageToTextAction: startRecognitionJob(id, the selected pages, language).
+    Convert(Vec<usize>),
 }
 
 /// What the page edits may do now (PageOverview.handleAction's conditions, main.md 11.1).
@@ -58,6 +60,8 @@ pub struct Enabled {
     pub paste: bool,
     /// PageGridItemBase drag and drop: not an EPUB, editing allowed.
     pub drag: bool,
+    /// convertPageToTextAction: canEditDocuments and onlyNotePagesSelected.
+    pub convert: bool,
 }
 
 /// movePageSelection's clipboard action.
@@ -392,8 +396,8 @@ impl PageOverview {
             if resp.clicked() {
                 self.selection.clear();
             }
-            // Buttons in their order, each only while its action is enabled: Tag and Convert
-            // are not built; Add page, Duplicate, Export, Delete.
+            // Buttons in their order, each only while its action is enabled: Tag (not built),
+            // Convert, Add page, Duplicate, Export, Delete.
             let mut x = r.max.x - 8.0;
             let mut slot = |ui: &mut egui::Ui, id: &str, tip: &str, glyph: &str| {
                 let b = Rect::from_min_size(Pos2::new(x - 40.0, r.min.y + 4.0), Vec2::new(40.0, 40.0));
@@ -411,6 +415,9 @@ impl PageOverview {
             }
             if en.add && slot(ui, "sel-add", "Add page", "+") {
                 out.push(Out::Add);
+            }
+            if en.convert && slot(ui, "sel-convert", "Convert", "A") {
+                out.push(Out::Convert(self.selection.clone()));
             }
             return;
         }

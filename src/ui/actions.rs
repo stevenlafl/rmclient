@@ -252,7 +252,7 @@ const fn p(text: &'static str, visible: bool, enabled: bool) -> Props {
 pub fn props(a: A, c: &Ctx) -> Props {
     use A::*;
     // PageOverview.handleAction (main.md 11.1). pageActionsEnabled: visible, no delete
-    // confirmation and Screen Share off. Tag and Convert are not built and stay disabled.
+    // confirmation and Screen Share off. Tag is not built and stays disabled.
     if c.page_overview {
         let o = c.overview;
         let on = o.on && !c.screen_share_on;
@@ -261,7 +261,8 @@ pub fn props(a: A, c: &Ctx) -> Props {
             CreateNew => return p("Add page", true, on && o.add),
             Duplicate | Cut | Copy | Delete => return Props { enabled: on && o.edit, ..props_default(a, c) },
             Paste => return Props { enabled: on && o.paste, ..props_default(a, c) },
-            Tag | ConvertPageToText | OpenWindow => {
+            ConvertPageToText => return Props { enabled: on && o.convert, ..props_default(a, c) },
+            Tag | OpenWindow => {
                 return Props { enabled: false, ..props_default(a, c) };
             }
             _ => {}
@@ -482,6 +483,10 @@ mod tests {
             assert!(props(a, &c).enabled, "{a:?} follows canEditPageMap and the selection");
         }
         assert!(!props(A::Tag, &c).enabled);
+        // Convert follows canEditDocuments and onlyNotePagesSelected.
+        assert!(!props(A::ConvertPageToText, &c).enabled);
+        c.overview.convert = true;
+        assert!(props(A::ConvertPageToText, &c).enabled);
         assert_eq!(props(A::CreateNew, &c).text, "Add page");
         // The delete confirmation turns pageActionsEnabled off.
         c.overview.on = false;

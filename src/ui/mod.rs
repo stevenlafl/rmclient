@@ -304,7 +304,8 @@ pub struct App {
     /// its tile; `view-export:<id>` opens it and then Export (page mode); `overview:<id>` opens
     /// it and its page overview with page 1 selected; `overview-dup:<id>` then duplicates that
     /// page and `overview-delete:<id>` asks to delete it; `convert:<id>` opens it and presses
-    /// Convert to text. `settings` opens the Settings sheet.
+    /// Convert to text; `convert-overview:<id>` opens its page overview with the current page
+    /// selected and presses Convert there. `settings` opens the Settings sheet.
     auto_open: Option<String>,
 }
 
@@ -1401,7 +1402,7 @@ impl App {
             self.settings.show();
         } else if let Some(h) = hook {
             let (mode, id) = match h.split_once(':') {
-                Some((m @ ("export" | "select" | "view-export" | "overview" | "overview-dup" | "overview-delete" | "convert"), i)) => (m, i.to_owned()),
+                Some((m @ ("export" | "select" | "view-export" | "overview" | "overview-dup" | "overview-delete" | "convert" | "convert-overview"), i)) => (m, i.to_owned()),
                 _ => ("open", h.clone()),
             };
             if self.entries.iter().any(|e| e.id == id) {
@@ -1420,9 +1421,18 @@ impl App {
                         "overview-delete" => self.page_delete_asked(),
                         _ => {}
                     }
+                } else if mode == "convert-overview" {
+                    self.open_document(&ctx, &id, None);
+                    if let Some(d) = self.document.as_mut() {
+                        let mut o = overview::PageOverview::open(d.current);
+                        o.selection = vec![d.current];
+                        d.overview = Some(o);
+                    }
+                    self.start_convert(ctx.input(|i| i.time), vec![self.document.as_ref().map_or(0, |d| d.current)]);
                 } else if mode == "convert" {
                     self.open_document(&ctx, &id, None);
-                    self.start_convert(ctx.input(|i| i.time));
+                    let page = self.document.as_ref().map_or(0, |d| d.current);
+                    self.start_convert(ctx.input(|i| i.time), vec![page]);
                 } else if mode == "view-export" {
                     self.open_document(&ctx, &id, None);
                     self.run(&ctx, A::Export);
@@ -1620,7 +1630,8 @@ impl App {
         let can_edit = self.client_edit;
         let Some(doc) = self.document.as_mut() else { return };
         if doc.overview.is_some() {
-            return self.overview_screen(ui, now, can_edit);
+            self.overview_screen(ui, now, can_edit);
+            return self.hwc_bar_ui(ui, now);
         }
         doc.bottom_bar = if self.hwc_bar.as_ref().is_some_and(|b| b.doc == doc.id) { hwc::BAR_H } else { 0.0 };
         let outs = doc.ui(ui, now, can_edit);
@@ -1656,14 +1667,20 @@ impl App {
                     return;
                 }
                 document::Out::Convert => {
-                    self.start_convert(now);
+                    let page = doc.current;
+                    self.start_convert(now, vec![page]);
                     return;
                 }
             }
         }
+        self.hwc_bar_ui(ui, now);
+    }
+
+    /// hwcFullPage over the document view or its page overview.
+    fn hwc_bar_ui(&mut self, ui: &mut egui::Ui, now: f64) {
         let Some(doc) = self.document.as_ref() else { return };
         // goToPage: a page other than the converted one hides the finished bar.
-        if self.hwc_bar.as_ref().is_some_and(|b| matches!(b.state, hwc::State::Done(p) if p != doc.current)) {
+        if self.hwc_bar.as_ref().is_some_and(|b| b.new_page.is_some_and(|p| p != doc.current)) {
             self.hwc_bar = None;
         }
         let hwc_out = match &self.hwc_bar {
@@ -1673,13 +1690,17 @@ impl App {
         match hwc_out {
             Some(hwc::Out::Cancel) => self.hwc_cancel(),
             Some(hwc::Out::Undo(page)) => {
-                // onUndo: DocumentController.deletePages(id, [newPage]), then goToPage(newPage - 1).
+                // onUndo: DocumentController.deletePages(id, [newPage]), then select newPage - 1
+                // in the overview, or goToPage(newPage - 1).
                 let id = doc.id.clone();
                 let back = page.saturating_sub(1);
                 if self.page_op("deletePages", |lib| crate::pageedit::delete(lib, &id, &[page], back)).is_some() {
                     if let Some(d) = self.document.as_mut() {
                         d.reload(back);
-                        d.go_to_page(back, now);
+                        match d.overview.as_mut() {
+                            Some(ov) => ov.selection = vec![back],
+                            None => d.go_to_page(back, now),
+                        }
                     }
                 }
                 self.hwc_bar = None;
@@ -1695,20 +1716,21 @@ impl App {
         }
     }
 
-    /// convertPageToTextAction (DocumentViewport.qml 650-658): startRecognitionJob(document,
-    /// [current page], language), then hwcFullPage.show().
-    fn start_convert(&mut self, now: f64) {
+    /// convertPageToTextAction (DocumentViewport.qml 650-658 for the current page,
+    /// PageOverview.qml 163-170 for the selection): startRecognitionJob(document, pages,
+    /// language), then hwcFullPage.show(). The job's worker takes each page's scene in turn
+    /// (handwriting.md section 1).
+    fn start_convert(&mut self, now: f64, pages: Vec<usize>) {
         let lang = self.hwc_language.clone();
         let Some(doc) = self.document.as_mut() else { return };
-        let page = doc.current;
-        let strokes = doc.scene().map(crate::hwc::page_strokes).unwrap_or_default();
-        let range = crate::hwc::strokes_range(&strokes);
-        let tasks: Vec<crate::hwc::job::Task> = crate::hwc::tasks(&strokes, range)
-            .into_iter()
-            .map(|t| crate::hwc::job::Task { page, strokes: t.into_iter().map(|i| strokes[i].clone()).collect() })
-            .collect();
+        let mut tasks = Vec::new();
+        for &page in &pages {
+            let strokes = doc.doc.page(page).0.scene.as_ref().map(crate::hwc::page_strokes).unwrap_or_default();
+            let range = crate::hwc::strokes_range(&strokes);
+            tasks.extend(crate::hwc::tasks(&strokes, range).into_iter().map(|t| crate::hwc::job::Task { page, strokes: t.into_iter().map(|i| strokes[i].clone()).collect() }));
+        }
         log::info!("{} tasks, estimated conversion time: {} ms", tasks.len(), tasks.len() * 20000);
-        self.hwc_bar = Some(hwc::HwcBar::new(&doc.id, vec![page], &lang, tasks.len(), now));
+        self.hwc_bar = Some(hwc::HwcBar::new(&doc.id, pages, &lang, tasks.len(), now));
         self.send(Cmd::Convert { lang, tasks });
     }
 
@@ -1731,12 +1753,22 @@ impl App {
         let paper = doc.scene().map_or(crate::scene::DEFAULT_PAPER, |s| s.paper());
         let paper = (paper.0.round() as u32, paper.1.round() as u32);
         if self.page_op("addPage", |lib| crate::pageedit::add_converted(lib, &id, new_page, paper, &blocks)).is_some() {
+            // The overview selects the new page; otherwise hwcFullPage.newPage is set and the
+            // view goes there.
+            let mut opened = false;
             if let Some(d) = self.document.as_mut() {
                 d.reload(new_page);
-                d.go_to_page(new_page, now);
+                match d.overview.as_mut() {
+                    Some(ov) => ov.selection = vec![new_page],
+                    None => {
+                        d.go_to_page(new_page, now);
+                        opened = true;
+                    }
+                }
             }
             if let Some(bar) = self.hwc_bar.as_mut() {
                 bar.finish(hwc::State::Done(new_page), now);
+                bar.new_page = opened.then_some(new_page);
             }
         } else {
             self.hwc_bar = None;
@@ -1809,6 +1841,7 @@ impl App {
                 }
                 overview::Out::DeleteAsked => self.page_delete_asked(),
                 overview::Out::Delete(pages) => self.page_delete(pages),
+                overview::Out::Convert(pages) => self.start_convert(now, pages),
                 overview::Out::Drop(index) => {
                     // movePageAction, then moveTo(index, false).
                     self.page_clip_set(overview::ClipAction::Move);
@@ -1842,6 +1875,7 @@ impl App {
             edit: on && map && !ov.selection.is_empty(),
             paste: on && can_edit && paste,
             drag: on && can_edit && ft != crate::library::FileType::Ebook,
+            convert: on && can_edit && only_notes,
         }
     }
 
