@@ -36,6 +36,11 @@ pub struct DocumentView {
     pub current: usize,
     /// lastOpenedPage when the document was opened, to tell whether close changes it.
     pub opened_page: usize,
+    /// The worker's deferred thumbnail set (DocumentWorker +0x6f8): ids of pages added since
+    /// the last flush (FUN_140565180 from doAddPage and onModified), and when its 30 s timer
+    /// was last restarted.
+    pub deferred: Vec<String>,
+    pub deferred_at: Option<f64>,
     /// scaleFactor (setZoom), 1 on open.
     pub scale_factor: f64,
     /// The scene point at the viewport's centre.
@@ -68,6 +73,8 @@ impl DocumentView {
             doc,
             current: 0,
             opened_page: 0,
+            deferred: Vec::new(),
+            deferred_at: None,
             scale_factor: 1.0,
             center: (0.0, 0.0),
             centred: false,

@@ -81,6 +81,9 @@ struct PasswordDialog {
 
 /// ExportUtils.getPageSelectionString: "Page " and the 1-based pages, runs of consecutive pages
 /// as "a-b", joined by ", ".
+/// The worker's thumbnail deferral (DocumentWorker +0x6f8, 30000 ms, FUN_14056ff10).
+const DEFER_THUMBS: f64 = 30.0;
+
 fn page_selection_string(pages: &[usize]) -> String {
     let mut out = String::from("Page ");
     let mut i = 0;
@@ -1632,6 +1635,17 @@ impl App {
 
     fn document_screen(&mut self, ui: &mut egui::Ui) {
         let now = ui.input(|i| i.time);
+        // The deferred thumbnail timer (30 s, restarted by each deferral).
+        if let Some(t) = self.document.as_ref().and_then(|d| d.deferred_at) {
+            if now - t >= DEFER_THUMBS {
+                let id = self.document.as_ref().map(|d| d.id.clone()).unwrap_or_default();
+                for i in self.take_deferred() {
+                    self.library.covers.get_mut().refresh(ui.ctx(), &id, i);
+                }
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(DEFER_THUMBS - (now - t)));
+            }
+        }
         let can_edit = self.client_edit;
         let Some(doc) = self.document.as_mut() else { return };
         if doc.overview.is_some() {
@@ -1657,11 +1671,15 @@ impl App {
                     // onDeactivated: viewport.close(), LibraryController.setLastOpenedPage(id,
                     // currentPage); onClosed clears the library selection.
                     let (id, page) = (doc.id.clone(), doc.current);
+                    let deferred = self.take_deferred();
                     self.document = None;
                     let author = self.author;
                     self.quiet_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, &id, page));
-                    // requestDeferredCompleted: the page's thumbnail is drawn again.
-                    self.library.covers.get_mut().refresh(ui.ctx(), &id, page);
+                    // DocumentLockManagerTask's execute: requestDeferredCompleted draws the
+                    // deferred pages' thumbnails now; a page only viewed gets none.
+                    for i in deferred {
+                        self.library.covers.get_mut().refresh(ui.ctx(), &id, i);
+                    }
                     self.library.selection.clear();
                     return;
                 }
@@ -1765,6 +1783,7 @@ impl App {
         let paper = crate::scene::DEFAULT_PAPER;
         let paper = (paper.0.round() as u32, paper.1.round() as u32);
         if self.page_op("addPage", |lib| crate::pageedit::add_converted(lib, &id, new_page, paper, &blocks)).is_some() {
+            self.defer_page(new_page, now);
             // The overview selects the new page; otherwise hwcFullPage.newPage is set and the
             // view goes there.
             let mut opened = false;
@@ -1899,6 +1918,13 @@ impl App {
     /// One page edit through the library edit gate; then the open document's pages are read
     /// again. None when it was refused or failed (logged).
     fn page_op<T>(&mut self, what: &str, f: impl FnOnce(&crate::pageedit::Library) -> anyhow::Result<T>) -> Option<T> {
+        // Request(DeletePages), Request(CopyPages), Request(CopyExternalPages) and
+        // Request(MovePages) complete the deferred work first (FUN_14056bcc0, FUN_14056b830,
+        // FUN_14056b2d0, FUN_14056ca50 call FUN_14056bc20), on the worker's queue ahead of the
+        // edit, so a copied page takes a current thumbnail.
+        if matches!(what, "deletePages" | "copyPages" | "movePages") {
+            self.flush_deferred_now();
+        }
         let author = self.author;
         let mut out = None;
         self.edit(what, |dir, _| {
@@ -1912,6 +1938,39 @@ impl App {
             self.library.covers.get_mut().forget(&d.id);
         }
         out
+    }
+
+    /// The deferred thumbnail set, emptied, as page indexes of the open document.
+    fn take_deferred(&mut self) -> Vec<usize> {
+        let Some(d) = self.document.as_mut() else { return Vec::new() };
+        d.deferred_at = None;
+        let ids = std::mem::take(&mut d.deferred);
+        ids.iter().filter_map(|p| d.doc.pages.iter().position(|(q, _)| q == p)).collect()
+    }
+
+    /// Flush the deferred thumbnails before a page request, drawn here so they are done first.
+    fn flush_deferred_now(&mut self) {
+        let pages = self.take_deferred();
+        if let Some(d) = self.document.as_ref() {
+            for i in pages {
+                if let Err(e) = crate::thumbs::generate(&d.doc, i) {
+                    log::warn!("thumbnail for {} page {i}: {e:#}", d.id);
+                }
+            }
+        }
+    }
+
+    /// FUN_140565180: page `index` of the open document joins the deferred set and the timer
+    /// restarts.
+    fn defer_page(&mut self, index: usize, now: f64) {
+        if let Some(d) = self.document.as_mut()
+            && let Some((pid, _)) = d.doc.pages.get(index)
+        {
+            if !d.deferred.contains(pid) {
+                d.deferred.push(pid.clone());
+            }
+            d.deferred_at = Some(now);
+        }
     }
 
     /// The open document's id, current page and page overview selection.
@@ -1943,6 +2002,8 @@ impl App {
         // The paper size comes from the highest selected page, or the last page.
         let from = sel.iter().max().copied().unwrap_or(count.saturating_sub(1));
         let Some(cur) = self.page_op("addPage", |lib| crate::pageedit::add(lib, &id, pos, from)) else { return };
+        // doAddPage defers the new page.
+        self.defer_page(cur, ctx.input(|i| i.time));
         if sel.is_empty() {
             // openPage(new, true): the overview hides and the document goes to the new page.
             let now = ctx.input(|i| i.time);
@@ -2865,6 +2926,44 @@ mod tests {
         app.library.selection = vec![a.clone()];
         app.run(&ctx, A::Restore);
         assert_eq!(app.entries.iter().find(|e| e.id == a).unwrap().parent, "trash");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The worker's deferred thumbnails (DocumentWorker +0x6f8): an added page joins the set,
+    /// a page request flushes it first and synchronously, and a document that was only viewed
+    /// has nothing to flush at close.
+    #[test]
+    fn page_edits_flush_deferred_thumbnails() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d0";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-deferred-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 2, "pages": ["A", "B"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{D}.pagedata")), "Blank\nBlank\n").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.open_document(&ctx, D, None);
+        let d = app.document.as_mut().expect("opened");
+        assert!(d.deferred.is_empty(), "viewing defers nothing, so close draws no thumbnail");
+        d.overview = Some(overview::PageOverview::open(0));
+        app.page_add(&ctx);
+        let d = app.document.as_ref().unwrap();
+        assert_eq!(d.doc.pages.len(), 3);
+        let new = d.doc.pages[2].0.clone();
+        assert_eq!(d.deferred, [new.clone()]);
+        assert!(d.deferred_at.is_some());
+        let thumb = dir.join(format!("{D}.thumbnails")).join(format!("{new}.png"));
+        assert!(!thumb.exists(), "deferred, not drawn yet");
+        // The add went to the new page and closed the overview; open it again to delete.
+        app.document.as_mut().unwrap().overview = Some(overview::PageOverview::open(0));
+        app.page_delete(vec![0]);
+        assert_eq!(app.document.as_ref().unwrap().doc.pages.len(), 2, "deleted");
+        assert!(thumb.exists(), "the delete request completed the deferred thumbnail first");
+        assert!(app.document.as_ref().unwrap().deferred.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 

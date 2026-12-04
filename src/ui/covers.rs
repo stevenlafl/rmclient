@@ -73,7 +73,8 @@ impl Covers {
         self.queued.retain(|(d, _)| d != id);
     }
 
-    /// requestDeferredCompleted on close: the page's thumbnail is drawn again.
+    /// Draw page `index`'s thumbnail again (a deferred thumbnail flushed: requestDeferredCompleted
+    /// or the worker's 30 s timer).
     pub fn refresh(&mut self, ctx: &egui::Context, id: &str, index: usize) {
         if let Some(dir) = self.dir.clone() {
             self.queued.remove(&(id.to_string(), index));
