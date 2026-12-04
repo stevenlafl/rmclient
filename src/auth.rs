@@ -163,7 +163,16 @@ impl Auth {
         }
         self.schedule_refresh(&token);
         self.api.set_user_token(Some(token.clone()));
-        self.tokens.send_replace(Some(token.clone()));
+        // AuthProvider (FUN_140075cd0) re-reads the token and emits IAuthProvider's
+        // authTokenChanged only when it differs from the one it holds (+0x20), though
+        // setUserToken signals even for the same token.
+        self.tokens.send_if_modified(|t| {
+            let changed = t.as_ref().map(|t| &t.raw) != Some(&token.raw);
+            if changed {
+                *t = Some(token.clone());
+            }
+            changed
+        });
         self.emit(Event::UserToken(token.raw.clone()));
         if !self.engine_running {
             let mut api = self.api.clone().with_shared_token(self.tokens.subscribe(), self.refresh_tx.clone());
@@ -182,7 +191,7 @@ impl Auth {
             log::error!("cannot clear the stored user token: {e:#}");
         }
         self.api.set_user_token(None);
-        self.tokens.send_replace(None);
+        self.tokens.send_if_modified(|t| t.take().is_some());
         self.next_fetch = None;
     }
 

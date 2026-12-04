@@ -522,11 +522,16 @@ impl Api {
     /// A token newer than the current one: with an auth task, requestTokenRefresh
     /// (FUN_1402f53c0) and wait for authTokenChanged, as a requeued transaction waits in state
     /// 1, at most 30 s (the Manager's token timer, +0xe0; that its expiry fails the request
-    /// with http::Error 4 is inferred); without an auth task, fetch it directly.
+    /// with http::Error 4 is inferred); without an auth task, fetch it directly. Used by every
+    /// 401 requeue (sync.rs exchange, hwc/job.rs send).
     pub async fn new_user_token(&mut self) -> Result<String> {
         if let Some(mut rx) = self.shared.clone() {
+            // Marked seen before asking, so a token that arrives at once still wakes changed().
             rx.borrow_and_update();
-            ensure!(self.request_refresh(), "{}", http_error_text(4));
+            if !self.request_refresh() {
+                self.refresh_user_token().await?;
+                return Ok(self.user.as_ref().unwrap().raw.clone());
+            }
             match tokio::time::timeout(std::time::Duration::from_secs(30), rx.changed()).await {
                 Ok(Ok(())) => return self.user_token().await,
                 _ => anyhow::bail!("{}", http_error_text(4)),
@@ -549,12 +554,25 @@ impl Api {
         Ok(self.user.as_ref().unwrap().raw.clone())
     }
 
+    /// RoomBroker's requests (FUN_14011b690) are built with auth mode 1 (the fifth argument of
+    /// FUN_14030f670 at 0x14011b76c, Request +0x14), so a 401 is requeued with a new token
+    /// (checkAuthentication FUN_14031f620) up to 4 times, then fails as http::Error 4.
     async fn room_call(&mut self, method: reqwest::Method, path: &str, body: Value) -> Result<Value> {
-        let tok = self.user_token().await?;
+        let mut tok = self.user_token().await?;
         let mut u = self.gateway();
         u.set_path(&format!("/screenshare/v1{path}"));
         self.check(&u)?;
-        let r = self.exchange(|| json_body(self.http.request(method.clone(), u.clone()).bearer_auth(&tok), &body)).await?;
+        let mut requeued = 0;
+        let r = loop {
+            let r = self.exchange(|| json_body(self.http.request(method.clone(), u.clone()).bearer_auth(&tok), &body)).await?;
+            if r.status != 401 || r.incomplete {
+                break r;
+            }
+            ensure!(requeued < 4, "{path}: {}", http_error_text(4));
+            log::info!("{path}: Detected expired token. Requeue transaction and signalling for a new token");
+            requeued += 1;
+            tok = self.new_user_token().await?;
+        };
         ensure!(!r.incomplete, "{path}: {}", http_error_text(5));
         let (status, text) = (r.status, r.text());
         if status == 404 {

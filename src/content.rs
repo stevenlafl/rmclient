@@ -359,6 +359,7 @@ impl Authors {
         Authors { list: Vec::new(), buckets: 8, last: 0 }
     }
 
+    #[cfg(test)]
     fn bucket(&self, u: &[u8; 16]) -> u64 {
         fnv1a(u) & (self.buckets as u64 - 1)
     }

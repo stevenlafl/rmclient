@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
 use super::{Line, Stroke, body, jiix_lines};
 use crate::api::{Api, Cloud};
@@ -86,21 +86,6 @@ fn convert_error(s: &Sent) -> ConvertError {
     }
 }
 
-/// A new user token: through auth's task when there is one (waiting for it to arrive),
-/// else fetched here.
-async fn refresh(api: &mut Api) -> Result<()> {
-    if let Some(mut rx) = api.token_changes() {
-        // Marked seen before asking, so a token that arrives at once still wakes changed().
-        rx.borrow_and_update();
-        if !api.request_refresh() {
-            return api.refresh_user_token().await.map(|_| ());
-        }
-        tokio::time::timeout(Duration::from_secs(30), rx.changed()).await.context("no new user token")??;
-        return Ok(());
-    }
-    api.refresh_user_token().await.map(|_| ())
-}
-
 /// One task's request, with the transaction layer's 401 requeue.
 async fn send(api: &mut Api, lang: &str, strokes: &[Stroke]) -> Sent {
     let refs: Vec<&Stroke> = strokes.iter().collect();
@@ -143,7 +128,7 @@ async fn send(api: &mut Api, lang: &str, strokes: &[Stroke]) -> Sent {
             }
             log::info!("Detected expired token. Requeue transaction and signalling for a new token");
             requeued += 1;
-            if refresh(api).await.is_err() {
+            if api.new_user_token().await.is_err() {
                 return Sent::TokenFailure;
             }
             continue;

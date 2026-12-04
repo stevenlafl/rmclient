@@ -280,3 +280,39 @@ async fn a_new_user_token_deletes_the_held_room() {
     }
     assert!(left, "the viewer is still a member after the token changed");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_call_requeues_a_401_with_a_new_token() {
+    // RoomBroker requests carry auth mode 1, so checkAuthentication requeues a 401 after a
+    // token refresh. The held token is a real one with its exp moved into the past, which the
+    // bench refuses; the refresh hands over a fresh one.
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let base = bench().await;
+    let tablet = pair_on_bench(&base, "SIM-10", "remarkable").await.unwrap();
+    let mut viewer = pair_on_bench(&base, "viewer-10", "desktop-windows").await.unwrap();
+    let script = Script { width: 64, height: 96, updates: 0, rotation: 0, cursor: (1, 1), ..Default::default() };
+    tokio::spawn(run_tablet(tablet, script));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let fresh = viewer.refresh_user_token().await.unwrap().clone();
+    let parts: Vec<&str> = fresh.raw.split('.').collect();
+    let mut claims: serde_json::Value = serde_json::from_slice(&b64.decode(parts[1].trim_end_matches('=')).unwrap()).unwrap();
+    claims["exp"] = 1.into();
+    let stale = format!("{}.{}.{}", parts[0], b64.encode(claims.to_string()), parts[2]);
+    let stale = rmclient::api::UserToken::parse(&stale).unwrap();
+    let (tx, rx) = tokio::sync::watch::channel(Some(stale));
+    let (refresh, mut asked) = unbounded_channel();
+    let mut probe = viewer.clone().with_shared_token(rx, refresh);
+    let auth = tokio::spawn(async move {
+        let mut n = 0;
+        while asked.recv().await.is_some() {
+            n += 1;
+            tx.send_replace(Some(fresh.clone()));
+        }
+        n
+    });
+    let j = probe.join_active().await;
+    assert!(j.is_ok(), "joined after the requeue: {:#}", j.err().unwrap());
+    drop(probe);
+    assert_eq!(auth.await.unwrap(), 1, "one token refresh");
+}
