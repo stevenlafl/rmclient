@@ -1615,7 +1615,7 @@ impl App {
         let mut last = e.last_opened_page;
         if let Some(p) = page {
             let author = self.author;
-            self.quiet_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, id, p));
+            self.local_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, id, p));
             last = p as i64;
         }
         self.local_edit("updateLastOpened", |d| crate::library::edit::document_opened(d, id));
@@ -1762,7 +1762,7 @@ impl App {
                     // currentPage); onClosed clears the library selection.
                     let (id, page) = (doc.id.clone(), doc.current);
                     let author = self.author;
-                    self.quiet_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, &id, page));
+                    self.local_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, &id, page));
                     // clearDocumentAndWorker stops the upload timer and sets
                     // linesStoredTriggersUpload back to true; DocumentLockManagerTask's execute
                     // then completes the deferred work: the stores, whose pageStored handler
@@ -3244,8 +3244,7 @@ mod tests {
         }
         assert!(app.document.is_none(), "closed");
         assert!(rm(&p2).exists());
-        // The add already made the new page lastOpenedPage, so close's setLastOpenedPage
-        // changes nothing; the one request is the line store's.
+        // close's setLastOpenedPage requests nothing; the one request is the line store's.
         assert_eq!(uploads(&mut krx), 1);
         // Quitting with a page held stores it too.
         app.open_document(&ctx, D, None);
@@ -3323,7 +3322,8 @@ mod tests {
         app.document_timers(&ctx, due);
         assert_eq!(std::fs::read(&rm).unwrap(), crate::pageedit::blank_page(&app.author, "Layer 1"));
         assert_eq!(uploads(&mut krx), 0, "a store while open waits for the lock manager");
-        // Close: setLastOpenedPage writes 0 and names the page; the earlier store uploads.
+        // Close: setLastOpenedPage writes 0 and names the page, requesting nothing; the close
+        // stops the lock manager's timer and stores nothing new, so nothing is requested.
         let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
         for events in [vec![], vec![esc]] {
             ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
@@ -3332,7 +3332,7 @@ mod tests {
         assert_eq!(meta()["lastOpenedPage"].as_i64(), Some(0));
         let c: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.content"))).unwrap()).unwrap();
         assert_eq!(c["cPages"]["lastOpened"]["value"], page.as_str());
-        assert!(uploads(&mut krx) >= 1, "close uploads the stored page");
+        assert_eq!(uploads(&mut krx), 0, "the page stored while open waits for the entry's next upload");
         // A stored Settings.paperSize other than 1404 x 1872 stamps the first page.
         app.paper = (954, 1696);
         app.create_notebook(&ctx, "Small", "", -1);
