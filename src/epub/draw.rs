@@ -25,16 +25,25 @@ pub fn page(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, ima
     page_at(doc, layout, db, page, (doc.page_width.round() as u32, doc.page_height.round() as u32), images)
 }
 
-/// Page `page` drawn into an image of `size`, as FUN_140715d50 does for a target size: the
-/// painter scaled by size.height / pageHeight about the page's top left (no offset; the
-/// thumbnail and a fitted page pass none).
+/// Page `page` drawn into an image of `size`, offset 0, with the size as the target: the
+/// thumbnail's request and a fitted page's.
 pub fn page_at(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, size: (u32, u32), images: Images) -> Result<Pixmap> {
+    page_into(doc, layout, db, page, size, (0.0, 0.0), f64::from(size.1), images)
+}
+
+/// renderToImage's {size, offset, target} as FUN_140715d50 applies them: an image of `size`,
+/// the painter translated by -offset, then scaled by target height / pageHeight about the
+/// page's top left. A view tile passes the tile size, the tile's origin relative to the page's
+/// top left and the page size at the view scale (document-open.md section 1, the tile job).
+#[allow(clippy::too_many_arguments)]
+pub fn page_into(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, size: (u32, u32), offset: (f64, f64), target_h: f64, images: Images) -> Result<Pixmap> {
     let (w, h) = size;
     let mut pm = Pixmap::new(w, h).ok_or_else(|| anyhow!("page size {w}x{h}"))?;
     pm.fill(tiny_skia::Color::WHITE);
     let parts = qtext::paint::page(doc, layout, page).map_err(|e| anyhow!("page {page}: not drawn yet: {e:?}"))?;
     let top = page as f64 * doc.page_height;
-    let k = f64::from(h) / doc.page_height;
+    let k = target_h / doc.page_height;
+    let (ox, oy) = offset;
     let mut paint = Paint::default();
     paint.set_color_rgba8(0, 0, 0, 255);
     paint.anti_alias = true;
@@ -50,15 +59,15 @@ pub fn page_at(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, 
                 // getGlyphPositions maps each position through the painter's matrix and truncates
                 // it to 26.6 (qfontengine.cpp:358-366); the glyph image is the outline under the
                 // same matrix (Wine: FT_Glyph_Transform, freetype.c:695-703).
-                let dx = qtext::fixed::Fixed::from_real(g.x * k).to_real();
-                let dy = qtext::fixed::Fixed::from_real((g.y - top) * k).to_real();
+                let dx = qtext::fixed::Fixed::from_real(g.x * k - ox).to_real();
+                let dy = qtext::fixed::Fixed::from_real((g.y - top) * k - oy).to_real();
                 let (x, y) = pixel_origin(dx, dy, if engine.supports_sub_pixel_positions() { subpixel_count() } else { 0 });
                 Transform::from_scale(k as f32, k as f32).post_translate(x as f32, y as f32)
             } else {
                 // QPaintEngineEx::drawStaticTextItem: the glyphs' outlines at their exact positions
                 // (GetGlyphRunOutline at the pixel size; Wine hints it the same way,
                 // freetype.c:443-470) as one antialiased path under the matrix.
-                Transform::from_translate(g.x as f32, (g.y - top) as f32).post_scale(k as f32, k as f32)
+                Transform::from_translate(g.x as f32, (g.y - top) as f32).post_scale(k as f32, k as f32).post_translate(-ox as f32, -oy as f32)
             };
             pm.fill_path(&path, &paint, FillRule::Winding, t, None);
         }
@@ -66,7 +75,7 @@ pub fn page_at(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32, 
     for im in &parts.images {
         let (x, y, w, h) = im.rect;
         let img = images(&im.name).map_err(|e| anyhow!("page {page}: not drawn yet: {e:#}"))?.unwrap_or_else(missing_image);
-        draw_image(&mut pm, &img, (x, y - top, w, h), k);
+        draw_image(&mut pm, &img, (x, y - top, w, h), k, offset);
     }
     rgb16(&mut pm);
     Ok(pm)
@@ -89,11 +98,11 @@ fn missing_image() -> image::RgbaImage {
 /// the source pixel fx >> 16 clamped to the image; the matrix is the inverse of
 /// translate(1/65536) * painter matrix * translate(rect) * scale(rect / image) (setupMatrix,
 /// qpaintengine_raster.cpp:4638). `r` is the rect in document units relative to the page top,
-/// `k` the painter's scale.
+/// `k` the painter's scale and `offset` its translation before the scale, in pixels.
 ///
 /// APPROX: a source with alpha goes through qt_scale_image_argb32_on_rgb16, whose sampling and
 /// RGB16 blend are not copied (the blend here is 8-bit, before the RGB16 rounding).
-fn draw_image(pm: &mut Pixmap, img: &image::RgbaImage, r: (f64, f64, f64, f64), k: f64) {
+fn draw_image(pm: &mut Pixmap, img: &image::RgbaImage, r: (f64, f64, f64, f64), k: f64, offset: (f64, f64)) {
     let (rx, ry, rw, rh) = r;
     if rw <= 0.0 || rh <= 0.0 || img.width() == 0 || img.height() == 0 {
         return;
@@ -101,12 +110,13 @@ fn draw_image(pm: &mut Pixmap, img: &image::RgbaImage, r: (f64, f64, f64, f64), 
     let (iw, ih) = (img.width() as i64, img.height() as i64);
     // The device rect, edges rounded (qRound).
     let round = |v: f64| (v + 0.5).floor() as i64;
-    let (x1, y1, x2, y2) = (round(rx * k), round(ry * k), round((rx + rw) * k), round((ry + rh) * k));
+    let (ox, oy) = offset;
+    let (x1, y1, x2, y2) = (round(rx * k - ox), round(ry * k - oy), round((rx + rw) * k - ox), round((ry + rh) * k - oy));
     // QTransform arithmetic as Qt does it: the painter's scale(k) and translate, then
     // translate(rect) (m31 += x * m11) and scale(rect / image), then the 1/65536 delta product
     // and the TxScale inverse.
     let (m11, m22) = (k * (rw / iw as f64), k * (rh / ih as f64));
-    let (dx, dy) = (rx * k, ry * k);
+    let (dx, dy) = (rx * k - ox, ry * k - oy);
     let (dx, dy) = ((1.0 / 65536.0) * m11 + dx, (1.0 / 65536.0) * m22 + dy);
     let (i11, i22) = (1.0 / m11, 1.0 / m22);
     let (idx, idy) = (-dx * i11, -dy * i22);
@@ -248,13 +258,13 @@ mod tests {
         let img = image::RgbaImage::from_fn(3, 1, |x, _| image::Rgba([[255, 0, 0], [0, 255, 0], [0, 0, 255]][x as usize].map(|c| c as u8).into_iter().chain([255]).collect::<Vec<_>>().try_into().unwrap()));
         let mut pm = Pixmap::new(12, 2).unwrap();
         pm.fill(tiny_skia::Color::WHITE);
-        draw_image(&mut pm, &img, (0.4, 0.0, 10.0, 1.0), 1.0);
+        draw_image(&mut pm, &img, (0.4, 0.0, 10.0, 1.0), 1.0, (0.0, 0.0));
         let row: Vec<u8> = (0..12).map(|x| pm.pixel(x, 0).unwrap()).map(|p| if p.red() == 255 && p.green() == 255 { 9 } else if p.red() == 255 { 0 } else if p.green() == 255 { 1 } else { 2 }).collect();
         assert_eq!(row, [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 9, 9]);
         assert!((0..12).all(|x| pm.pixel(x, 1).unwrap().red() == 255 && pm.pixel(x, 1).unwrap().blue() == 255));
         // An empty rect draws nothing.
         let mut empty = Pixmap::new(4, 4).unwrap();
-        draw_image(&mut empty, &img, (0.0, 0.0, 0.0, 4.0), 1.0);
+        draw_image(&mut empty, &img, (0.0, 0.0, 0.0, 4.0), 1.0, (0.0, 0.0));
         assert!(empty.data().iter().all(|&b| b == 0));
     }
 }

@@ -263,12 +263,26 @@ fn draw_line(r: &mut Renderer, l: &Line, tool: u32, color: u32) {
     r.line(l, tool, color);
 }
 
-/// A page ready to draw: its scene and, on PDF pages, the source page.
+/// A page ready to draw: its scene and, on PDF pages, the source page; on EPUB pages, where to
+/// find the book page.
 pub struct Page {
     pub scene: Option<Scene>,
     pub pdf: Option<crate::pdf::OpenPage>,
+    pub epub: Option<EpubPage>,
     pub template: Option<std::sync::Arc<crate::template::Template>>,
 }
+
+/// An EPUB page's source: book page `n` of document `id` in `dir`, drawn by the document's
+/// renderer (epub::pages).
+#[derive(Clone)]
+pub struct EpubPage {
+    pub dir: std::path::PathBuf,
+    pub id: String,
+    pub n: i32,
+}
+
+/// The EPUB renderer's page size (EPubContext's, 1404 x 1872: epub::matcher::Page::DESKTOP).
+const EPUB_PAGE: (f64, f64) = (1404.0, 1872.0);
 
 /// A document's files, opened once: its pages in order and, for a PDF, the file's bytes.
 pub struct Doc {
@@ -306,7 +320,7 @@ impl Doc {
     /// PageData constructor (FUN_14086c580) starts the register at value -1, timestamp 0:0,
     /// and the reader (FUN_1408722f0) keeps that when the page has no `redir` key.
     pub fn source_index(&self, i: usize) -> Option<usize> {
-        if !self.is_pdf {
+        if !self.is_pdf && !self.is_epub {
             return None;
         }
         match self.pages.get(i)?.1 {
@@ -334,6 +348,11 @@ impl Doc {
                 }
             }
         });
+        let epub = if self.is_epub {
+            self.source_index(i).map(|n| EpubPage { dir: self.dir.clone(), id: self.id.clone(), n: n as i32 })
+        } else {
+            None
+        };
         let pdf = match (self.source_index(i), &self.pdf) {
             (Some(n), Some(b)) => match crate::pdf::OpenPage::open(b.clone(), n, self.password.as_deref()) {
                 Ok(p) => Some(p),
@@ -348,7 +367,7 @@ impl Doc {
         // size, then FUN_140562980 loads the page and its template).
         let paper = scene.as_ref().map(|s| s.paper()).unwrap_or(DEFAULT_PAPER);
         let template = self.templates.get(i).and_then(|n| crate::template::for_page(n, paper));
-        (Page { scene, pdf, template }, err)
+        (Page { scene, pdf, epub, template }, err)
     }
 }
 
@@ -358,6 +377,10 @@ impl Page {
     pub fn rect(&self) -> (f64, f64, f64, f64) {
         if let Some(p) = &self.pdf {
             let (w, h) = p.scene_size();
+            return (-w / 2.0, 0.0, w, h);
+        }
+        if self.epub.is_some() {
+            let (w, h) = EPUB_PAGE;
             return (-w / 2.0, 0.0, w, h);
         }
         let (pw, ph) = self.scene.as_ref().map(|s| s.paper()).unwrap_or(DEFAULT_PAPER);
@@ -370,6 +393,9 @@ impl Page {
         tile.px.fill(0xffffffff);
         if self.background_visible() && let Some(p) = &self.pdf {
             p.render_tile(tile, xf)?;
+        }
+        if self.background_visible() && let Some(e) = &self.epub {
+            epub_tile(e, tile, xf)?;
         }
         self.draw_over(tile, xf);
         Ok(())
@@ -396,6 +422,20 @@ impl Page {
             s.draw_tree(tile, xf);
         }
     }
+}
+
+/// The tile job's background for an EPUB page (FUN_140569ad0, document-open.md section 1):
+/// renderToImage at the tile size with T = page size x scale and O = the tile's origin relative
+/// to the page's top left, then begin draws that image at (0, 0) over white. A null image (a
+/// page the renderer refuses) leaves the white.
+fn epub_tile(e: &EpubPage, tile: &mut Canvas, xf: Xform) -> anyhow::Result<()> {
+    let (w, h) = EPUB_PAGE;
+    let offset = (w / 2.0 * xf.m11 - xf.dx, -xf.dy);
+    let Some(pm) = crate::epub::pages::render_into(&e.dir, &e.id, e.n, (tile.w as u32, tile.h as u32), offset, h * xf.m22)? else { return Ok(()) };
+    for (d, s) in tile.px.iter_mut().zip(pm.data().chunks_exact(4)) {
+        *d = 0xff000000 | u32::from(s[0]) << 16 | u32::from(s[1]) << 8 | u32::from(s[2]);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

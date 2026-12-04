@@ -1426,6 +1426,20 @@ mod tests {
         assert_eq!((w, h), (384, 512));
         assert!(px.chunks(4).filter(|p| p[0] < 128).count() > 1000);
         assert!(!crate::thumbs::folder(&lib, &id).join("cover.png").exists());
+        // The viewer's tile path: page 0 has source page 0, and a tile drawn 7 px further right
+        // holds the same pixels 7 px over.
+        let d = crate::scene::Doc::open(&lib, &id);
+        assert_eq!(d.source_index(0), Some(0));
+        let (page, err) = d.page(0);
+        assert!(err.is_none() && page.epub.is_some());
+        let tile = |dx: f64| {
+            let mut c = crate::ink::Canvas::new(400, 300, 0xffffffff);
+            page.draw(&mut c, crate::ink::Xform { m11: 0.5, m22: 0.5, dx, dy: -40.0 }).unwrap();
+            c
+        };
+        let (a, b) = (tile(351.0), tile(358.0));
+        assert!(a.px.iter().filter(|&&v| v & 0xff < 128).count() > 500);
+        assert!((0..300).all(|y| (0..393).all(|x| a.px[y * 400 + x] == b.px[y * 400 + x + 7])));
         // A zip that is not a book leaves nothing behind.
         let bad = dir.join("in/bad.epub");
         std::fs::write(&bad, b"not a zip").unwrap();

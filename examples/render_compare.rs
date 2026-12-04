@@ -6,7 +6,8 @@
 //! Writes <prefix>-<page>-port.png and <prefix>-<page>-diff.png (red where only Qt inked,
 //! blue where only the port did).
 //!   render_compare <html> <qt prefix> <A|B> [ltr|rtl]
-//! Each page is drawn at the oracle image's size (QTEXT_ORACLE_RENDER_SIZE scales it). Exits
+//! Each page is drawn at the oracle image's size (QTEXT_ORACLE_RENDER_SIZE scales it), or as a
+//! view tile with QTEXT_ORACLE_RENDER_TILE=<ox>,<oy>,<target height> on both sides. Exits
 //! nonzero when a page passes QTEXT_RENDER_CEILING percent (default 1.5).
 //! QTEXT_SYSTEM_FONTS as in compare_import.
 use rmclient::epub::draw;
@@ -50,9 +51,20 @@ fn main() -> anyhow::Result<()> {
             Err(_) => Ok(None),
         }
     };
+    // QTEXT_ORACLE_RENDER_TILE=<ox>,<oy>,<target height>, as the oracle reads it: that offset and
+    // target instead of offset 0 and the image's own height.
+    let tile_env = std::env::var("QTEXT_ORACLE_RENDER_TILE").ok();
     for p in 0..layout.page_count {
         let qt = ppm(&std::fs::read(format!("{prefix}-{p}.ppm"))?)?;
-        let port = match draw::page_at(&doc, &layout, &db, p, qt.dimensions(), &images) {
+        let tile = match &tile_env {
+            Some(t) => {
+                let v: Vec<f64> = t.split(',').map(str::parse).collect::<Result<_, _>>()?;
+                anyhow::ensure!(v.len() == 3, "bad QTEXT_ORACLE_RENDER_TILE {t}");
+                ((v[0], v[1]), v[2])
+            }
+            None => ((0.0, 0.0), f64::from(qt.height())),
+        };
+        let port = match draw::page_into(&doc, &layout, &db, p, qt.dimensions(), tile.0, tile.1, &images) {
             Ok(pm) => pm,
             Err(e) => {
                 println!("page {p}: {e}");

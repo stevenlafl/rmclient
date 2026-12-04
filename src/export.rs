@@ -1014,7 +1014,7 @@ mod tests {
 
     #[test]
     fn page_rect_follows_section_6() {
-        let blank = Page { scene: None, pdf: None, template: None };
+        let blank = Page { scene: None, pdf: None, epub: None, template: None };
         assert_eq!(page_rect(&blank, false), (-702, 0, 1404, 1872));
         assert_eq!(page_rect(&blank, true), (-936, 0, 1872, 1404));
         assert_eq!(page_path(Path::new("/x"), "Notes v1.2", 3, "png"), Path::new("/x/Notes v1_2 - page 3.png"));
@@ -1022,7 +1022,7 @@ mod tests {
         // paper: 315.27 x 630.55 scene units, centred on x = 0.
         crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
         let pdf = crate::pdf::OpenPage::open(std::sync::Arc::new(crate::pdf::tests::square_pdf()), 0, None).unwrap();
-        let page = Page { scene: None, pdf: Some(pdf), template: None };
+        let page = Page { scene: None, pdf: Some(pdf), epub: None, template: None };
         assert_eq!(page_rect(&page, false), (-158, 0, 316, 631));
     }
 
@@ -1192,7 +1192,7 @@ mod tests {
     fn svg_of_a_fixture_page() {
         let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Color_and_tool_v3.14.4.rm");
         let f = crate::lines::File::read(&std::fs::read(p).unwrap()).unwrap();
-        let page = Page { scene: Some(Scene::from_file(&f)), pdf: None, template: None };
+        let page = Page { scene: Some(Scene::from_file(&f)), pdf: None, epub: None, template: None };
         let s = svg_page(&page, false, "A <b>").unwrap();
         assert!(s.starts_with("<svg width=\"1620\" height=\"2160\" viewBox=\"-810 0 1620 2160\" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"><title>A &lt;b&gt;</title>\\n<image x=\"-810\" y=\"0\""), "{}", &s[..300]);
         assert!(s.ends_with("\"/></g>\n</svg>"));
@@ -1204,7 +1204,7 @@ mod tests {
         // round and round.
         let page = |f: &str| {
             let f = crate::lines::File::read(&std::fs::read(format!("{}/tests/data/rm/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
-            Page { scene: Some(Scene::from_file(&f)), pdf: None, template: None }
+            Page { scene: Some(Scene::from_file(&f)), pdf: None, epub: None, template: None }
         };
         let s = svg_page(&page("More_color_highlight_shader_v3.15.4.2.rm"), false, "x").unwrap();
         assert!(s.contains("<g><path style=\"mix-blend-mode: darken\" fill=\"none\" stroke=\"#"), "highlighter");

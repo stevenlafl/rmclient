@@ -101,6 +101,13 @@ fn ensure_default_settings(dir: &Path, id: &str) -> Result<()> {
 /// that does not load), which the caller turns into white. Err for what the port cannot do: no
 /// book to read, no fonts, or a page whose drawing is not ported.
 pub fn render(dir: &Path, id: &str, n: i32, size: (u32, u32)) -> Result<Option<tiny_skia::Pixmap>> {
+    render_into(dir, id, n, size, (0.0, 0.0), f64::from(size.1))
+}
+
+/// Page `n` as renderToImage draws it for any request: an image of `size`, the page at
+/// `offset` (the image's origin relative to the page's top left, in pixels) and `target_h`
+/// pixels tall (draw::page_into). A view tile asks this way (document-open.md section 1).
+pub fn render_into(dir: &Path, id: &str, n: i32, size: (u32, u32), offset: (f64, f64), target_h: f64) -> Result<Option<tiny_skia::Pixmap>> {
     let key = dir.join(id);
     let r = {
         let mut all = RENDERERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -136,5 +143,5 @@ pub fn render(dir: &Path, id: &str, n: i32, size: (u32, u32)) -> Result<Option<t
     log::debug!("page {n}: {href} page {} of the {} the index has, {} laid out for drawing", n - f.first_page, f.page_count, d.layout.page_count);
     let book = &r.book;
     let images = |name: &str| rebuild::chapter_image(book, &href, name);
-    draw::page_at(&d.doc, &d.layout, &r.ctx.db, n - f.first_page, size, &images).map(Some)
+    draw::page_into(&d.doc, &d.layout, &r.ctx.db, n - f.first_page, size, offset, target_h, &images).map(Some)
 }

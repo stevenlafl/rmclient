@@ -4,7 +4,7 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release --bin rmclient --example import --example image_page) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|settings [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|settings|epub [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
 # whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
@@ -22,7 +22,10 @@
 # (the copy lands as page 3, selected) and overview-delete asks to delete it; images opens a
 # page with a picture placed twice (once rotated) and an item whose picture file is missing
 # (examples/image_page.rs; the placeholder's icon needs the app's resources); settings opens
-# the Settings sheet's General page with a long Windows fonts folder set.
+# the Settings sheet's General page with a long Windows fonts folder set; epub imports
+# ../epub-books/$BOOK.epub (default the-waste-land) on desk B, which desk A downloads without
+# its index and opens at page $PAGE (default 2: page 1 of that book is the blank page its
+# h2 page break leaves; needs the app's fonts and ../windows-fonts).
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -140,6 +143,22 @@ if [ "$WHICH" = imported ]; then
   cp "$LIB/$PDF.pdf" "$W/Report.pdf"
   "$C/target/release/examples/import" "$LIB" "$W/Report.pdf" >/dev/null
 fi
+if [ "$WHICH" = epub ]; then
+  # Both desks get the Windows fonts folder the books need (README, EPUB fonts).
+  for d in a b; do
+    python3 -I - "$W/$d/config/rmclient/settings.json" "$(cd "$C/../windows-fonts" && pwd)" <<'PY'
+import json,os,sys
+p=sys.argv[1]; s=json.load(open(p)) if os.path.exists(p) else {}
+s["rmclient/WindowsFontsFolder"]=sys.argv[2]
+os.makedirs(os.path.dirname(p),exist_ok=True); json.dump(s,open(p,"w"))
+PY
+  done
+  EPUB=$(RMCLIENT_CONFIG_HOME=$W/b/config "$C/target/release/examples/import" "$LIB" "$C/../epub-books/${BOOK:-the-waste-land}.epub")
+  python3 -I - "$LIB/$EPUB.metadata" "${PAGE:-2}" <<'PY'
+import json,sys
+m=json.load(open(sys.argv[1])); m["lastOpenedPage"]=int(sys.argv[2]); json.dump(m,open(sys.argv[1],"w"))
+PY
+fi
 prof b sync >/dev/null
 if [ "$WHICH" = settings ]; then
   python3 -I - "$W/a/config/rmclient/settings.json" <<'PY'
@@ -149,7 +168,7 @@ s["rmclient/WindowsFontsFolder"]="/home/someone/.local/share/wineprefixes/window
 os.makedirs(os.path.dirname(p),exist_ok=True); json.dump(s,open(p,"w"))
 PY
 fi
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL; [ "$WHICH" = images ] && ID=$IMG; [ "$WHICH" = settings ] && ID=settings
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL; [ "$WHICH" = images ] && ID=$IMG; [ "$WHICH" = settings ] && ID=settings; [ "$WHICH" = epub ] && ID=$EPUB
 kwin_wayland --virtual --socket wayland-rmdoc --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
 KP=$!
 trap 'kill $BP $KP 2>/dev/null; sleep 0.5; rm -rf "${W:?}"' EXIT
