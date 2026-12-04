@@ -1118,10 +1118,8 @@ impl App {
                 self.email.clear();
                 self.name.clear();
                 self.user_id.clear();
-                let now = ctx.input(|i| i.time);
-                if self.inactivity.set_protocol(crate::api::ProtocolFlag::None, None, &self.entries, now, crate::sync_report::now_ms()) {
-                    self.request_full_sync();
-                }
+                // Logout tears down the sync helper with its flag, timer and badges; no sync.
+                self.inactivity = crate::inactive::Inactivity::default();
                 // Clearing the user token empties the scopes, so clientEdit goes false.
                 self.client_edit = false;
                 self.wizard.signed_out();

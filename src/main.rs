@@ -156,13 +156,15 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
     let writable = rmclient::sync::writes_allowed(&cloud);
     let (efb, eev, sev, sdata) = (fb.clone(), engine_tx, ev_tx.clone(), data.clone());
     let sync_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
-    let switch: auth::EngineSwitch = Box::new(move |api| match api {
+    let switch: auth::EngineSwitch = Box::new(move |api, startup| match api {
         Some(api) => {
             let (tx, rx) = mpsc::unbounded_channel();
             *current.lock().unwrap() = Some(tx);
             tokio::spawn(engine::run(api.clone(), efb.clone(), rx, eev.clone()));
-            // Login and startup request a full sync; SyncComplete and the notifications
-            // connect request more. A new login builds a new helper, so no last success yet.
+            // A login, or a first token fetched after startup, builds the sync helper and
+            // requests a full sync (syncProtocolChanged -> requestSync); the stored token at
+            // startup does not, and the first run comes from the notifications connect.
+            // SyncComplete and later connects request more. A new helper has no last success.
             let (ktx, krx) = mpsc::unbounded_channel();
             *kick.lock().unwrap() = Some(ktx);
             *last_success.lock().unwrap() = Default::default();
@@ -186,7 +188,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
                 last.lock().unwrap().status(code, std::time::Instant::now());
                 sev.send(engine::Event::Sync(st)).ok();
             };
-            *sync_task.lock().unwrap() = Some(tokio::spawn(rmclient::sync::service(api, sdata.clone(), krx, status)));
+            *sync_task.lock().unwrap() = Some(tokio::spawn(rmclient::sync::service(api, sdata.clone(), (!startup).then(rmclient::sync::Request::default), krx, status)));
         }
         None => {
             if let Some(tx) = current.lock().unwrap().take() {

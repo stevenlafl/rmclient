@@ -51,7 +51,7 @@ fn start(base: &Url, profile: Profile) -> Session {
         profile,
         rrx,
         etx,
-        Box::new(move |api: Option<Api>| {
+        Box::new(move |api: Option<Api>, _startup: bool| {
             sw.lock().unwrap().push(api.is_some());
             *ea.lock().unwrap() = api;
         }),

@@ -2547,13 +2547,20 @@ pub fn status_code(name: &str) -> u8 {
     NAMES.iter().position(|n| *n == name).unwrap_or(6) as u8
 }
 
-/// The app's sync driver, download side: a full sync at start (login and startup request one),
-/// another run on each kick (SyncComplete, notifications connect), a kick during a run queued once ("Delay request while
-/// syncing", then "Sync again: pending request").
-pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::UnboundedReceiver<Request>, status: impl Fn(Status) + Send + Sync + 'static) {
+/// The app's sync driver, download side: `initial` is the request the helper's creation makes
+/// (a full sync after a login, none for the token stored at startup), then a run on each kick
+/// (SyncComplete, notifications connect, edits), a kick during a run queued once ("Delay
+/// request while syncing", then "Sync again: pending request").
+pub async fn service(mut api: Api, dir: PathBuf, initial: Option<Request>, mut kicks: tokio::sync::mpsc::UnboundedReceiver<Request>, status: impl Fn(Status) + Send + Sync + 'static) {
     let status = std::sync::Arc::new(status);
-    // Startup and login request a full sync.
-    let mut req = Request::default();
+    let mut tokens = api.token_changes();
+    let mut req = match initial {
+        Some(r) => r,
+        None => {
+            let Some(first) = kicks.recv().await else { return };
+            gather(first, &mut kicks).await
+        }
+    };
     // The Synchronizer's SyncReport lives for the session: one reporter for every run.
     let mut reports = crate::sync_report::Reporter::default();
     let session = session();
@@ -2562,8 +2569,21 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
             // requestProtocol (FUN_140120350) returns before building the helper: no runs and
             // no status until a token with a sync scope arrives.
             log::info!(" - set protocolFlag to 0: not syncing");
-            let Some(next) = kicks.recv().await else { return };
-            req.merge(next);
+            let changed = async {
+                match tokens.as_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                next = kicks.recv() => match next {
+                    Some(n) => req.merge(n),
+                    None => return,
+                },
+                // A token with a sync scope makes requestProtocol build the helper
+                // (FUN_1401208f0), whose syncProtocolChanged requests a full sync.
+                true = changed => req.merge(Request::default()),
+            }
             continue;
         }
         status(Status::Syncing);

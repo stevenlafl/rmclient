@@ -101,10 +101,12 @@ impl Inactivity {
         self.excluded.retain(|id| ids.contains(id.as_str()));
     }
 
-    /// setProtocolFlag FUN_140137500. Returns true when a full sync should be requested (the
-    /// old flag was Limited).
+    /// requestProtocol FUN_140120350 into setProtocolFlag FUN_140137500. requestProtocol stores
+    /// createdAt but calls the helper only when the flag changes, and never for None (the
+    /// helper keeps its state). Returns true when a full sync should be requested (the old
+    /// flag was Limited, 0x1401375f7).
     pub fn set_protocol(&mut self, flag: ProtocolFlag, created_at: Option<i64>, entries: &[Entry], now: f64, now_ms: i64) -> bool {
-        if flag == self.flag && created_at == self.created_at {
+        if flag == self.flag || flag == ProtocolFlag::None {
             return false;
         }
         // The timer starts for Limited when it is not running; any other call stops it (so a
@@ -213,5 +215,17 @@ mod tests {
         assert_eq!(a.tick(&[], 3610.0, 0), Some(3600.0));
         a.set_protocol(ProtocolFlag::Full, None, &[], 20.0, 0);
         assert_eq!(a.tick(&[], 5000.0, 0), None);
+    }
+
+    #[test]
+    fn only_a_flag_change_to_a_sync_scope_reaches_the_helper() {
+        let mut a = Inactivity::default();
+        assert!(!a.set_protocol(ProtocolFlag::Limited, Some(1), &[], 0.0, 0));
+        // A createdAt-only change and a change to None do nothing.
+        assert!(!a.set_protocol(ProtocolFlag::Limited, Some(2), &[], 1.0, 0));
+        assert_eq!(a.created_at, Some(1));
+        assert!(!a.set_protocol(ProtocolFlag::None, None, &[], 2.0, 0));
+        assert_eq!(a.flag, ProtocolFlag::Limited);
+        assert!(a.set_protocol(ProtocolFlag::Full, Some(2), &[], 3.0, 0));
     }
 }

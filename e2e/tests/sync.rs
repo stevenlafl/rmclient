@@ -228,7 +228,7 @@ async fn sync_complete_triggers_a_sync() {
     tokio::spawn(engine::run(desk.clone(), engine::SharedFb::default(), crx, etx));
     let (ktx, krx) = tokio::sync::mpsc::unbounded_channel();
     let (stx, mut srx) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(service(desk.clone(), dir.clone(), krx, move |s| {
+    tokio::spawn(service(desk.clone(), dir.clone(), Some(rmclient::sync::Request::default()), krx, move |s| {
         stx.send(s).ok();
     }));
     let (o, _) = next_done(&mut srx).await;
@@ -1254,5 +1254,40 @@ async fn a_402_marks_the_entry_inactive() {
             assert_eq!(puts(&log), 2, "Full: the next run uploads it");
         }
         std::fs::remove_dir_all(&tmp).ok();
+    }
+}
+
+/// The token stored at startup builds the sync helper before XoApp+0x188 is set, so the app
+/// requests no sync until the notifications connect; a login requests a full sync at once.
+#[tokio::test]
+async fn the_stored_token_waits_for_the_first_request() {
+    use rmclient::sync::{Request, Status, service};
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let desk = paired(&base, "desk-start", "desktop-windows").await;
+    for (initial, label) in [(None, "startup"), (Some(Request::default()), "login")] {
+        let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("start-{label}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (kick, kicks) = tokio::sync::mpsc::unbounded_channel();
+        let first = initial.is_none();
+        let task = tokio::spawn(service(desk.clone(), dir, initial, kicks, move |s| {
+            tx.send(matches!(s, Status::Done(_))).ok();
+        }));
+        let quiet = tokio::time::timeout(std::time::Duration::from_millis(500), seen.recv()).await;
+        assert_eq!(quiet.is_err(), first, "{label}: a run before any request");
+        if first {
+            kick.send(Request::reconnect(None, std::time::Instant::now())).unwrap();
+        }
+        let done = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(d) = seen.recv().await {
+                if d {
+                    return true;
+                }
+            }
+            false
+        });
+        assert!(done.await.unwrap(), "{label}: the run finished");
+        task.abort();
     }
 }

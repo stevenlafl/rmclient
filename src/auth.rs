@@ -40,8 +40,11 @@ pub enum Event {
     InternetCheck(Result<(), Option<u8>>),
 }
 
-/// Starts (Some) or stops (None) the Screen Share engine.
-pub type EngineSwitch = Box<dyn FnMut(Option<Api>) + Send>;
+/// Starts (Some) or stops (None) the Screen Share engine and the sync service. The flag is
+/// true when the start comes from the token stored at startup: the app then requests no sync
+/// of its own (XoApp::onSyncProtocolChanged returns until XoApp+0x188 is set at 0x14009bf28),
+/// and the first run waits for the notifications connect.
+pub type EngineSwitch = Box<dyn FnMut(Option<Api>, bool) + Send>;
 
 /// tryRetry bases (table at 0x1412225c8), in ms.
 const RETRY_MS: [u64; 5] = [2000, 4000, 8000, 32000, 64000];
@@ -55,6 +58,8 @@ struct Auth {
     events: UnboundedSender<Event>,
     engine: EngineSwitch,
     engine_running: bool,
+    /// Setting the token stored at startup (see EngineSwitch).
+    starting: bool,
     /// +0x1e9: a user-token fetch is under way (including its retries).
     refreshing: bool,
     /// +0x1f0, not reset on success (dialogs.md 2.9).
@@ -76,13 +81,17 @@ pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver
         }
     };
     let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut a = Auth { cloud, profile, api, events, engine, engine_running: false, refreshing: false, retry_count: 0, next_fetch: None, tokens: tokio::sync::watch::channel(None).0, refresh_tx };
+    let mut a = Auth { cloud, profile, api, events, engine, engine_running: false, starting: false, refreshing: false, retry_count: 0, next_fetch: None, tokens: tokio::sync::watch::channel(None).0, refresh_tx };
     // The constructor reads QSettings `UserToken` and sets it (FUN_14007c630, setUserToken
     // FUN_140089710); setDeviceId (FUN_14007c0c0) then fetches one only when none was stored.
     // A stored token that is close to expiry is refreshed at once by its timer.
     let stored = a.profile.user_token.clone().and_then(|raw| UserToken::parse(&raw).ok());
     match stored {
-        Some(t) => a.set_user_token(t),
+        Some(t) => {
+            a.starting = true;
+            a.set_user_token(t);
+            a.starting = false;
+        }
         None if a.api.device_token.is_some() => a.refresh_auth_token().await,
         None => {}
     }
@@ -111,7 +120,7 @@ pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver
         }
     }
     if a.engine_running {
-        (a.engine)(None);
+        (a.engine)(None, false);
     }
 }
 
@@ -177,7 +186,7 @@ impl Auth {
         if !self.engine_running {
             let mut api = self.api.clone().with_shared_token(self.tokens.subscribe(), self.refresh_tx.clone());
             api.set_user_token(Some(token));
-            (self.engine)(Some(api));
+            (self.engine)(Some(api), self.starting);
             self.engine_running = true;
         }
     }
@@ -286,7 +295,7 @@ impl Auth {
     async fn logout(&mut self) {
         log::info!("Logout requested");
         if self.engine_running {
-            (self.engine)(None);
+            (self.engine)(None, false);
             self.engine_running = false;
         }
         // Step 5, Metadata::clear, ends in cleanupFilesystem (FUN_1404cb5d0): the library folder
