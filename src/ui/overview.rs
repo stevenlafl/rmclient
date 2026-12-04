@@ -216,7 +216,7 @@ impl PageOverview {
     /// The overview, filling `ui`. `entry` gives the thumbnails; None (not in the library
     /// yet) draws white cards.
     #[allow(clippy::too_many_arguments)]
-    pub fn ui(&mut self, ui: &mut egui::Ui, name: &str, count: usize, portrait: bool, entry: Option<&Entry>, covers: &mut Covers, zoom: f32, can_edit: bool, en: Enabled, cut: &[usize]) -> Vec<Out> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, name: &str, count: usize, portrait: bool, entry: Option<&Entry>, covers: &mut Covers, held: &crate::pageedit::Held, zoom: f32, can_edit: bool, en: Enabled, cut: &[usize]) -> Vec<Out> {
         let mut out = Vec::new();
         let rect = ui.max_rect();
         if self.confirm_delete {
@@ -306,7 +306,7 @@ impl PageOverview {
                     drop_at = if pos.x < cellr.center().x { Some(page) } else if page + 1 == count { Some(count) } else { None };
                 }
                 let selected = self.selection.contains(&page);
-                let tex = entry.and_then(|e| covers.page(ui.ctx(), e, page));
+                let tex = entry.and_then(|e| covers.page_held(ui.ctx(), e, page, held));
                 let faded = (self.drop_at.is_some() || dragging) && selected;
                 let covered = self.selection.is_empty() && cut.contains(&page);
                 card(ui, cellr, page, page == self.current, selected, portrait, tex.as_ref(), faded, covered);

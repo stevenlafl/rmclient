@@ -1737,7 +1737,11 @@ impl App {
             if now - t >= DEFER_THUMBS {
                 let id = self.document.as_ref().map(|d| d.id.clone()).unwrap_or_default();
                 for i in self.take_deferred() {
-                    self.library.covers.get_mut().refresh(ui.ctx(), &id, i);
+                    let scene = self.document.as_ref().and_then(|d| {
+                        let p = &d.doc.pages.get(i)?.0;
+                        Some((p.clone(), d.doc.pending.get(p)?.clone()))
+                    });
+                    self.library.covers.get_mut().refresh(ui.ctx(), &id, i, scene);
                 }
             } else {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(DEFER_THUMBS - (now - t)));
@@ -1783,7 +1787,7 @@ impl App {
                         self.request_upload(&id);
                     }
                     for i in deferred {
-                        self.library.covers.get_mut().refresh(ui.ctx(), &id, i);
+                        self.library.covers.get_mut().refresh(ui.ctx(), &id, i, None);
                     }
                     self.library.selection.clear();
                     return;
@@ -1950,8 +1954,9 @@ impl App {
             Some(c) if c.action == overview::ClipAction::Cut && c.doc == doc.id => c.pages.clone(),
             _ => Vec::new(),
         };
+        let held = &doc.doc.pending;
         let Some(ov) = doc.overview.as_mut() else { return };
-        let outs = ov.ui(ui, &doc.name, count, portrait, entry, self.library.covers.get_mut(), zoom, can_edit, en, &cut);
+        let outs = ov.ui(ui, &doc.name, count, portrait, entry, self.library.covers.get_mut(), held, zoom, can_edit, en, &cut);
         self.library.set_grid_avail(ov.avail);
         for o in outs {
             let Some(doc) = self.document.as_mut() else { return };
@@ -3716,6 +3721,40 @@ mod tests {
         app.document.as_mut().unwrap().doc.pending.insert("p2".into(), lines.clone());
         let (p1, p2) = export(&mut app, "N (1)");
         assert_eq!(p1, p2, "page 2 exports the held scene");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The page overview's missing thumbnail for a page the view holds unstored is drawn from
+    /// that scene (missingThumbnailRequested runs on the document's worker), not from disk.
+    #[test]
+    fn overview_thumbnails_draw_held_scenes() {
+        let base = std::env::temp_dir().join(format!("rmclient-covers-held-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("library");
+        let id = "11111111-1111-4111-8111-111111111111";
+        std::fs::create_dir_all(dir.join(id)).unwrap();
+        std::fs::write(dir.join(format!("{id}.metadata")), r#"{"visibleName":"N","type":"DocumentType","parent":"","lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{id}.content")), r#"{"fileType":"notebook","formatVersion":1,"pages":["p1","p2"]}"#).unwrap();
+        let lines = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Lines_v2.rm")).unwrap();
+        std::fs::write(dir.join(id).join("p1.rm"), &lines).unwrap();
+        let entry = crate::library::load(&dir).into_iter().find(|e| e.id == id).unwrap();
+        let ctx = egui::Context::default();
+        let mut covers = covers::Covers::default();
+        covers.set_dir(Some(dir.clone()));
+        let held = crate::pageedit::Held::from([("p2".to_string(), lines.clone())]);
+        let wait = |page: &str| -> Vec<u8> {
+            let f = crate::thumbs::folder(&dir, id).join(format!("{page}.png"));
+            for _ in 0..500 {
+                if let Ok(b) = std::fs::read(&f) {
+                    return b;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("no thumbnail for {page}");
+        };
+        assert!(covers.page_held(&ctx, &entry, 0, &held).is_none());
+        assert!(covers.page_held(&ctx, &entry, 1, &held).is_none());
+        assert_eq!(wait("p2"), wait("p1"), "p2 drawn from its held scene, which is p1's");
         std::fs::remove_dir_all(&base).ok();
     }
 

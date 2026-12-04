@@ -9,12 +9,16 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::SystemTime;
 
+/// A thumbnail to draw: library folder, document, page index, and the page's scene when the
+/// open view holds it unstored.
+type Job = (PathBuf, String, usize, Option<(String, Vec<u8>)>);
+
 #[derive(Default)]
 pub struct Covers {
     dir: Option<PathBuf>,
     tex: HashMap<PathBuf, (SystemTime, TextureHandle)>,
     queued: HashSet<(String, usize)>,
-    tx: Option<mpsc::Sender<(PathBuf, String, usize)>>,
+    tx: Option<mpsc::Sender<Job>>,
 }
 
 impl Covers {
@@ -35,6 +39,14 @@ impl Covers {
 
     /// The thumbnail of `e`'s page `index`, if its file exists; queues it otherwise.
     pub fn page(&mut self, ctx: &egui::Context, e: &Entry, index: usize) -> Option<TextureHandle> {
+        self.page_held(ctx, e, index, &crate::pageedit::Held::new())
+    }
+
+    /// `page` for the open document: a missing thumbnail is drawn from the view's held scene
+    /// when it has one, as missingThumbnailRequested's GenerateThumbnail job renders the
+    /// worker's page (processJob FUN_140566470 takes it through FUN_1405654e0 and loads only
+    /// a page that is not Ready; document-open.md 6).
+    pub fn page_held(&mut self, ctx: &egui::Context, e: &Entry, index: usize, held: &crate::pageedit::Held) -> Option<TextureHandle> {
         // A locked document has no cover: PageThumbnail gets a null document (pdf-password.md 4).
         if e.locked_by_password {
             return None;
@@ -43,7 +55,8 @@ impl Covers {
         let pid = e.page_ids.get(index).map(String::as_str);
         let Some(path) = crate::thumbs::existing(&dir, &e.id, index, pid, e.file_type == FileType::Ebook) else {
             if index < e.page_ids.len().max(1) {
-                self.queue(ctx, &dir, &e.id, index);
+                let scene = pid.and_then(|p| held.get(p).map(|b| (p.to_string(), b.clone())));
+                self.queue(ctx, &dir, &e.id, index, scene);
             }
             return None;
         };
@@ -74,27 +87,28 @@ impl Covers {
     }
 
     /// Draw page `index`'s thumbnail again (a deferred thumbnail flushed: requestDeferredCompleted
-    /// or the worker's 30 s timer).
-    pub fn refresh(&mut self, ctx: &egui::Context, id: &str, index: usize) {
+    /// or the worker's 30 s timer), from `scene` when the view still holds the page unstored.
+    pub fn refresh(&mut self, ctx: &egui::Context, id: &str, index: usize, scene: Option<(String, Vec<u8>)>) {
         if let Some(dir) = self.dir.clone() {
             self.queued.remove(&(id.to_string(), index));
-            self.queue(ctx, &dir, id, index);
+            self.queue(ctx, &dir, id, index, scene);
         }
     }
 
-    fn queue(&mut self, ctx: &egui::Context, dir: &std::path::Path, id: &str, index: usize) {
+    fn queue(&mut self, ctx: &egui::Context, dir: &std::path::Path, id: &str, index: usize, scene: Option<(String, Vec<u8>)>) {
         // "Thumbnail job already scheduled for document {} page {}".
         if !self.queued.insert((id.to_string(), index)) {
             return;
         }
         let tx = self.tx.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::channel::<(PathBuf, String, usize)>();
+            let (tx, rx) = mpsc::channel::<Job>();
             let ctx = ctx.clone();
             std::thread::Builder::new()
                 .name("thumbnails".into())
                 .spawn(move || {
-                    for (dir, id, index) in rx {
-                        let doc = crate::scene::Doc::open(&dir, &id);
+                    for (dir, id, index, scene) in rx {
+                        let mut doc = crate::scene::Doc::open(&dir, &id);
+                        doc.pending.extend(scene);
                         if let Err(e) = crate::thumbs::generate(&doc, index) {
                             log::warn!("thumbnail for {id} page {index}: {e:#}");
                         }
@@ -104,7 +118,7 @@ impl Covers {
                 .expect("thumbnail thread");
             tx
         });
-        tx.send((dir.to_path_buf(), id.to_string(), index)).ok();
+        tx.send((dir.to_path_buf(), id.to_string(), index, scene)).ok();
     }
 }
 
