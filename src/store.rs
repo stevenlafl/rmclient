@@ -92,7 +92,7 @@ pub struct Settings {
     pub auth_automatic_migrate: Option<bool>,
     /// Settings.showInactiveWarning, key "ShowInactiveWarning" (getter FUN_14038b180, setter
     /// FUN_14038b200): whether "Cloud limit reached" shows (dialogs.md 3.10). Default true
-    /// (inferred: the getter's default was not read).
+    /// (getValue(ShowInactiveWarning, true), docs/traces/dialogs-shell.md row 4).
     #[serde(rename = "ShowInactiveWarning", default, skip_serializing_if = "Option::is_none")]
     pub show_inactive_warning: Option<bool>,
     /// rmclient's own key: the folder of Windows fonts EPUB pagination uses as the system fonts
