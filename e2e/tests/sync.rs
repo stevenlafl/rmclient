@@ -40,6 +40,11 @@ impl Writer {
 
     /// Uploads every document and moves the root to the new index.
     async fn publish(&mut self, docs: &BTreeMap<String, Vec<(String, Vec<u8>)>>) -> String {
+        self.publish_with(docs, None).await
+    }
+
+    /// As publish, with the root line of `bad_size` one byte too large.
+    async fn publish_with(&mut self, docs: &BTreeMap<String, Vec<(String, Vec<u8>)>>, bad_size: Option<&str>) -> String {
         // Someone else (rmclient) may have moved the root since.
         let cur = self.c.get(format!("{}/sync/v4/root", self.base)).bearer_auth(&self.token).send().await.unwrap();
         if cur.status().is_success() {
@@ -60,6 +65,7 @@ impl Writer {
             }
             let eh = sha(&raw);
             self.put(&eh, &format!("{id}.docSchema"), schema.as_bytes()).await;
+            let size = size + usize::from(bad_size == Some(id.as_str()));
             index.push_str(&format!("{eh}:80000000:{id}:{}:{size}\n", files.len()));
             index_hashes.extend(hex::decode(&eh).unwrap());
         }
@@ -846,6 +852,43 @@ async fn a_missing_entry_schema_reuploads_or_fails() {
     w.publish(&docs).await;
     fault(json!({"path": format!("/sync/v3/files/{}", entry_hash(&of)), "status": 404})).await.unwrap();
     assert!(a.run(&user).await.is_err());
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
+/// checkSchemaDownloadNeeded (ISSUES.md, Sync): a root line with the previous tree's hash but
+/// another size marks the entry ForceSchemaUpload, so its schema and the root go up again with
+/// the right size.
+#[tokio::test]
+async fn a_size_mismatch_forces_a_schema_upload() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-Z", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-z", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("size-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (doc, other) = ("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    let mut docs = BTreeMap::new();
+    docs.insert(doc.to_owned(), vec![(format!("{doc}.metadata"), meta("Sized", "DocumentType", ""))]);
+    docs.insert(other.to_owned(), vec![(format!("{other}.metadata"), meta("Other", "DocumentType", ""))]);
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+
+    // Another entry moves the root; doc's line keeps its hash with a wrong size.
+    docs.insert(other.to_owned(), vec![(format!("{other}.metadata"), meta("Other 2", "DocumentType", ""))]);
+    w.publish_with(&docs, Some(doc)).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.entries_uploaded, 1, "doc's schema goes up again: {o:?}");
+    let c = reqwest::Client::new();
+    let root: Value = c.get(base.join("/sync/v4/root").unwrap()).bearer_auth(w.token.as_str()).send().await.unwrap().json().await.unwrap();
+    let index = c.get(base.join(&format!("/sync/v3/files/{}", root["hash"].as_str().unwrap())).unwrap()).bearer_auth(w.token.as_str()).send().await.unwrap().text().await.unwrap();
+    let size = meta("Sized", "DocumentType", "").len();
+    assert!(index.lines().any(|l| l.contains(doc) && l.ends_with(&format!(":{size}"))), "{index}");
+    // And it settles: the next run sends nothing.
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.entries_uploaded, 0, "{o:?}");
     std::fs::remove_dir_all(&tmp).ok();
 }
 

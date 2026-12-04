@@ -1222,6 +1222,10 @@ struct ServerTree {
     /// previous and server hashes, so they are neither in `order` nor taken from the previous
     /// tree, and go up whole as local entries.
     forced: BTreeSet<String>,
+    /// Entries marked ForceSchemaUpload (0x8000) by checkSchemaDownloadNeeded: the root line
+    /// has the previous tree's hash but another size. Their files are rehashed and their
+    /// schema goes up again, and with it the root.
+    force_schema: BTreeSet<String>,
 }
 
 /// deletedImmutableAction by name, case-insensitive (root reply parser FUN_1402b2020, table
@@ -1493,12 +1497,12 @@ impl Syncer {
     async fn server_tree(&mut self, prev: &Tree, out: &mut Outcome) -> Result<ServerTree> {
         let Some((root, generation, schema, has_missing, dia)) = self.root().await? else {
             log::info!("new account: no root yet");
-            return Ok(ServerTree { generation: 0, root: None, schema: 3, root_version: 3, root_hints: 0, order: Vec::new(), entries: BTreeMap::new(), has_missing: false, deleted_immutable_action: None, forced: BTreeSet::new() });
+            return Ok(ServerTree { generation: 0, root: None, schema: 3, root_version: 3, root_hints: 0, order: Vec::new(), entries: BTreeMap::new(), has_missing: false, deleted_immutable_action: None, forced: BTreeSet::new(), force_schema: BTreeSet::new() });
         };
         out.generation = generation;
         out.root = Some(root.clone());
         if prev.root.as_deref() == Some(&root) && prev.entries.values().all(|e| !e.hash.is_empty()) {
-            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries: prev.entries.clone(), has_missing, deleted_immutable_action: dia, forced: BTreeSet::new() });
+            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries: prev.entries.clone(), has_missing, deleted_immutable_action: dia, forced: BTreeSet::new(), force_schema: BTreeSet::new() });
         }
         let index = self.schema(&root, "root.docSchema", out).await?;
         let mut t = ServerTree {
@@ -1512,15 +1516,26 @@ impl Syncer {
             has_missing,
             deleted_immutable_action: dia,
             forced: BTreeSet::new(),
+            force_schema: BTreeSet::new(),
         };
         for e in &index.children {
             uuid::Uuid::parse_str(&e.name).with_context(|| format!("root index entry {} is not a uuid", e.name))?;
         }
         // The entry schemas that changed, fetched up to the job limit at once (the network
         // task queue's concurrency, maxNetworkJobs), then taken in index order.
+        // checkSchemaDownloadNeeded (FUN_140247ea0, build-server-tree.cpp): the previous record
+        // stands in for the server's (FUN_14024ae90) only when the hashes match, the sizes
+        // match and the previous record's version is at least 3; otherwise the schema is
+        // fetched. Matching hashes with another size also mark the node ForceSchemaUpload
+        // ("Matching hashes, but mismatched size for node={}").
+        let reuse = |e: &Child| prev.entries.get(&e.name).is_some_and(|p| p.hash == e.hash && p.size() == e.size && p.version >= 3);
         let mut wanted: Vec<(String, String)> = Vec::new();
         for e in &index.children {
-            if prev.entries.get(&e.name).is_none_or(|p| p.hash != e.hash) {
+            if let Some(p) = prev.entries.get(&e.name).filter(|p| p.hash == e.hash && p.size() != e.size) {
+                log::warn!("Matching hashes, but mismatched size for node={} (server {}, previous {})", e.name, e.size, p.size());
+                t.force_schema.insert(e.name.clone());
+            }
+            if !reuse(e) {
                 wanted.push((e.hash.clone(), e.name.clone()));
             }
         }
@@ -1532,7 +1547,7 @@ impl Syncer {
             fetched.insert(name, r);
         }
         for e in &index.children {
-            if let Some(p) = prev.entries.get(&e.name).filter(|p| p.hash == e.hash) {
+            if let Some(p) = prev.entries.get(&e.name).filter(|_| reuse(e)) {
                 t.order.push(e.name.clone());
                 t.entries.insert(e.name.clone(), Entry { hints: e.hints, inactive: false, ..p.clone() });
                 continue;
@@ -1794,6 +1809,14 @@ impl Syncer {
                 for n in self.entry_files(id) {
                     cache.remove(&n);
                 }
+            }
+        }
+        // FUN_1402cf690 (local tree builder): "Entry {} is marked ForceSchemaUpload, file {} will
+        // be rehashed".
+        for id in &server.force_schema {
+            for n in self.entry_files(id) {
+                log::info!("Entry {id} is marked ForceSchemaUpload, file {n} will be rehashed");
+                cache.remove(&n);
             }
         }
         let mut changed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -2245,7 +2268,7 @@ impl Syncer {
             if migrate {
                 log::info!("Entry={id} local version {client_version} != server version {}. Force upload", s.map_or(0, |s| s.version));
             }
-            let unchanged = !migrate && !recover && s.is_some_and(|s| s.files == final_files);
+            let unchanged = !migrate && !recover && !server.force_schema.contains(id) && s.is_some_and(|s| s.files == final_files);
             let e = if unchanged {
                 s.cloned().unwrap()
             } else {
