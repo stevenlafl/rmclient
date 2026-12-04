@@ -157,7 +157,7 @@ pub fn notebook_size(landscape: bool) -> (f64, f64) {
 /// FUN_140b3d4d0 (points mapped, thickness and width times sqrt|det|, direction kept) and M as
 /// its last change ID (docs/traces/formats.md row 10). Built for drawing; the bytes the app
 /// would write differ in block order, the authors table and SceneInfo.
-pub fn scene_file(page: &Page, size: (f64, f64)) -> Result<crate::lines::File> {
+pub fn scene_file(page: &Page, size: (f64, f64), extra: &Extras) -> Result<crate::lines::File> {
     use crate::lines::{Block, BlockBody, Group, Id, Item, ItemValue, Line as L, MoveParent, Sub, TreeMove, TreeNode};
     let horizontal = size.0 > size.1;
     let (rw, rh) = if horizontal { (1872.0, 1404.0) } else { (1404.0, 1872.0) };
@@ -183,6 +183,7 @@ pub fn scene_file(page: &Page, size: (f64, f64)) -> Result<crate::lines::File> {
     // The line blocks, to stamp with M once every ID is taken.
     let mut pending = Vec::new();
     let mut last_group = Id { author: 0, counter: 13 };
+    let mut nodes = Vec::new();
     for (n, lines) in page.scene_layers().into_iter().enumerate() {
         let layer = if n == 0 {
             Id { author: 0, counter: 11 }
@@ -196,6 +197,7 @@ pub fn scene_file(page: &Page, size: (f64, f64)) -> Result<crate::lines::File> {
             last_group = g;
             node
         };
+        nodes.push(layer);
         let mut left = Id::default();
         for l in lines {
             let id = tick();
@@ -225,6 +227,37 @@ pub fn scene_file(page: &Page, size: (f64, f64)) -> Result<crate::lines::File> {
             left = id;
         }
     }
+    // loadPage's page metadata step (FUN_1408a6e30): each layer after the first takes its name
+    // from `<page>-metadata.json`, one tick each (layer 1 keeps "Layer 1", stamped at 0:12).
+    for i in 1..extra.names.len().min(nodes.len()) {
+        let ts = tick();
+        if let Some(BlockBody::TreeNode(n)) = f.blocks.iter_mut().map(|b| &mut b.body).find(|b| matches!(b, BlockBody::TreeNode(n) if n.id == Some(nodes[i]))) {
+            n.label = Some(crate::lines::Lww { timestamp: Some(ts), value: Some(Sub { v: crate::lines::Str { encoding: 1, bytes: extra.names[i].as_bytes().to_vec() }, extra: vec![] }), extra: vec![] });
+        }
+    }
+    // Then the highlights (FUN_1405a61e0), mapped as the migration maps every item: each rect
+    // through mapRect (FUN_1405a4e70, the bounding box of the mapped rect).
+    let map_rect = |[x, y, w, h]: [f64; 4]| {
+        let c = [map(x, y), map(x + w, y), map(x, y + h), map(x + w, y + h)];
+        let (x0, x1) = c.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        let (y0, y1) = c.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.1), b.max(p.1)));
+        [x0, y0, x1 - x0, y1 - y0]
+    };
+    let firsts: Vec<Id> = nodes
+        .iter()
+        .map(|n| {
+            f.blocks
+                .iter()
+                .find_map(|b| match &b.body {
+                    BlockBody::Item(it) if b.tag == 0x05 && it.parent == Some(*n) && it.left == Some(Id::default()) => it.id,
+                    _ => None,
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    for item in highlight_items(&extra.highlights, &nodes, &firsts, &mut tick, &map_rect) {
+        f.blocks.push(block(0x03, 1, 1, BlockBody::Item(item)));
+    }
     let m = tick();
     for i in pending {
         if let BlockBody::Item(Item { value: Some(Sub { v: ItemValue::Line(l), .. }), .. }) = &mut f.blocks[i].body {
@@ -232,6 +265,123 @@ pub fn scene_file(page: &Page, size: (f64, f64)) -> Result<crate::lines::File> {
         }
     }
     Ok(f)
+}
+
+/// What loadPage reads next to a legacy page before the migration (FUN_1405a7d40): the layer
+/// names of `<id>/<page>-metadata.json` (`layers[].name`) and `<id>.highlights/<page>.json`.
+#[derive(Default)]
+pub struct Extras {
+    pub names: Vec<String>,
+    pub highlights: Option<serde_json::Value>,
+}
+
+impl Extras {
+    /// Both files, each skipped when missing or unreadable ("Failed loading page metadata").
+    /// The metadata read is capped at 10 MiB (0xa00000).
+    pub fn read(dir: &std::path::Path, id: &str, page: &str) -> Extras {
+        let json = |p: std::path::PathBuf| -> Option<serde_json::Value> {
+            let b = std::fs::read(p).ok()?;
+            serde_json::from_slice(&b).ok()
+        };
+        let meta = dir.join(id).join(format!("{page}-metadata.json"));
+        let names = std::fs::metadata(&meta)
+            .ok()
+            .filter(|m| m.len() <= 0xa00000)
+            .and_then(|_| json(meta))
+            .and_then(|v| {
+                v["layers"].as_array().map(|a| a.iter().map(|l| l["name"].as_str().unwrap_or_default().to_string()).collect())
+            })
+            .unwrap_or_default();
+        let highlights = json(dir.join(format!("{id}.highlights")).join(format!("{page}.json")));
+        Extras { names, highlights }
+    }
+}
+
+/// QJsonValue::toInt(0): a whole number that fits an int, else 0.
+fn to_int(v: &serde_json::Value) -> i32 {
+    match v.as_f64() {
+        Some(d) if d.fract() == 0.0 && d >= f64::from(i32::MIN) && d <= f64::from(i32::MAX) => d as i32,
+        _ => 0,
+    }
+}
+
+/// The highlights reader FUN_1405a61e0: `highlights` is one array per layer; an index at or
+/// past the layer count logs "invalid layer number" and stops (earlier layers stay). Each
+/// object gives a glyph range: color, start, length (toInt), text (toString), rects
+/// ({x, y, width, height}, toDouble), ARGB 0xff000000 (0x1405a680f), no anchors. Highlight j
+/// of a layer goes in at live index j (FUN_1408c8820): left the previous highlight, right the
+/// layer's first line, one tick each.
+fn highlight_items(
+    json: &Option<serde_json::Value>,
+    nodes: &[crate::lines::Id],
+    firsts: &[crate::lines::Id],
+    tick: &mut dyn FnMut() -> crate::lines::Id,
+    map_rect: &dyn Fn([f64; 4]) -> [f64; 4],
+) -> Vec<crate::lines::Item> {
+    use crate::lines::{Glyph, Id, Item, ItemValue, Rects, Str, Sub};
+    let mut out = Vec::new();
+    let Some(layers) = json.as_ref().and_then(|v| v.get("highlights")).and_then(|v| v.as_array()) else { return out };
+    for (i, layer) in layers.iter().enumerate() {
+        if i >= nodes.len() {
+            log::warn!("invalid layer number {i}");
+            break;
+        }
+        let mut left = Id::default();
+        for h in layer.as_array().into_iter().flatten() {
+            let rects = h
+                .get("rects")
+                .and_then(|r| r.as_array())
+                .into_iter()
+                .flatten()
+                .map(|r| {
+                    let g = |k: &str| r.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    map_rect([g("x"), g("y"), g("width"), g("height")])
+                })
+                .collect();
+            let int = |k: &str| h.get(k).map_or(0, to_int) as u32;
+            let text = h.get("text").and_then(|v| v.as_str()).unwrap_or_default();
+            let glyph = Glyph {
+                start: Some(int("start")),
+                length: Some(int("length")),
+                color: Some(int("color")),
+                text: Some(Sub { v: Str { encoding: 1, bytes: text.as_bytes().to_vec() }, extra: vec![] }),
+                rects: Some(Sub { v: Rects(rects), extra: vec![] }),
+                start_anchor: None,
+                end_anchor: None,
+                end_inclusive: None,
+                argb: Some(0xff000000),
+            };
+            let id = tick();
+            out.push(Item { parent: Some(nodes[i]), id: Some(id), left: Some(left), right: Some(firsts[i]), deleted_length: None, value: Some(Sub { v: ItemValue::Glyph(glyph), extra: vec![] }), extra: vec![] });
+            left = id;
+        }
+    }
+    out
+}
+
+/// A page with no `.rm` but a highlights file (loadLines status 1, version 5): the blank
+/// scene, preferredLayout stamped at 0:14 (FUN_1408aab00), the highlights from 0:15 in layer
+/// 0:11 with their rects as the file has them; no migration and no M. Inferred IDs (the
+/// steps are observed, the ticks follow from them).
+pub fn highlights_only(extra: &Extras) -> Result<Option<crate::lines::File>> {
+    use crate::lines::{Block, BlockBody, Id};
+    if extra.highlights.is_none() {
+        return Ok(None);
+    }
+    let mut f = crate::lines::File::read(&crate::pageedit::blank_page(&[0; 16], "Layer 1"))?;
+    let mut clock = 14u64;
+    let mut tick = || {
+        clock += 1;
+        Id { author: 0, counter: clock }
+    };
+    let items = highlight_items(&extra.highlights, &[Id { author: 0, counter: 11 }], &[Id::default()], &mut tick, &|r| r);
+    if items.is_empty() {
+        return Ok(None);
+    }
+    for item in items {
+        f.blocks.push(Block { tag: 0x03, version: 1, min_version: 1, extra_header: Vec::new(), body: BlockBody::Item(item) });
+    }
+    Ok(Some(f))
 }
 
 /// The whole-document `<id>.lines` headers legacydocument.cpp converts (0x140e9e6a8, 0x140e9e6d8):
@@ -646,7 +796,7 @@ mod tests {
         line(&mut b, 5, 2, 1);
         let page = read(&b).unwrap();
         let drawn = |landscape: bool| {
-            let scene = crate::scene::Scene::from_file(&scene_file(&page, notebook_size(landscape)).unwrap());
+            let scene = crate::scene::Scene::from_file(&scene_file(&page, notebook_size(landscape), &Extras::default()).unwrap());
             let mut out = Vec::new();
             scene.walk(&mut |v, _| {
                 if let crate::lines::ItemValue::Line(l) = v
@@ -672,7 +822,7 @@ mod tests {
         line(&mut b, 5, 15, 2);
         let page = read(&b).unwrap();
         let size = (612.0 * crate::pdf::SCENE_PER_POINT, 792.0 * crate::pdf::SCENE_PER_POINT);
-        let f = scene_file(&page, size).unwrap();
+        let f = scene_file(&page, size, &Extras::default()).unwrap();
         let line = f
             .blocks
             .iter()
@@ -691,6 +841,74 @@ mod tests {
         assert_eq!(p[0].x, (0.0 * k - size.0 / 2.0) as f32);
         assert_eq!(p[0].y, (2.0 * k) as f32);
         assert_eq!(line.1.thickness_scale, Some(2.0 * k));
+    }
+
+    /// loadPage's worked example: layer 1 lines A, B and layer 2 line C; the metadata names
+    /// "L1", "L2"; highlights [[h1, h2], [h3]]. IDs 0:14 A, 0:15 B, 0:16 layer 2, 0:17 its
+    /// group, 0:18 C, 0:19 "L2", 0:20 to 0:22 the highlights under each layer's lines, 0:23 M.
+    #[test]
+    fn layer_names_and_highlights_take_ids_before_m() {
+        use crate::lines::{BlockBody, Id, ItemValue, Sub};
+        let mut b = header(5);
+        b.extend(2i32.to_le_bytes());
+        b.extend(2i32.to_le_bytes());
+        line(&mut b, 5, 15, 2);
+        line(&mut b, 5, 15, 2);
+        b.extend(1i32.to_le_bytes());
+        line(&mut b, 5, 15, 2);
+        let page = read(&b).unwrap();
+        let h = |c: f64, x: f64| serde_json::json!({"color": c, "start": 3, "length": 4, "text": "ab", "rects": [{"x": x, "y": 100.0, "width": 50.0, "height": 20.0}]});
+        let extra = Extras {
+            names: vec!["L1".into(), "L2".into()],
+            highlights: Some(serde_json::json!({"highlights": [[h(3.0, 702.0), h(3.5, 702.0)], [h(4.0, 702.0)], [h(5.0, 0.0)]]})),
+        };
+        let f = scene_file(&page, notebook_size(false), &extra).unwrap();
+        let id = |c| Id { author: 0, counter: c };
+        let label = f.blocks.iter().find_map(|b| match &b.body {
+            BlockBody::TreeNode(n) if n.id == Some(id(16)) => n.label.as_ref().map(|l| (l.timestamp, String::from_utf8_lossy(&l.value.as_ref().unwrap().v.bytes).into_owned())),
+            _ => None,
+        });
+        assert_eq!(label, Some((Some(id(19)), "L2".to_string())));
+        let items: Vec<_> = f
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.body {
+                BlockBody::Item(i) => match &i.value {
+                    Some(Sub { v: ItemValue::Line(l), .. }) => Some((b.tag, i.id.unwrap().counter, i.parent.unwrap().counter, i.left.unwrap().counter, i.right.unwrap().counter, l.last_change_id.map(|m| m.counter), None)),
+                    Some(Sub { v: ItemValue::Glyph(g), .. }) => Some((b.tag, i.id.unwrap().counter, i.parent.unwrap().counter, i.left.unwrap().counter, i.right.unwrap().counter, None, Some((g.color, g.argb, g.rects.as_ref().unwrap().v.0.clone())))),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let r = vec![[0.0, 100.0, 50.0, 20.0]];
+        assert_eq!(
+            items,
+            vec![
+                (0x05, 14, 11, 0, 0, Some(23), None),
+                (0x05, 15, 11, 14, 0, Some(23), None),
+                (0x05, 18, 16, 0, 0, Some(23), None),
+                (0x03, 20, 11, 0, 14, None, Some((Some(3), Some(0xff000000), r.clone()))),
+                (0x03, 21, 11, 20, 14, None, Some((Some(0), Some(0xff000000), r.clone()))),
+                (0x03, 22, 16, 0, 18, None, Some((Some(4), Some(0xff000000), r))),
+            ]
+        );
+        // The scene orders each layer's highlights before its lines.
+        let scene = crate::scene::Scene::from_file(&f);
+        let mut order = Vec::new();
+        scene.walk(&mut |v, _| match v {
+            ItemValue::Glyph(g) => order.push(format!("h{}", g.color.unwrap())),
+            ItemValue::Line(_) => order.push("line".into()),
+            _ => {}
+        });
+        assert_eq!(order, ["h3", "h0", "line", "line", "h4", "line"]);
+        // No `.rm`: the highlights alone, from 0:15 in layer 1, rects as the file has them.
+        let only = highlights_only(&extra).unwrap().unwrap();
+        let ids: Vec<_> = only.blocks.iter().filter_map(|b| match &b.body {
+            BlockBody::Item(i) if b.tag == 0x03 => Some((i.id.unwrap().counter, i.parent.unwrap().counter)),
+            _ => None,
+        }).collect();
+        assert_eq!(ids, vec![(15, 11), (16, 11)]);
     }
 
     #[test]

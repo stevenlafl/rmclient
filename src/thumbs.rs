@@ -83,7 +83,10 @@ pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
             _ => Ok(None),
         }
     };
-    let out = if doc.is_epub && (!template.is_empty() || content) {
+    // An EPUB with `<id>.pdf` is drawn by the PdfRenderer, so after the cover it takes the PDF
+    // branches below.
+    let by_epub = doc.is_epub && doc.pdf.is_none();
+    let out = if by_epub && (!template.is_empty() || content) {
         // The scene branch over the book's page. The scene's background is a
         // DocumentSceneAdaptor, whose render (FUN_140569760) asks the renderer for the request's
         // size with origin x scale as the offset and the renderer's page size x scale as the
@@ -107,7 +110,7 @@ pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
         page.draw_over(&mut c, Xform { m11: s, m22: s, dx: pw / 2.0 * s, dy: 0.0 });
         let (ow, oh) = scaled(c.w, c.h, WIDTH as usize, HEIGHT as usize, true);
         resize(&c, ow, oh)
-    } else if doc.is_epub {
+    } else if by_epub {
         // The direct branch through the EPUB renderer: the page size (1404 x 1872) fitted into
         // the thumbnail size, drawn at that size with no offset (renderToImage, slot 0x70); the
         // source index is the page's redir, through the page data as for a PDF. A null image

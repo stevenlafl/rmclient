@@ -338,6 +338,8 @@ pub struct Doc {
     pub is_pdf: bool,
     /// The worker's file type is "epub" (doGenerateThumbnail's cover check).
     pub is_epub: bool,
+    /// The source PDF: a PDF's file, or an EPUB's `<id>.pdf` when there is one (then the EPUB
+    /// is drawn from it).
     pub pdf: Option<std::sync::Arc<Vec<u8>>>,
     /// The password a locked PDF was unlocked with (memory only, pdf-password.md 2).
     pub password: Option<String>,
@@ -359,7 +361,9 @@ impl Doc {
         let ft = crate::library::file_type(dir, id, &read_type);
         let is_pdf = ft == crate::library::FileType::Pdf;
         let is_epub = ft == crate::library::FileType::Ebook;
-        let pdf = if is_pdf { std::fs::read(dir.join(format!("{id}.pdf"))).ok().map(std::sync::Arc::new) } else { None };
+        // ensureDocumentRendererAvailable (FUN_140560130, existence check at 0x14056071c): an
+        // EPUB with `<id>.pdf` beside it gets a PdfRenderer, so its pages are that PDF's pages.
+        let pdf = if is_pdf || is_epub { std::fs::read(dir.join(format!("{id}.pdf"))).ok().map(std::sync::Arc::new) } else { None };
         Doc { dir: dir.into(), id: id.into(), pages, templates, is_pdf, is_epub, pdf, password: None, pending: Default::default() }
     }
 
@@ -396,21 +400,30 @@ impl Doc {
         let scene = self.pages.get(i).and_then(|(pid, _)| {
             let bytes = match self.pending.get(pid) {
                 Some(b) => b.clone(),
-                None => std::fs::read(self.dir.join(&self.id).join(format!("{pid}.rm"))).ok()?,
+                None => match std::fs::read(self.dir.join(&self.id).join(format!("{pid}.rm"))) {
+                    Ok(b) => b,
+                    // loadLines' missing file still reads highlights (lines_legacy::highlights_only).
+                    Err(_) => {
+                        let f = crate::lines_legacy::highlights_only(&crate::lines_legacy::Extras::read(&self.dir, &self.id, pid)).ok()??;
+                        let mut s = Scene::from_file(&f);
+                        s.images.dir = Some(crate::images::resource_dir(&self.dir, &self.id, pid));
+                        return Some(s);
+                    }
+                },
             };
             // A legacy page goes through the app's migration (lines_legacy::scene_file) at the
-            // size migratePage passes: the PDF page's scene size, 1404 x 1872 for an EPUB page,
-            // else the notebook's.
+            // size migratePage passes: the PDF page's scene size, 1404 x 1872 for an EPUB page
+            // drawn by the EPUB renderer, else the notebook's.
             let read = match crate::lines_legacy::legacy_version(&bytes) {
                 Some(_) => {
                     let size = match (self.source_index(i), &pdf) {
                         (Some(_), Some(p)) => Some(p.scene_size()),
-                        (Some(_), None) if self.is_epub => Some(crate::lines_legacy::notebook_size(false)),
+                        (Some(_), None) if self.is_epub && self.pdf.is_none() => Some(crate::lines_legacy::notebook_size(false)),
                         (Some(_), None) => None,
                         (None, _) => Some(crate::lines_legacy::notebook_size(crate::export::is_landscape(&self.dir, &self.id))),
                     };
                     match size {
-                        Some(size) => crate::lines_legacy::read(&bytes).and_then(|p| crate::lines_legacy::scene_file(&p, size)),
+                        Some(size) => crate::lines_legacy::read(&bytes).and_then(|p| crate::lines_legacy::scene_file(&p, size, &crate::lines_legacy::Extras::read(&self.dir, &self.id, pid))),
                         None => Err(anyhow::anyhow!("legacy page {pid} has no source page size")),
                     }
                 }
@@ -428,7 +441,7 @@ impl Doc {
                 }
             }
         });
-        let epub = if self.is_epub {
+        let epub = if self.is_epub && self.pdf.is_none() {
             self.source_index(i).map(|n| EpubPage { dir: self.dir.clone(), id: self.id.clone(), n: n as i32 })
         } else {
             None
@@ -515,6 +528,33 @@ fn epub_tile(e: &EpubPage, tile: &mut Canvas, xf: Xform) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An EPUB with `<id>.pdf` beside it is drawn from that PDF (FUN_140560130): its page has
+    /// the PDF page and no EPUB source, and the page size is the PDF page's (100 x 200 pt x
+    /// 227/72). Without the file the EPUB renderer draws it; export then fails as the app's does.
+    #[test]
+    fn an_epub_with_a_pdf_is_drawn_from_the_pdf() {
+        let dir = std::env::temp_dir().join(format!("rmclient-epubpdf-{}", std::process::id()));
+        let id = "e";
+        std::fs::create_dir_all(dir.join(id)).unwrap();
+        std::fs::write(dir.join(format!("{id}.content")), r#"{"fileType":"epub","formatVersion":2,"cPages":{"pages":[{"id":"q","idx":{"timestamp":"1:2","value":"ba"},"redir":{"timestamp":"1:2","value":0}}]}}"#).unwrap();
+        let (page, err) = Doc::open(&dir, id).page(0);
+        assert!(err.is_none(), "{err:?}");
+        assert!(page.pdf.is_none() && page.epub.is_some());
+        let e = crate::export::pdf_document(&Doc::open(&dir, id), false, None, false, &mut |_| true).err().map(|e| e.to_string());
+        assert_eq!(e.as_deref(), Some("Failed to find e.pdf"));
+        std::fs::write(dir.join(format!("{id}.pdf")), crate::pdf::tests::square_pdf()).unwrap();
+        let doc = Doc::open(&dir, id);
+        assert!(doc.is_epub);
+        let (page, err) = doc.page(0);
+        assert!(err.is_none(), "{err:?}");
+        assert!(page.epub.is_none());
+        let (w, h) = page.pdf.as_ref().expect("the PDF page").scene_size();
+        assert!((w - 100.0 * 227.0 / 72.0).abs() < 0.01 && (h - 200.0 * 227.0 / 72.0).abs() < 0.01, "{w} x {h}");
+        assert_eq!(page.rect().2, w);
+        assert!(crate::export::pdf_document(&doc, false, None, false, &mut |_| true).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// The content test's rect (FUN_1408c38d0): hidden layers still count, and a line with
     /// no points gives a null rect.

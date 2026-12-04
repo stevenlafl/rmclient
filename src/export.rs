@@ -632,7 +632,8 @@ pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_pa
     // outlive both documents loaded from them.
     unsafe {
         let src_bytes = doc.pdf.clone();
-        let (orig, target) = match (&src_bytes, doc.is_pdf) {
+        // Source types "pdf" and "epub" (+0x330, FUN_1405a0ed0) export from `<id>.pdf`.
+        let (orig, target) = match (&src_bytes, doc.is_pdf || doc.is_epub) {
             (Some(bytes), true) => {
                 // Every load sets pdfium's process-wide last error, so it takes the load lock
                 // even though this one does not read it (pdf.rs load_lock).
