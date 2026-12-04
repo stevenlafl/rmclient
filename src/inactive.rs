@@ -156,6 +156,7 @@ mod tests {
             file_type: Default::default(),
             page_count: 0,
             last_opened_page: 0,
+            current_page: 0,
             id: id.into(),
             name: id.into(),
             kind,

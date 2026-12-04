@@ -1544,6 +1544,8 @@ impl File {
     }
 }
 
+pub mod merge;
+
 #[cfg(test)]
 mod tests;
 

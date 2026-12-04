@@ -1461,7 +1461,7 @@ impl App {
     fn event(&mut self, ctx: &egui::Context, e: Event) {
         match e {
             Event::Converted(out) => self.converted(ctx, out),
-            Event::LibraryChanged => {
+            Event::LibraryChanged { updated } => {
                 if let Some(d) = &self.library_dir {
                     self.entries = crate::library::load(d);
                     log::info!("library: {} entries", self.entries.len());
@@ -1469,6 +1469,12 @@ impl App {
                     self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
                 }
                 self.library.covers.get_mut().forget_all();
+                // onEntryUpdate on the open document: its updated pages reload in the view.
+                if let Some(doc) = self.document.as_mut()
+                    && let Some((_, pages)) = updated.iter().find(|(id, _)| *id == doc.id)
+                {
+                    doc.sync_updated(pages);
+                }
             }
             // main.rs routes them to the sync task; nothing for the UI.
             Event::SyncComplete | Event::NotificationsConnected => {}
@@ -1706,7 +1712,7 @@ impl App {
             return;
         };
         let Some(dir) = self.library_dir.clone() else { return };
-        let mut last = e.last_opened_page;
+        let mut last = e.current_page;
         if let Some(p) = page {
             let author = self.author;
             self.local_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, id, p));
@@ -2404,6 +2410,11 @@ impl App {
         let Some(d) = self.document.as_mut() else { return Vec::new() };
         d.stores_due = None;
         d.stores_first = None;
+        // storeLinesForPageUnprotected runs clearDirtyAndUpdateIfNeeded first (0x1405702bf), so a
+        // page file a sync placed since is read into the held scene before the write.
+        for p in d.stores.clone() {
+            d.read_file_into_held(&p);
+        }
         let pages: Vec<(String, Vec<u8>)> = std::mem::take(&mut d.stores).into_iter().filter_map(|p| d.doc.pending.get(&p).map(|b| (p, b.clone()))).collect();
         if pages.is_empty() || !self.writable {
             return Vec::new();
@@ -3432,6 +3443,82 @@ mod tests {
     /// The uploads an added page causes (document-open.md 4): one from the add's own store,
     /// none from the line store while the document is open, one at the lock manager's
     /// timeout, and one from the store at close or at shutdown.
+    /// A document opens on its cPages `lastOpened` page (Document::lastOpenedPage, not the
+    /// `.metadata` key), and a sync that updates its pages while it is open reloads them in the
+    /// view: a held page has the downloaded file read into it and stays held (requestUpdatePages,
+    /// clearDirtyAndUpdateIfNeeded), so its store writes both.
+    #[test]
+    fn a_sync_reloads_the_open_documents_updated_pages() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d2";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-syncview-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 2, "cPages": {
+            "lastOpened": {"timestamp": "1:1", "value": "B"},
+            "pages": [{"id": "A", "idx": {"timestamp": "1:1", "value": "ba"}}, {"id": "B", "idx": {"timestamp": "1:2", "value": "bb"}}]}});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.open_document(&ctx, D, None);
+        assert_eq!(app.document.as_ref().unwrap().current, 1, "the register's page, not lastOpenedPage 0");
+        app.document.as_mut().unwrap().overview = Some(overview::PageOverview::open(0));
+        app.page_add(&ctx);
+        let p = app.document.as_ref().unwrap().doc.pages.last().unwrap().0.clone();
+        assert!(app.document.as_ref().unwrap().doc.pending.contains_key(&p), "held until stored");
+        // The tablet's copy of the page arrives.
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Color_and_tool_v3.14.4.rm"), dir.join(D).join(format!("{p}.rm"))).unwrap();
+        app.event(&ctx, Event::LibraryChanged { updated: vec![("other".into(), vec![p.clone()])] });
+        assert!(app.document.as_ref().unwrap().doc.pending.contains_key(&p), "another entry's update leaves it");
+        app.event(&ctx, Event::LibraryChanged { updated: vec![(D.into(), vec![p.clone()])] });
+        let d = app.document.as_ref().unwrap();
+        let held = crate::lines::File::read(&d.doc.pending[&p]).unwrap();
+        let tablet = crate::lines::File::read(&std::fs::read(dir.join(D).join(format!("{p}.rm"))).unwrap()).unwrap();
+        assert_eq!(held.items().count(), tablet.items().count(), "the held page took the file's items");
+        assert!(held.authors().any(|a| a.uuid == app.author), "and kept its own author");
+        let i = d.doc.pages.iter().position(|(q, _)| *q == p).unwrap();
+        assert!(d.doc.page(i).0.scene.is_some_and(|s| crate::export::content_bounds(&s).is_some()), "drawn with the download");
+        // The store writes the held page with both.
+        app.document_timers(&ctx, 10.0);
+        let stored = crate::lines::File::read(&std::fs::read(dir.join(D).join(format!("{p}.rm"))).unwrap()).unwrap();
+        assert!(stored.authors().any(|a| a.uuid == app.author) && stored.items().count() == tablet.items().count());
+        assert!(!app.document.as_ref().unwrap().doc.pending.contains_key(&p));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The store timer fires after a sync placed a held page's file and before the library
+    /// heard of it: storeLinesForPageUnprotected reads the file into the held scene first, so
+    /// the tablet's page is not overwritten by the held one.
+    #[test]
+    fn a_store_reads_a_synced_file_into_the_held_page_first() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d3";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-syncstore-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.open_document(&ctx, D, None);
+        app.document.as_mut().unwrap().overview = Some(overview::PageOverview::open(0));
+        app.page_add(&ctx);
+        let p = app.document.as_ref().unwrap().doc.pages.last().unwrap().0.clone();
+        let file = dir.join(D).join(format!("{p}.rm"));
+        assert!(!file.exists());
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Color_and_tool_v3.14.4.rm"), &file).unwrap();
+        let tablet = crate::lines::File::read(&std::fs::read(&file).unwrap()).unwrap();
+        app.document_timers(&ctx, 10.0);
+        let stored = crate::lines::File::read(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(stored.items().count(), tablet.items().count(), "the tablet's strokes survive the store");
+        assert!(stored.authors().any(|a| a.uuid == app.author));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn deferred_stores_upload_like_the_app() {
         const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d1";

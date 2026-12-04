@@ -43,8 +43,12 @@ pub struct Entry {
     pub file_type: FileType,
     /// Document +0x24c (getter FUN_140663080), from `.content` (see `page_count`).
     pub page_count: i64,
-    /// `.metadata` lastOpenedPage.
+    /// `.metadata` lastOpenedPage (MetadataFile +0x90): -1 when the key is absent, the
+    /// default the Entry constructors store (0x14067f097, 0x14067fef7), which fromJson keeps.
     pub last_opened_page: i64,
+    /// Document::lastOpenedPage (FUN_140660ca0), what the subtext, the cover and the page a
+    /// document opens on read (see `current_page`).
+    pub current_page: i64,
     pub id: String,
     pub name: String,
     pub kind: Kind,
@@ -98,6 +102,27 @@ pub(crate) fn qt_to_int_or_minus1(v: &Value) -> i64 {
     v.as_f64().filter(|f| f.fract() == 0.0 && *f >= i32::MIN as f64 && *f <= i32::MAX as f64).map_or(-1, |f| f as i64)
 }
 
+/// MetadataFile fromJson's lastOpenedPage (FUN_14084cf70): read with QJsonValue::toInt (a
+/// whole number in int range, else 0) only when the key is present, else the constructor's -1.
+pub fn metadata_last_opened_page(v: Option<&Value>) -> i64 {
+    match v {
+        None => -1,
+        Some(v) => v.as_f64().filter(|f| f.fract() == 0.0 && *f >= f64::from(i32::MIN) && *f <= f64::from(i32::MAX)).map_or(0, |f| f as i64),
+    }
+}
+
+/// Document::lastOpenedPage (FUN_140660ca0, the tail of the cover rule FUN_14065b430): when the
+/// Document's PageMap holds any page, the index of its cPages `lastOpened` page
+/// (content::last_opened_index), else `.metadata` lastOpenedPage; either way at least 0. So for
+/// a format 2 document `.metadata` lastOpenedPage is not read. The subtext (progressText
+/// FUN_140664b50), the cover when coverPageNumber is below 0, and the page a document opens on
+/// (QmlDocumentWrapper property 2) all read it. Not copied: a format 1 document's PageMap is
+/// filled when it gets a worker in the app's session (createWorker), after which a
+/// lastOpenedPage past the last page reads 0 instead of itself.
+pub fn current_page(c: &Value, metadata_page: i64) -> i64 {
+    crate::content::last_opened_index(c).unwrap_or(metadata_page).max(0)
+}
+
 /// QString::toLongLong of the value's string form: anything else is 0.
 fn ms(v: &Value) -> i64 {
     v.as_str().and_then(|s| s.parse().ok()).unwrap_or(0)
@@ -109,10 +134,8 @@ pub fn parse_metadata(id: &str, text: &[u8]) -> Option<Entry> {
     Some(Entry {
         file_type: FileType::Undefined,
         page_count: 0,
-        // QJsonValue::toInt(0): a whole number in int range, else 0. APPROX: the app's
-        // default when the key is absent is -1 (loadEntryWithCache); which value its subtext
-        // and cover read was not settled, so absent stays 0 here.
-        last_opened_page: v["lastOpenedPage"].as_f64().filter(|f| f.fract() == 0.0 && *f >= f64::from(i32::MIN) && *f <= f64::from(i32::MAX)).map_or(0, |f| f as i64),
+        last_opened_page: metadata_last_opened_page(v.get("lastOpenedPage")),
+        current_page: 0,
         id: id.to_owned(),
         name: v["visibleName"].as_str().unwrap_or_default().to_owned(),
         kind: Kind::parse(v["type"].as_str().unwrap_or_default()),
@@ -352,6 +375,7 @@ pub fn load(dir: &Path) -> Vec<Entry> {
                 e.page_ids = page_ids(&c);
                 e.index_thumbnails = index_thumbnails(&c);
                 e.cover_page_number = c.get("coverPageNumber").map_or(-1, qt_to_int_or_minus1);
+                e.current_page = current_page(&c, e.last_opened_page);
                 e.locked_by_password = c.get("lockedByPassword").is_some();
                 out.push(e)
             }
@@ -555,14 +579,16 @@ pub fn subtext(all: &[Entry], e: &Entry) -> String {
             1 => "1 item".into(),
             n => format!("{n} items"),
         },
+        // progressText (FUN_140664b50): an EPUB's float32 round(page / (pageCount - 1) * 100)
+        // (0x140664b9c-0x140664bf0), "0% read" below 2 pages.
         _ if e.file_type == FileType::Ebook => {
             if e.page_count < 2 {
                 "0% read".into()
             } else {
-                format!("{}% read", ((e.last_opened_page as f64 / e.page_count as f64) * 100.0).round())
+                format!("{}% read", (e.current_page as f32 / (e.page_count - 1) as f32 * 100.0).round())
             }
         }
-        _ => format!("Page {} of {}", e.last_opened_page.max(0) + 1, e.page_count),
+        _ => format!("Page {} of {}", e.current_page + 1, e.page_count),
     }
 }
 
@@ -1539,8 +1565,33 @@ mod tests {
         std::fs::remove_dir_all(&t).ok();
     }
 
+    /// MetadataFile's lastOpenedPage (-1 when absent, toInt when present), Document::
+    /// lastOpenedPage (the cPages register for a format 2 document, the metadata for format 1,
+    /// at least 0) and progressText's "Page N of M" and "% read" over pageCount - 1.
+    #[test]
+    fn the_subtext_reads_the_documents_last_opened_page() {
+        use serde_json::json;
+        assert_eq!(metadata_last_opened_page(None), -1);
+        assert_eq!(metadata_last_opened_page(Some(&json!(2.5))), 0);
+        assert_eq!(metadata_last_opened_page(Some(&json!(3))), 3);
+        let v2 = json!({"formatVersion": 2, "cPages": {"lastOpened": {"timestamp": "1:3", "value": "b"},
+            "pages": [{"id": "a", "idx": {"timestamp": "1:1", "value": "ba"}}, {"id": "b", "idx": {"timestamp": "1:2", "value": "bb"}}]}});
+        assert_eq!(current_page(&v2, 0), 1, "the register, not lastOpenedPage");
+        assert_eq!(current_page(&json!({"formatVersion": 1, "pages": ["a", "b"]}), 1), 1);
+        assert_eq!(current_page(&json!({}), -1), 0);
+        let mut e = ent("d", "d", Kind::Document, FileType::Notebook, "", 0, false);
+        e.current_page = 1;
+        assert_eq!(subtext(&[], &e), "Page 2 of 3");
+        e.file_type = FileType::Ebook;
+        assert_eq!(subtext(&[], &e), "50% read", "1 / (3 - 1)");
+        e.current_page = 2;
+        assert_eq!(subtext(&[], &e), "100% read");
+        e.page_count = 1;
+        assert_eq!(subtext(&[], &e), "0% read");
+    }
+
     fn ent(id: &str, name: &str, kind: Kind, ft: FileType, parent: &str, lm: i64, pinned: bool) -> Entry {
-        Entry { file_type: ft, page_count: 3, last_opened_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), index_thumbnails: true, cover_page_number: -1, locked_by_password: false }
+        Entry { file_type: ft, page_count: 3, last_opened_page: 0, current_page: 0, id: id.into(), name: name.into(), kind, parent: parent.into(), last_modified: lm, created: 0, last_opened: lm, size_bytes: 0, pinned, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), index_thumbnails: true, cover_page_number: -1, locked_by_password: false }
     }
 
     #[test]

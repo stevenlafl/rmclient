@@ -30,18 +30,16 @@ impl Covers {
         }
     }
 
-    /// The cover page: coverPageNumber, or lastOpenedPage when it is below 0
-    /// (ContentEntriesBase.qml:43-49).
+    /// The cover page (FUN_14065b430): coverPageNumber when at least 0, else
+    /// Document::lastOpenedPage (library::current_page).
     pub fn cover_page(e: &Entry) -> usize {
-        let n = if e.cover_page_number < 0 { e.last_opened_page } else { e.cover_page_number };
-        n.max(0) as usize
+        if e.cover_page_number < 0 { e.current_page.max(0) as usize } else { e.cover_page_number as usize }
     }
 
     /// PageThumbnail's errorOverlay condition: `document.loadError && !document.archived`
-    /// (PageThumbnail.qml:98). A locked document passes no document, so it never has one;
-    /// rmclient has no archived documents.
+    /// (PageThumbnail.qml:98). A locked document passes no document, so it never has one.
     pub fn load_error(&self, e: &Entry) -> bool {
-        !e.locked_by_password && self.dir.as_deref().is_some_and(|d| crate::docload::load_error(d, &e.id).is_some())
+        !e.locked_by_password && self.dir.as_deref().is_some_and(|d| crate::docload::load_error(d, &e.id).is_some() && !crate::thumbs::archived(d, &e.id))
     }
 
     /// The thumbnail of `e`'s page `index`, if its file exists; queues it otherwise.
@@ -61,7 +59,9 @@ impl Covers {
         let dir = self.dir.clone()?;
         let pid = e.page_ids.get(index).map(String::as_str);
         let Some(path) = crate::thumbs::existing(&dir, &e.id, index, pid, e.file_type == FileType::Ebook, e.index_thumbnails) else {
-            if index < e.page_ids.len().max(1) {
+            // missingThumbnailRequested -> onMissingThumbnail (FUN_1404d3f10), which queues no
+            // job for an archived document (Document +0x2cc, thumbs::archived).
+            if index < e.page_ids.len().max(1) && !crate::thumbs::archived(&dir, &e.id) {
                 let scene = pid.and_then(|p| held.get(p).map(|b| (p.to_string(), b.clone())));
                 self.queue(ctx, &dir, &e.id, index, scene);
             }

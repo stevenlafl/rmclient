@@ -67,7 +67,7 @@ impl Open {
         let content = std::fs::read(lib.dir.join(format!("{id}.content"))).unwrap_or_default();
         // The .pagedata loader reads at most 10 MiB (FUN_140661df0).
         let pd = std::fs::read(lib.dir.join(format!("{id}.pagedata"))).ok().filter(|b| b.len() <= 0xa0_0000).unwrap_or_default();
-        let last = meta.get("lastOpenedPage").and_then(Value::as_i64).unwrap_or(0);
+        let last = crate::library::metadata_last_opened_page(meta.get("lastOpenedPage"));
         let edit = Edit::open(&content, &String::from_utf8_lossy(&pd), &Doc { author: lib.author, last_opened_page: last })?;
         Ok(Open { id: id.to_string(), edit, meta })
     }
@@ -77,7 +77,8 @@ impl Open {
     }
 
     fn meta_page(&self) -> i64 {
-        self.meta.get("lastOpenedPage").and_then(Value::as_i64).unwrap_or(0)
+        // MetadataFile +0x90: -1 when the key is absent (library::metadata_last_opened_page).
+        crate::library::metadata_last_opened_page(self.meta.get("lastOpenedPage"))
     }
 
     /// storeChangesAndUpload without setCurrentPage: lastModified = now when `changed`, then
@@ -1080,6 +1081,28 @@ mod tests {
         assert!(has_contents_on_page(&lib, "D", 2, &held(text)));
         let strokes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rm/Lines_v2.rm")).unwrap();
         assert!(has_contents_on_page(&lib, "D", 2, &held(strokes)));
+    }
+
+    /// `.metadata` without lastOpenedPage reads -1 (the Entry constructors' default): the format
+    /// 1 upgrade then sets no `lastOpened` ("Invalid last page=-1"), so the edit's
+    /// setCurrentPage writes the register's first value, counter 1, and the page into
+    /// `.metadata`, where a key of 1 would have seeded the register at the upgrade.
+    #[test]
+    fn an_absent_last_opened_page_seeds_no_register() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        std::fs::write(t.0.join("D.metadata"), br#"{"visibleName":"d","type":"DocumentType","lastModified":"1"}"#).unwrap();
+        add(&lib, "D", 3, 0, &Held::new()).unwrap();
+        let c = content(&t.0);
+        let ts = c["cPages"]["lastOpened"]["timestamp"].as_str().unwrap().to_owned();
+        assert_eq!(ts.split_once(':').unwrap().1, "1", "{ts}");
+        let meta: Value = serde_json::from_slice(&std::fs::read(t.0.join("D.metadata")).unwrap()).unwrap();
+        assert!(meta["lastOpenedPage"].is_i64());
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        add(&lib, "D", 3, 1, &Held::new()).unwrap();
+        let ts = content(&t.0)["cPages"]["lastOpened"]["timestamp"].as_str().unwrap().to_owned();
+        assert_ne!(ts.split_once(':').unwrap().1, "1", "seeded at the upgrade, then moved: {ts}");
     }
 
     #[test]

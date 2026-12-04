@@ -79,7 +79,7 @@ impl DocumentView {
         // The SceneView's load: acquireDocumentWorker behaviour 2 (setDocumentWrapper,
         // 0x140457d9b), loadDocument(Unconditional). It passes a crash marker and a recorded
         // load error, so opening is how the user gets a PotentiallyUnstable book back. A failed
-        // initialize shows on the page (the tile job meets it again).
+        // initialize shows on the page (the viewer's page render meets it again).
         if let Err(e) = crate::docload::ensure(dir, id, doc.is_epub, crate::docload::LoadType::Unconditional) {
             log::debug!("renderer of {id}: {e:#}");
         }
@@ -130,6 +130,50 @@ impl DocumentView {
         self.current = current.min(self.doc.pages.len().saturating_sub(1));
         self.loaded = None;
         self.tex = None;
+    }
+
+    /// A sync's onEntryUpdate for this open document, `pages` being its updated page ids. The
+    /// entry is read from disk again (updateFromDisk; loadAuxiliaryData mode 2 keeps the worker
+    /// and its renderer, so the PDF the view loaded stays). Each updated page was marked dirty
+    /// (setPageDirty FUN_140668370) and Document::updatedPages asks the worker to reload the
+    /// ones it holds (requestUpdatePages FUN_14056df40: an UpdateLinesForPage job per cached
+    /// page, whose clearDirtyAndUpdateIfNeeded FUN_140556a00 reads the page file into the
+    /// page's scene). That read keeps what the scene holds (lines::merge), so a page the view
+    /// holds unstored keeps its held content with the downloaded file's read into it, and stays
+    /// held for the next store. Inferred: that the current page keeps its index
+    /// (docs/traces/document-open.md 6).
+    pub fn sync_updated(&mut self, pages: &[String]) {
+        for p in pages {
+            self.read_file_into_held(p);
+        }
+        let pdf = self.doc.pdf.clone();
+        self.reload(self.current);
+        if self.doc.is_pdf || self.doc.is_epub {
+            self.doc.pdf = pdf;
+        }
+    }
+
+    /// clearDirtyAndUpdateIfNeeded for a held page: when a page file exists on disk, it is read
+    /// into the held scene (lines::merge::read_into). A held page is one rmclient made and has
+    /// not stored yet, so a file under its id came from a sync, which is what the app's dirty
+    /// mark (setPageDirty, or the `<id>.dirty` token sync writes) records. Returns whether the
+    /// held page changed.
+    pub fn read_file_into_held(&mut self, page: &str) -> bool {
+        let Some(held) = self.doc.pending.get(page) else { return false };
+        let Ok(file) = std::fs::read(self.doc.dir.join(&self.id).join(format!("{page}.rm"))) else { return false };
+        match crate::lines::merge::read_into(held, &file) {
+            Ok(merged) => {
+                log::info!("clearDirtyAndUpdateIfNeeded - Dirty doc: {} page: {page}: reloaded lines with success", self.id);
+                self.doc.pending.insert(page.to_string(), merged);
+                self.loaded = None;
+                self.tex = None;
+                true
+            }
+            Err(e) => {
+                log::warn!(" - error when reloading {page}: {e:#}");
+                false
+            }
+        }
     }
 
     /// isNotepage: no source page behind the current page.

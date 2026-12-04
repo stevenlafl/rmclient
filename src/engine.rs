@@ -80,7 +80,9 @@ pub enum Event {
     /// Notifications::connected: the notifications socket (re)connected.
     NotificationsConnected,
     /// A sync run finished (sent by main.rs's router, not the engine): reload the library.
-    LibraryChanged,
+    /// `updated` holds the documents whose onEntryUpdate ran, with their updated page ids
+    /// (sync::Outcome::updated), for the open document view.
+    LibraryChanged { updated: Vec<(String, Vec<String>)> },
     /// DocumentSync's status for SyncNotification and LibraryHelpers (main.rs's router).
     Sync(SyncState),
     /// A finished run's inactive entries (FinishedAction -> onExcludedFromSyncEntriesChanged).

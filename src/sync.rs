@@ -1037,6 +1037,17 @@ fn safe_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The cover thumbnail a sync step asked for (missingThumbnailRequested ->
+/// GenerateThumbnailTask), drawn off the sync task.
+fn redraw_cover(library: &Path, id: &str, cover: usize) {
+    let (lib, id) = (library.to_path_buf(), id.to_string());
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = crate::thumbs::generate(&crate::scene::Doc::open(&lib, &id), cover) {
+            log::warn!("thumbnail of {id} page {cover}: {e:#}");
+        }
+    });
+}
+
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().context("no parent")?;
     std::fs::create_dir_all(dir)?;
@@ -1072,6 +1083,13 @@ pub struct Outcome {
     /// Entries that are inactive at the end of a Limited run (FinishedAction's list): the
     /// library shows them as excluded from sync.
     pub inactive: Vec<String>,
+    /// The documents already in the library that reached onEntryUpdate, each with the page
+    /// ids of its updated paths (thumbs::updated_page_id): the pages an open view reloads
+    /// (Document::updatedPages -> requestUpdatePages, docs/traces/document-open.md 6).
+    pub updated: Vec<(String, Vec<String>)>,
+    /// The files this run removed locally, by entry: removeLocalFiles' pathDeleted, which the
+    /// app gathers and hands to onPathsDeleted when the run finishes (thumbs::paths_deleted).
+    pub deleted: Vec<(String, Vec<String>)>,
 }
 
 /// A sync request, as the app's DocumentSyncInterfaceHelper builds one (requestEntrySync
@@ -2255,10 +2273,15 @@ impl Syncer {
                         log::info!(" - resolve: remove locally: {n}");
                         // A resource was soft-deleted above. Another file is removed; a failure
                         // is logged and the run goes on (transfers-and-removal.cpp:272).
-                        if !is_resource(n)
-                            && let Err(e) = remove_file(&self.library, n)
-                        {
-                            log::warn!("Failed to remove file: {n}: {e:#}");
+                        if !is_resource(n) {
+                            match remove_file(&self.library, n) {
+                                Err(e) => log::warn!("Failed to remove file: {n}: {e:#}"),
+                                // pathDeleted (FUN_1401c03c0) follows each removal.
+                                Ok(()) => match out.deleted.iter_mut().find(|(e, _)| e == id) {
+                                    Some((_, v)) => v.push(n.clone()),
+                                    None => out.deleted.push((id.clone(), vec![n.clone()])),
+                                },
+                            }
                         }
                         cache.remove(n);
                         // handleResolution case 4 only marks ForLocalRemove: no final hash, so
@@ -2339,28 +2362,39 @@ impl Syncer {
                     }
                 }
             }
+            // maybeTransfersFinished writes the `<id>.dirty` token once an entry's downloads are in
+            // place (FUN_1402387a0, call at 0x14027686a, an empty file), and onEntryUpdate removes it
+            // ("Failed removing dirty token for {}"): a worker store in between reads the page
+            // files into its held scenes first (clearDirtyAndUpdateIfNeeded FUN_140556a00).
+            let downloaded = res.iter().any(|(_, r)| matches!(r, Res::Download | Res::Conflict));
+            let token = self.library.join(format!("{id}.dirty"));
+            if downloaded && let Err(e) = std::fs::write(&token, b"") {
+                log::warn!("Failed writing dirty token for {id}: {e}");
+            }
             // documentFinished -> processUpdatedPaths -> onEntryUpdate (docs/traces/sync-cloud.md
-            // row 4): with every download in place, the downloaded page files' thumbnails go and
-            // the cover is redrawn when needed (thumbs::entry_updated). The redraw is the
-            // worker's GenerateThumbnail job, so it runs off this task. Inferred: the entry is
-            // in processUpdatedPaths' list when it downloaded or conflicted (its updated
-            // paths); only plain downloads name pages, a conflict's copy being `.remote`.
+            // row 4): with every download in place and the conflicts resolved, the updated
+            // pages' thumbnails go and the cover is redrawn when needed (thumbs::entry_updated).
+            // The redraw is the worker's GenerateThumbnail job, so it runs off this task. The
+            // updated paths are the entry's finished downloads, each with its node's path too
+            // when the download went elsewhere (maybeTransfersFinished, FUN_14021b8b0's record):
+            // a conflict's copy lands as `<file>.remote` and `<file>` is listed beside it, so a
+            // conflicted page is an updated page. An entry with no download gets an empty list,
+            // which processUpdatedPaths skips.
             if let Some(before) = &cover_before
                 && res.iter().any(|(_, r)| matches!(r, Res::Download | Res::Conflict))
             {
                 let pages: Vec<String> = res
                     .iter()
-                    .filter(|(_, r)| *r == Res::Download)
+                    .filter(|(_, r)| matches!(r, Res::Download | Res::Conflict))
                     .filter_map(|(n, _)| crate::thumbs::updated_page_id(n).map(String::from))
                     .collect();
                 if let Some(cover) = crate::thumbs::entry_updated(&self.library, id, &pages, before) {
-                    let (lib, id) = (self.library.clone(), id.clone());
-                    tokio::task::spawn_blocking(move || {
-                        if let Err(e) = crate::thumbs::generate(&crate::scene::Doc::open(&lib, &id), cover) {
-                            log::warn!("thumbnail of {id} page {cover}: {e:#}");
-                        }
-                    });
+                    redraw_cover(&self.library, id, cover);
                 }
+                out.updated.push((id.clone(), pages));
+            }
+            if downloaded && token.exists() && std::fs::remove_file(&token).is_err() {
+                log::warn!("Failed removing dirty token for {id}");
             }
             // onDocumentTransfersFinished (FUN_140204030): an entry's transfers are done; one with
             // uploads finishes after the upload phase.
@@ -2548,8 +2582,15 @@ impl Syncer {
     }
 
     /// SavePreviousTree and Finished: clear INACTIVE outside Limited mode, save the tree, and
-    /// list the entries left inactive (FinishedAction's list for the library).
+    /// list the entries left inactive (FinishedAction's list for the library). The paths the
+    /// run removed go to onPathsDeleted here (pathsDeleted, emitted as the run finishes,
+    /// FUN_1401ce620).
     fn finish_run(&mut self, mut next: Tree, flag: ProtocolFlag, mut out: Outcome, batch_start: i64) -> Result<Outcome> {
+        for (id, removed) in &out.deleted {
+            if let Some(cover) = crate::thumbs::paths_deleted(&self.library, id, removed) {
+                redraw_cover(&self.library, id, cover);
+            }
+        }
         if flag != ProtocolFlag::Limited {
             for e in next.entries.values_mut() {
                 e.inactive = false;

@@ -821,7 +821,14 @@ async fn downloaded_pages_drop_thumbnails_and_a_new_pdf_does_not() {
     assert_eq!(o.files_fetched, 3, "{o:?}");
     assert_eq!(read(&lib, &format!("{book}.pdf")), b"%PDF-1.7 second render");
     assert!(!thumb(doc, &format!("{p1}.png")).exists(), "an updated page's thumbnail goes");
-    // The cover page (lastOpenedPage 0) is redrawn in place, off the sync task.
+    // The open view's reload list: the notebook with both pages; the book reached
+    // onEntryUpdate with no page.
+    let pages_of = |id: &str| o.updated.iter().find(|(e, _)| e == id).map(|(_, p)| { let mut p = p.clone(); p.sort(); p });
+    assert_eq!(pages_of(doc), Some(vec![p0.to_string(), p1.to_string()]));
+    assert_eq!(pages_of(book), Some(vec![]));
+    assert!(!lib.join(format!("{doc}.dirty")).exists(), "onEntryUpdate removed the dirty token");
+    // The cover page (no cPages lastOpened register: page 0) is redrawn in place, off the sync
+    // task.
     let cover = thumb(doc, &format!("{p0}.png"));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while std::fs::read(&cover).ok().as_deref() == Some(b"old".as_slice()) && std::time::Instant::now() < deadline {
@@ -830,6 +837,116 @@ async fn downloaded_pages_drop_thumbnails_and_a_new_pdf_does_not() {
     assert!(std::fs::read(&cover).unwrap().starts_with(b"\x89PNG"), "the cover is drawn again");
     assert_eq!(std::fs::read(thumb(book, "cover.png")).unwrap(), b"old", "a new pdf leaves the cover");
     assert_eq!(std::fs::read(thumb(book, "q0.png")).unwrap(), b"old", "and the page thumbnails");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// onPathsDeleted: a page the tablet deleted loses its thumbnail when the run finishes,
+/// the cover page's stays, and a page removed with the cover's file gone has the cover
+/// drawn again.
+#[tokio::test]
+async fn deleted_pages_drop_their_thumbnails() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-TD", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-td", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("thumbs-del-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let doc = "33333333-3333-4333-8333-333333333333";
+    let (p0, p1, p2) = ("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+    let page = |id: &str, idx: &str| json!({"id": id, "idx": {"timestamp": "1:2", "value": idx}, "template": {"timestamp": "1:2", "value": "Blank"}});
+    // The cover is the cPages lastOpened page, p1.
+    let content = |pages: Vec<serde_json::Value>| json!({"fileType": "notebook", "formatVersion": 2, "cPages": {"lastOpened": {"timestamp": "1:3", "value": p1}, "pages": pages}}).to_string().into_bytes();
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), content(vec![page(p0, "ba"), page(p1, "bb"), page(p2, "bc")])),
+            (format!("{doc}.metadata"), meta("Notes", "DocumentType", "")),
+            (format!("{doc}/{p0}.rm"), b"page zero".to_vec()),
+            (format!("{doc}/{p1}.rm"), b"page one".to_vec()),
+            (format!("{doc}/{p2}.rm"), b"page two".to_vec()),
+        ],
+    );
+    w.publish(&docs).await;
+    d.run(&user).await.unwrap();
+    let lib = d.library.clone();
+    let thumb = |p: &str| lib.join(format!("{doc}.thumbnails")).join(format!("{p}.png"));
+    std::fs::create_dir_all(lib.join(format!("{doc}.thumbnails"))).unwrap();
+    for p in [p0, p1, p2] {
+        std::fs::write(thumb(p), b"old").unwrap();
+    }
+
+    // The tablet deletes p2: its file goes from the entry and the content drops it.
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), content(vec![page(p0, "ba"), page(p1, "bb")])),
+            (format!("{doc}.metadata"), meta("Notes", "DocumentType", "")),
+            (format!("{doc}/{p0}.rm"), b"page zero".to_vec()),
+            (format!("{doc}/{p1}.rm"), b"page one".to_vec()),
+        ],
+    );
+    w.publish(&docs).await;
+    let o = d.run(&user).await.unwrap();
+    assert_eq!(o.deleted, vec![(doc.to_string(), vec![format!("{doc}/{p2}.rm")])], "{o:?}");
+    assert!(!lib.join(doc).join(format!("{p2}.rm")).exists());
+    assert!(!thumb(p2).exists(), "the deleted page's thumbnail goes");
+    assert_eq!(std::fs::read(thumb(p0)).unwrap(), b"old", "a page left alone keeps its thumbnail");
+    assert_eq!(std::fs::read(thumb(p1)).unwrap(), b"old", "and so does the cover");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A conflicted page is an updated page (maybeTransfersFinished lists the node path beside its
+/// `.remote` target): its thumbnail goes like a downloaded one's, and the open view reloads it.
+#[tokio::test]
+async fn a_conflicted_page_drops_its_thumbnail() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-TC", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-tc", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("thumbs-conf-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let doc = "44444444-4444-4444-8444-444444444444";
+    let (p0, p1) = ("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    let page = |id: &str, idx: &str| json!({"id": id, "idx": {"timestamp": "1:2", "value": idx}, "template": {"timestamp": "1:2", "value": "Blank"}});
+    let content = json!({"fileType": "notebook", "formatVersion": 2, "cPages": {"pages": [page(p0, "ba"), page(p1, "bb")]}}).to_string();
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), content.into_bytes()),
+            (format!("{doc}.metadata"), meta("Notes", "DocumentType", "")),
+            (format!("{doc}/{p0}.rm"), b"page zero".to_vec()),
+        ],
+    );
+    w.publish(&docs).await;
+    d.run(&user).await.unwrap();
+    let lib = d.library.clone();
+    let thumb = |p: &str| lib.join(format!("{doc}.thumbnails")).join(format!("{p}.png"));
+    std::fs::create_dir_all(lib.join(format!("{doc}.thumbnails"))).unwrap();
+    for p in [p0, p1] {
+        std::fs::write(thumb(p), b"old").unwrap();
+    }
+
+    // Both sides write p1 with different content and no previous record: a conflict, left
+    // unresolved at equal migration ids (ours stays, theirs lands as `.remote`).
+    let fixture = |name: &str| std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data/rm").join(name)).unwrap();
+    let file = format!("{doc}/{p1}.rm");
+    std::fs::write(lib.join(&file), fixture("Lines_v2.rm")).unwrap();
+    docs.get_mut(doc).unwrap().push((file.clone(), fixture("Lines_v2_updated.rm")));
+    w.publish(&docs).await;
+    let o = d.run(&user).await.unwrap();
+    assert_eq!(o.conflicts, vec![file.clone()], "{o:?}");
+    assert!(lib.join(format!("{file}.remote")).exists());
+    assert_eq!(o.updated, vec![(doc.to_string(), vec![p1.to_string()])], "the open view's reload list");
+    assert!(!thumb(p1).exists(), "the conflicted page's thumbnail goes");
+    assert_eq!(std::fs::read(thumb(p0)).unwrap(), b"old", "the cover (page 0) is untouched");
     std::fs::remove_dir_all(&dir).ok();
 }
 

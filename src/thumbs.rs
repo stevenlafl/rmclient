@@ -68,6 +68,15 @@ pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
         Err(e) => anyhow::bail!("no document renderer! ({e})"),
         Ok(()) => {}
     }
+    // A PDF's renderer is a PdfRenderer whose initialize fails when pdfium cannot load the file
+    // (FPDF_ERR_PASSWORD without the password among them, pdf-password.md 2): the worker then
+    // has no renderer, and the job draws nothing ("no document renderer!").
+    if doc.is_pdf {
+        let Some(b) = &doc.pdf else { anyhow::bail!("no document renderer! (no {}.pdf)", doc.id) };
+        if let Err(e) = crate::pdf::import_info(b, doc.password.as_deref()) {
+            anyhow::bail!("no document renderer! ({e:#})");
+        }
+    }
     // An EPUB's page 0 is the book's cover image when it has one; any failure is logged and the
     // page is drawn as usual (FUN_14055d170 before the branches, documentworker.cpp).
     if doc.is_epub && index == 0 {
@@ -275,13 +284,18 @@ pub fn updated_page_id(path: &str) -> Option<&str> {
     path.get(37..b.len().min(73))
 }
 
-/// A document's visible pages, their templates, the cover page, whether it is an EPUB and
-/// whether it is locked, or None for a missing or non-document entry. The cover page is
-/// ui::covers::Covers::cover_page's rule (coverPageNumber when at least 0, else the
-/// `.metadata` lastOpenedPage, at least 0). The app's FUN_14065b430 differs when the PageMap
-/// has pages: it then takes the index of the cPages `lastOpened` page (FUN_1408714d0), -1 when
-/// that register is unset (ISSUES.md, Library).
-fn cover_of(dir: &Path, id: &str) -> Option<(Vec<String>, Vec<String>, usize, bool, bool)> {
+/// Document +0x2cc, "archived": loadAuxiliaryData (FUN_1406611a0) sets it through
+/// FUN_140669d10 from whether `<id>.cloudarchive` exists (FUN_140840890 on FUN_14083eb60's
+/// suffix, 0x141013608). onMissingThumbnail queues nothing for an archived document, and
+/// PageThumbnail shows no error overlay on one.
+pub fn archived(dir: &Path, id: &str) -> bool {
+    dir.join(format!("{id}.cloudarchive")).exists()
+}
+
+/// A document's visible pages, their templates, its cover page (FUN_14065b430) and whether it
+/// is an EPUB, or None for a missing or non-document entry. The cover page is coverPageNumber
+/// when at least 0, else Document::lastOpenedPage (library::current_page).
+fn cover_of(dir: &Path, id: &str) -> Option<(Vec<String>, Vec<String>, usize, bool)> {
     let meta = std::fs::read(dir.join(format!("{id}.metadata"))).ok()?;
     let e = crate::library::parse_metadata(id, &meta)?;
     if e.kind != crate::library::Kind::Document {
@@ -293,9 +307,9 @@ fn cover_of(dir: &Path, id: &str) -> Option<(Vec<String>, Vec<String>, usize, bo
     let ids: Vec<String> = crate::content::pages(&content, &pagedata).into_iter().map(|(p, _)| p).collect();
     let templates = crate::content::page_templates(&content, &pagedata);
     let cover_number = c.get("coverPageNumber").map_or(-1, crate::library::qt_to_int_or_minus1);
-    let cover = if cover_number < 0 { e.last_opened_page } else { cover_number }.max(0) as usize;
+    let cover = if cover_number < 0 { crate::library::current_page(&c, e.last_opened_page) } else { cover_number } as usize;
     let epub = crate::library::file_type(dir, id, c["fileType"].as_str().unwrap_or_default()) == crate::library::FileType::Ebook;
-    Some((ids, templates, cover, epub, c.get("lockedByPassword").is_some()))
+    Some((ids, templates, cover, epub))
 }
 
 /// coverPageInfo (FUN_1401330a0, "{}:{}"): the cover page's id and template, which sync's
@@ -307,53 +321,92 @@ pub fn cover_info(dir: &Path, id: &str) -> String {
     }
 }
 
-/// The thumbnail steps of sync's onEntryUpdate (FUN_140135fe0) for a document that was in the
-/// library before the run, once its downloads are in place. `updated` holds the page ids of
-/// the downloaded files (updated_page_id) and `cover_before` the cover_info read before them.
-/// - Document::updatedPages (FUN_140669d60): every updated page but the cover page (the filter
-///   FUN_14063dd60 drops ids whose pageForId is the cover) loses `<id>.thumbnails/<pageId>.png`
-///   (deleteThumbnails FUN_14065d680, mode 0, lambda_1 keeps all; the files go on the worker,
-///   "removing thumbnail: {}" or "failed to remove: {}"). If the cover page was among them, its
-///   thumbnail is requested instead (missingThumbnailRequested, FUN_140679210).
-/// - FUN_14065e800: the cover is requested again when coverPageInfo changed or its thumbnail
-///   file (FUN_140663650: `cover.png` for an EPUB's page 0 when it exists, else
-///   `<pageId>.png`, no index fallback) does not exist.
-///
-/// No other path reaches thumbnails: a changed `<id>.pdf` is a payload file, whose flag only
-/// reloads the entry from disk, so an EPUB's thumbnails drawn from the old PDF stay until one
-/// of the above applies (docs/traces/document-open.md section 6).
-/// Returns the cover page to redraw (onMissingThumbnail FUN_1404d3f10 queues a
-/// GenerateThumbnailTask), None when there is none or the document is locked by a password.
-/// The locked skip is inferred: rmclient shows no cover for a locked document
-/// (covers::page_held), and the app refuses thumbnail requests for one in
-/// requestStoreThumbnail; the GenerateThumbnail path for it was not traced. Not built:
-/// onMissingThumbnail's skip for an archived document (Document +0x2cc).
-pub fn entry_updated(dir: &Path, id: &str, updated: &[String], cover_before: &str) -> Option<usize> {
-    let (ids, _, cover, epub, locked) = cover_of(dir, id)?;
-    let mut request = false;
-    if !updated.is_empty() {
-        let mut set: Vec<&String> = updated.iter().collect();
-        set.sort();
-        set.dedup();
-        let keep: Vec<&&String> = set.iter().filter(|p| ids.iter().position(|i| i == **p) != Some(cover)).collect();
-        for p in &keep {
-            let f = folder(dir, id).join(format!("{p}.png"));
-            match std::fs::remove_file(&f) {
-                Ok(()) => log::debug!("removing thumbnail: {}", f.display()),
-                Err(_) => log::debug!("failed to remove: {}", f.display()),
-            }
+/// `<id>.thumbnails/<pageId>.png` goes for each of `pages`, on the worker ("removing
+/// thumbnail: {}", "failed to remove: {}"; deleteThumbnails FUN_14065d680's lambda_4).
+fn remove_page_thumbnails(dir: &Path, id: &str, pages: &[&String]) {
+    for p in pages {
+        let f = folder(dir, id).join(format!("{p}.png"));
+        match std::fs::remove_file(&f) {
+            Ok(()) => log::debug!("removing thumbnail: {}", f.display()),
+            Err(_) => log::debug!("failed to remove: {}", f.display()),
         }
-        request |= keep.len() != set.len();
     }
-    let changed = cover_info(dir, id) != cover_before;
+}
+
+/// FUN_14065e800 and onMissingThumbnail: the cover is asked for again when `changed`
+/// (coverPageInfo differs) or when its file (FUN_140663650: `cover.png` for an EPUB's page 0
+/// when it exists, else `<pageId>.png`, no index fallback) does not exist; an archived
+/// document queues nothing.
+fn cover_request(dir: &Path, id: &str, ids: &[String], cover: usize, epub: bool, changed: bool) -> bool {
     let path = if epub && cover == 0 && folder(dir, id).join("cover.png").exists() {
         Some(folder(dir, id).join("cover.png"))
     } else {
         ids.get(cover).filter(|p| !p.is_empty()).map(|p| folder(dir, id).join(format!("{p}.png")))
     };
-    request |= changed || !path.is_some_and(|p| p.exists());
-    // Inferred skip for a locked document (above).
-    (request && !locked).then_some(cover)
+    (changed || !path.is_some_and(|p| p.exists())) && !archived(dir, id)
+}
+
+/// The thumbnail steps of sync's onEntryUpdate (FUN_140135fe0) for a document that was in the
+/// library before the run, once its downloads are in place and its conflicts resolved.
+/// `updated` holds the page ids of the entry's updated paths (updated_page_id) and
+/// `cover_before` the cover_info read before them.
+/// - Document::updatedPages (FUN_140669d60): every updated page but the cover page (the filter
+///   FUN_14063dd60 drops ids whose pageForId is the cover) loses `<id>.thumbnails/<pageId>.png`
+///   (deleteThumbnails FUN_14065d680, mode 0, lambda_1 keeps all). If the cover page was among
+///   them, its thumbnail is requested instead (missingThumbnailRequested, FUN_140679210).
+/// - FUN_14065e800 (cover_request) with whether coverPageInfo changed.
+///
+/// No other path reaches thumbnails: a changed `<id>.pdf` is a payload file, whose flag only
+/// reloads the entry from disk, so an EPUB's thumbnails drawn from the old PDF stay until one
+/// of the above applies (docs/traces/document-open.md section 6).
+/// Returns the cover page to redraw (onMissingThumbnail FUN_1404d3f10 queues a
+/// GenerateThumbnailTask), None when there is none. A document locked by a password is not
+/// skipped here: no C++ thumbnail path tests the flag, and its job draws nothing because the
+/// PDF renderer does not load without the password (`generate`).
+pub fn entry_updated(dir: &Path, id: &str, updated: &[String], cover_before: &str) -> Option<usize> {
+    let (ids, _, cover, epub) = cover_of(dir, id)?;
+    let mut request = false;
+    if !updated.is_empty() {
+        let mut set: Vec<&String> = updated.iter().collect();
+        set.sort();
+        set.dedup();
+        let keep: Vec<&String> = set.iter().copied().filter(|p| ids.iter().position(|i| i == *p) != Some(cover)).collect();
+        remove_page_thumbnails(dir, id, &keep);
+        request |= keep.len() != set.len() && !archived(dir, id);
+    }
+    let changed = cover_info(dir, id) != cover_before;
+    request |= cover_request(dir, id, &ids, cover, epub, changed);
+    request.then_some(cover)
+}
+
+/// onPathsDeleted (DocumentSyncInterfaceHelper slot 4, FUN_140134f60) for one document, with
+/// the paths a sync removed from it. The run collects every removed file and folder
+/// (removeLocalFiles emits StateAction::pathDeleted, the Synchronizer gathers them at +0x380)
+/// and emits pathsDeleted once, when the run finishes (FUN_1401ce620), so this runs after the
+/// entry's own onEntryUpdate and against its new `.content`. Per entry:
+/// - a removed `.metadata` means the entry went: onEntryUpdate drops it from the library
+///   (+0x3b, FUN_14048b2d0) and touches no thumbnail;
+/// - a removed page file (updated_page_id) adds its page id to the list deleteThumbnails
+///   takes in mode 1 (call at 0x140136961), whose lambda_2 (FUN_140657350) keeps a page whose
+///   index (pageForId FUN_140663450) is the cover page, so every other one loses
+///   `<pageId>.png`;
+/// - a page resource path `<id>/<page>/<file>` (FUN_14084c340) goes to Document vtable +0xc0,
+///   not identified (resources are soft-deleted without pathDeleted, so this list is empty in
+///   rmclient's runs);
+/// - then FUN_14065e800 with coverPageInfo unchanged (nothing was reloaded).
+///
+/// Returns the cover page to redraw, as entry_updated does.
+pub fn paths_deleted(dir: &Path, id: &str, removed: &[String]) -> Option<usize> {
+    if removed.iter().any(|p| p.ends_with(".metadata")) {
+        return None;
+    }
+    let (ids, _, cover, epub) = cover_of(dir, id)?;
+    let mut set: Vec<&str> = removed.iter().filter_map(|p| updated_page_id(p)).collect();
+    set.sort();
+    set.dedup();
+    let gone: Vec<String> = set.into_iter().filter(|p| ids.iter().position(|i| i == p) != Some(cover)).map(String::from).collect();
+    remove_page_thumbnails(dir, id, &gone.iter().collect::<Vec<_>>());
+    cover_request(dir, id, &ids, cover, epub, false).then_some(cover)
 }
 
 #[cfg(test)]
@@ -404,17 +457,18 @@ mod tests {
         std::fs::create_dir_all(folder(&t, id)).unwrap();
         let content = |extra: &str| {
             format!(
-                r#"{{"fileType":"notebook","formatVersion":2{extra},"cPages":{{"pages":[{{"id":"p0","idx":{{"timestamp":"1:1","value":"ba"}}}},{{"id":"p1","idx":{{"timestamp":"1:2","value":"bb"}}}},{{"id":"p2","idx":{{"timestamp":"1:3","value":"bc"}}}}]}}}}"#
+                r#"{{"fileType":"notebook","formatVersion":2{extra},"cPages":{{"lastOpened":{{"timestamp":"1:1","value":"p1"}},"pages":[{{"id":"p0","idx":{{"timestamp":"1:1","value":"ba"}}}},{{"id":"p1","idx":{{"timestamp":"1:2","value":"bb"}}}},{{"id":"p2","idx":{{"timestamp":"1:3","value":"bc"}}}}]}}}}"#
             )
         };
-        std::fs::write(t.join(format!("{id}.metadata")), r#"{"visibleName":"N","type":"DocumentType","parent":"","lastOpenedPage":1}"#).unwrap();
+        // `.metadata` lastOpenedPage is not read for a format 2 document: the register is.
+        std::fs::write(t.join(format!("{id}.metadata")), r#"{"visibleName":"N","type":"DocumentType","parent":"","lastOpenedPage":2}"#).unwrap();
         std::fs::write(t.join(format!("{id}.content")), content("")).unwrap();
         let thumb = |p: &str| folder(&t, id).join(format!("{p}.png"));
         let all = || for p in ["p0", "p1", "p2"] { std::fs::write(thumb(p), b"old").unwrap() };
         all();
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let before = cover_info(&t, id);
-        assert_eq!(before, "p1:", "the last opened page is the cover");
+        assert_eq!(before, "p1:", "the cPages lastOpened page is the cover");
         // The cover page among the updated ones: kept, and redrawn.
         assert_eq!(entry_updated(&t, id, &s(&["p0", "p1"]), &before), Some(1));
         assert!(!thumb("p0").exists() && thumb("p1").exists() && thumb("p2").exists());
@@ -433,9 +487,17 @@ mod tests {
         all();
         std::fs::write(t.join(format!("{id}.content")), content(r#","coverPageNumber":0"#)).unwrap();
         assert_eq!(entry_updated(&t, id, &[], &before), Some(0));
-        // A locked document asks for no thumbnail.
+        // A locked document is not skipped here (its job finds no renderer instead).
         std::fs::write(t.join(format!("{id}.content")), content(r#","lockedByPassword":true"#)).unwrap();
-        assert_eq!(entry_updated(&t, id, &s(&["p1"]), &before), None);
+        assert_eq!(entry_updated(&t, id, &s(&["p1"]), &before), Some(1));
+        // An archived one removes the updated pages' thumbnails but queues no cover.
+        all();
+        std::fs::write(t.join(format!("{id}.content")), content("")).unwrap();
+        std::fs::write(t.join(format!("{id}.cloudarchive")), b"").unwrap();
+        std::fs::remove_file(thumb("p1")).unwrap();
+        assert_eq!(entry_updated(&t, id, &s(&["p0", "p1"]), &before), None);
+        assert!(!thumb("p0").exists());
+        std::fs::remove_file(t.join(format!("{id}.cloudarchive"))).unwrap();
         // An EPUB whose `<id>.pdf` changed: its page 0 cover is `cover.png`, which exists, so
         // nothing is removed or redrawn.
         let e = "44444444-4444-4444-8444-444444444444";
@@ -448,6 +510,84 @@ mod tests {
         let eb = cover_info(&t, e);
         assert_eq!(entry_updated(&t, e, &[], &eb), None);
         assert!(folder(&t, e).join("q0.png").exists() && folder(&t, e).join("cover.png").exists());
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    /// FUN_14065b430 / FUN_140660ca0: coverPageNumber first; then, with cPages pages, the
+    /// `lastOpened` register's page (0 when unset or not a live page); a format 1 document
+    /// reads `.metadata` lastOpenedPage.
+    #[test]
+    fn the_cover_follows_the_cpages_register_then_the_metadata() {
+        let t = std::env::temp_dir().join(format!("rmthumb-cover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&t).unwrap();
+        let id = "55555555-5555-4555-8555-555555555555";
+        std::fs::write(t.join(format!("{id}.metadata")), r#"{"visibleName":"N","type":"DocumentType","parent":"","lastOpenedPage":2}"#).unwrap();
+        let v2 = |reg: &str| {
+            format!(r#"{{"fileType":"notebook","formatVersion":2,"cPages":{{{reg}"pages":[{{"id":"a","idx":{{"timestamp":"1:1","value":"ba"}}}},{{"id":"b","idx":{{"timestamp":"1:2","value":"bb"}}}},{{"id":"c","idx":{{"timestamp":"1:3","value":"bc"}},"deleted":{{"timestamp":"1:1","value":1}}}}]}}}}"#)
+        };
+        let cover = |content: String| {
+            std::fs::write(t.join(format!("{id}.content")), content).unwrap();
+            cover_info(&t, id)
+        };
+        assert_eq!(cover(v2(r#""lastOpened":{"timestamp":"1:4","value":"b"},"#)), "b:");
+        assert_eq!(cover(v2("")), "a:", "an unset register reads -1, so page 0");
+        assert_eq!(cover(v2(r#""lastOpened":{"timestamp":"1:4","value":"c"},"#)), "a:", "a deleted page is not found");
+        assert_eq!(cover(v2(r#""lastOpened":{"timestamp":"2:0","value":"b"},"#)), "a:", "counter 0 is unset");
+        let with_cover = v2(r#""lastOpened":{"timestamp":"1:4","value":"a"},"#).replacen(r#""formatVersion":2"#, r#""formatVersion":2,"coverPageNumber":1"#, 1);
+        assert_eq!(cover(with_cover), "b:");
+        assert_eq!(cover(r#"{"fileType":"notebook","formatVersion":1,"pages":["x","y","z"]}"#.into()), "z:Blank", "format 1: the metadata page");
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    /// onPathsDeleted: page files the sync removed lose their thumbnails unless the page is
+    /// the cover; a removed `.metadata` (the entry went) touches nothing; the cover is asked
+    /// for when its file is missing.
+    #[test]
+    fn deleted_pages_drop_their_thumbnails_but_the_covers() {
+        let t = std::env::temp_dir().join(format!("rmthumb-del-{}", uuid::Uuid::new_v4()));
+        let id = "66666666-6666-4666-8666-666666666666";
+        std::fs::create_dir_all(folder(&t, id)).unwrap();
+        std::fs::write(t.join(format!("{id}.metadata")), r#"{"visibleName":"N","type":"DocumentType","parent":""}"#).unwrap();
+        // After the run's own onEntryUpdate the `.content` no longer lists page g.
+        std::fs::write(
+            t.join(format!("{id}.content")),
+            r#"{"fileType":"notebook","formatVersion":2,"cPages":{"lastOpened":{"timestamp":"1:1","value":"99999999-9999-4999-8999-99999999999k"},"pages":[{"id":"99999999-9999-4999-8999-99999999999k","idx":{"timestamp":"1:1","value":"ba"}}]}}"#,
+        )
+        .unwrap();
+        // Page ids are 36 characters, as updated_page_id reads them.
+        let (g, k) = ("99999999-9999-4999-8999-99999999999g", "99999999-9999-4999-8999-99999999999k");
+        let thumb = |p: &str| folder(&t, id).join(format!("{p}.png"));
+        for p in [g, k] {
+            std::fs::write(thumb(p), b"old").unwrap();
+        }
+        let path = |p: &str| format!("{id}/{p}.rm");
+        assert_eq!(paths_deleted(&t, id, &[format!("{id}.metadata"), path(g)]), None);
+        assert!(thumb(g).exists(), "the entry went: nothing removed");
+        assert_eq!(paths_deleted(&t, id, &[path(g), path(k), format!("{id}/{g}-metadata.json")]), None);
+        assert!(!thumb(g).exists() && thumb(k).exists(), "the cover page keeps its thumbnail");
+        std::fs::remove_file(thumb(k)).unwrap();
+        assert_eq!(paths_deleted(&t, id, &[path(g)]), Some(0), "a missing cover is asked for");
+        std::fs::write(t.join(format!("{id}.cloudarchive")), b"").unwrap();
+        assert_eq!(paths_deleted(&t, id, &[path(g)]), None, "not for an archived document");
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    /// The job for a PDF finds no renderer when pdfium cannot load the file without its
+    /// password, so nothing is written; with the password it draws.
+    #[test]
+    fn a_locked_pdf_gets_no_thumbnail_without_its_password() {
+        crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        let t = std::env::temp_dir().join(format!("rmthumb-locked-{}", uuid::Uuid::new_v4()));
+        let id = "77777777-7777-4777-8777-777777777777";
+        std::fs::create_dir_all(&t).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pdf/locked-secret.pdf"), t.join(format!("{id}.pdf"))).unwrap();
+        std::fs::write(t.join(format!("{id}.content")), r#"{"fileType":"pdf","lockedByPassword":true,"pages":["p"],"redirectionPageMap":[0],"originalPageCount":1}"#).unwrap();
+        let mut doc = scene::Doc::open(&t, id);
+        let e = generate(&doc, 0).unwrap_err().to_string();
+        assert!(e.starts_with("no document renderer!"), "{e}");
+        assert!(!folder(&t, id).join("p.png").exists());
+        doc.password = Some("secret".into());
+        assert!(generate(&doc, 0).is_ok());
         std::fs::remove_dir_all(&t).ok();
     }
 

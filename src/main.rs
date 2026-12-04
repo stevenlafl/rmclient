@@ -190,7 +190,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
                     rmclient::sync::Status::Syncing => engine::SyncState::Syncing,
                     rmclient::sync::Status::Progress(c) => engine::SyncState::Progress(*c),
                     rmclient::sync::Status::Done(o) => {
-                        sev.send(engine::Event::LibraryChanged).ok();
+                        sev.send(engine::Event::LibraryChanged { updated: o.updated.clone() }).ok();
                         sev.send(engine::Event::InactiveEntries(o.inactive.clone())).ok();
                         engine::SyncState::Done
                     }

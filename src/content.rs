@@ -152,6 +152,28 @@ pub fn page_templates(content: &[u8], pagedata: &str) -> Vec<String> {
     pm.live().into_iter().map(|id| pm.pages[id].template.value.clone()).collect()
 }
 
+/// The cPages `lastOpened` page's index as Document::lastOpenedPage (FUN_140660ca0) reads it,
+/// or None when the Document's PageMap holds no page, deleted ones included (FUN_14065fdb0:
+/// its id map's size at +0x1f0). A format 1 `.content` loads into an empty PageMap
+/// (setContentMetadata), so it gives None too. With pages: -1 when the register's 48-bit
+/// counter is 0 (FUN_1408714d0), else the register's page's index among the live pages, -1
+/// when it is not one of them (FUN_140871630, FUN_140870ad0).
+pub fn last_opened_index(c: &Value) -> Option<i64> {
+    let o = c.as_object()?;
+    if format_version(o) < 2 {
+        return None;
+    }
+    let mut pm = PageMap::new();
+    pm.load(o.get("cPages"));
+    if pm.pages.is_empty() {
+        return None;
+    }
+    if pm.last_opened.ts.counter & 0xffff_ffff_ffff == 0 {
+        return Some(-1);
+    }
+    Some(pm.live().iter().position(|p| *p == pm.last_opened.value).map_or(-1, |i| i as i64))
+}
+
 fn format_version(c: &Map<String, Value>) -> i64 {
     c.get("formatVersion").map_or(1, |v| json_int(v).max(1))
 }
