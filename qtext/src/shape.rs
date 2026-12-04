@@ -21,12 +21,24 @@ use harfrust::{Buffer, Direction, Feature, GlyphId, Language, Script, ShapeOptio
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unsupported {
-    /// A character no registered font has a glyph for, at this UTF-16 position.
-    Fallback(usize),
+    /// A character no registered font has a glyph for: its UTF-16 position and code point.
+    /// Debug prints the code point as U+XXXX, since it ends up in the import error.
+    Fallback(usize, CodePoint),
+    /// HarfBuzz refused the run starting at this UTF-16 position.
+    Shaping(usize),
     /// Loading a fallback engine failed.
     Font(crate::fontdb::Unsupported),
     /// An item that needs case conversion.
     Case,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct CodePoint(pub u32);
+
+impl std::fmt::Debug for CodePoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "U+{:04X} {:?}, in no registered font", self.0, char::from_u32(self.0).unwrap_or('\u{fffd}'))
+    }
 }
 
 /// QFontEngine::isIgnorableChar (emoji segmenter enabled).
@@ -102,7 +114,7 @@ fn map_engines(s: &[u16], start: usize, end: usize, db: &mut FontDb, multi: usiz
                 }
             }
             if !found && !db.complete {
-                return Err(Unsupported::Fallback(i));
+                return Err(Unsupported::Fallback(i, CodePoint(c)));
             }
         }
         for k in 0..n {
@@ -226,7 +238,7 @@ fn shape_run(
     let funcs = QtFuncs(engine);
     let font = ShaperFont::new(&engine.face.hb).with_scale_separate(px, -px).with_font_funcs(Some(&funcs));
     let features = [Feature::new(Tag::new(b"kern"), 1, ..)];
-    harfrust::shape(&font, &mut buffer, ShapeOptions::new().features(&features)).map_err(|_| Unsupported::Fallback(start))?;
+    harfrust::shape(&font, &mut buffer, ShapeOptions::new().features(&features)).map_err(|_| Unsupported::Shaping(start))?;
     // HB_DIRECTION_IS_BACKWARD: Qt keeps glyphs in logical order (qtextengine.cpp:1712-1713).
     if si.bidi_level % 2 == 1 {
         buffer.reverse();

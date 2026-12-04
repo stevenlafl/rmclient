@@ -52,8 +52,9 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   name goes to Tahoma (familyForStyleHint), else Unsupported. Each text item gets a
   QFontEngineMulti (multi_for) whose fallback families are the CSS list's rest, then Tahoma, the
   extra try fonts for a non-CJK locale, Segoe UI Emoji and Symbol, then every family with the
-  item's writing system in Qt's sorted order, upright or italic as asked first; Latin counts as
-  Common there, so that is every family. Under Wine each variable font file is
+  item's writing system in Qt's sorted order, those with a face in the list's style first (the
+  matched face's style, or none first when an italic request got an upright face, which DWrite
+  simulates as oblique); Latin counts as Common there, so that is every family. Under Wine each variable font file is
   one face and weight 600+ gets DWrite's bold simulation, which font.rs reproduces from Wine's
   source; real Windows most likely uses the font's named instances instead (not built yet,
   ../../docs/epub-port.md section 7).
@@ -251,19 +252,29 @@ and in the layout:
 scripts/compare-fallback.sh runs compare-import.sh on ../../scripts/qtext-oracle/fonts/ with a
 known set of Windows system fonts: the oracle gets its own Wine prefix whose system fonts are
 Wine's plus those of ../../scripts/windows-fonts.sh (QTEXT_ORACLE_FONTS), and qtext registers the
-same files. fallback.html sends arrows, check marks and private-use characters through
-fallback from EB Garamond, italic, bold, code, pre, Georgia then serif, an unknown family then
-Verdana, monospace and Courier New; single.html sets a long paragraph in each of six system
-fonts. The oracle's layout output names the family of every glyph run, so Qt's choices can be
-read off directly (QTEXT_ORACLE_FAMILIES=1 adds Qt's whole family list). Last run (2026-12-03):
+same files (Wine's bitmap faces left out, see the script). fallback.html covers code, pre,
+Georgia then serif, an unknown family then Verdana, monospace and Courier New, and
+private-use characters going to Marlett and Wingdings (its plain, italic and bold paragraphs
+stay in EB Garamond, which has those arrows). styles.html sends characters EB Garamond lacks
+(box drawing, card suits, a smiley) through fallback from upright, italic, bold and bold
+italic text, has Hebrew and Arabic in Latin paragraphs, private-use characters that land on a
+different family upright and italic, italic Tahoma with and without a second CSS family (the
+style rule above), italic code, and em margins on Georgia paragraphs. single.html sets a long
+paragraph in each of six system fonts. The oracle's layout output names the family of every
+glyph run, so Qt's choices can be read off directly, and the script sets
+QTEXT_ORACLE_FAMILIES=1 so compare_import also checks every family qtext registers against
+Qt's writing systems. Last run (2026-12-03):
 
     File            Mode   Blocks   Lines   Pages   Differ
     fallback.html   A          12      19       1        5
     fallback.html   B          12      19       1        0
     single.html     A           6      86       3       13
     single.html     B           6      87       3        0
+    styles.html     A          12      12       1       10
+    styles.html     B          12      12       1        0
 
-Every mode A difference is in text set in Wine's own Tahoma, which has no hinting instructions,
+Every mode A difference is in a block where Qt used Wine's own Tahoma (single.html without its
+Tahoma paragraph: 5 blocks, 73 lines, 0 differ). That Tahoma has no hinting instructions,
 so FreeType most likely runs its autohinter on it, which moves whole-pixel advances (inferred,
 not traced). Windows ships Microsoft's hinted
 Tahoma instead; Arial, Courier New, Georgia, Verdana and Times New Roman match in both modes.

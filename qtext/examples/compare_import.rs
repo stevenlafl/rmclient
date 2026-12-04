@@ -113,6 +113,20 @@ fn main() {
     println!("model: {} blocks, {bad} differ", qt.blocks.len());
 
     let mut db = fonts();
+    // With QTEXT_ORACLE_FAMILIES=1 the oracle lists Qt's families and writing systems; every
+    // family the port registered must be there with the same writing systems.
+    let mut families_ok = true;
+    if let Some(qf) = j["families"].as_array() {
+        for (name, ws, _, _) in db.families() {
+            let q = qf.iter().find(|f| f["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&name)));
+            let port: Vec<u64> = (0..34).filter(|i| ws & (1 << i) != 0).collect();
+            let qt: Option<Vec<u64>> = q.map(|f| f["writingSystems"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect());
+            if qt.as_ref() != Some(&port) {
+                println!("family {name}: qt writing systems {qt:?}, port {port:?}");
+                families_ok = false;
+            }
+        }
+    }
     let l = match qtext::layout::layout(&port, &mut db) {
         Ok(l) => l,
         Err(e) => {
@@ -121,5 +135,5 @@ fn main() {
         }
     };
     let layout_ok = oracle::diff_layout(&j, &l);
-    std::process::exit(if model_ok && layout_ok { 0 } else { 1 });
+    std::process::exit(if model_ok && layout_ok && families_ok { 0 } else { 1 });
 }

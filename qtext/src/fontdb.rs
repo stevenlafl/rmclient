@@ -3,9 +3,11 @@
 // to a font engine (QFontDatabasePrivate::findFont, QWindowsDirectWriteFontDatabase::fontEngine).
 // SPDX-License-Identifier: LGPL-3.0-only
 //
-// Matching covers what the app's EPUB documents reach: application fonts only, family by name,
-// then italic, then nearest weight (qfontdatabase.cpp match_style/bestFoundry). A family nobody
-// registered would come from Windows' system fonts: Unsupported.
+// Matching covers what the app's EPUB documents reach: application fonts, and Windows system
+// fonts from a folder (add_system_dir); family by name, then italic, then nearest weight
+// (qfontdatabase.cpp match_style/bestFoundry). A list with no registered family goes to Tahoma
+// (findFont step 4), and each text item's engine is a QFontEngineMulti whose fallback slots
+// (multi_for, fallbacks_for_family) give glyph fallback (docs/epub-port.md section 1.4).
 //
 // Variable fonts (docs/epub-port.md section 7): Qt passes each application font file through
 // IDWriteFontSetBuilder1 (qwindowsfontdatabasebase.cpp:836-866), which on Windows lists a variable
@@ -157,6 +159,8 @@ pub struct FontDb {
 struct Multi {
     engine0: usize,
     spec: FontSpec,
+    /// The QFont::Style the fallback lists are built for (see fallbacks_for_family).
+    style: Option<bool>,
     /// request.fallBackFamilies: the rest of the CSS family list, not filtered.
     request_fallbacks: Vec<String>,
     /// The slot families: request_fallbacks then the platform fallbacks for the matched family.
@@ -337,7 +341,7 @@ impl FontDb {
     /// The registered family names in QFontDatabasePrivate's order: sorted case-insensitively
     /// (QFontDatabasePrivate::family's binary insertion), each with its writing systems (the
     /// union over its faces) and whether it has an italic and an upright face.
-    fn families(&self) -> Vec<(String, u64, bool, bool)> {
+    pub fn families(&self) -> Vec<(String, u64, bool, bool)> {
         let mut out: Vec<(String, u64, bool, bool)> = Vec::new();
         for r in &self.faces {
             match out.iter_mut().find(|f| f.0.eq_ignore_ascii_case(&r.family)) {
@@ -359,7 +363,9 @@ impl FontDb {
     /// then QPlatformFontDatabase::fallbacksForFamily (every family with the script's writing
     /// system, those with a face in the requested style first), keeping registered names only.
     /// familiesForScript adds a family for emoji only, which the itemizer refuses.
-    pub fn fallbacks_for_family(&self, family: &str, italic: bool, script: u8) -> Vec<String> {
+    /// `style` is QFont::Style: Some(false) StyleNormal, Some(true) StyleItalic, None
+    /// StyleOblique, which no registered face has, so no family comes first.
+    pub fn fallbacks_for_family(&self, family: &str, style: Option<bool>, script: u8) -> Vec<String> {
         let families = self.families();
         let mut list: Vec<String> = vec![FALLBACK_FAMILY.into()];
         let family_ws = families.iter().find(|f| f.0.eq_ignore_ascii_case(family)).map_or(0, |f| f.1);
@@ -376,11 +382,16 @@ impl FontDb {
                 continue;
             }
             // One entry per style; a name in both lists changes nothing, as the first match wins.
-            if (italic && *has_italic) || (!italic && *has_upright) {
-                preferred.push(name.clone());
-            }
-            if (italic && *has_upright) || (!italic && *has_italic) {
-                other.push(name.clone());
+            match style {
+                Some(italic) => {
+                    if (italic && *has_italic) || (!italic && *has_upright) {
+                        preferred.push(name.clone());
+                    }
+                    if (italic && *has_upright) || (!italic && *has_italic) {
+                        other.push(name.clone());
+                    }
+                }
+                None => other.push(name.clone()),
             }
         }
         list.extend(preferred);
@@ -404,10 +415,19 @@ impl FontDb {
             return Ok(m);
         }
         let matched = self.engines[engine0].face.family.clone();
+        // The style the list is built for. With fallBackFamilies, loadEngine passes the matched
+        // face's database style. Without, the list is queried later from the multi engine's
+        // fontDef, whose style initFontInfo took from the DWrite face (qwindowsfontengine
+        // directwrite.cpp:1863-1870): the face's own, or Oblique when an italic request got an
+        // upright face, which fontEngine then creates with DWRITE_FONT_SIMULATIONS_OBLIQUE
+        // (qwindowsdirectwritefontdatabase.cpp:341-352; Wine marks such a face Oblique,
+        // dlls/dwrite/font.c:4413-4414).
+        let face_italic = self.engines[engine0].face.italic;
+        let style = if !request_fallbacks.is_empty() || face_italic || !spec.italic { Some(face_italic) } else { None };
         let mut slots = request_fallbacks.clone();
-        slots.extend(self.fallbacks_for_family(&matched, spec.italic, script));
+        slots.extend(self.fallbacks_for_family(&matched, style, script));
         let engines = vec![None; slots.len()];
-        self.multis.push(Multi { engine0, spec: spec.clone(), request_fallbacks, slots, engines });
+        self.multis.push(Multi { engine0, spec: spec.clone(), style, request_fallbacks, slots, engines });
         self.multi_cache.insert(key, self.multis.len() - 1);
         Ok(self.multis.len() - 1)
     }
@@ -446,7 +466,7 @@ impl FontDb {
             Some(name)
         } else {
             let mut list = self.multis[m].request_fallbacks.clone();
-            list.extend(self.fallbacks_for_family(&name, spec.italic, 2));
+            list.extend(self.fallbacks_for_family(&name, self.multis[m].style, 2));
             list.into_iter().find(|f| self.has_family(f))
         };
         let e = match family {
