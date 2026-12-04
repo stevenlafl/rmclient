@@ -176,6 +176,10 @@ struct ExportReq {
     keep: bool,
     /// Zero-based; empty for every page.
     pages: Vec<usize>,
+    /// The open view's scenes not stored yet: the export runs on the document's worker, which
+    /// renders a Ready page as it holds it (doExportDocument FUN_14055b3a0 takes the worker's
+    /// page, and loadLinesForPageUnprotected FUN_140563d10 returns at once for status 8).
+    held: crate::pageedit::Held,
 }
 
 impl ExportReq {
@@ -201,6 +205,7 @@ impl ExportReq {
     fn run(&self, progress: &mut dyn FnMut(f64) -> bool) -> anyhow::Result<std::path::PathBuf> {
         let mut doc = crate::scene::Doc::open(&self.dir, &self.id);
         doc.password = self.password.clone();
+        doc.pending = self.held.clone();
         let landscape = crate::export::is_landscape(&self.dir, &self.id);
         let pages = (!self.pages.is_empty()).then_some(self.pages.as_slice());
         if self.format == crate::export::Format::Pdf {
@@ -713,6 +718,7 @@ impl App {
                 password: e.locked_by_password.then(|| self.export_password.clone()),
                 keep: e.locked_by_password && self.export_dialog.1,
                 pages: self.export_pages.clone(),
+                held: self.document.as_ref().filter(|d| d.id == e.id).map(|d| d.doc.pending.clone()).unwrap_or_default(),
             };
             match req.prepare() {
                 Ok(req) => self.exports.push(ExportJob::start(req)),
@@ -3220,7 +3226,7 @@ mod tests {
             a.export_password = "secret".into();
             a.export_dialog.1 = keep;
             let f = dir.join(format!("out-{keep}.pdf"));
-            let req = ExportReq { dir: lib.clone(), id: e.id.clone(), name: e.name.clone(), format: crate::export::Format::Pdf, target: f.clone(), password: Some(a.export_password.clone()), keep: a.export_dialog.1, pages: Vec::new() };
+            let req = ExportReq { dir: lib.clone(), id: e.id.clone(), name: e.name.clone(), format: crate::export::Format::Pdf, target: f.clone(), password: Some(a.export_password.clone()), keep: a.export_dialog.1, pages: Vec::new(), held: Default::default() };
             req.prepare().unwrap().run(&mut |_| true).unwrap();
             crate::pdf::import_info(&std::fs::read(&f).unwrap(), None).is_err()
         };
@@ -3675,6 +3681,41 @@ mod tests {
         app.export_documents(crate::export::Format::Pdf, &out);
         app.finish_exports();
         assert_eq!(app.toast.as_ref().unwrap().0, "Unable to export Notes v1.2 as PDF");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Exporting the open document renders the view's held scenes, as the worker does: a page
+    /// added in the last 10 s, not on disk yet, exports with what it holds.
+    #[test]
+    fn export_of_the_open_document_reads_held_scenes() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("rmclient-export-held-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("library");
+        let id = "11111111-1111-4111-8111-111111111111";
+        std::fs::create_dir_all(dir.join(id)).unwrap();
+        std::fs::write(dir.join(format!("{id}.metadata")), r#"{"visibleName":"N","type":"DocumentType","parent":"","lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{id}.content")), r#"{"fileType":"notebook","formatVersion":1,"pages":["p1","p2"]}"#).unwrap();
+        let lines = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Lines_v2.rm")).unwrap();
+        std::fs::write(dir.join(id).join("p1.rm"), &lines).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        let out = base.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let export = |app: &mut App, folder: &str| -> (String, String) {
+            app.export_ids = vec![id.into()];
+            app.export_documents(crate::export::Format::Svg, &out);
+            app.finish_exports();
+            let f = out.join(folder);
+            (std::fs::read_to_string(f.join("N - page 1.svg")).unwrap(), std::fs::read_to_string(f.join("N - page 2.svg")).unwrap())
+        };
+        let (p1, p2) = export(&mut app, "N");
+        assert_ne!(p1, p2, "page 2 has no file");
+        app.open_document(&ctx, id, None);
+        app.document.as_mut().unwrap().doc.pending.insert("p2".into(), lines.clone());
+        let (p1, p2) = export(&mut app, "N (1)");
+        assert_eq!(p1, p2, "page 2 exports the held scene");
         std::fs::remove_dir_all(&base).ok();
     }
 
