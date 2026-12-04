@@ -368,10 +368,8 @@ pub fn page(doc: &Document, layout: &DocumentLayout, page: i32) -> Result<Page, 
     if let Some(c) = background_color(&doc.root_frame, "a page background without a solid colour", |w| Unsupported::Text(0, w))? {
         out.background(Fill { rect: (0.0, top, doc.page_width, doc.page_height), color: c });
     }
-    table_borders(doc, layout, top, bottom, &mut out)?;
-    for i in 0..doc.blocks.len() {
-        block(doc, layout, i, 0.0, top, bottom, &mut out)?;
-    }
+    let offsets = table_offsets(layout);
+    flow(doc, layout, &offsets, None, top, bottom, &mut out)?;
     // drawFlow draws every float of the frame, whatever the clip; the image's edge clips it.
     for f in &layout.floats {
         if f.y + f.height <= top || f.y >= bottom {
@@ -898,12 +896,38 @@ impl Cells<'_> {
 /// text, at the top of each later page the table reaches. Refused: border styles other than
 /// solid, inset and outset (a double border 2 px or less is solid), a brush without a colour,
 /// and repeated headers of a nested table.
-fn table_borders(doc: &Document, layout: &DocumentLayout, top: f64, bottom: f64, page: &mut Page) -> Result<(), Unsupported> {
-    let offsets = table_offsets(layout);
+/// QTextDocumentLayoutPrivate::drawFlow for the root frame (owner None) or one table cell: its
+/// blocks and child tables in document order, each table drawn whole (drawFrame, drawTableCell
+/// with the cell's own flow) before the content after it. A table's place is its first block.
+fn flow(doc: &Document, layout: &DocumentLayout, offsets: &[(f64, f64)], owner: Option<(usize, usize)>, top: f64, bottom: f64, page: &mut Page) -> Result<(), Unsupported> {
+    enum Item {
+        Block(usize),
+        Table(usize),
+    }
+    let mut items: Vec<(usize, Item)> = (0..doc.blocks.len()).filter(|&b| layout.owners[b] == owner).map(|b| (b, Item::Block(b))).collect();
+    for (ti, t) in layout.tables.iter().enumerate() {
+        if t.parent == owner {
+            let first = layout.owners.iter().position(|o| o.is_some_and(|(x, _)| x == ti)).unwrap_or(usize::MAX);
+            items.push((first, Item::Table(ti)));
+        }
+    }
+    items.sort_by_key(|(k, item)| (*k, matches!(item, Item::Block(_))));
+    for (_, item) in items {
+        match item {
+            Item::Block(b) => block(doc, layout, b, 0.0, top, bottom, page)?,
+            Item::Table(ti) => table(doc, layout, offsets, ti, top, bottom, page)?,
+        }
+    }
+    Ok(())
+}
+
+/// drawFrame for table ti: its decoration, then each cell the clip reaches (drawTableCell).
+fn table(doc: &Document, layout: &DocumentLayout, offsets: &[(f64, f64)], ti: usize, top: f64, bottom: f64, page: &mut Page) -> Result<(), Unsupported> {
     let ph = if doc.page_height > 0.0 { doc.page_height } else { f64::MAX };
-    for (ti, (t, off)) in layout.tables.iter().zip(&offsets).enumerate() {
+    let (t, off) = (&layout.tables[ti], &offsets[ti]);
+    {
         if off.1 > bottom || off.1 + t.size.1 < top || off.0 > doc.page_width || off.0 + t.size.0 < 0.0 {
-            continue;
+            return Ok(());
         }
         let cells = Cells { ti, t };
         let style = t.format.int(prop::FRAME_BORDER_STYLE);
@@ -1029,6 +1053,7 @@ fn table_borders(doc: &Document, layout: &DocumentLayout, top: f64, bottom: f64,
             let r = (c.rect.0 + off.0, c.rect.1 + off.1, c.rect.2, c.rect.3);
             if visible(i, r) {
                 draw_cell(i, r, page)?;
+                flow(doc, layout, offsets, Some((ti, i)), top, bottom, page)?;
             }
         }
     }

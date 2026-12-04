@@ -49,8 +49,8 @@ pub fn page_into(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32
     let mut paint = Paint { anti_alias: true, ..Default::default() };
     // Per engine: the face's outlines and a hinting instance at the engine's pixel size.
     let mut faces: HashMap<usize, Option<Outlines>> = HashMap::new();
-    // drawTextItem turns Antialiasing on for a scaled painter; the page painter has none of its
-    // own, so the decorations are aliased only at scale 1.
+    // drawTextItem turns Antialiasing on for a scaled painter while it computes a line's pen
+    // (the page painter has no hints of its own); the line itself is stroked later, without it.
     let antialiased = k != 1.0;
     use qtext::paint::Op;
     for op in &parts.order {
@@ -77,7 +77,7 @@ pub fn page_into(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32
                     let engine = db.engine(e);
                     let Some(o) = faces.entry(e).or_insert_with(|| Outlines::new(engine)) else { continue };
                     let Some(path) = o.path((g.id & 0xff_ffff) as u16) else { continue };
-                    let t = if cached(engine.pixel_size, k) {
+                    if cached(engine.pixel_size, k) {
                         // getGlyphPositions maps each position through the painter's matrix and
                         // truncates it to 26.6 (qfontengine.cpp:358-366); the glyph image is the
                         // outline under the same matrix (Wine: FT_Glyph_Transform,
@@ -85,14 +85,14 @@ pub fn page_into(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32
                         let dx = qtext::fixed::Fixed::from_real(g.x * k - ox).to_real();
                         let dy = qtext::fixed::Fixed::from_real((g.y - top) * k - oy).to_real();
                         let (x, y) = pixel_origin(dx, dy, if engine.supports_sub_pixel_positions() { subpixel_count() } else { 0 });
-                        Transform::from_scale(k as f32, k as f32).post_translate(x as f32, y as f32)
+                        blend_glyph(&mut pm, &path, Transform::from_scale(k as f32, k as f32).post_translate(x as f32, y as f32), c);
                     } else {
                         // QPaintEngineEx::drawStaticTextItem: the glyphs' outlines at their exact
                         // positions (GetGlyphRunOutline at the pixel size; Wine hints it the same
                         // way, freetype.c:443-470) as one antialiased path under the matrix.
-                        Transform::from_translate(g.x as f32, (g.y - top) as f32).post_scale(k as f32, k as f32).post_translate(-ox as f32, -oy as f32)
-                    };
-                    pm.fill_path(&path, &paint, FillRule::Winding, t, None);
+                        let t = Transform::from_translate(g.x as f32, (g.y - top) as f32).post_scale(k as f32, k as f32).post_translate(-ox as f32, -oy as f32);
+                        pm.fill_path(&path, &paint, FillRule::Winding, t, None);
+                    }
                 }
             }
             Op::Image(i) => {
@@ -109,13 +109,116 @@ pub fn page_into(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32
             Op::Decorations(i) => {
                 let engine = |d: &qtext::paint::Decoration| db.multi_engine(d.font, d.engine).map(|e| db.engine(e));
                 for l in qtext::paint::decoration_lines(&parts.decorations[i], engine, antialiased) {
-                    draw_decoration(&mut pm, map(l.x1, l.y), map(l.x2, l.y), l.width, k, antialiased, l.color);
+                    draw_decoration(&mut pm, map(l.x1, l.y), map(l.x2, l.y), l.width, k, l.color);
                 }
             }
         }
     }
     rgb16(&mut pm);
     Ok(pm)
+}
+
+/// The tables Qt's Windows text blending uses, all from gamma 2.31: QWindowsFontEngineData's
+/// pow_gamma (qwindowsfontdatabase.cpp:78-80), and the QColorTrcLut colorProfileForA8Text builds
+/// (qguiapplication.cpp:4554-4558, qcolortrclut.cpp:33-52: 4081 entries each way, in 0..65280).
+struct TextGamma {
+    pow: [u32; 256],
+    to_linear: Vec<u16>,
+    from_linear: Vec<u16>,
+}
+
+fn text_gamma() -> &'static TextGamma {
+    static G: std::sync::OnceLock<TextGamma> = std::sync::OnceLock::new();
+    G.get_or_init(|| {
+        let round = |d: f64| if d >= 0.0 { (d + 0.5) as i64 } else { (d - 0.5) as i64 };
+        let roundf = |d: f32| if d >= 0.0 { (d + 0.5) as i32 } else { (d - 0.5) as i32 };
+        let mut pow = [0u32; 256];
+        for (i, p) in pow.iter_mut().enumerate() {
+            *p = round((i as f64 / 255.0).powf(2.31) * 2047.0) as u32;
+        }
+        const RES: usize = 16 * 255;
+        let ires = 1.0f32 / RES as f32;
+        let gamma = 2.31f32;
+        let to_linear = (0..=RES).map(|i| roundf((i as f32 * ires).powf(gamma) * 65280.0).clamp(0, 65280) as u16).collect();
+        let from_linear = (0..=RES).map(|i| roundf((i as f32 * ires).powf(1.0 / gamma).clamp(0.0, 1.0) * 65280.0) as u16).collect();
+        TextGamma { pow, to_linear, from_linear }
+    })
+}
+
+/// QColorTrcLut::convertWithTable on a 16-bit channel.
+fn trc(table: &[u16], v: u16) -> u16 {
+    let v = v - (v >> 8);
+    let t = table[usize::from(v >> 4)];
+    t.wrapping_add(t >> 8)
+}
+
+/// One glyph as QRasterPaintEngine::drawCachedGlyphs puts it on the RGB16 page, gamma corrected
+/// because QFontEngine::expectsGammaCorrectedBlending is true. The alpha map is
+/// QWindowsFontEngineDirectWrite::alphaMapForGlyph's: each coverage a becomes
+/// 255 - pow_gamma[255 - a] x 255 / 2047, truncated (qwindowsfontenginedirectwrite.cpp:766).
+/// qt_alphamapblit_quint16 hands a gamma-corrected blit to qt_alphamapblit_generic
+/// (qdrawhelper.cpp:5557-5651): a pixel the map covers fully takes the colour; a partial one is
+/// fetched to RGBA64, taken to linear, blended with the linear colour by blend_pixel(dst, src,
+/// coverage), taken back and stored as RGB16, truncated. The two gammas cancel for dark text
+/// on a light page and thicken light text on a dark one. APPROX: the coverage is tiny-skia's
+/// from the hinted outline, not DirectWrite's alpha texture.
+fn blend_glyph(pm: &mut Pixmap, path: &tiny_skia::Path, t: Transform, color: u32) {
+    let Some(dev) = path.clone().transform(t) else { return };
+    let b = dev.bounds();
+    let (x0, y0) = (b.left().floor() as i64, b.top().floor() as i64);
+    let (w, h) = ((b.right().ceil() as i64 - x0).max(1) as u32, (b.bottom().ceil() as i64 - y0).max(1) as u32);
+    let Some(mut mask) = tiny_skia::Mask::new(w, h) else { return };
+    mask.fill_path(&dev, FillRule::Winding, true, Transform::from_translate(-x0 as f32, -y0 as f32));
+    let g = text_gamma();
+    let widen = |c: u32| (c as u16) << 8 | c as u16;
+    let src = [widen((color >> 16) & 0xff), widen((color >> 8) & 0xff), widen(color & 0xff)];
+    let src_lin = src.map(|c| trc(&g.to_linear, c));
+    let (pw, ph) = (i64::from(pm.width()), i64::from(pm.height()));
+    let stride = pm.width() as usize;
+    let data = pm.data_mut();
+    for my in 0..h as i64 {
+        let y = y0 + my;
+        if y < 0 || y >= ph {
+            continue;
+        }
+        for mx in 0..w as i64 {
+            let x = x0 + mx;
+            let a = u32::from(mask.data()[(my * i64::from(w) + mx) as usize]);
+            if x < 0 || x >= pw || a == 0 {
+                continue;
+            }
+            let cov = (255.0 - f64::from(g.pow[(255 - a) as usize]) * 255.0 / 2047.0) as u32;
+            if cov == 0 {
+                continue;
+            }
+            let i = 4 * (y as usize * stride + x as usize);
+            let d = &mut data[i..i + 3];
+            let out: [u32; 3] = if cov == 255 {
+                [src[0], src[1], src[2]].map(u32::from)
+            } else {
+                // blend_pixel(dst, src, coverage): src x coverage / 255 plus dst x (1 - that
+                // alpha), on the linear values (qrgba64_p.h:436-460, qt_div_255, qt_div_65535).
+                let div255 = |x: u32| (x + (x >> 8) + 0x80) >> 8;
+                let div65535 = |x: u32| x.wrapping_add(x >> 16).wrapping_add(0x8000) >> 16;
+                let ia = 0xffff - div255(0xffff * cov);
+                let mut o = [0u32; 3];
+                for k in 0..3 {
+                    let q = u32::from(d[k]);
+                    let dl = trc(&g.to_linear, widen(q));
+                    let v = (div255(u32::from(src_lin[k]) * cov) + div65535(u32::from(dl) * ia)) & 0xffff;
+                    o[k] = u32::from(trc(&g.from_linear, v as u16));
+                }
+                o
+            };
+            // toArgb32 (qrgba64_p.h:290-299) then the 5-6-5 store, kept widened as the page
+            // reads it back.
+            for k in 0..3 {
+                let t = out[k] + 128;
+                let c8 = (t - (t >> 8)) >> 8;
+                d[k] = if k == 1 { let g6 = c8 >> 2; ((g6 << 2) | (g6 >> 4)) as u8 } else { let c5 = c8 >> 3; ((c5 << 3) | (c5 >> 2)) as u8 };
+            }
+        }
+    }
 }
 
 /// QRasterPaintEngine::fillRect(QRectF) without Antialiasing under a translation or scale
@@ -141,30 +244,26 @@ fn fill_aligned(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), color: u32) {
 }
 
 /// QPainter::drawLine with drawTextItemDecoration's pen: solid, flat cap, `width` wide, not
-/// cosmetic, from `a` to `b` in device pixels. QRasterPaintEngine::drawLines takes the fast pen
-/// when width x scale <= 1 (updatePen, qpaintengine_raster.cpp:656-659): QCosmeticStroker's
-/// line, aliased or antialiased, no caps, with opacity int(256 x width x scale); a line whose
-/// ends meet is drawPoints, the pixel under it. Wider, QPaintEngineEx::drawLines strokes it
-/// to QRasterPaintEngine::stroke's line branch (:1554-1596): QRasterizer::rasterizeLine with
-/// width x scale over the length, no square cap, and a line whose ends meet draws nothing.
-/// Decorations are horizontal, so only those branches are ported.
-fn draw_decoration(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), width: f64, k: f64, antialiased: bool, color: u32) {
+/// cosmetic, from `a` to `b` in device pixels, aliased: drawDecorations runs after drawTextItem
+/// has put back the painter's hints (qpainter.cpp:6303-6309), and the page painter sets none.
+/// QRasterPaintEngine::drawLines takes the fast pen when width x scale <= 1 (updatePen,
+/// qpaintengine_raster.cpp:656-659): QCosmeticStroker's aliased line, no caps, with opacity
+/// int(256 x width x scale); a line whose ends meet is drawPoints, the pixel under it. Wider,
+/// QPaintEngineEx::drawLines strokes it to QRasterPaintEngine::stroke's line branch
+/// (:1554-1596): QRasterizer::rasterizeLine with width x scale over the length, no square cap,
+/// and a line whose ends meet draws nothing. Decorations are horizontal, so only those
+/// branches are ported.
+fn draw_decoration(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), width: f64, k: f64, color: u32) {
     if width * k <= 1.0 {
         let opacity = ((256.0 * width * k) as i32).clamp(0, 256);
         if a == b {
             rgb16_span(pm, a.0.floor() as i64, a.1.floor() as i64, color, ((255 * opacity) >> 8) as u32);
-        } else if antialiased {
-            cosmetic_hline_aa(pm, a, b, opacity, color);
         } else {
             cosmetic_hline(pm, a, b, (255 * opacity) >> 8, false, color);
         }
     } else if a != b {
         let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
-        if antialiased {
-            fill_rect(pm, a, b, width * k / len, color);
-        } else {
-            raster_hline(pm, a, b, width * k / len, false, color);
-        }
+        raster_hline(pm, a, b, width * k / len, false, color);
     }
 }
 
@@ -382,50 +481,6 @@ fn cosmetic_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), coverage: i32, 
                 break;
             }
         }
-    }
-}
-
-/// drawLineAA's horizontal branch for one flat-capped line (qcosmeticstroker.cpp:911-1072): the
-/// same clip and 26.6 truncation as cosmetic_hline, then each column split between the two
-/// rows the 16.16 y falls across, the end columns weighted by how much of them the line covers.
-/// drawPixel scales each coverage by the stroker's opacity.
-fn cosmetic_hline_aa(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), opacity: i32, color: u32) {
-    let (w, h) = (f64::from(pm.width()), f64::from(pm.height()));
-    let ((mut x1, mut y1), (mut x2, mut y2)) = (a, b);
-    if !clip_line(&mut x1, &mut y1, &mut x2, &mut y2, (-1.0, w + 1.0, -1.0, h + 1.0)) {
-        return;
-    }
-    let f26 = |v: f64| (v * 64.0) as i64;
-    let (mut x1, mut y1, mut x2, mut y2) = (f26(x1), f26(y1), f26(x2), f26(y2));
-    let (dx, dy) = (x2 - x1, y2 - y1);
-    if dx.abs() < dy.abs() || dx == 0 {
-        return;
-    }
-    let yinc = dy * 65536 / dx;
-    if x1 > x2 {
-        std::mem::swap(&mut x1, &mut x2);
-        std::mem::swap(&mut y1, &mut y2);
-    }
-    let mut y = (y1 - 32) * 1024;
-    y -= (((x1 & 63) - 32) * yinc) >> 6;
-    let (mut x, xs) = (x1 >> 6, x2 >> 6);
-    let (start, end) = if x == xs { (x2 - x1, 0) } else { (64 - (x1 & 63), x2 & 63) };
-    let pair = |pm: &mut Pixmap, x: i64, y: i64, weight: i64| {
-        let alpha = (y >> 8) & 0xff;
-        let px = |pm: &mut Pixmap, py: i64, cov: i64| rgb16_span(pm, x, py, color, ((cov * i64::from(opacity)) >> 8) as u32);
-        px(pm, y >> 16, ((255 - alpha) * weight) >> 6);
-        px(pm, (y >> 16) + 1, (alpha * weight) >> 6);
-    };
-    pair(pm, x, y, start);
-    y += yinc;
-    x += 1;
-    while x < xs {
-        pair(pm, x, y, 64);
-        y += yinc;
-        x += 1;
-    }
-    if end != 0 {
-        pair(pm, x, y, end);
     }
 }
 
@@ -716,17 +771,14 @@ mod tests {
     }
 
     #[test]
-    fn a_flat_capped_aa_line_on_a_half_pixel_fills_one_row_between_its_ends() {
-        // y = 10.5 puts the 16.16 y at row 10 with no spill into row 11; x from 2 to 6, no caps.
-        let mut pm = Pixmap::new(10, 20).unwrap();
-        pm.fill(tiny_skia::Color::WHITE);
-        cosmetic_hline_aa(&mut pm, (2.0, 10.5), (6.0, 10.5), 256, BLACK);
-        assert_eq!(dark(&pm), (2..6).map(|x| (x, 10, 0)).collect::<Vec<_>>());
-        // At 0.75 coverage the pixels blend in RGB16: BYTE_MUL(255, 64) = 64 -> 5 bits -> 66.
-        let mut pm = Pixmap::new(10, 20).unwrap();
-        pm.fill(tiny_skia::Color::WHITE);
-        cosmetic_hline_aa(&mut pm, (2.0, 10.5), (3.0, 10.5), 192, BLACK);
-        assert_eq!(dark(&pm), vec![(2, 10, 66)]);
+    fn a_flat_capped_line_has_no_half_pixel_ends() {
+        // x from 2 to 6 at y 10.5: columns 2 to 5 without caps, 2 to 6 with them.
+        for (caps, n) in [(false, 4), (true, 5)] {
+            let mut pm = Pixmap::new(10, 20).unwrap();
+            pm.fill(tiny_skia::Color::WHITE);
+            cosmetic_hline(&mut pm, (2.0, 10.5), (6.0, 10.5), 255, caps, BLACK);
+            assert_eq!(dark(&pm), (2..2 + n).map(|x| (x, 10, 0)).collect::<Vec<_>>());
+        }
     }
 
     #[test]
@@ -736,6 +788,31 @@ mod tests {
         // (1.4, 2.5) to (3.5, 4.4): qRound gives x 1..4 and y 3..4.
         fill_aligned(&mut pm, (1.4, 2.5), (3.5, 4.4), BLACK);
         assert_eq!(dark(&pm), vec![(1, 3, 0), (2, 3, 0), (3, 3, 0)]);
+    }
+
+    #[test]
+    fn a_glyph_blend_cancels_on_white_and_thickens_light_text_on_dark() {
+        // A box covering pixel 0 fully and pixel 1 by half. On white, black text at half
+        // coverage lands near the plain blend (128): the alpha map's gamma and the linear blend
+        // cancel. White on black at half coverage comes out near 255 x 0.798^(1/2.31) = 231.
+        let half = {
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.push_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, 1.5, 2.0).unwrap());
+            pb.finish().unwrap()
+        };
+        let mut on_white = Pixmap::new(3, 2).unwrap();
+        on_white.fill(tiny_skia::Color::WHITE);
+        blend_glyph(&mut on_white, &half, Transform::identity(), BLACK);
+        assert_eq!(on_white.pixel(0, 0).unwrap().red(), 0);
+        let g = on_white.pixel(1, 0).unwrap().green();
+        assert!((120..=136).contains(&g), "{g}");
+        assert_eq!(on_white.pixel(2, 0).unwrap().red(), 255);
+        let mut on_black = Pixmap::new(3, 2).unwrap();
+        on_black.fill(tiny_skia::Color::BLACK);
+        blend_glyph(&mut on_black, &half, Transform::identity(), 0xffff_ffff);
+        let g = on_black.pixel(1, 0).unwrap().green();
+        assert!((222..=240).contains(&g), "{g}");
+        assert_eq!(on_black.pixel(0, 0).unwrap().green(), 255);
     }
 
     #[test]

@@ -298,7 +298,7 @@ pub fn diff_glyphs(j: &J, doc: &Document, l: &DocumentLayout) -> Option<bool> {
             }
             lines += 1;
             let runs = match qtext::paint::line_runs(doc, i, b, bl, pl) {
-                Ok((r, _)) => r,
+                Ok(p) => p.runs,
                 Err(_) => {
                     refused += 1;
                     continue;
