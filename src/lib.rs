@@ -15,6 +15,7 @@ pub mod lines;
 pub mod lines_legacy;
 pub mod pageconflict;
 pub mod pageedit;
+pub mod ready;
 pub mod recover;
 pub mod recovery;
 pub mod rfb;

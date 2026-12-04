@@ -138,6 +138,22 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
             let req = match e {
                 engine::Event::SyncComplete => rmclient::sync::Request::sync_complete(),
                 engine::Event::NotificationsConnected => {
+                    // FUN_140136c80 waits for the library's ready state and then runs whole,
+                    // so the request is computed then.
+                    if !rmclient::ready::is_ready() {
+                        log::info!("Library not ready, scheduling reconnect after ready state");
+                        let (k, last) = (k.clone(), last.clone());
+                        tokio::spawn(async move {
+                            rmclient::ready::wait().await;
+                            let l = last.lock().unwrap().0;
+                            log::info!("Reconnect sync, last successful at {l:?}");
+                            let req = rmclient::sync::Request::reconnect(l, std::time::Instant::now());
+                            if let Some(tx) = k.lock().unwrap().as_ref() {
+                                tx.send(req).ok();
+                            }
+                        });
+                        continue;
+                    }
                     let l = last.lock().unwrap().0;
                     log::info!("Reconnect sync, last successful at {l:?}");
                     rmclient::sync::Request::reconnect(l, std::time::Instant::now())
@@ -188,7 +204,15 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
                 last.lock().unwrap().status(code, std::time::Instant::now());
                 sev.send(engine::Event::Sync(st)).ok();
             };
-            *sync_task.lock().unwrap() = Some(tokio::spawn(rmclient::sync::service(api, sdata.clone(), (!startup).then(rmclient::sync::Request::default), krx, status)));
+            // A full requestSync before the library is ready is dropped.
+            let first = (!startup).then(rmclient::sync::Request::default).filter(|_| {
+                let ready = rmclient::ready::is_ready();
+                if !ready {
+                    log::info!("full sync request ignored - library not ready");
+                }
+                ready
+            });
+            *sync_task.lock().unwrap() = Some(tokio::spawn(rmclient::sync::service(api, sdata.clone(), first, krx, status)));
         }
         None => {
             if let Some(tx) = current.lock().unwrap().take() {

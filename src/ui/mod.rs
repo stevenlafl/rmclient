@@ -1436,6 +1436,8 @@ impl App {
         // The load timer's cleanupIntermediateFiles, before requestLoadLibrary.
         crate::pageedit::cleanup_intermediate_files(&dir);
         self.entries = crate::library::load(&dir);
+        // Postload sets the library state to ready before the stale cleanup starts.
+        crate::ready::set_ready();
         // Metadata::postload after the library's load (LoadWorker::loadLibrary, once per
         // session): the stale resource cleanup. Later reloads of the entry list do not run it.
         crate::pageedit::cleanup_stale_resources(&dir, &self.entries);
