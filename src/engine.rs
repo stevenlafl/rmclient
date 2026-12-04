@@ -45,7 +45,7 @@ use crate::webrtc::{LABEL, Peer, PeerEvent};
 pub type SharedFb = std::sync::Arc<std::sync::Mutex<Option<Framebuffer>>>;
 
 /// From the UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
     /// Help > "Join active Screen Share session".
     JoinActive,
@@ -53,6 +53,11 @@ pub enum Cmd {
     Decline,
     /// The viewer window was closed: stop("Canceled by app", 0).
     Stop,
+    /// Recognizer.startRecognitionJob: convert a page's tasks (hwc::job). A job still running
+    /// is aborted first.
+    Convert { lang: String, tasks: Vec<crate::hwc::job::Task> },
+    /// Recognizer.abortRecognitionJob.
+    AbortConvert,
 }
 
 /// To the UI.
@@ -78,6 +83,8 @@ pub enum Event {
     Sync(SyncState),
     /// A finished run's inactive entries (FinishedAction -> onExcludedFromSyncEntriesChanged).
     InactiveEntries(Vec<String>),
+    /// RecognitionJob::finished, with the job's status, error and lines.
+    Converted(crate::hwc::job::Outcome),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,6 +135,8 @@ struct Engine {
     last_signal: Option<Instant>,
     ping_timer: Option<Interval>,
     last_ping: Instant,
+    /// The running handwriting conversion (Recognizer +0x28).
+    hwc: Option<tokio::task::JoinHandle<()>>,
 }
 
 fn timer() -> Interval {
@@ -175,6 +184,7 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
         last_signal: None,
         ping_timer: None,
         last_ping: Instant::now(),
+        hwc: None,
     };
 
     let mut tokens = e.api.token_changes();
@@ -232,6 +242,25 @@ impl Engine {
                 }
             }
             Cmd::Stop => self.disconnect("Canceled by app", 0),
+            Cmd::Convert { lang, tasks } => {
+                if let Some(h) = self.hwc.take() {
+                    h.abort();
+                }
+                let (mut api, events) = (self.api.clone(), self.events.clone());
+                self.hwc = Some(tokio::spawn(async move {
+                    match crate::hwc::job::run(&mut api, &lang, tasks, true, |_| {}).await {
+                        Ok(out) => {
+                            events.send(Event::Converted(out)).ok();
+                        }
+                        Err(e) => log::warn!("handwriting conversion refused: {e:#}"),
+                    }
+                }));
+            }
+            Cmd::AbortConvert => {
+                if let Some(h) = self.hwc.take() {
+                    h.abort();
+                }
+            }
         }
     }
 

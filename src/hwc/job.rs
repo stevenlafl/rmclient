@@ -30,13 +30,14 @@ pub enum Status {
 }
 
 /// One request: the page it came from and its lines.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Task {
     pub page: usize,
     pub strokes: Vec<Stroke>,
 }
 
 /// A finished job: its status, error, and each page's recognised lines in task order.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
     pub status: Status,
     pub error: ConvertError,

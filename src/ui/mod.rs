@@ -1290,6 +1290,8 @@ impl App {
 
     fn event(&mut self, ctx: &egui::Context, e: Event) {
         match e {
+            // The notification bar and applying the result are not built yet (ISSUES.md).
+            Event::Converted(out) => log::info!("handwriting conversion finished: {:?} {:?}", out.status, out.error),
             Event::LibraryChanged => {
                 if let Some(d) = &self.library_dir {
                     self.entries = crate::library::load(d);
