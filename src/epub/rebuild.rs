@@ -188,13 +188,33 @@ pub fn rebuild(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>) -> Re
 
 /// rebuild, showing `observe` every spine item once it is laid out (or refused).
 pub fn rebuild_with(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, observe: &mut dyn FnMut(&Chapter)) -> Result<Index> {
+    lay_out(book, base_db, true, observe)
+}
+
+/// The layout a drawn page comes from (docs/traces/epub.md section 4): the worker's renderer
+/// reuses the import's index, and a context that reuses its index never runs FUN_1406e94b0, so
+/// loadResource (FUN_140713f70) finds no stylesheet in the cache and serves an empty one. Each
+/// spine item is therefore loaded and laid out with no book stylesheets, no @font-face fonts,
+/// and so no span-to-div rewrite or CSS image scaling, which read the same list (+0xc8).
+/// Observed in the decompile, not in the running app (epub.md section 6). The returned index
+/// is what that layout would paginate to; the app keeps the import's, so drawing uses its page
+/// boundaries with this layout's content.
+pub fn display_with(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, observe: &mut dyn FnMut(&Chapter)) -> Result<Index> {
+    lay_out(book, base_db, false, observe)
+}
+
+fn lay_out(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, book_css: bool, observe: &mut dyn FnMut(&Chapter)) -> Result<Index> {
     let settings = qtext::app::Settings {
         direction: language_direction(book.metadata.get("language").map_or("", String::as_str)),
         ..Default::default()
     };
     let page = Page::DESKTOP;
     let mut db = base_db().context("app fonts")?;
-    let styles = styles(book, settings.text_scale, &mut db);
+    let styles = if book_css {
+        styles(book, settings.text_scale, &mut db)
+    } else {
+        Styles { by_url: Vec::new(), list: Vec::new(), by_href: Vec::new(), font_paths: Vec::new() }
+    };
     let toc = book.toc().unwrap_or_default();
     let mut index = Index {
         page_size: (page.width, page.height),

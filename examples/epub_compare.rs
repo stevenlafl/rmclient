@@ -4,6 +4,8 @@
 //! as the app's loadResource serves them, and the book's @font-face fonts. Then diffs Qt's
 //! document model and layout against the port's, chapter by chapter, and the page counts.
 //!   cargo run --release --example epub_compare -- <book.epub> <A|B> <work dir>
+//! With QTEXT_EPUB_DISPLAY=1 it runs the display path instead (rebuild::display_with: no book
+//! stylesheets or fonts, as a drawn page is laid out), and the oracle gets the same nothing.
 //! scripts/compare-epub-book.sh sets up the fonts (QTEXT_SYSTEM_FONTS here, QTEXT_ORACLE_FONTS
 //! for the oracle) as compare-fallback.sh does; with them the font set is fully known, so a
 //! character no font has takes Qt's glyph 0 (FontDb::complete) instead of refusing.
@@ -46,7 +48,8 @@ fn main() -> anyhow::Result<()> {
 
     let (mut n, mut differ, mut qt_pages, mut port_pages) = (0usize, 0usize, 0i64, 0i64);
     let mut fail: Option<anyhow::Error> = None;
-    let result = rebuild::rebuild_with(&b, &db, &mut |c| {
+    let pass = if std::env::var("QTEXT_EPUB_DISPLAY").is_ok_and(|v| v == "1") { rebuild::display_with } else { rebuild::rebuild_with };
+    let result = pass(&b, &db, &mut |c| {
         if fail.is_some() {
             return;
         }
