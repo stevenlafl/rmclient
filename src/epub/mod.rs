@@ -2,7 +2,9 @@
 //! epubcontainer.cpp; docs/traces/epub.md): the app rewrites each book's stylesheets and XHTML
 //! before Qt's QTextDocument lays them out, and client/qtext ports that Qt side.
 
+pub mod book;
 pub mod css;
+pub mod dom;
 pub mod imagesize;
 pub mod index;
 pub mod load;
