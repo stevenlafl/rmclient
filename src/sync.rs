@@ -448,7 +448,7 @@ impl Transport {
     /// resets the retry count.
     async fn exchange(&self, req: &Req<'_>, mut url: Url, path: &str) -> Result<Reply> {
         let mut auth = true;
-        let mut range: Option<(u64, u64)> = None;
+        let mut range: Option<String> = None;
         let mut redirects = 0u32;
         let mut retries = 0u32;
         // handleRedirect keeps the first URL of an authenticated request (+0x160).
@@ -467,8 +467,8 @@ impl Transport {
             for (k, v) in req.extra {
                 rb = rb.header(*k, v);
             }
-            if let Some((lo, hi)) = range {
-                rb = rb.header("x-goog-content-length-range", format!("{lo},{hi}"));
+            if let Some(r) = &range {
+                rb = rb.header("x-goog-content-length-range", r.as_str());
             }
             if auth {
                 rb = rb.bearer_auth(req.token);
@@ -536,13 +536,23 @@ impl Transport {
                 };
                 ensure!(!(url.scheme() == "https" && next.scheme() != "https"), "Illegal redirection url {next}");
                 self.allowed(&next)?;
-                if let Some(v) = reply.headers.get("x-goog-content-length-range").and_then(|v| v.to_str().ok()) {
-                    let (lo, hi) = v.split_once(',').context("bad x-goog-content-length-range")?;
-                    let (lo, hi): (u64, u64) = (lo.trim().parse()?, hi.trim().parse()?);
-                    if let Some(b) = req.body {
-                        ensure!((lo..=hi).contains(&(b.len() as u64)), "upload size {} outside {lo},{hi}", b.len());
+                // checkSizeAndSetContentLengthRangeHeader (FUN_14031cfa0): an empty header passes;
+                // one that does not split on ',' into exactly two parts is logged and passes
+                // unchanged; otherwise each part is QByteArray::toULongLong (0 when it does not
+                // parse), a known body size must lie within them or the redirect is refused, and
+                // the header value is copied as received onto the redirected request.
+                if let Some(v) = reply.headers.get("x-goog-content-length-range").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty()) {
+                    let parts: Vec<&str> = v.split(',').collect();
+                    if let [lo, hi] = parts[..] {
+                        let n = |s: &str| s.trim().parse::<u64>().unwrap_or(0);
+                        let (lo, hi) = (n(lo), n(hi));
+                        if let Some(b) = req.body {
+                            ensure!((lo..=hi).contains(&(b.len() as u64)), "File size outside limits for upload:, file size={}, limit={v}", b.len());
+                        }
+                        range = Some(v.to_owned());
+                    } else {
+                        log::warn!("Received invalid xGoogContentLengthRange header: {v}");
                     }
-                    range = Some((lo, hi));
                 }
                 if original.is_none() && auth {
                     original = Some(url.clone());

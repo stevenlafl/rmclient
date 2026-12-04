@@ -733,6 +733,44 @@ async fn a_missing_pdf_follows_deleted_immutable_action() {
     assert!(b.library.join(format!("{doc}.metadata")).exists());
 }
 
+/// checkSizeAndSetContentLengthRangeHeader (sync-cloud.md row 13): a redirect's
+/// x-goog-content-length-range goes onto the redirected upload as received, one that does not
+/// split into two parts is ignored, and a size outside the range refuses the redirect.
+#[tokio::test]
+async fn a_redirect_carries_its_content_length_range() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-G", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-g", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("range-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let doc = "66666666-6666-4666-8666-666666666666";
+    let mut docs = BTreeMap::new();
+    docs.insert(doc.to_owned(), vec![(format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()), (format!("{doc}.metadata"), meta("Notes", "DocumentType", ""))]);
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    std::fs::create_dir_all(a.library.join(doc)).unwrap();
+    let c = reqwest::Client::new();
+    let origin = format!("http://localhost:{}", addr.port());
+    let fault = |f: Value| c.post(base.join("/bench/v1/sync/fault").unwrap()).json(&f).send();
+    let signed = || async { c.get(base.join("/bench/v1/sync/signed").unwrap()).send().await.unwrap().json::<Vec<String>>().await.unwrap() };
+    for (n, (range, ok)) in [("0, 100000", true), ("abc", true), ("1,2", false)].into_iter().enumerate() {
+        let body = format!("page {n} body");
+        std::fs::write(a.library.join(format!("{doc}/p{n}.rm")), &body).unwrap();
+        fault(json!({"path": format!("/sync/v3/files/{}", sha(body.as_bytes())), "redirect": origin, "range": range})).await.unwrap();
+        let r = a.run(&user).await;
+        assert_eq!(r.is_ok(), ok, "{range}: {r:?}");
+        if !ok {
+            assert!(format!("{:#}", r.unwrap_err()).contains("File size outside limits for upload"));
+        }
+    }
+    assert_eq!(signed().await, ["0, 100000", ""], "as received; the invalid one is not sent");
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
 /// beginEntry's stale resource check (sync-reports.md, StaleResourceMarker): a document with a
 /// `.staleresources` file in its folder is rolled back, so a local change waits, and goes up
 /// once the marker is gone.
