@@ -1,5 +1,5 @@
-//! Updates, as the app's WinSparkle 0.9.1 does them (docs/app/main.md open question 3,
-//! SparkleWindows row): a Sparkle appcast, an automatic check every 3600 s, and Help > Check for
+//! Updates, as the app's WinSparkle 0.9.1 does them (docs/app/main.md open question 1 and
+//! section 13, SparkleWindows row): a Sparkle appcast, an automatic check every 3600 s, and Help > Check for
 //! updates running win_sparkle_check_update_with_ui_and_install. The rules below are
 //! WinSparkle's (vslavik/winsparkle v0.9.1, src/updatechecker.cpp and src/appcast.cpp), written
 //! here from reading it. The app's feed is reMarkable's

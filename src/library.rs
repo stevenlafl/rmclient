@@ -353,6 +353,11 @@ fn admits(e: &Entry, f: u32) -> bool {
 }
 
 /// QCollator numeric compare of lower-cased names, approximated: digit runs compare by value.
+/// The shipped Qt6Core uses CompareStringW with SORT_DIGITSASNUMBERS (docs/traces/qt-runtime.md
+/// row 6). Known gaps against Windows: other characters compare by code point (punctuation,
+/// space and accents land in the wrong place), the hyphen and apostrophe are not skipped, and
+/// "01" and "1" compare equal where Windows puts "01" first. Partial: an exact match needs the
+/// Windows sort weight tables, which were read only in Wine's reimplementation.
 pub fn name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let (a, b) = (a.to_lowercase(), b.to_lowercase());
     let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
@@ -865,7 +870,8 @@ pub mod edit {
     /// fields, whose constructor default for originalPageCount is -1 (FUN_14064f3c0 +0x408,
     /// FUN_140663050). Its pages come with the first unlocked load (`set_pdf_pages`). Any other
     /// failure removes the copy ("Failed to read imported document"). `source` stays "" (the file dialog and drops pass no options). Not done:
-    /// the free-space check (FUN_14049f9f0's threshold was not read). documentMetadata is
+    /// the free-space check (FUN_14049f9f0: the library folder must have more than 512 MiB
+    /// free, else "Not enough free space to download"; docs/traces/import.md). documentMetadata is
     /// written as `{}` when the PDF has neither title nor author (inferred).
     pub fn import_pdf(dir: &Path, file: &Path, parent: &str, visual_name: &str) -> Result<String> {
         ensure!(file.exists(), "Dropped non-existent file");
@@ -1105,7 +1111,9 @@ pub mod edit {
     /// `<uuid>.metadata` entry names the document ("bundle is empty", "bundle doesn't contain an
     /// rM Document.."); it is unpacked into an import folder, loaded, and cloned under its own
     /// visibleName (no " copy", no uniqueVisibleName), then the import folder is removed.
-    /// Putting it in `parent` is inferred: where the bundle path sets the parent was not traced.
+    /// It lands in `parent`: importBundle sets no parent, and Library::onImported then gives it
+    /// the job's collection, or root when that id is not a collection (docs/traces/library.md
+    /// section 10).
     pub fn import_rmdoc(dir: &Path, bundle: &Path, parent: &str) -> Result<String> {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(bundle)?).with_context(|| format!("Incorrect archive file {bundle:?}"))?;
         ensure!(!zip.is_empty(), "bundle is empty");
