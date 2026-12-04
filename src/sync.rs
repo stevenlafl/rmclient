@@ -1893,6 +1893,30 @@ impl Syncer {
             let uploads_before = uploads.len();
             let s = server.entries.get(id);
             let p = if server.forced.contains(id) { None } else { prev.entries.get(id) };
+            // beginEntry (local-tree-builder.cpp FUN_1402d0490): an entry whose folder holds a
+            // `*.staleresources` file (FUN_140840700, regular files only) is not locked, reports
+            // syncinfo:StaleResourceMarker and is marked Rollback (0x100), so the resolver
+            // restores its previous hashes (FUN_1402ba7b0) as for the missing-file rollback
+            // below. The app reports it while building the local tree, before any resolution
+            // report; rmclient reports it here, in entry order. It is the first test of
+            // beginEntry (0x1402d05d7, before the lock and the tombstone deletion), so a stale
+            // document keeps its resource tombstones. Whether the app tests inactivity before
+            // or after it was not traced.
+            if has_stale_resources(&self.library, id) {
+                log::info!("uuid {id} has stale resources - skip locking");
+                self.reports.log(crate::sync_report::Kind::Info(crate::sync_report::info::STALE_RESOURCE_MARKER), id, "Document has stale resources and will be rolled back".to_string());
+                if let Some(e) = p {
+                    final_entries.push((id.clone(), e.clone()));
+                    tree_entries.push((id.clone(), e.clone()));
+                }
+                if let Some(e) = s {
+                    kept_entries.push((id.clone(), e.clone()));
+                }
+                if changed.remove(id) {
+                    self.progress.finish(1, self.t.session.throttled());
+                }
+                continue;
+            }
             // Names in schema order: the server's, then the previous tree's, then files the
             // entry has locally that neither lists.
             let scanned = self.entry_files(id);
@@ -1951,27 +1975,6 @@ impl Syncer {
                 }
                 tree_entries.push((id.clone(), inactive_record(p, s)));
                 kept_entries.push((id.clone(), inactive_record(p, s)));
-                if changed.remove(id) {
-                    self.progress.finish(1, self.t.session.throttled());
-                }
-                continue;
-            }
-            // beginEntry (local-tree-builder.cpp FUN_1402d0490): an entry whose folder holds a
-            // `*.staleresources` file (FUN_140840700, regular files only) is not locked, reports
-            // syncinfo:StaleResourceMarker and is marked Rollback (0x100), so the resolver
-            // restores its previous hashes (FUN_1402ba7b0) as for the missing-file rollback
-            // below. The app reports it while building the local tree, before any resolution
-            // report; rmclient reports it here, in entry order.
-            if has_stale_resources(&self.library, id) {
-                log::info!("uuid {id} has stale resources - skip locking");
-                self.reports.log(crate::sync_report::Kind::Info(crate::sync_report::info::STALE_RESOURCE_MARKER), id, "Document has stale resources and will be rolled back".to_string());
-                if let Some(e) = p {
-                    final_entries.push((id.clone(), e.clone()));
-                    tree_entries.push((id.clone(), e.clone()));
-                }
-                if let Some(e) = s {
-                    kept_entries.push((id.clone(), e.clone()));
-                }
                 if changed.remove(id) {
                     self.progress.finish(1, self.t.session.throttled());
                 }
@@ -2158,6 +2161,12 @@ impl Syncer {
             let soft: Vec<&str> = res.iter().filter(|(n, r)| *r == Res::RemoveLocally && is_resource(n)).map(|(n, _)| n.as_str()).collect();
             if !soft.is_empty() {
                 soft_delete_entry_resources(&self.library, id, &soft);
+            }
+            // removeLocalFiles' tail: when nothing in the entry keeps a final hash (handleResolution
+            // sets one for Upload, Download, Either and Conflict only; inferred mapping), the
+            // directory table at 0x141013620 goes, recursively, then `<id>.cloudarchive`.
+            if res.iter().any(|(_, r)| *r == Res::RemoveLocally) && res.iter().all(|(_, r)| matches!(r, Res::RemoveLocally | Res::RemoveOnServer | Res::Gone)) {
+                remove_entry_dirs(&self.library, id);
             }
             for i in order {
                 let (n, r) = &res[i];
@@ -2812,6 +2821,28 @@ fn resource_tombstones(library: &Path, id: &str) -> Vec<String> {
 /// marker, set when absent and cleared after only if set here; failures are logged and passed
 /// over. The library-load cleanup later deletes or restores what the page's `.rm` does not or
 /// does reference (page-edits.md 10).
+/// removeLocalFiles' directory removal (FUN_1402740a0, table 0x141013620).
+fn remove_entry_dirs(library: &Path, id: &str) {
+    if safe_name(id).is_err() || id.contains('/') {
+        return;
+    }
+    log::debug!(" - deleting local directories: {id}");
+    for suffix in ["", ".thumbnails", ".textconversion", ".highlights"] {
+        log::debug!("removing directory: {id}{suffix}");
+        match std::fs::remove_dir_all(library.join(format!("{id}{suffix}"))) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => log::warn!("Failed to remove directory: {id}{suffix}"),
+        }
+    }
+    let archive = library.join(format!("{id}.cloudarchive"));
+    if archive.exists()
+        && let Err(e) = std::fs::remove_file(&archive)
+    {
+        log::warn!("Failed to remove cloud archive file: {}: {e}", archive.display());
+    }
+}
+
 fn soft_delete_entry_resources(library: &Path, id: &str, names: &[&str]) {
     let clear = |page: &str| {
         log::debug!("clear stale resource marker for page: {page}");

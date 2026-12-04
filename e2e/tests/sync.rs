@@ -1085,7 +1085,21 @@ async fn resource_removals_follow_the_page() {
     docs.get_mut(d3).unwrap().retain(|(n, _)| !n.ends_with(".png"));
     docs.remove(d2);
     w.publish(&docs).await;
+    // d2 goes on the server: removeLocalFiles takes its folders and archive with it.
+    for dir in ["thumbnails", "textconversion", "highlights"] {
+        std::fs::create_dir_all(lib.join(format!("{d2}.{dir}"))).unwrap();
+        std::fs::write(lib.join(format!("{d2}.{dir}/x")), b"x").unwrap();
+    }
+    std::fs::write(lib.join(format!("{d2}.cloudarchive")), b"x").unwrap();
+    // d1 is still stale (only a library load clears the marker), so beginEntry stops before
+    // it deletes a tombstone the server has no record of.
+    let stray = format!("{d1}/p/1c5f5c3e-0a3e-4c47-9a36-3a1ae8a3a6d1.png.tombstone");
+    std::fs::write(lib.join(&stray), b"").unwrap();
     a.run(&user).await.unwrap();
+    for suffix in ["", ".thumbnails", ".textconversion", ".highlights", ".cloudarchive"] {
+        assert!(!lib.join(format!("{d2}{suffix}")).exists(), "{d2}{suffix} is left");
+    }
+    assert!(lib.join(&stray).is_file(), "a stale document keeps its tombstones");
     assert_eq!(read(&lib, &format!("{d3}/p/{img}")), b"image", "the file stays");
     assert!(lib.join(format!("{d3}/p/{img}.deleted")).is_file());
     assert!(!lib.join(format!("{d3}/p.staleresources")).exists(), "the marker only brackets the writes");
