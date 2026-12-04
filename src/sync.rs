@@ -1809,6 +1809,27 @@ impl Syncer {
                 }
                 continue;
             }
+            // beginEntry (local-tree-builder.cpp FUN_1402d0490): an entry whose folder holds a
+            // `*.staleresources` file (FUN_140840700, regular files only) is not locked, reports
+            // syncinfo:StaleResourceMarker and is marked Rollback (0x100), so the resolver
+            // restores its previous hashes (FUN_1402ba7b0) as for the missing-file rollback
+            // below. The app reports it while building the local tree, before any resolution
+            // report; rmclient reports it here, in entry order.
+            if has_stale_resources(&self.library, id) {
+                log::info!("uuid {id} has stale resources - skip locking");
+                self.reports.log(crate::sync_report::Kind::Info(crate::sync_report::info::STALE_RESOURCE_MARKER), id, "Document has stale resources and will be rolled back".to_string());
+                if let Some(e) = p {
+                    final_entries.push((id.clone(), e.clone()));
+                    tree_entries.push((id.clone(), e.clone()));
+                }
+                if let Some(e) = s {
+                    kept_entries.push((id.clone(), e.clone()));
+                }
+                if changed.remove(id) {
+                    self.progress.finish(1, self.t.session.throttled());
+                }
+                continue;
+            }
             let mut recover = entry_missing;
             let local_entry = local.contains_key(&format!("{id}.metadata"));
             // checkFileIntegrity (FUN_14025eef0): the entry's .pdf or .epub, synced before, is
@@ -2465,6 +2486,16 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
     }
 }
 
+
+/// hasStaleResources FUN_140840700: a regular file named `*.staleresources` in `<id>/`
+/// (pageedit.rs delete_page_files writes them).
+fn has_stale_resources(library: &Path, id: &str) -> bool {
+    std::fs::read_dir(library.join(id))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|f| f.file_type().is_ok_and(|t| t.is_file()) && f.file_name().to_str().is_some_and(|n| n.ends_with(".staleresources")))
+}
 
 /// An entry's local files, as findFilesInEntry (FUN_1402d3510) gathers them, sorted by
 /// name: `<id>.<ext>` beside the entry, the `.rm` and `.json` files in its folders, and each

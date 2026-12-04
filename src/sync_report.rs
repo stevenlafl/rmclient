@@ -35,6 +35,7 @@ pub mod info {
     pub const SCHEMA_VERSION_UPGRADE_FAILED: u8 = 1;
     pub const RANGE_REQUEST_ATTEMPTED: u8 = 4;
     pub const MISSING_TREE_FILE: u8 = 5;
+    pub const STALE_RESOURCE_MARKER: u8 = 6;
     pub const UNDELETE_REMOVAL_WITHOUT_TOMBSTONE: u8 = 8;
 }
 

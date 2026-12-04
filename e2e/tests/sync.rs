@@ -733,6 +733,40 @@ async fn a_missing_pdf_follows_deleted_immutable_action() {
     assert!(b.library.join(format!("{doc}.metadata")).exists());
 }
 
+/// beginEntry's stale resource check (sync-reports.md, StaleResourceMarker): a document with a
+/// `.staleresources` file in its folder is rolled back, so a local change waits, and goes up
+/// once the marker is gone.
+#[tokio::test]
+async fn a_stale_resource_marker_rolls_the_entry_back() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-S", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-s", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("stale-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let doc = "55555555-5555-4555-8555-555555555555";
+    let mut docs = BTreeMap::new();
+    docs.insert(doc.to_owned(), vec![(format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()), (format!("{doc}.metadata"), meta("Notes", "DocumentType", ""))]);
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    std::fs::create_dir_all(a.library.join(doc)).unwrap();
+    std::fs::write(a.library.join(format!("{doc}/p2.rm")), b"page two").unwrap();
+    std::fs::write(a.library.join(format!("{doc}/old.staleresources")), b"").unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.entries_uploaded), (0, 0), "{o:?}");
+    let reports: Vec<serde_json::Value> = reqwest::Client::new().get(base.join("/bench/v1/sync/reports").unwrap()).send().await.unwrap().json().await.unwrap();
+    let text = serde_json::to_string(&reports).unwrap();
+    assert!(text.contains("Document has stale resources and will be rolled back"), "{text}");
+
+    std::fs::remove_file(a.library.join(format!("{doc}/old.staleresources"))).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.entries_uploaded, 1, "{o:?}");
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
 /// Sync reports (docs/app/sync-reports.md): the first run has no tree (MissingTreeFile), a
 /// deleted immutable file reports its policy, the body carries the run's ReportInfo and no sync
 /// headers, a run without messages sends nothing, and 410 stops reporting for the session.
