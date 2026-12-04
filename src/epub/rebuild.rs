@@ -311,26 +311,45 @@ fn chapter(book: &Book, href: &str, settings: &qtext::app::Settings, styles: &St
     Ok(Some(Loaded { html, doc, layout }))
 }
 
-/// One fragment as the worker's renderer lays it out to draw (loadFragment FUN_1406e8340 with
-/// the context of display_with: no book stylesheets or fonts).
+/// One fragment laid out for drawing: its document and layout, drawn with the context's fonts.
 pub struct Display {
     pub doc: qtext::document::Document,
     pub layout: qtext::layout::DocumentLayout,
-    pub db: FontDb,
 }
 
-/// The fragment at `href` laid out as display_with lays it out. None when the app would find no
-/// such item to load.
-pub fn display_chapter(book: &Book, href: &str, base_db: &dyn Fn() -> std::io::Result<FontDb>) -> Result<Option<Display>> {
-    let settings = qtext::app::Settings {
-        direction: language_direction(book.metadata.get("language").map_or("", String::as_str)),
-        ..Default::default()
-    };
-    let styles = Styles { by_url: Vec::new(), list: Vec::new(), by_href: Vec::new(), font_paths: Vec::new() };
-    let mut db = base_db().context("app fonts")?;
-    let Some(c) = chapter(book, href, &settings, &styles, Page::DESKTOP, base_db, &mut db)? else { return Ok(None) };
-    let layout = c.layout.map_err(|e| anyhow!("{href}: layout: {e:?}"))?;
-    Ok(Some(Display { doc: c.doc, layout, db }))
+/// An EPubContext as far as drawing needs it: the book's settings, its stylesheet cache
+/// (+0x80, +0xc8) and the fonts. A context that ran rebuildIndex has the book's stylesheets and
+/// @font-face fonts (FUN_1406e94b0); one that reused the index has none (docs/traces/epub.md
+/// section 4).
+pub struct EpubContext {
+    settings: qtext::app::Settings,
+    styles: Styles,
+    pub db: FontDb,
+    base_db: Box<dyn Fn() -> std::io::Result<FontDb> + Send>,
+}
+
+impl EpubContext {
+    pub fn new(book: &Book, base_db: Box<dyn Fn() -> std::io::Result<FontDb> + Send>, book_css: bool) -> Result<EpubContext> {
+        let settings = qtext::app::Settings {
+            direction: language_direction(book.metadata.get("language").map_or("", String::as_str)),
+            ..Default::default()
+        };
+        let mut db = base_db().context("app fonts")?;
+        let styles = if book_css {
+            styles(book, settings.text_scale, &mut db)
+        } else {
+            Styles { by_url: Vec::new(), list: Vec::new(), by_href: Vec::new(), font_paths: Vec::new() }
+        };
+        Ok(EpubContext { settings, styles, db, base_db })
+    }
+
+    /// loadFragment (FUN_1406e8340) for the item at `href`. None when the app would find no
+    /// such item to load.
+    pub fn fragment(&mut self, book: &Book, href: &str) -> Result<Option<Display>> {
+        let Some(c) = chapter(book, href, &self.settings, &self.styles, Page::DESKTOP, &*self.base_db, &mut self.db)? else { return Ok(None) };
+        let layout = c.layout.map_err(|e| anyhow!("{href}: layout: {e:?}"))?;
+        Ok(Some(Display { doc: c.doc, layout }))
+    }
 }
 
 #[cfg(test)]
