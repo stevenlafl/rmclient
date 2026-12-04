@@ -35,8 +35,22 @@ struct Renderer {
 
 /// One renderer per document for the life of the process. APPROX: the app's renderer lives as
 /// long as the document's worker; what matters is the same here, that a renderer which rebuilt
-/// the index keeps the book's stylesheets for every page it draws.
+/// the index keeps the book's stylesheets for every page it draws. Renderers are made only
+/// through crate::docload::ensure, which runs the app's crash guard around `initialize`.
 static RENDERERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<Renderer>>>>> = LazyLock::new(Default::default);
+
+/// Whether document `id` has its EPubRenderer.
+pub(crate) fn has_renderer(dir: &Path, id: &str) -> bool {
+    RENDERERS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&dir.join(id))
+}
+
+/// Makes document `id`'s EPubRenderer (initialize, slot 0x80). Called by docload::ensure only,
+/// inside the guard.
+pub(crate) fn initialize(dir: &Path, id: &str) -> Result<()> {
+    let r = Arc::new(Mutex::new(Renderer::initialize(dir, id)?));
+    RENDERERS.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.join(id), r);
+    Ok(())
+}
 
 impl Renderer {
     /// EPubRenderer::initialize (FUN_14058eb90, epub.md section 1): open the book, load the
@@ -109,15 +123,14 @@ pub fn render(dir: &Path, id: &str, n: i32, size: (u32, u32)) -> Result<Option<t
 /// pixels tall (draw::page_into). A view tile asks this way (document-open.md section 1).
 pub fn render_into(dir: &Path, id: &str, n: i32, size: (u32, u32), offset: (f64, f64), target_h: f64) -> Result<Option<tiny_skia::Pixmap>> {
     let key = dir.join(id);
-    let r = {
-        let mut all = RENDERERS.lock().unwrap_or_else(|e| e.into_inner());
-        match all.get(&key) {
-            Some(r) => r.clone(),
-            None => {
-                let r = Arc::new(Mutex::new(Renderer::initialize(dir, id)?));
-                all.insert(key, r.clone());
-                r
-            }
+    let get = || RENDERERS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    // A page job (tile, thumbnail) needs the renderer first: ensureDocumentRendererAvailable
+    // with NotIfPreviouslyFailed (processJob, 0x14056715a).
+    let r = match get() {
+        Some(r) => r,
+        None => {
+            crate::docload::ensure(dir, id, true, crate::docload::LoadType::NotIfPreviouslyFailed)?;
+            get().ok_or_else(|| anyhow!("no document renderer!"))?
         }
     };
     let mut r = r.lock().unwrap_or_else(|e| e.into_inner());

@@ -37,6 +37,13 @@ impl Covers {
         n.max(0) as usize
     }
 
+    /// PageThumbnail's errorOverlay condition: `document.loadError && !document.archived`
+    /// (PageThumbnail.qml:98). A locked document passes no document, so it never has one;
+    /// rmclient has no archived documents.
+    pub fn load_error(&self, e: &Entry) -> bool {
+        !e.locked_by_password && self.dir.as_deref().is_some_and(|d| crate::docload::load_error(d, &e.id).is_some())
+    }
+
     /// The thumbnail of `e`'s page `index`, if its file exists; queues it otherwise.
     pub fn page(&mut self, ctx: &egui::Context, e: &Entry, index: usize) -> Option<TextureHandle> {
         self.page_held(ctx, e, index, &crate::pageedit::Held::new())
@@ -142,6 +149,24 @@ pub fn paint(ui: &egui::Ui, r: egui::Rect, tex: &TextureHandle) {
     let rect = egui::Rect::from_center_size(r.center(), size);
     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(cw as f32 / w as f32, ch as f32 / h as f32));
     ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
+}
+
+/// PageThumbnail's document load error overlay (PageThumbnail.qml:95-145) for every load error
+/// but UnsupportedFormatVersion, the only one rmclient records being PotentiallyUnstable: a
+/// white frame over the thumbnail, the warning_circle icon (64 px on the grid,
+/// ContentEntriesGridItem.qml:277) above the centre and `Unable to view` (18 px) 36 px below
+/// it. The icon is drawn as shapes (looks only).
+pub fn error_overlay(ui: &egui::Ui, r: egui::Rect) {
+    let p = ui.painter();
+    p.rect_filled(r, 2.0, egui::Color32::WHITE);
+    let size = 64.0f32.min(r.width() / 2.0);
+    let c = egui::pos2(r.center().x, r.center().y - size / 2.0);
+    let ink = super::pal().ink;
+    let st = egui::Stroke::new(size / 16.0, ink);
+    p.circle_stroke(c, size * 0.4, st);
+    p.line_segment([c - egui::vec2(0.0, size * 0.2), c + egui::vec2(0.0, size * 0.06)], st);
+    p.circle_filled(c + egui::vec2(0.0, size * 0.18), size / 28.0, ink);
+    p.text(egui::pos2(r.center().x, r.center().y + 36.0), egui::Align2::CENTER_TOP, "Unable to view", egui::FontId::proportional(18.0), ink);
 }
 
 /// ThumbnailImageProvider::requestImage (FUN_140603df0): with a requested size (the Image's

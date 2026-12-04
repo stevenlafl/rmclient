@@ -1,5 +1,6 @@
 pub mod api;
 pub mod auth;
+pub mod docload;
 pub mod engine;
 pub mod epub;
 pub mod inactive;

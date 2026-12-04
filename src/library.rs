@@ -1638,6 +1638,10 @@ mod tests {
         assert_eq!((w, h), (384, 512));
         assert!(px.chunks(4).filter(|p| p[0] < 128).count() > 1000);
         assert!(!crate::thumbs::folder(&lib, &id).join("cover.png").exists());
+        // The import's thumbnail made the worker's EPubRenderer inside the crash guard
+        // (docload), which leaves no marker.
+        assert!(crate::epub::pages::has_renderer(&lib, &id));
+        assert!(!lib.join(format!("{id}.pdf.temp")).exists());
         // The viewer's tile path: page 0 has source page 0, and a tile drawn 7 px further right
         // holds the same pixels 7 px over.
         let d = crate::scene::Doc::open(&lib, &id);

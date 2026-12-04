@@ -410,6 +410,26 @@ pub fn confirm(ui: &mut egui::Ui, title: &str, line: &str, accept: &str) -> Opti
     res
 }
 
+/// A ConfirmDialog with only its accept button (no rejectText), as UnableToViewDialog, whose
+/// one button reads `Cancel` and hides it. Returns true once closed (the button or Escape).
+pub fn notice(ui: &mut egui::Ui, title: &str, line: &str, accept: &str) -> bool {
+    let r = ui.max_rect();
+    ui.painter().rect_filled(r, 0.0, pal().light);
+    let mut close = ui.input(|i| i.key_pressed(Key::Escape));
+    let inner = egui::Rect::from_center_size(r.center(), Vec2::new((r.width() - 64.0).max(200.0), 220.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(title).size(20.0).color(pal().dark));
+            ui.add_space(16.0);
+            ui.label(RichText::new(line).size(16.0).color(pal().dark));
+            ui.add_space(32.0);
+            let b = egui::Button::new(RichText::new(accept).size(15.0).color(pal().light)).fill(pal().dark).min_size(Vec2::new(183.0, 32.0));
+            close |= ui.add(b).clicked();
+        });
+    });
+    close
+}
+
 /// TagSelectionPopup (elements/TagSelectionPopup.qml) state: the shown tags, which are fully
 /// or partly selected over the selected entries, and the "New tag" field.
 #[derive(Debug, Default)]

@@ -76,6 +76,13 @@ impl DocumentView {
     pub fn open(dir: &Path, id: &str, name: &str, last_opened_page: i64, now: f64, password: Option<String>) -> DocumentView {
         let mut doc = scene::Doc::open(dir, id);
         doc.password = password;
+        // The SceneView's load: acquireDocumentWorker behaviour 2 (setDocumentWrapper,
+        // 0x140457d9b), loadDocument(Unconditional). It passes a crash marker and a recorded
+        // load error, so opening is how the user gets a PotentiallyUnstable book back. A failed
+        // initialize shows on the page (the tile job meets it again).
+        if let Err(e) = crate::docload::ensure(dir, id, doc.is_epub, crate::docload::LoadType::Unconditional) {
+            log::debug!("renderer of {id}: {e:#}");
+        }
         let mut v = DocumentView {
             id: id.into(),
             name: name.into(),

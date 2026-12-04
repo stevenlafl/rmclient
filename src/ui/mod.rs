@@ -57,6 +57,9 @@ enum Dialog {
     ConfirmDelete(&'static str),
     /// TagSelectionPopup from the Tag action (Navigator.qml onTag).
     Tags,
+    /// unableToViewDialog with the document's loadErrorDescription (main.qml:417-422,
+    /// dialogs.md 3.9).
+    UnableToView(crate::docload::LoadErrorType),
 }
 
 /// NavigatorSelection.copyData (library.md 5): ids, the folder they came from, and whether
@@ -207,6 +210,15 @@ impl ExportReq {
         let mut doc = crate::scene::Doc::open(&self.dir, &self.id);
         doc.password = self.password.clone();
         doc.pending = self.held.clone();
+        // doExportDocument first needs the renderer (ensureDocumentRendererAvailable with
+        // NotIfPreviouslyFailed, 0x14055b44a); with none: "Failed to get document renderer
+        // while exporting..", and exportFinished with no files. APPROX: a failing initialize
+        // goes on, as in thumbs::generate.
+        match crate::docload::ensure(&self.dir, &self.id, doc.is_epub, crate::docload::LoadType::NotIfPreviouslyFailed) {
+            Err(crate::docload::Failure::Init(e)) => log::debug!("renderer of {}: {e:#}", self.id),
+            Err(e) => anyhow::bail!("Failed to get document renderer while exporting.. ({e})"),
+            Ok(()) => {}
+        }
         let landscape = crate::export::is_landscape(&self.dir, &self.id);
         let pages = (!self.pages.is_empty()).then_some(self.pages.as_slice());
         if self.format == crate::export::Format::Pdf {
@@ -1678,8 +1690,10 @@ impl App {
             self.toast_pending = true;
             return;
         }
-        // requestOpenDocument: a locked document shows the password dialog first, on every
-        // open (the flag is never cleared, pdf-password.md 3).
+        // requestOpenDocument (main.qml:147-169): a load error other than PotentiallyUnstable
+        // shows a dialog instead of opening; PotentiallyUnstable is the one rmclient records
+        // (crate::docload), and it opens. A locked document shows the password dialog first,
+        // on every open (the flag is never cleared, pdf-password.md 3).
         if e.locked_by_password {
             self.password = Some(PasswordDialog { id: id.into(), page, name: e.name.clone(), text: String::new(), show: false, invalid: false, fresh: true });
             return;
@@ -1701,9 +1715,32 @@ impl App {
         self.local_edit("updateLastOpened", |d| crate::library::edit::document_opened(d, id));
         let now = ctx.input(|i| i.time);
         self.release_document();
+        // DocumentViewport.open sets viewport.document, and main.qml's pageSelection.documentId
+        // follows it: setDocumentId (FUN_1404ed250) acquires the worker with behaviour 0, so a
+        // document with no worker queues loadDocument(NotIfPreviouslyFailed) ahead of the
+        // SceneView's Unconditional one (goToPage, then setDocumentWrapper). A crash marker
+        // makes that first load emit documentError(PotentiallyUnstable): DocumentView's
+        // onLoadErrorChanged hides the sheet and main.qml shows unableToViewDialog, while the
+        // Unconditional load behind it still runs, removes the marker and clears the error.
+        // The next open then works. (Queue order of the two jobs inferred: same job type.)
+        let epub = e.file_type == crate::library::FileType::Ebook;
+        if let Err(crate::docload::Failure::Error(t)) = crate::docload::ensure(&dir, id, epub, crate::docload::LoadType::NotIfPreviouslyFailed) {
+            if let Err(e) = crate::docload::ensure(&dir, id, epub, crate::docload::LoadType::Unconditional) {
+                log::debug!("renderer of {id}: {e:#}");
+            }
+            self.dialog = Some(Dialog::UnableToView(t));
+            return;
+        }
+        let had_error = crate::docload::load_error(&dir, id).is_some();
         let mut view = document::DocumentView::open(&dir, id, &e.name, last, now, password);
         view.user_id = self.user_id.clone();
         self.document = Some(view);
+        // The load cleared the error: the thumbnails it stopped are asked for again, as
+        // PageThumbnail requests a missing one whenever it shows (rmclient's queue keeps
+        // finished jobs, Covers::forget_all).
+        if had_error && crate::docload::load_error(&dir, id).is_none() {
+            self.library.covers.borrow_mut().forget(id);
+        }
     }
 
     /// PasswordDialog, normal layout (dialogs.md 3.4): a full-window sheet with a column a third
@@ -2765,6 +2802,7 @@ impl App {
                 }
             }
             Dialog::Export => self.export_dialog_ui(ui),
+            Dialog::UnableToView(t) => sheets::notice(ui, "Unable to view", t.description(), "Cancel"),
         };
         if close {
             self.dialog = None;
@@ -3627,6 +3665,69 @@ mod tests {
         // 2 MiB: x (2 / 5 + 1) = 1.4, and 180000 x 1.4 is 251999.99.. in doubles, truncated.
         assert_eq!(upload_timeout(2 << 20), 251.999);
         assert_eq!(upload_timeout(100 << 20), 720.0);
+    }
+
+    /// The EPUB crash guard as the user meets it (docload, import.md section 4). Two books,
+    /// each drawn from its `<id>.pdf` (the PdfRenderer, so no fonts are needed), each with the
+    /// `<id>.pdf.temp` a crash during initialize leaves:
+    /// - A: a thumbnail job (NotIfPreviouslyFailed) is refused with error 5 and draws nothing,
+    ///   not even the cover; the tile shows the error overlay; export fails the same way. Open
+    ///   goes ahead (requestOpenDocument passes PotentiallyUnstable): the PageSelection load is
+    ///   refused silently, the view's Unconditional load succeeds, the marker goes and the
+    ///   error clears.
+    /// - B: no load before the open, so PageSelection's load emits error 5: the view stays
+    ///   closed and unableToViewDialog shows, while the Unconditional load still clears it.
+    ///   The next open works.
+    #[test]
+    fn a_crash_marker_refuses_background_loads_until_the_book_is_opened() {
+        const A: &str = "6f0d6a6e-0000-4000-8000-0000000000e1";
+        const B: &str = "6f0d6a6e-0000-4000-8000-0000000000e2";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-crashmarker-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in [A, B] {
+            let c = serde_json::json!({"fileType": "epub", "formatVersion": 1, "pageCount": 1, "pages": ["p"], "redirectionPageMap": [0]});
+            std::fs::write(dir.join(format!("{id}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+            std::fs::write(dir.join(format!("{id}.metadata")), br#"{"visibleName":"b","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+            std::fs::write(dir.join(format!("{id}.pdf")), crate::pdf::tests::square_pdf()).unwrap();
+            std::fs::write(dir.join(format!("{id}.pdf.temp")), b"").unwrap();
+        }
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        let (ma, mb) = (dir.join(format!("{A}.pdf.temp")), dir.join(format!("{B}.pdf.temp")));
+        use crate::docload::{LoadErrorType, load_error};
+
+        let e = crate::thumbs::generate(&crate::scene::Doc::open(&dir, A), 0).unwrap_err().to_string();
+        assert!(e.starts_with("no document renderer!"), "{e}");
+        assert!(!dir.join(format!("{A}.thumbnails")).exists());
+        assert!(ma.exists());
+        assert_eq!(load_error(&dir, A), Some(LoadErrorType::PotentiallyUnstable));
+        let ea = app.entries.iter().find(|e| e.id == A).unwrap().clone();
+        assert!(app.library.covers.borrow().load_error(&ea));
+        let req = ExportReq { id: A.into(), name: "b".into(), dir: dir.clone(), format: crate::export::Format::Pdf, target: dir.join("out.pdf"), pages: Vec::new(), password: None, keep: false, held: Default::default() };
+        let e = req.run(&mut |_| true).unwrap_err().to_string();
+        assert!(e.starts_with("Failed to get document renderer while exporting.."), "{e}");
+        app.open_document(&ctx, A, None);
+        assert!(app.document.is_some(), "PotentiallyUnstable opens");
+        assert!(app.dialog.is_none());
+        assert!(!ma.exists());
+        assert_eq!(load_error(&dir, A), None);
+        assert!(!app.library.covers.borrow().load_error(&ea));
+
+        app.release_document();
+        app.document = None;
+        app.open_document(&ctx, B, None);
+        assert!(app.document.is_none());
+        assert_eq!(app.dialog, Some(Dialog::UnableToView(LoadErrorType::PotentiallyUnstable)));
+        assert_eq!(LoadErrorType::PotentiallyUnstable.description(), "Something seems to be wrong. Please try to restart.");
+        assert!(!mb.exists());
+        assert_eq!(load_error(&dir, B), None);
+        app.dialog = None;
+        app.open_document(&ctx, B, None);
+        assert!(app.document.is_some());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The worker's deferred thumbnails (DocumentWorker +0x6f8): an added page joins the set,

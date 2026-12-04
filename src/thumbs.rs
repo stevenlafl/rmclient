@@ -58,6 +58,16 @@ pub(crate) fn scaled(w: usize, h: usize, tw: usize, th: usize, expand: bool) -> 
 /// antialiased path; the smooth scale is a box filter. Root text bounds do not count as content
 /// yet (no root text layout of its rect).
 pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
+    // The GenerateThumbnail job first needs the document's renderer (processJob, job types
+    // above 0xf: ensureDocumentRendererAvailable with NotIfPreviouslyFailed, 0x14056715a); with
+    // none it logs "no document renderer!" and draws nothing, cover included. APPROX: an
+    // initialize that fails does not stop the job here, since rmclient's failures there are
+    // mostly port gaps; the drawing below meets them again.
+    match crate::docload::ensure(&doc.dir, &doc.id, doc.is_epub, crate::docload::LoadType::NotIfPreviouslyFailed) {
+        Err(crate::docload::Failure::Init(e)) => log::debug!("renderer of {}: {e:#}", doc.id),
+        Err(e) => anyhow::bail!("no document renderer! ({e})"),
+        Ok(()) => {}
+    }
     // An EPUB's page 0 is the book's cover image when it has one; any failure is logged and the
     // page is drawn as usual (FUN_14055d170 before the branches, documentworker.cpp).
     if doc.is_epub && index == 0 {
