@@ -2388,7 +2388,16 @@ pub enum Status {
     /// progressCounts changed during a run.
     Progress(Counts),
     Done(Outcome),
-    Failed(String),
+    /// The run's rmsync::Status (status_code) and syncStatusChanged's detail. The app's detail
+    /// is the reason its highest failure was set with (setFailure FUN_1401ce2c0, +0x3d8);
+    /// rmclient's is its own error text (APPROX).
+    Failed { status: u8, detail: String },
+}
+
+/// rmsync::Status's value for a name (the table at 0x141005ce0, docs/traces/library.md 7).
+pub fn status_code(name: &str) -> u8 {
+    const NAMES: [&str; 10] = ["Syncing", "Success", "Aborted", "CommunicationError", "DiskError", "UpdateRequired", "LibraryError", "AuthenticationError", "NetworkError", "DiskFull"];
+    NAMES.iter().position(|n| *n == name).unwrap_or(6) as u8
 }
 
 /// The app's sync driver, download side: a full sync at start (login and startup request one),
@@ -2428,6 +2437,7 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
             Ok(o) if o.sync_again => Some(Request { logout: false, entries: o.again_entries.clone() }),
             _ => None,
         };
+        let code = status_code(status_name(&r));
         match r {
             Ok(o) => {
                 log::info!(
@@ -2438,7 +2448,7 @@ pub async fn service(mut api: Api, dir: PathBuf, mut kicks: tokio::sync::mpsc::U
             }
             Err(e) => {
                 log::warn!("sync failed: {e:#}");
-                status(Status::Failed(format!("{e:#}")));
+                status(Status::Failed { status: code, detail: format!("{e:#}") });
             }
         }
         // A resolved conflict asks for an entry sync at once (onEntryUpdate, FUN_140137620).

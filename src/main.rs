@@ -164,7 +164,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
                         sev.send(engine::Event::InactiveEntries(o.inactive.clone())).ok();
                         engine::SyncState::Done
                     }
-                    rmclient::sync::Status::Failed(_) => engine::SyncState::Failed,
+                    rmclient::sync::Status::Failed { status, detail } => engine::SyncState::Failed { status: *status, detail: detail.clone() },
                 };
                 sev.send(engine::Event::Sync(st)).ok();
             };

@@ -20,6 +20,8 @@ pub enum Request {
     RefreshToken,
     /// PlatformApp.logout() (the Screen Share stop is part of stopping the engine).
     Logout,
+    /// The sync checker's internet check (Api::internet_check).
+    InternetCheck,
 }
 
 /// What Authentication tells the UI.
@@ -34,6 +36,8 @@ pub enum Event {
     UserToken(String),
     /// loggedInChanged on log out, asked for or after a 401/403 on user/new.
     LoggedOut,
+    /// The internet check's reply.
+    InternetCheck(Result<(), Option<u8>>),
 }
 
 /// Starts (Some) or stops (None) the Screen Share engine.
@@ -89,6 +93,10 @@ pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver
                 Some(Request::Login(code)) => a.legacy_login(&code).await,
                 Some(Request::RefreshToken) => a.refresh_auth_token().await,
                 Some(Request::Logout) => a.logout().await,
+                Some(Request::InternetCheck) => {
+                    let r = a.api.internet_check().await;
+                    a.events.send(Event::InternetCheck(r)).ok();
+                }
                 None => break,
             },
             // AuthProvider invokes refreshAuthToken queued on Authentication (FUN_140073ea0,

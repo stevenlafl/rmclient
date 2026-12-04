@@ -18,6 +18,7 @@ mod palette;
 mod recovery;
 mod screenshare;
 mod sheets;
+mod checker;
 mod update;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -320,6 +321,8 @@ pub struct App {
     client_edit: bool,
     /// egui's input time at the last frame, for timers started outside a frame's input.
     ui_time: f64,
+    /// DocumentSync.syncChecker (Settings, Cloud, Check sync).
+    checker: checker::Checker,
     /// LibraryHelpers deletedItems and its deletedItemsTimer.
     deleted_items: u32,
     deleted_window_until: f64,
@@ -445,6 +448,7 @@ impl App {
             name: String::new(),
             client_edit: false,
             ui_time: 0.0,
+            checker: Default::default(),
             deleted_items: 0,
             deleted_window_until: 0.0,
             paper: crate::store::load_settings().paper_size(),
@@ -880,6 +884,39 @@ impl App {
 
     /// A full sync request (setProtocolFlag leaving Limited, FUN_140137ec0 "full sync
     /// requested").
+    /// CheckSyncDialog's button: onDevice = false, then startCheck with its four tests. The
+    /// http manager's link state is not modelled (LinkProvider, docs/traces/handwriting.md), so
+    /// rmclient counts as online, as the app does without a reachability backend. The sync
+    /// helper exists while the sync service runs (logged in); the library is ready once its
+    /// folder is set.
+    fn start_check(&mut self) {
+        self.checker.on_device = false;
+        let inputs = checker::Inputs {
+            online: true,
+            token: !self.user_id.is_empty(),
+            sync: self.sync_kick.as_ref().is_some_and(|k| k.lock().unwrap().is_some()),
+            library: self.library_dir.is_some(),
+        };
+        if self.checker.start(&inputs) == checker::Do::InternetCheck
+            && let Some(tx) = &self.requests
+        {
+            tx.send(crate::auth::Request::InternetCheck).ok();
+        }
+    }
+
+    /// The checker's syncStatusChanged and progressCounts connections.
+    fn checker_sync(&mut self, s: &crate::engine::SyncState, _now: f64) {
+        use crate::engine::SyncState;
+        match s {
+            SyncState::Syncing => self.checker.sync_status(0, ""),
+            SyncState::Done => self.checker.sync_status(1, ""),
+            SyncState::Failed { status, detail } => self.checker.sync_status(*status, detail),
+            // progressCounts only change while a run's phase is set, so its state reads
+            // "Syncing" or "Syncing (throttled)".
+            SyncState::Progress(c) => self.checker.progress(if c.throttled { "Syncing (throttled)" } else { "Syncing" }, c.transferred, c.scheduled),
+        }
+    }
+
     fn request_full_sync(&self) {
         log::info!("full sync requested");
         if let Some(tx) = self.sync_kick.as_ref().and_then(|k| k.lock().unwrap().clone()) {
@@ -1058,6 +1095,15 @@ impl App {
                     }
                     // parseScopes on every new user token (featuretoggles.cpp).
                     self.client_edit = t.client_edit();
+                }
+            }
+            AuthEvent::InternetCheck(r) => {
+                let now = ctx.input(|i| i.time);
+                if self.checker.internet_reply(r, now) == checker::Do::RequestSync {
+                    self.request_full_sync();
+                }
+                if let Some(t) = self.checker.due() {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64((t - now).max(0.0)));
                 }
             }
             AuthEvent::LoggedOut => {
@@ -1402,13 +1448,14 @@ impl App {
             Event::InactiveEntries(ids) => self.inactivity.finished(&ids),
             Event::Sync(s) => {
                 let now = ctx.input(|i| i.time);
-                self.library.sync_status(s, now);
+                self.checker_sync(&s, now);
                 // LibraryHelpers.qml:65: syncStatusChanged with status > 2 shows "Unable to
                 // sync" for 10000 ms. rmsync::Status 3-9 are the failures; 2 (Aborted) is not,
                 // and rmclient never aborts a run (docs/traces/library.md 7).
-                if s == crate::engine::SyncState::Failed {
+                if matches!(s, crate::engine::SyncState::Failed { status: 3.., .. }) {
                     self.toast(ctx, "Unable to sync", 10.0);
                 }
+                self.library.sync_status(s, now);
             }
             Event::ServerAvailable => {
                 // main.qml: on serverAvailableChanged while not active, hide the disconnect
@@ -1492,6 +1539,14 @@ impl App {
         if hook.as_deref() == Some("settings") {
             self.auto_open = None;
             self.settings.show();
+        } else if hook.as_deref() == Some("check-sync") {
+            // Settings, Cloud, Check sync, once the user token is in (startCheck tests it).
+            if !self.user_id.is_empty() {
+                self.auto_open = None;
+                self.settings.show();
+                self.settings.stack.push(sheets::Page::Cloud);
+                self.start_check();
+            }
         } else if hook.as_deref() == Some("new-notebook") {
             self.auto_open = None;
             self.run(&ctx, A::CreateNew);
@@ -2480,6 +2535,7 @@ impl App {
             hwc_language: &self.hwc_language.clone(),
             paper: self.paper,
             windows_fonts: &self.windows_fonts.clone(),
+            checker: &self.checker,
         };
         if let Some(d) = self.windows_fonts_pick.lock().unwrap().take() {
             self.windows_fonts = d.to_string_lossy().into_owned();
@@ -2563,6 +2619,7 @@ impl App {
                 sheets::Out::RestartTutorial => log::info!("onboarding: not built yet"),
                 sheets::Out::DiscoverDevice => self.recovery.discover(ui.ctx()),
                 sheets::Out::Todo(what) => log::info!("{what}: not built yet"),
+                sheets::Out::CheckSync => self.start_check(),
                 sheets::Out::PickWindowsFonts => {
                     let (slot, ctx) = (self.windows_fonts_pick.clone(), ui.ctx().clone());
                     std::thread::spawn(move || {
@@ -2910,6 +2967,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.ui_time = ui.input(|i| i.time);
+        self.checker.tick(self.ui_time);
         let ctx = ui.ctx().clone();
         self_screenshot(&ctx, &mut self.frames);
         self.take_drop(&ctx);

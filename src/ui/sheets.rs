@@ -19,6 +19,8 @@ pub enum Out {
     DiscoverDevice,
     /// Not built yet; the name says what.
     Todo(&'static str),
+    /// CheckSyncDialog's button: onDevice = false, then startCheck().
+    CheckSync,
     /// Pick the Windows fonts folder (rmclient only, see the General page).
     PickWindowsFonts,
 }
@@ -109,6 +111,8 @@ pub struct Values<'a> {
     pub paper: (u32, u32),
     /// store::Settings::windows_fonts, empty when unset.
     pub windows_fonts: &'a str,
+    /// DocumentSync.syncChecker.
+    pub checker: &'a super::checker::Checker,
 }
 
 /// The settings panel: a stack of pages over the content area (GeneralSettings at the bottom).
@@ -217,9 +221,17 @@ impl Settings {
                 }
             }
             Page::Cloud => {
-                ui.label(RichText::new("Check if your application is syncing:").size(16.0).color(pal().dark));
-                if ui.button("Check sync").clicked() {
-                    out.push(Out::Todo("sync checker (dialogs.md 4.5)"));
+                // CheckSyncDialog.qml: spacing 32 on desktop.
+                let c = v.checker;
+                let line = if c.error() { "There was an issue with your last sync. Click 'Check sync' to try again." } else { "Check if your application is syncing:" };
+                ui.label(RichText::new(line).size(16.0).color(pal().dark));
+                ui.add_space(32.0);
+                if !c.running() && ui.button("Check sync").clicked() {
+                    out.push(Out::CheckSync);
+                }
+                if !c.status.text.is_empty() {
+                    ui.add_space(32.0);
+                    status_box(ui, c.status.icon, &c.status.text, &c.status.detail);
                 }
             }
             Page::PaperWidth => {
@@ -331,6 +343,38 @@ fn info_box(ui: &mut egui::Ui, title: &str, message: &str) {
             ui.label(RichText::new(title).size(16.0).strong().color(pal().dark));
         }
         ui.label(RichText::new(message).size(14.0).color(pal().dark));
+    });
+}
+
+/// InfoMessage with an icon (24, gray1), the message, and below a 2 px gray5 rule the
+/// description when there is one (dialogs.md 4.10).
+fn status_box(ui: &mut egui::Ui, icon: &str, message: &str, description: &str) {
+    egui::Frame::new().fill(pal().gray6).corner_radius(4.0).inner_margin(egui::Margin::symmetric(25, 16)).show(ui, |ui| {
+        ui.set_width(ui.available_width().min(575.0));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let px = (24.0 * ui.ctx().pixels_per_point()).round() as u32;
+            let tex = ui.ctx().memory_mut(|m| m.data.get_temp::<egui::TextureHandle>(egui::Id::unique(("ark-icon", icon, px))));
+            let tex = tex.or_else(|| {
+                let pm = crate::images::ark_icon(icon, px, pal().dark.to_array())?;
+                let img = egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], pm.data());
+                let t = ui.ctx().load_texture(format!("ark-icon-{icon}"), img, egui::TextureOptions::LINEAR);
+                ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique(("ark-icon", icon, px)), t.clone()));
+                Some(t)
+            });
+            if let Some(t) = tex {
+                ui.image((t.id(), Vec2::splat(24.0)));
+            }
+            ui.label(RichText::new(message).size(14.0).color(pal().dark));
+        });
+        if !description.is_empty() {
+            ui.add_space(14.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), egui::Sense::hover());
+            // gray5 is not in the palette; the divider colour stands in (APPROX).
+            ui.painter().rect_filled(r, 0.0, pal().divider);
+            ui.add_space(14.0);
+            ui.label(RichText::new(description).size(14.0).color(pal().dark));
+        }
     });
 }
 
@@ -641,9 +685,17 @@ mod tests {
 
     /// Every text the General page draws.
     fn general_texts(v: &Values) -> Vec<String> {
+        page_texts(v, Page::General)
+    }
+
+    /// Every text a page draws.
+    fn page_texts(v: &Values, page: Page) -> Vec<String> {
         let ctx = egui::Context::default();
         let mut s = Settings::default();
         s.show();
+        if page != Page::General {
+            s.stack.push(page);
+        }
         let (mut paper, mut hwc) = (v.paper, String::new());
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
             s.ui(ui, v, &mut paper, &mut hwc);
@@ -659,9 +711,29 @@ mod tests {
         texts
     }
 
+    /// CheckSyncDialog: the lead line follows `error`, the button hides while running, the
+    /// InfoMessage shows the status text and detail.
+    #[test]
+    fn the_cloud_page_follows_the_checker() {
+        let mut c = crate::ui::checker::Checker::default();
+        fn v(c: &crate::ui::checker::Checker) -> Values<'_> {
+            Values { email: "", subscribed: false, logged_in: true, client_edit: true, language: "English", hwc_language: "en_US", paper: (1404, 1872), windows_fonts: "", checker: c }
+        }
+        let t = page_texts(&v(&c), Page::Cloud);
+        assert!(t.iter().any(|x| x == "Check if your application is syncing:") && t.iter().any(|x| x == "Check sync"), "{t:?}");
+        c.sync_status(8, "timed out");
+        let t = page_texts(&v(&c), Page::Cloud);
+        assert!(t.iter().any(|x| x == "There was an issue with your last sync. Click 'Check sync' to try again."), "{t:?}");
+        assert!(t.iter().any(|x| x == crate::ui::checker::long_text(8)) && t.iter().any(|x| x == "timed out"), "{t:?}");
+        c.sync_status(0, "");
+        let t = page_texts(&v(&c), Page::Cloud);
+        assert!(!t.iter().any(|x| x == "Check sync") && t.iter().any(|x| x == "Syncing..."), "running hides the button: {t:?}");
+    }
+
     #[test]
     fn the_windows_fonts_setting_appears() {
-        let mut v = Values { email: "", subscribed: false, logged_in: true, client_edit: true, language: "English", hwc_language: "en_US", paper: (1404, 1872), windows_fonts: "" };
+        let c = crate::ui::checker::Checker::default();
+        let mut v = Values { email: "", subscribed: false, logged_in: true, client_edit: true, language: "English", hwc_language: "en_US", paper: (1404, 1872), windows_fonts: "", checker: &c };
         let t = general_texts(&v);
         assert!(t.iter().any(|x| x == "Windows fonts") && t.iter().any(|x| x == "Not set"), "{t:?}");
         v.windows_fonts = "/fonts/here";

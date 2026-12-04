@@ -87,13 +87,14 @@ pub enum Event {
     Converted(crate::hwc::job::Outcome),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SyncState {
     Syncing,
     /// progressCounts changed.
     Progress(crate::sync::Counts),
     Done,
-    Failed,
+    /// syncStatusChanged with a failure: the rmsync::Status and the detail.
+    Failed { status: u8, detail: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -354,6 +354,26 @@ impl Api {
         Ok(Url::parse(&format!("https://{}", self.webapp.as_ref().unwrap()))?)
     }
 
+    /// The sync checker's internet check (checkInternetConnection FUN_140152bc0): an
+    /// unauthenticated GET of the gateway's `/discovery/v1/endpoints`. Ok when the reply has a
+    /// status outside 400-599 (FUN_14030b3c0); otherwise the reply's http::Error, None for a
+    /// 4xx or 5xx, which carries none.
+    pub async fn internet_check(&self) -> std::result::Result<(), Option<u8>> {
+        let mut u = self.gateway();
+        u.set_path("/discovery/v1/endpoints");
+        if let Err(e) = self.check(&u) {
+            log::warn!("{e:#}");
+            return Err(Some(10));
+        }
+        match self.exchange(|| self.http.get(u.clone())).await {
+            Ok(r) if r.incomplete => Err(Some(5)),
+            Ok(r) if redirect_refused(r.status) => Err(Some(3)),
+            Ok(r) if (400..600).contains(&r.status) => Err(None),
+            Ok(_) => Ok(()),
+            Err(e) => Err(Some(net_error(&e.into()))),
+        }
+    }
+
     /// Pair with a one-time code from the account page, as the Windows app. Returns the device
     /// token.
     pub async fn pair(&mut self, code: &str) -> Result<String> {
@@ -724,6 +744,37 @@ impl Notification {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sync checker's internet check: any status outside 400-599 passes; a 4xx or 5xx
+    /// fails with no http::Error; no server is a transport error (10). (A 5xx is retried by the
+    /// Manager first, sync-cloud.md row 13, so it is left out here.)
+    #[tokio::test]
+    async fn internet_check_reads_the_status_class() {
+        async fn serve(status: &'static str) -> Url {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+            tokio::spawn(async move {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).await.unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                assert!(head.starts_with("GET /discovery/v1/endpoints "), "{head}");
+                assert!(!head.to_lowercase().contains("authorization"), "unauthenticated: {head}");
+                c.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}").as_bytes()).await.unwrap();
+            });
+            url
+        }
+        for (status, want) in [("200 OK", Ok(())), ("304 Not Modified", Ok(())), ("404 Not Found", Err(None))] {
+            let a = Api::new(Cloud::Bench(serve(status).await), "d".into(), None).unwrap();
+            assert_eq!(a.internet_check().await, want, "{status}");
+        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+        drop(l);
+        let a = Api::new(Cloud::Bench(dead), "d".into(), None).unwrap();
+        assert_eq!(a.internet_check().await, Err(Some(10)));
+    }
 
     /// FUN_140309410's switch, case by case.
     #[test]

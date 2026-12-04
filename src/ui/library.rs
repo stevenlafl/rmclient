@@ -1169,9 +1169,9 @@ impl Library {
                 self.sync_counts = c;
                 self.sync_state_set = true;
             }
-            SyncState::Done | SyncState::Failed => {
+            SyncState::Done | SyncState::Failed { .. } => {
                 self.syncing = false;
-                self.sync_failed = s == SyncState::Failed;
+                self.sync_failed = matches!(s, SyncState::Failed { .. });
                 // The phase goes back to 0 at the end of a run (FUN_1401cf860): state "".
                 self.sync_state_set = false;
                 if now >= self.sync_delay_until {
@@ -1789,7 +1789,7 @@ mod tests {
         assert_eq!(text(&l, 71.0), None, "progress 0: no message");
         l.sync_status(Syncing, 80.0);
         l.sync_status(Progress(Counts { progress: 0.5, ..Default::default() }), 81.0);
-        l.sync_status(Failed, 110.0);
+        l.sync_status(Failed { status: 3, detail: String::new() }, 110.0);
         assert_eq!(text(&l, 111.0), None, "a failed run: no message");
     }
 

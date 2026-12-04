@@ -263,7 +263,7 @@ async fn next_done(srx: &mut tokio::sync::mpsc::UnboundedReceiver<rmclient::sync
         loop {
             match srx.recv().await.unwrap() {
                 Status::Done(o) => return (o, counts),
-                Status::Failed(e) => panic!("{e}"),
+                Status::Failed { detail, .. } => panic!("{detail}"),
                 Status::Syncing => counts.clear(),
                 Status::Progress(c) => counts.push(c),
             }
