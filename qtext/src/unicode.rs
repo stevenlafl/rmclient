@@ -171,6 +171,37 @@ pub mod lb {
     pub const BK: u8 = 50;
 }
 
+static CASES: &[u8] = include_bytes!("../data/case.bin");
+static SPECIAL_CASE: &[u8] = include_bytes!("../data/special_case.bin");
+
+/// convertCase_helper (qchar.cpp:1596-1608): which is 0 LowerCase, 1 UpperCase, 2 TitleCase,
+/// 3 CaseFold. A special mapping is taken only when it is a single unit; otherwise the
+/// character stays.
+fn convert_case(ucs4: u32, which: usize) -> u32 {
+    if ucs4 > 0x10ffff {
+        return ucs4;
+    }
+    let k = 2 * (4 * properties(ucs4).case_index as usize + which);
+    let v = i16::from_le_bytes([CASES[k], CASES[k + 1]]);
+    let (special, diff) = (v & 1 != 0, (v >> 1) as i32);
+    if special {
+        let unit = |i: usize| u16::from_le_bytes([SPECIAL_CASE[2 * i], SPECIAL_CASE[2 * i + 1]]) as u32;
+        let at = diff as usize;
+        return if unit(at) == 1 { unit(at + 1) } else { ucs4 };
+    }
+    (ucs4 as i32 + diff) as u32
+}
+
+/// QChar::toUpper.
+pub fn to_upper(ucs4: u32) -> u32 {
+    convert_case(ucs4, 1)
+}
+
+/// QChar::toLower.
+pub fn to_lower(ucs4: u32) -> u32 {
+    convert_case(ucs4, 0)
+}
+
 /// QChar::isSpace.
 pub fn is_space(ucs4: u32) -> bool {
     const MAX_SEPARATOR_CODEPOINT: u32 = 0x3000;
@@ -209,6 +240,14 @@ mod tests {
         assert_eq!(properties(0x4e00).east_asian_width, eaw::W);
         assert_eq!(properties(0x1f600).grapheme_break_class, gb::EXTENDED_PICTOGRAPHIC);
         assert_eq!(properties(0x10fffd).category, 12, "plane 16 private use");
+        assert_eq!((to_upper('a' as u32), to_lower('A' as u32), to_upper('A' as u32)), ('A' as u32, 'a' as u32, 'A' as u32));
+        // Simple mappings only: the sharp s and the fi ligature have no single-unit upper case.
+        assert_eq!((to_upper(0xdf), to_upper(0xfb01)), (0xdf, 0xfb01));
+        assert_eq!((to_upper(0xb5), to_upper(0x10428)), (0x39c, 0x10400), "micro, Deseret");
+        // UnicodeData gives U+1F80 the simple upper case U+1F88, but SpecialCasing a two-letter
+        // full one, which Qt's table stores as special, so QChar::toUpper keeps U+1F80.
+        assert_eq!(to_upper(0x1f80), 0x1f80);
+        assert_eq!((to_upper(0x0250), to_lower(0x2c6f)), (0x2c6f, 0x0250), "special-map entries");
         assert!(is_space(0x3000) && is_space(0xa0) && !is_space(0x200b));
         assert_eq!(surrogate_to_ucs4(0xd83d, 0xde00), 0x1f600);
         let sc = |c| properties(c).script;

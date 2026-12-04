@@ -54,7 +54,7 @@ fn main() {
     for (k, si) in script_items.iter().enumerate() {
         let end = script_items.get(k + 1).map_or(s.len(), |n| n.position);
         m = db.multi_for(&spec, si.script).expect("font");
-        items.push(shape_text(&s, si, end - si.position, &mut db, m).expect("shape"));
+        items.push(shape_text(&s, si, end - si.position, &mut db, m, m, Default::default()).expect("shape"));
     }
     let fonts = One(db, m);
     let attrs = char_attributes(&s, opt::TEXT_ENGINE);
@@ -69,6 +69,7 @@ fn main() {
         min_width: Fixed::ZERO,
         max_width: Fixed::ZERO,
         current_max_width: Fixed::ZERO,
+        fe_cache: Default::default(),
     };
     while let Some(k) = e.create_line() {
         e.set_line_width(k, width);

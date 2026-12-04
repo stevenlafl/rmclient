@@ -36,6 +36,11 @@ pub struct Item {
     pub kind: ItemKind,
     /// Font engine identity (an index the Fonts trait understands).
     pub font: usize,
+    /// The engine QTextEngine::fontEngine returns for this item when its one-entry cache
+    /// (feCache) hits: `font`, except for a SmallCaps item. On a hit `font` there is still the
+    /// layout's own QFont(), the application font, not the item's format font, so a hit gives
+    /// the small caps of the application font (qtextengine.cpp:2423, 2462-2465, 2524-2527).
+    pub cached_font: usize,
     pub ascent: Fixed,
     pub descent: Fixed,
     pub leading: Fixed,
@@ -155,6 +160,34 @@ pub struct Engine<'a> {
     pub min_width: Fixed,
     pub max_width: Fixed,
     pub current_max_width: Fixed,
+    pub fe_cache: FontEngineCache,
+}
+
+/// QTextEngine::feCache as layout_helper sees it: the item the last fontEngine call was for, and
+/// which items have been shaped in this layout. beginLayout's invalidate empties both. Shaping an
+/// item calls fontEngine for it, so layout_helper's own call right after always hits.
+#[derive(Clone, Debug, Default)]
+pub struct FontEngineCache {
+    last: Option<usize>,
+    shaped: Vec<bool>,
+}
+
+impl FontEngineCache {
+    /// layout_helper reaching `item`: shape it if it has no glyphs yet (objects never get any,
+    /// and their shape calls no fontEngine), then fontEngine(current). Returns the engine.
+    fn reach(&mut self, items: &[Item], item: usize) -> usize {
+        if self.shaped.len() < items.len() {
+            self.shaped.resize(items.len(), false);
+        }
+        let it = &items[item];
+        if it.kind != ItemKind::Object && !self.shaped[item] {
+            self.shaped[item] = true;
+            self.last = Some(item);
+        }
+        let hit = self.last == Some(item);
+        self.last = Some(item);
+        if hit { it.cached_font } else { it.font }
+    }
 }
 
 const RIGHT_BEARING_NOT_CALCULATED: Fixed = Fixed(64);
@@ -408,9 +441,10 @@ impl Engine<'_> {
                     let cur = &self.items[new_item];
                     lbh.pos = line.from.max(cur.position);
                     end = cur.position + self.item_length(new_item);
-                    if lbh.font != Some(cur.font) {
-                        lbh.font = Some(cur.font);
-                        lbh.minimum_right_bearing = Fixed::ZERO.min(Fixed::from_real(fonts.min_right_bearing(cur.font)));
+                    let engine = self.fe_cache.reach(self.items, new_item);
+                    if lbh.font != Some(engine) {
+                        lbh.font = Some(engine);
+                        lbh.minimum_right_bearing = Fixed::ZERO.min(Fixed::from_real(fonts.min_right_bearing(engine)));
                     }
                 }
                 let it = item.unwrap();
@@ -432,7 +466,8 @@ impl Engine<'_> {
                     lbh.space.text_width += tab_width;
                     lbh.space.length += 1;
                     new_item = it + 1;
-                    let average = fonts.average_char_width(cur.font);
+                    // fontEngine for the same item again: always a cache hit.
+                    let average = fonts.average_char_width(cur.cached_font);
                     lbh.glyph_count += (tab_width / average).to_int() as i64;
                     if lbh.check_full_otherwise_extend(&mut line) {
                         break 'found;
@@ -653,6 +688,7 @@ mod tests {
             position: 0,
             kind: ItemKind::Text,
             font: 0,
+            cached_font: 0,
             ascent: Fixed::from_int(10),
             descent: Fixed::from_int(3),
             leading: Fixed::ZERO,
@@ -682,6 +718,7 @@ mod tests {
             min_width: Fixed::ZERO,
             max_width: Fixed::ZERO,
             current_max_width: Fixed::ZERO,
+            fe_cache: Default::default(),
         };
         while let Some(k) = e.create_line() {
             e.set_line_width(k, width);

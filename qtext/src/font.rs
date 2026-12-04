@@ -64,6 +64,11 @@ impl Face {
         Face::from_index(data.into(), 0)
     }
 
+    /// maxp numGlyphs.
+    pub fn num_glyphs(&self) -> u32 {
+        self.font_ref().maxp().map_or(0, |m| m.num_glyphs() as u32)
+    }
+
     /// The number of faces in a file: a collection's count, else 1.
     pub fn count(data: &[u8]) -> Result<u32, read_fonts::ReadError> {
         Ok(match read_fonts::FileRef::new(data)? {

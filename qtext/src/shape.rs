@@ -6,9 +6,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 //
 // Refused rather than approximated: a character no registered font has, unless FontDb::complete
-// says the registered fonts are all there are (Qt then shows the matched font's notdef glyph),
-// and the Lowercase/Uppercase/SmallCaps item flags. Letter and word
-// spacing are not applied yet.
+// says the registered fonts are all there are (Qt then shows the matched font's notdef glyph).
 
 use crate::fixed::Fixed;
 use crate::font::Engine;
@@ -28,12 +26,35 @@ pub enum Unsupported {
     Shaping(usize),
     /// Loading a fallback engine failed.
     Font(crate::fontdb::Unsupported),
-    /// An item that needs case conversion.
+    /// A cased item holding a high surrogate with no low one after it: Qt leaves that unit of
+    /// its cased copy uninitialised (qtextengine.cpp:1383-1394).
     Case,
 }
 
 #[derive(PartialEq, Eq)]
 pub struct CodePoint(pub u32);
+
+/// The font's letter and word spacing as shapeText reads them (QFontPrivate letterSpacing,
+/// letterSpacingIsAbsolute, wordSpacing). The dpi scaling of absolute spacing is a no-op: a
+/// document's fonts have the default dpi.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spacing {
+    pub letter: Fixed,
+    pub letter_absolute: bool,
+    pub word: Fixed,
+}
+
+impl Spacing {
+    pub fn of(spec: &crate::fontdb::FontSpec) -> Spacing {
+        let (absolute, letter) = spec.letter_spacing.map_or((false, 0.0), |(t, v)| (t == 1, v));
+        Spacing { letter: Fixed::from_real(letter), letter_absolute: absolute, word: Fixed::from_real(spec.word_spacing) }
+    }
+}
+
+/// QFontEngine::scriptRequiresOpenType: Syriac to Sinhala, Khmer and N'Ko.
+fn script_requires_open_type(script: u8) -> bool {
+    (9..=20).contains(&script) || script == 32 || script == 66
+}
 
 impl std::fmt::Debug for CodePoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -128,16 +149,47 @@ fn map_engines(s: &[u16], start: usize, end: usize, db: &mut FontDb, multi: usiz
 /// QTextEngine::shapeText for a text item: returns the item with its glyph layout. `s` is the
 /// whole block string; the item covers s[si.position..si.position + len]. `multi` is the item's
 /// QFontEngineMulti (FontDb::multi_for); a glyph from fallback slot x carries x in its high byte.
-pub fn shape_text(s: &[u16], si: &ScriptItem, len: usize, db: &mut FontDb, multi: usize) -> Result<Item, Unsupported> {
-    if si.flags != Flags::None && si.flags <= Flags::SmallCaps {
-        return Err(Unsupported::Case);
-    }
-    let start = si.position;
+/// `height_multi` is the engine fontEngine reads the item's ascent, descent and leading from:
+/// `multi` itself, except for a SmallCaps item, which is shaped with the small caps font's engine
+/// (`multi`) but measured with the font's own (qtextengine.cpp:2524-2541).
+#[allow(clippy::too_many_arguments)]
+pub fn shape_text(s: &[u16], si: &ScriptItem, len: usize, db: &mut FontDb, multi: usize, height_multi: usize, spacing: Spacing) -> Result<Item, Unsupported> {
+    let position = si.position;
+    // A Lowercase, Uppercase or SmallCaps item is shaped from its case-converted copy alone, so
+    // HarfBuzz sees no context around it (qtextengine.cpp:1378-1403).
+    let cased: Vec<u16>;
+    let (s, start) = if si.flags != Flags::None && si.flags <= Flags::SmallCaps {
+        let item = &s[position..position + len];
+        let conv = |c: u32| if si.flags == Flags::Lowercase { u::to_lower(c) } else { u::to_upper(c) };
+        let mut out = vec![0u16; len];
+        let mut i = 0;
+        while i < len {
+            let c = item[i] as u32;
+            if u::is_high_surrogate(c) && i + 1 < len {
+                let low = item[i + 1] as u32;
+                if !u::is_low_surrogate(low) {
+                    return Err(Unsupported::Case);
+                }
+                // The high half never changes in simple casing.
+                out[i] = c as u16;
+                i += 1;
+                let up = conv(u::surrogate_to_ucs4(c, low));
+                out[i] = (0xdc00 + ((up - 0x10000) & 0x3ff)) as u16;
+            } else {
+                out[i] = conv(c) as u16;
+            }
+            i += 1;
+        }
+        cased = out;
+        (&cased[..], 0)
+    } else {
+        (s, position)
+    };
     let end = start + len;
     let slots = map_engines(s, start, end, db, multi)?;
     // The item boundaries: a new run wherever the engine changes, and the item's height metrics
     // the maximum over the engines used.
-    let e0 = db.engine(db.multi_engine0(multi));
+    let e0 = db.engine(db.multi_engine0(height_multi));
     let (mut ascent, mut descent, mut leading) = (e0.ascent(), e0.descent(), e0.leading());
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for (k, &x) in slots.iter().enumerate() {
@@ -160,13 +212,15 @@ pub fn shape_text(s: &[u16], si: &ScriptItem, len: usize, db: &mut FontDb, multi
     for (r, &(run_start, x)) in runs.iter().enumerate() {
         let run_end = runs.get(r + 1).map_or(end, |n| n.0);
         let engine = db.engine(db.multi_engine(multi, x).expect("loaded"));
-        shape_run(s, si, start, run_start, run_end, engine, x, &mut glyphs, &mut advances, &mut cluster_start, &mut dont_print, &mut log_clusters)?;
+        shape_run(s, si, start, run_start, run_end, engine, x, spacing.letter != Fixed::ZERO, &mut glyphs, &mut advances, &mut cluster_start, &mut dont_print, &mut log_clusters)?;
     }
+    apply_spacing(s, si, start, len, spacing, &mut advances, &cluster_start, &log_clusters);
     let width = advances.iter().zip(&dont_print).fold(Fixed::ZERO, |w, (a, d)| if *d { w } else { w + *a });
     Ok(Item {
-        position: start,
+        position,
         kind: if si.flags == Flags::LineOrParagraphSeparator { ItemKind::LineOrParagraphSeparator } else { ItemKind::Text },
         font: multi,
+        cached_font: multi,
         ascent,
         descent,
         leading,
@@ -191,6 +245,7 @@ fn shape_run(
     end: usize,
     engine: &Engine,
     slot: usize,
+    has_letter_spacing: bool,
     glyphs: &mut Vec<u32>,
     advances: &mut Vec<Fixed>,
     cluster_start: &mut Vec<bool>,
@@ -237,7 +292,14 @@ fn shape_run(
     let px = Fixed::from_real(engine.pixel_size).0;
     let funcs = QtFuncs(engine);
     let font = ShaperFont::new(&engine.face.hb).with_scale_separate(px, -px).with_font_funcs(Some(&funcs));
-    let features = [Feature::new(Tag::new(b"kern"), 1, ..)];
+    // Kerning stays on; letter spacing turns ligatures off unless the script needs OpenType
+    // (qtextengine.cpp:1673-1691).
+    let mut features = vec![Feature::new(Tag::new(b"kern"), 1, ..)];
+    if has_letter_spacing && !script_requires_open_type(si.script) {
+        for t in [b"liga", b"clig", b"dlig", b"hlig"] {
+            features.push(Feature::new(Tag::new(t), 0, ..));
+        }
+    }
     harfrust::shape(&font, &mut buffer, ShapeOptions::new().features(&features)).map_err(|_| Unsupported::Shaping(start))?;
     // HB_DIRECTION_IS_BACKWARD: Qt keeps glyphs in logical order (qtextengine.cpp:1712-1713).
     if si.bidi_level % 2 == 1 {
@@ -300,6 +362,62 @@ fn shape_run(
         }
     }
     Ok(())
+}
+
+/// shapeText's letter and word spacing (qtextengine.cpp:1562-1597). Letter spacing widens the
+/// last glyph of each cluster; word spacing widens the last glyph of each run of space clusters,
+/// found the way qt_getJustificationOpportunities marks Justification_Space and Arabic_Space
+/// (a cluster whose first character isSpace, in any script but Tibetan, Kana, Bopomofo and Han).
+#[allow(clippy::too_many_arguments)]
+fn apply_spacing(s: &[u16], si: &ScriptItem, start: usize, len: usize, sp: Spacing, advances: &mut [Fixed], cluster_start: &[bool], log_clusters: &[u16]) {
+    let n = advances.len();
+    if n == 0 {
+        return;
+    }
+    let widen = |a: &mut Fixed| {
+        if sp.letter_absolute {
+            *a = *a + sp.letter;
+        } else {
+            *a = *a + ((sp.letter - Fixed::from_int(100)) * *a).div_int(100);
+        }
+    };
+    if sp.letter != Fixed::ZERO {
+        for i in 1..n {
+            if cluster_start[i] {
+                widen(&mut advances[i - 1]);
+            }
+        }
+        widen(&mut advances[n - 1]);
+    }
+    if sp.word != Fixed::ZERO {
+        let space_counts = !matches!(si.script, 23 | 34..=37);
+        let mut space = vec![false; n];
+        let mut str_pos = 0;
+        while str_pos < len {
+            let mut glyph_pos = log_clusters[str_pos] as usize;
+            let (c, _) = code_point(&s[..start + len], start + str_pos);
+            loop {
+                str_pos += 1;
+                if str_pos >= len || log_clusters[str_pos] as usize != glyph_pos {
+                    break;
+                }
+            }
+            loop {
+                glyph_pos += 1;
+                if glyph_pos >= n || cluster_start[glyph_pos] {
+                    break;
+                }
+            }
+            glyph_pos -= 1;
+            // isLetterOrNumber and isSpace never both hold, so only isSpace decides.
+            space[glyph_pos] = space_counts && u::is_space(c);
+        }
+        for i in 0..n {
+            if space[i] && (i + 1 == n || !space[i + 1]) {
+                advances[i] = advances[i] + sp.word;
+            }
+        }
+    }
 }
 
 /// applyVisibilityRules.

@@ -71,6 +71,7 @@ pub struct DocumentLayout {
 }
 
 /// QTextLayoutStruct.
+#[derive(Clone)]
 struct LayoutStruct {
     x_left: Fixed,
     x_right: Fixed,
@@ -95,6 +96,8 @@ struct LayoutStruct {
 #[derive(Clone, Copy, Debug)]
 struct FloatInfo {
     object: i32,
+    /// The block whose object character the float is (markFrames reads its position).
+    block: usize,
     left: bool,
     width: Fixed,
     height: Fixed,
@@ -323,9 +326,13 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize, rtl: bo
             Flags::Object => {
                 let f = b.ranges.iter().find(|(st, len, _)| si.position >= *st && si.position < st + len).map(|r| &r.2);
                 let prev_lc = items.last().and_then(|it: &Item| it.log_clusters.last().copied()).unwrap_or(0);
-                let (mut item, float) = inline_object(doc, f, si.position, prev_lc).map_err(|w| Unsupported::Feature(index, w))?;
+                let (mut item, mut float) = inline_object(doc, f, si.position, prev_lc).map_err(|w| Unsupported::Feature(index, w))?;
+                if let Some(fl) = float.as_mut() {
+                    fl.block = index;
+                }
                 // layout_helper reads the object item's font engine too (its minRightBearing).
                 item.font = db.multi_for(&resolve_font(f.unwrap_or(&b.char_format), &doc.default_font), si.script).map_err(Unsupported::Font)?;
+                item.cached_font = item.font;
                 items.push(item);
                 floats.push(float);
                 continue;
@@ -341,7 +348,22 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize, rtl: bo
             return Err(Unsupported::Feature(index, "superscript or subscript"));
         }
         let m = db.multi_for(&spec, si.script).map_err(Unsupported::Font)?;
-        items.push(shape_text(s, si, end - si.position, db, m).map_err(Unsupported::Shape)?);
+        let shaping = if si.flags == Flags::SmallCaps { db.multi_for(&spec.small_caps(), si.script).map_err(Unsupported::Font)? } else { m };
+        let mut item = shape_text(s, si, end - si.position, db, shaping, m, shape::Spacing::of(&spec)).map_err(Unsupported::Shape)?;
+        if si.flags == Flags::SmallCaps {
+            let c = db.multi_for(&FontDb::app_font().small_caps(), si.script).map_err(Unsupported::Font)?;
+            // On a cache hit layout_helper measures this item's glyph ids in the application
+            // font (Item::cached_font). An id that font lacks makes DirectWrite's design metrics
+            // undefined (Wine's FT_Load_Glyph fails and leaves them uninitialised,
+            // dlls/dwrite/freetype.c:207-240), and a fallback glyph would be looked up in the
+            // application font's own fallback list; neither can be matched.
+            let n = db.engine(db.multi_engine0(c)).face.num_glyphs();
+            if item.glyphs.iter().any(|&g| g >> 24 != 0 || g >= n) {
+                return Err(Unsupported::Feature(index, "small caps glyph outside the application font"));
+            }
+            item.cached_font = c;
+        }
+        items.push(item);
         floats.push(None);
     }
     Ok((items, script_items.iter().map(|si| (si.position, si.script)).collect(), floats))
@@ -401,6 +423,7 @@ fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_c
         0 => None,
         1 | 2 => Some(FloatInfo {
             object: f.int(prop::OBJECT_INDEX),
+            block: 0,
             left: position_kind == 1,
             width: Fixed::from_real(w),
             height: Fixed::from_real(h),
@@ -416,6 +439,7 @@ fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_c
         position,
         kind: ItemKind::Object,
         font: 0,
+        cached_font: 0,
         ascent: Fixed::from_real(h),
         descent: Fixed::ZERO,
         // QScriptItem's constructor sets leading to QFixed(-1), and resizeInlineObject never
@@ -598,8 +622,34 @@ fn adjacent_edge(e: usize) -> usize {
     (e + 2) % 4
 }
 
+/// QCheckPoint: where QTextDocumentLayout can resume laying out the root frame.
+#[derive(Clone, Copy, Debug)]
+struct CheckPoint {
+    y: Fixed,
+    frame_y: Fixed,
+    position: i64,
+    minimum_width: Fixed,
+    maximum_width: Fixed,
+    contents_width: Fixed,
+}
+
+/// The lazy layout state (QTextDocumentLayoutPrivate checkPoints, currentLazyLayoutPosition,
+/// lazyLayoutStepSize) and the doLayout call in progress: its layoutFrom and whether the root
+/// frame's layoutStruct has fullLayout.
+struct Lazy {
+    checkpoints: Vec<CheckPoint>,
+    /// currentLazyLayoutPosition; -1 once the whole document is laid out.
+    current: i64,
+    step: i64,
+    from: i64,
+    full: bool,
+}
+
 struct Layouter<'a> {
     doc: &'a Document,
+    /// Each block's QTextBlock::position, and each table's firstPosition.
+    block_pos: Vec<i64>,
+    table_pos: Vec<i64>,
     db: &'a mut FontDb,
     tables: Vec<Table>,
     td: Vec<TableData>,
@@ -742,13 +792,72 @@ impl Layouter<'_> {
     }
 
     /// layoutFlow. `width` is 0 for the root frame and the cell's width in a cell.
-    fn layout_flow(&mut self, items: &[Child], ls: &mut LayoutStruct, width: Fixed) -> Result<(), Unsupported> {
+    fn item_pos(&self, item: Child) -> i64 {
+        match item {
+            Child::Block(i) => self.block_pos[i],
+            Child::Table(t) => self.table_pos[t],
+        }
+    }
+
+    /// layoutFlow. `lazy` is Some for the root frame, which keeps checkpoints, resumes from one
+    /// and stops once a step's worth of the document is laid out (qtextdocumentlayout.cpp
+    /// 3075-3150, 3365-3388).
+    fn layout_flow(&mut self, items: &[Child], ls: &mut LayoutStruct, width: Fixed, mut lazy: Option<&mut Lazy>) -> Result<(), Unsupported> {
         let doc = self.doc;
         let mut previous: Option<Child> = None;
         let mut maximum_block_width = Fixed::ZERO;
-        for (k, &item) in items.iter().enumerate() {
+        let mut start = 0;
+        if let Some(lz) = lazy.as_deref_mut() {
+            let mut redo = lz.full || lz.checkpoints.is_empty();
+            if !redo {
+                // lower_bound on positionInFrame, then the checkpoint before it.
+                match lz.checkpoints.iter().position(|c| c.position >= lz.from) {
+                    Some(mut k) => {
+                        k = k.saturating_sub(1);
+                        let c = lz.checkpoints[k];
+                        ls.y = c.y;
+                        ls.frame_y = c.frame_y;
+                        ls.minimum_width = c.minimum_width;
+                        ls.maximum_width = c.maximum_width;
+                        ls.contents_width = c.contents_width;
+                        if ls.page_height > Fixed::ZERO {
+                            // currentPage divides with QFixed's rounding, so a y within 1/128 of a
+                            // page above a page break counts as the next page.
+                            ls.page_bottom = ls.page_height.mul_int(ls.current_page() + 1) - ls.page_bottom_margin;
+                        }
+                        // frameIteratorForTextPosition: the child that holds the position.
+                        start = items.iter().rposition(|&it| self.item_pos(it) <= c.position).unwrap_or(0);
+                        lz.checkpoints.truncate(k + 1);
+                        if k != 0 && start > 0 {
+                            previous = Some(items[start - 1]);
+                        }
+                    }
+                    None => redo = true,
+                }
+            }
+            if redo {
+                lz.checkpoints.clear();
+                lz.checkpoints.push(CheckPoint { y: ls.y, frame_y: ls.frame_y, position: 0, minimum_width: ls.minimum_width, maximum_width: ls.maximum_width, contents_width: ls.contents_width });
+            }
+        }
+        let mut stopped = false;
+        for (k, &item) in items.iter().enumerate().skip(start) {
             if ls.absolute_y() >= FIXED_MAX {
                 break;
+            }
+            if let Some(lz) = lazy.as_deref_mut() {
+                let doc_pos = self.item_pos(item);
+                let last = lz.checkpoints.last().expect("a checkpoint");
+                if (ls.y - last.y).abs() > Fixed::from_int(2000) {
+                    let (left, right) = ls.float_margins(ls.y);
+                    if left == ls.x_left && right == ls.x_right {
+                        lz.checkpoints.push(CheckPoint { y: ls.y, frame_y: ls.frame_y, position: doc_pos, minimum_width: ls.minimum_width, maximum_width: ls.maximum_width, contents_width: ls.contents_width });
+                        if lz.current != -1 && doc_pos > lz.current + lz.step {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                }
             }
             match item {
                 Child::Table(t) => {
@@ -807,7 +916,16 @@ impl Layouter<'_> {
                         Some(Child::Block(j)) => Some(&doc.blocks[j].format),
                         _ => None,
                     };
-                    let mut l = layout_block(doc, i, b, previous_format, ls, self.db, self.wrap)?;
+                    // A block before layoutFrom keeps its lines and is only moved, unless it would
+                    // now cross a page boundary (layoutBlock's relayout condition).
+                    let moved = match (lazy.as_deref(), &self.out[i]) {
+                        (Some(lz), Some(old)) if !lz.full && self.block_pos[i] + b.text.len() as i64 + 1 <= lz.from => move_block(doc, b, previous_format, ls, old),
+                        _ => None,
+                    };
+                    let mut l = match moved {
+                        Some(l) => l,
+                        None => layout_block(doc, i, b, previous_format, ls, self.db, self.wrap)?,
+                    };
                     let next_is_table = matches!(items.get(k + 1), Some(Child::Table(_)));
                     if next_is_table && b.text.is_empty() && !bf.has(prop::BLOCK_TRAILING_HORIZONTAL_RULER_WIDTH) && !bf.has(prop::BACKGROUND_BRUSH) {
                         // isEmptyBlockBeforeTable: hide it in the table's border.
@@ -845,6 +963,14 @@ impl Layouter<'_> {
                 }
             }
             previous = Some(item);
+        }
+        if let Some(lz) = lazy {
+            if stopped {
+                lz.current = lz.checkpoints.last().expect("a checkpoint").position;
+            } else {
+                lz.current = -1;
+                lz.checkpoints.push(CheckPoint { y: ls.y, frame_y: Fixed::ZERO, position: i64::MAX, minimum_width: ls.minimum_width, maximum_width: ls.maximum_width, contents_width: ls.contents_width });
+            }
         }
         if ls.maximum_width == FIXED_MAX && maximum_block_width > Fixed::ZERO {
             ls.maximum_width = maximum_block_width;
@@ -947,7 +1073,7 @@ impl Layouter<'_> {
         let page_top = ls.page_height.mul_int(current_page) + ls.page_top_margin - ls.frame_y;
         ls.y = ls.y.max(page_top);
         let items = std::mem::take(&mut self.tables[t].cells[cell].items);
-        let r = self.layout_flow(&items, &mut ls, width);
+        let r = self.layout_flow(&items, &mut ls, width, None);
         self.tables[t].cells[cell].items = items;
         r?;
         Ok(ls)
@@ -1371,7 +1497,22 @@ pub struct FrameRect {
 pub fn layout(doc: &Document, db: &mut FontDb) -> Result<DocumentLayout, Unsupported> {
     let (root_items, tables, owners) = frame_tree(doc)?;
     let n = tables.len();
-    let mut lo = Layouter { doc, db, tables, td: vec![TableData::default(); n], root: FrameData::default(), out: vec![None; doc.blocks.len()], wrap: WrapMode::WrapAtWordBoundaryOrAnywhere };
+    let mut block_pos = Vec::with_capacity(doc.blocks.len());
+    let mut p = 0i64;
+    for b in &doc.blocks {
+        block_pos.push(p);
+        p += b.text.len() as i64 + 1;
+    }
+    // A table's firstPosition is its first cell's first block: the first block inside it.
+    let mut table_pos = vec![i64::MAX; n];
+    for (i, owner) in owners.iter().enumerate() {
+        let mut o = owner.map(|(t, _)| t);
+        while let Some(t) = o {
+            table_pos[t] = table_pos[t].min(block_pos[i]);
+            o = tables[t].parent.map(|(pt, _)| pt);
+        }
+    }
+    let mut lo = Layouter { doc, block_pos, table_pos, db, tables, td: vec![TableData::default(); n], root: FrameData::default(), out: vec![None; doc.blocks.len()], wrap: WrapMode::WrapAtWordBoundaryOrAnywhere };
 
     let ff = &doc.root_frame;
     // layoutFrame(root): width is the page width (QTextLength variable), height -1.
@@ -1399,7 +1540,32 @@ pub fn layout(doc: &Document, db: &mut FontDb) -> Result<DocumentLayout, Unsuppo
     let current_page = if ls.page_height == Fixed::ZERO { 0 } else { (ls.frame_y / ls.page_height).truncate() };
     ls.page_bottom = ls.page_height * Fixed::from_int(current_page + 1) - ls.page_bottom_margin;
 
-    lo.layout_flow(&root_items, &mut ls, Fixed::ZERO)?;
+    // The layout object is created at pageCount (the app calls nothing before it that makes one):
+    // setLayout's documentChanged(0, 0, length) runs layoutStep, one step of 1000 positions, and
+    // pageCount's ensureLayoutFinished then lays out the rest in steps of 2000, each doLayout
+    // resuming from the checkpoint before the last (qtextdocumentlayout.cpp 3759-3800, 3991-4023).
+    // Only the first call has fullLayout: the root frame's margins and width are unchanged after.
+    let fresh = ls.clone();
+    let mut lz = Lazy { checkpoints: vec![], current: 0, step: 1000, from: 0, full: true };
+    let mut floats: Vec<FloatFrame> = vec![];
+    for target in [1000, i64::MAX] {
+        while lz.current != -1 && lz.current < target {
+            lz.from = lz.current;
+            ls = fresh.clone();
+            // markFrames: float frames at or after layoutFrom are dirty until positioned again.
+            for f in &mut floats {
+                if lo.block_pos[f.info.block] >= lz.from {
+                    f.layout_dirty = true;
+                }
+            }
+            ls.floats = std::mem::take(&mut floats);
+            lo.layout_flow(&root_items, &mut ls, Fixed::ZERO, Some(&mut lz))?;
+            floats = std::mem::take(&mut ls.floats);
+            lz.full = false;
+        }
+        lz.step = 2000;
+    }
+    ls.floats = floats;
 
     let height = ls.y + border + padding + bm;
     let page_count = if doc.page_height < 0.0 { 1 } else { (height.to_real() / doc.page_height).ceil() as i32 };
@@ -1420,8 +1586,11 @@ pub fn layout(doc: &Document, db: &mut FontDb) -> Result<DocumentLayout, Unsuppo
 
 /// getLineHeightParams: (lineAdjustment, lineBreakHeight, lineHeight, lineBottom).
 fn line_height_params(bf: &Format, l: &line::ScriptLine) -> (Fixed, Fixed, Fixed, Fixed) {
-    let height = l.height().ceil().to_real();
-    let (ascent, descent, leading) = (l.ascent.to_real(), l.descent.to_real(), l.leading.to_real());
+    height_params(bf, l.height().ceil().to_real(), l.ascent.to_real(), l.descent.to_real(), l.leading.to_real())
+}
+
+/// getLineHeightParams on a line already laid out: its height (ceiled), ascent, descent, leading.
+fn height_params(bf: &Format, height: f64, ascent: f64, descent: f64, leading: f64) -> (Fixed, Fixed, Fixed, Fixed) {
     let raw_height = (ascent + descent + leading).ceil();
     let line_height = Fixed::from_real(bf.line_height(raw_height, 1.0));
     let line_bottom = Fixed::from_real(bf.line_height(height, 1.0));
@@ -1433,6 +1602,68 @@ fn line_height_params(bf: &Format, l: &line::ScriptLine) -> (Fixed, Fixed, Fixed
         crate::format::line_height::MINIMUM => (Fixed::from_real(height) - line_height, line_bottom, line_height, line_bottom),
         _ => (Fixed::ZERO, Fixed::from_real(height), line_height, line_bottom),
     }
+}
+
+/// layoutBlock's other branch, for a block laid out in an earlier step that lies before
+/// layoutFrom: its lines keep their breaks and x and are moved down the page, each checked once
+/// against the page bottom (qtextdocumentlayout.cpp 3590-3611). None, with ls untouched, when
+/// its old bounding rect would now cross the page bottom: Qt then lays it out again.
+fn move_block(doc: &Document, b: &Block, previous: Option<&Format>, ls: &mut LayoutStruct, old: &BlockLayout) -> Option<BlockLayout> {
+    let bf = &b.format;
+    let orig_y = ls.y;
+    if let Some(p) = previous {
+        let margin = bf.double(prop::BLOCK_TOP_MARGIN).max(p.double(prop::BLOCK_BOTTOM_MARGIN));
+        ls.y = ls.y + Fixed::from_real(margin);
+    }
+    // QTextLayout::boundingRect's height: line tops to line bottoms, a line's height being
+    // ascent + descent + max(leading, 0) (leading is included in a document's layouts).
+    let mut ymin = FIXED_MAX;
+    let mut ymax = Fixed::ZERO - FIXED_MAX;
+    for l in &old.lines {
+        let y = Fixed::from_real(l.y - old.y);
+        ymin = ymin.min(y);
+        ymax = ymax.max(y + Fixed::from_real(l.ascent) + Fixed::from_real(l.descent) + Fixed::from_real(l.leading).max(Fixed::ZERO));
+    }
+    let height = if old.lines.is_empty() { Fixed::ZERO } else { ymax - ymin };
+    if ls.page_height != FIXED_MAX && ls.absolute_y() + Fixed::from_real(height.to_real()) > ls.page_bottom {
+        ls.y = orig_y;
+        return None;
+    }
+    let mut indent = bf.int(prop::BLOCK_INDENT) as f64;
+    if let Some(list) = doc.object_for_format(bf) {
+        indent += list.int(prop::LIST_INDENT) as f64;
+    }
+    let indent = if indent == 0.0 { Fixed::ZERO } else { Fixed::from_real(indent * doc.indent_width) };
+    let rtl = text_direction(b);
+    let total_left = Fixed::from_real(bf.double(prop::BLOCK_LEFT_MARGIN)) + if rtl { Fixed::ZERO } else { indent };
+    let total_right = Fixed::from_real(bf.double(prop::BLOCK_RIGHT_MARGIN)) + if rtl { indent } else { Fixed::ZERO };
+    let pos = (ls.x_left.to_real(), ls.y.to_real());
+    let mut bottom = Fixed::ZERO;
+    let mut lines = Vec::with_capacity(old.lines.len());
+    for l in &old.lines {
+        ls.contents_width = ls.contents_width.max(Fixed::from_real(l.x + l.natural_text_width) + total_right);
+        let (adj, break_height, line_height, line_bottom) = height_params(bf, l.height, l.ascent, l.descent, l.leading);
+        let mut nl = l.clone();
+        if ls.page_height != FIXED_MAX {
+            if ls.absolute_y() + break_height > ls.page_bottom {
+                ls.new_page();
+            }
+            nl.y = (ls.y - adj).to_real();
+        } else {
+            nl.y = pos.1 + (l.y - old.y);
+        }
+        lines.push(nl);
+        bottom = ls.y + line_bottom;
+        ls.y = ls.y + line_height;
+    }
+    ls.y = ls.y.max(bottom);
+    let margins = total_left + total_right;
+    ls.minimum_width = ls.minimum_width.max(Fixed::from_real(old.min_width) + margins);
+    let max_w = Fixed::from_real(old.max_width) + margins;
+    if max_w > Fixed::ZERO {
+        ls.maximum_width = if ls.maximum_width == FIXED_MAX { max_w } else { ls.maximum_width.max(max_w) };
+    }
+    Some(BlockLayout { x: pos.0, y: pos.1, lines, min_width: old.min_width, max_width: old.max_width, rect: (0.0, 0.0) })
 }
 
 fn layout_block(
@@ -1485,6 +1716,7 @@ fn layout_block(
         min_width: Fixed::ZERO,
         max_width: Fixed::ZERO,
         current_max_width: Fixed::ZERO,
+        fe_cache: Default::default(),
     };
 
     let cy = ls.y;

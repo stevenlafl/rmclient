@@ -52,6 +52,18 @@ impl FontSpec {
         }
     }
 
+    /// QFontPrivate::smallCapsFontPrivate (qfont.cpp:286-300): the same font at 70%, a point
+    /// size scaled as is, a pixel size rounded to the nearest whole pixel.
+    pub fn small_caps(&self) -> FontSpec {
+        let mut f = self.clone();
+        if self.point_size > 0.0 {
+            f.point_size = self.point_size * 0.7;
+        } else {
+            f.pixel_size = (self.pixel_size * 7 + 5) / 10;
+        }
+        f
+    }
+
     /// The pixel size the engine is built at. QFontDatabasePrivate::load converts points at the
     /// logical 96 dpi, to two decimals, then rounds to a whole pixel (qfontdatabase.cpp:2838-2841).
     pub fn engine_pixel_size(&self) -> f64 {
@@ -133,8 +145,6 @@ pub enum Unsupported {
     /// No registered family matches; Qt would look in the system fonts.
     Family(Vec<String>),
     Platform,
-    /// Qt would scale the font engine: letter or word spacing, capitalization.
-    Spacing,
 }
 
 /// QWindowsFontDatabaseBase::familyForStyleHint(AnyStyle) (qwindowsfontdatabasebase.cpp:942-963).
@@ -285,9 +295,6 @@ impl FontDb {
     pub fn engine_for(&mut self, spec: &FontSpec) -> Result<usize, Unsupported> {
         if self.platform != Platform::Wine {
             return Err(Unsupported::Platform);
-        }
-        if spec.capitalization != 0 || spec.letter_spacing.is_some() || spec.word_spacing != 0.0 {
-            return Err(Unsupported::Spacing);
         }
         // QFontDatabasePrivate::load and findFont (qfontdatabase.cpp:2635-2905): the first family,
         // then the rest of the list as fallBackFamilies, then the DirectWrite fallbacks, whose
