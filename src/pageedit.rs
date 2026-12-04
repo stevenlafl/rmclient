@@ -275,7 +275,7 @@ pub fn template_for_page(lib: &Library, id: &str, index: usize) -> String {
     }
 }
 
-/// hasContentsOnPage (FUN_14065fbf0, docs/traces/new-notebook.md 5): the page's `.rm` exists;
+/// hasContentsOnPage (FUN_14065fbf0, docs/traces/new-notebook.md 4): the page's `.rm` exists;
 /// else, with the view's scene held, the scene content test FUN_1408a6a30 (root text with
 /// items, or anything in the scene tree); else false. A page the open view never loaded
 /// (status None, which the app counts as content) is not told apart here.
@@ -662,6 +662,26 @@ mod tests {
     fn hello() -> Vec<crate::hwc::Block> {
         let w = crate::hwc::Word { rect: crate::hwc::Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, text: "Hello".into(), brk: false };
         vec![crate::hwc::Block { kind: crate::hwc::Kind::Paragraph, lines: vec![vec![w]] }]
+    }
+
+    /// hasContentsOnPage: a page file counts; a held scene counts only with items or root
+    /// text, so a blank page held after a Quick sheet stamp is empty.
+    #[test]
+    fn contents_on_page_need_a_file_or_a_scene_with_something_in_it() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        std::fs::remove_file(t.0.join("D").join("C.rm")).unwrap();
+        let none = Held::new();
+        assert!(has_contents_on_page(&lib, "D", 0, &none));
+        assert!(!has_contents_on_page(&lib, "D", 2, &none), "no file, no worker");
+        assert!(!has_contents_on_page(&lib, "D", 3, &none), "no such page");
+        let held = |b: Vec<u8>| Held::from([("C".to_string(), b)]);
+        assert!(!has_contents_on_page(&lib, "D", 2, &held(blank_page(&author, LAYER_1))));
+        assert!(!has_contents_on_page(&lib, "D", 2, &held(blank_page_layout(&author, LAYER_1, (954, 1696), 1))));
+        let text = crate::hwc::apply::converted_page(&author, LAYER_1, DEFAULT_PAPER, 1, &hello()).unwrap();
+        assert!(has_contents_on_page(&lib, "D", 2, &held(text)));
+        let strokes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rm/Lines_v2.rm")).unwrap();
+        assert!(has_contents_on_page(&lib, "D", 2, &held(strokes)));
     }
 
     #[test]

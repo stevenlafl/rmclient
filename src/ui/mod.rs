@@ -1764,15 +1764,16 @@ impl App {
                     let (id, page) = (doc.id.clone(), doc.current);
                     let author = self.author;
                     self.local_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, &id, page));
-                    // clearDocumentAndWorker stops the upload timer and sets
-                    // linesStoredTriggersUpload back to true; DocumentLockManagerTask's execute
-                    // then completes the deferred work: the stores, whose pageStored handler
-                    // now requests the upload itself, and the thumbnails (a page only viewed
-                    // gets none).
+                    // clearDocumentAndWorker stops the upload timer and queues a
+                    // DocumentLockManagerTask, which locks the entry and marks it
+                    // store-on-unlock; its execute completes the deferred work (the stores,
+                    // which request nothing while +0x51 is set, and the thumbnails; a page only
+                    // viewed gets none), and its unlock runs storeChangesAndUpload: one upload
+                    // request per close (document-open.md 4).
                     let deferred = self.take_deferred();
-                    let stored = self.flush_stores();
+                    self.flush_stores();
                     self.document = None;
-                    if !stored.is_empty() {
+                    if self.writable {
                         self.request_upload(&id);
                     }
                     for i in deferred {
@@ -2115,10 +2116,14 @@ impl App {
     /// and the deferred thumbnails drawn. The upload request follows the store, as at close.
     fn release_document(&mut self) {
         let Some(id) = self.document.as_ref().map(|d| d.id.clone()) else { return };
-        let stored = self.flush_stores();
+        self.flush_stores();
         self.flush_deferred_now();
         self.document = None;
-        if !stored.is_empty() {
+        // clearDocumentAndWorker's DocumentLockManagerTask (FUN_1406d1f60) locks the entry and
+        // marks it store-on-unlock; its destructor's unlock runs storeChangesAndUpload. So every
+        // close requests one upload, and the line stores it waits for request none of their own
+        // (+0x51 is set). document-open.md 4.
+        if self.writable {
             self.request_upload(&id);
         }
     }
@@ -2184,7 +2189,7 @@ impl App {
         }
     }
 
-    /// LibraryHelpers.createNewQuicksheet (new-notebook.md 5): the quick sheets document, made
+    /// LibraryHelpers.createNewQuicksheet (new-notebook.md 4): the quick sheets document, made
     /// when there is none; a page added at its end when its last page has contents, else (one
     /// page) its paper size stamped; then openNotebookInEditMode.
     fn create_quicksheet(&mut self, ctx: &egui::Context) {
@@ -3346,7 +3351,8 @@ mod tests {
         }
         assert!(app.document.is_none(), "closed");
         assert!(rm(&p2).exists());
-        // close's setLastOpenedPage requests nothing; the one request is the line store's.
+        // close's setLastOpenedPage and its line store request nothing; the one request is
+        // the lock manager task's.
         assert_eq!(uploads(&mut krx), 1);
         // Quitting with a page held stores it too.
         app.open_document(&ctx, D, None);
@@ -3424,8 +3430,8 @@ mod tests {
         app.document_timers(&ctx, due);
         assert_eq!(std::fs::read(&rm).unwrap(), crate::pageedit::blank_page(&app.author, "Layer 1"));
         assert_eq!(uploads(&mut krx), 0, "a store while open waits for the lock manager");
-        // Close: setLastOpenedPage writes 0 and names the page, requesting nothing; the close
-        // stops the lock manager's timer and stores nothing new, so nothing is requested.
+        // Close: setLastOpenedPage writes 0 and names the page, requesting nothing; the lock
+        // manager task's unlock requests the one upload.
         let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
         for events in [vec![], vec![esc]] {
             ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
@@ -3434,7 +3440,7 @@ mod tests {
         assert_eq!(meta()["lastOpenedPage"].as_i64(), Some(0));
         let c: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.content"))).unwrap()).unwrap();
         assert_eq!(c["cPages"]["lastOpened"]["value"], page.as_str());
-        assert_eq!(uploads(&mut krx), 0, "the page stored while open waits for the entry's next upload");
+        assert_eq!(uploads(&mut krx), 1, "every close requests one upload");
         // A stored Settings.paperSize other than 1404 x 1872 stamps the first page.
         app.paper = (954, 1696);
         app.create_notebook(&ctx, "Small", "", -1);
@@ -3445,7 +3451,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// createNewQuicksheet (docs/traces/new-notebook.md 5). With none: createDocument "Quick
+    /// createNewQuicksheet (docs/traces/new-notebook.md 4). With none: createDocument "Quick
     /// sheets" in the root (cover -1), then the stamp task on page 0, setLastOpenedPage, the
     /// Blank task, the view: three upload requests, the page held stamped with
     /// Settings.paperSize and deferred. Once its page is stored, the next press adds a page at
