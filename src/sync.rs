@@ -33,7 +33,7 @@ const RETRY_AFTER_MAX: u64 = 180;
 /// shouldRetry stops once the transaction's count (+0x180) reaches 4 (FUN_14031f770).
 const MAX_RETRIES: u32 = 4;
 /// FUN_14031c600's base delays for retries 1 to 4 (0x140ff55f0), in ms.
-const RETRY_BASE_MS: [u64; 4] = [500, 3000, 10000, 30000];
+pub(crate) const RETRY_BASE_MS: [u64; 4] = [500, 3000, 10000, 30000];
 /// handleRedirect FUN_14031ef20 pushes each Location onto a list that starts empty and follows
 /// only while the list holds at most 4 (cmp $0x4 at 0x14031f0c1), so the 5th redirect fails.
 const MAX_REDIRECTS: u32 = 4;
@@ -68,8 +68,13 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn ok(&self) -> bool {
+    pub fn ok(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// The body as text (QString::fromUtf8).
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
     }
 
     /// The error id: the reply's JSON `type` with the 36-character prefix stripped.
@@ -145,10 +150,6 @@ pub struct Session {
     http2_off: std::sync::atomic::AtomicBool,
     /// The rate-limited state's deadline (sync+0x448, set while +0x450 is on).
     limited_until: std::sync::Mutex<Option<std::time::Instant>>,
-    /// http::Manager +0x140: per host, the time before which no request to it goes out. A
-    /// retry pushes it to the later of it and now, plus the retry delay; addTransaction
-    /// (FUN_1402f3330) holds every new request to that host until then.
-    host_holds: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 /// The process's Session.
@@ -159,7 +160,7 @@ pub fn session() -> std::sync::Arc<Session> {
 
 impl Default for Session {
     fn default() -> Self {
-        Self { limit: DEFAULT_JOBS.into(), running: 0.into(), wake: tokio::sync::Notify::new(), http2_off: false.into(), limited_until: None.into(), host_holds: Default::default() }
+        Self { limit: DEFAULT_JOBS.into(), running: 0.into(), wake: tokio::sync::Notify::new(), http2_off: false.into(), limited_until: None.into() }
     }
 }
 
@@ -279,10 +280,15 @@ impl Session {
 /// authenticated request was redirected (ExpiredToken goes back to the original URL then).
 /// Returns the delay and whether it is the ExpiredToken case. docs/traces/sync-cloud.md row 13.
 pub fn retry_delay(retries: u32, reader: bool, reply: &Reply, redirected: bool) -> Option<(Duration, bool)> {
+    retry_delay_with(&RETRY_BASE_MS, retries, reader, reply, redirected)
+}
+
+/// retry_delay with a given base table (tests shorten it).
+pub(crate) fn retry_delay_with(base: &[u64; 4], retries: u32, reader: bool, reply: &Reply, redirected: bool) -> Option<(Duration, bool)> {
     if retries >= MAX_RETRIES {
         return None;
     }
-    let table = || Duration::from_millis(retry_base(retries + 1, jitter()));
+    let table = || Duration::from_millis(retry_base(base, retries + 1, jitter()));
     if reply.incomplete {
         // "Failure during successful response, retry" unless a reader takes the body.
         return (!reader).then(|| (table(), false));
@@ -290,8 +296,8 @@ pub fn retry_delay(retries: u32, reader: bool, reply: &Reply, redirected: bool) 
     if reply.ok() {
         return None;
     }
-    match reply.headers.get("retry-after").map(|v| v.as_bytes()) {
-        Some(v) => match std::str::from_utf8(v).ok().and_then(|s| s.parse::<i32>().ok()) {
+    match reply.headers.get("retry-after").map(|v| v.as_bytes()).filter(|v| !v.is_empty()) {
+        Some(v) => match std::str::from_utf8(v).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
             Some(n) => {
                 let n = (n.max(2)) as u64;
                 (n <= RETRY_AFTER_MAX).then(|| (Duration::from_secs(n), false))
@@ -308,8 +314,8 @@ pub fn retry_delay(retries: u32, reader: bool, reply: &Reply, redirected: bool) 
 }
 
 /// FUN_14031c600: retry n's base plus up to 10% of it, `r` in [0, 1).
-fn retry_base(n: u32, r: f64) -> u64 {
-    let base = RETRY_BASE_MS[(n.max(1) as usize - 1).min(3)];
+fn retry_base(table: &[u64; 4], n: u32, r: f64) -> u64 {
+    let base = table[(n.max(1) as usize - 1).min(3)];
     base + (r * 0.1 * base as f64) as u64
 }
 
@@ -346,6 +352,8 @@ pub struct Transport {
     auth: tokio::sync::Mutex<Api>,
     /// The sync service's network settings.
     pub session: std::sync::Arc<Session>,
+    /// The Api's http::Manager: host holds and the retry table.
+    manager: std::sync::Arc<crate::api::Manager>,
     /// rm-sync-id: a fresh QUuid per run, WithoutBraces (setupBatch FUN_1401cb8f0 passes 1).
     pub sync_id: String,
     /// rm-batch-number: 0 for the first batch (setupBatch creates the id when it is 0).
@@ -372,7 +380,7 @@ impl Transport {
     }
 
     pub fn with_session(api: Api, session: std::sync::Arc<Session>) -> Result<Self> {
-        Ok(Self { http: session.http_client()?, cloud: api.cloud.clone(), auth: tokio::sync::Mutex::new(api), session, sync_id: uuid::Uuid::new_v4().to_string(), batch: 0 })
+        Ok(Self { http: session.http_client()?, cloud: api.cloud.clone(), manager: api.manager.clone(), auth: tokio::sync::Mutex::new(api), session, sync_id: uuid::Uuid::new_v4().to_string(), batch: 0 })
     }
 
     /// A new client after disableHTTP2 changed, which also drops the connection cache, as the
@@ -428,17 +436,10 @@ impl Transport {
         let mut url = api.gateway();
         url.set_path("/sync/reports/v1");
         api.check(&url).ok()?;
-        let r = self.http.post(url).bearer_auth(token).header("content-type", "application/json").body(body).send().await;
+        // http::Client::send (FUN_1402549a0, syncreport.cpp), so the Manager retries it.
+        let r = crate::api::exchange(&self.http, &self.manager, || self.http.post(url.clone()).bearer_auth(&token).header("content-type", "application/json").body(body.clone())).await;
         // Redirect mode 0: a refused 3xx is http::Error 3 with no status.
-        r.ok().map(|r| r.status().as_u16()).filter(|s| !crate::api::redirect_refused(*s))
-    }
-
-    /// Wait out the host's hold (http::Manager +0x140), if any.
-    async fn wait_host(&self, url: &Url) {
-        let until = self.session.host_holds.lock().unwrap().get(url.host_str().unwrap_or_default()).copied();
-        if let Some(t) = until {
-            tokio::time::sleep_until(t.into()).await;
-        }
+        r.ok().map(|r| r.status).filter(|s| !crate::api::redirect_refused(*s))
     }
 
     /// onTransactionResponse (FUN_1402f3cb0) for one request: send, then shouldRetry, then
@@ -453,7 +454,7 @@ impl Transport {
         // handleRedirect keeps the first URL of an authenticated request (+0x160).
         let mut original: Option<Url> = None;
         loop {
-            self.wait_host(&url).await;
+            self.manager.wait(&url).await;
             let mut rb = self
                 .http
                 .request(req.method.clone(), url.clone())
@@ -494,7 +495,7 @@ impl Transport {
             }
             let reply = Reply { status, headers, body, incomplete };
             self.session.note_reply(reply.status, &reply.headers);
-            if let Some((delay, expired)) = retry_delay(retries, req.reader, &reply, original.is_some()) {
+            if let Some((delay, expired)) = retry_delay_with(self.manager.retry_base(), retries, req.reader, &reply, original.is_some()) {
                 if expired && let Some(o) = original.take() {
                     // FUN_14031f890: back to the URL before the redirects, with auth.
                     url = o;
@@ -503,7 +504,7 @@ impl Transport {
                 }
                 retries += 1;
                 log::info!("{path}: re-scheduling because of the response status={status} in {} ms", delay.as_millis());
-                self.hold(&url, delay);
+                self.manager.hold(&url, delay);
                 continue;
             }
             if req.follow && (status == 302 || status == 303) {
@@ -518,7 +519,7 @@ impl Transport {
                 if loc.is_empty() {
                     malformed("Redirection response with missing or empty Location header".into())?;
                     retries += 1;
-                    self.hold(&url, Duration::from_millis(retry_base(retries, jitter())));
+                    self.manager.hold(&url, Duration::from_millis(retry_base(self.manager.retry_base(), retries, jitter())));
                     continue;
                 }
                 redirects += 1;
@@ -528,7 +529,7 @@ impl Transport {
                     _ => {
                         malformed(format!("Illegal redirection url {loc}"))?;
                         retries += 1;
-                        self.hold(&url, Duration::from_millis(retry_base(retries, jitter())));
+                        self.manager.hold(&url, Duration::from_millis(retry_base(self.manager.retry_base(), retries, jitter())));
                         continue;
                     }
                 };
@@ -556,15 +557,6 @@ impl Transport {
             ensure!(!crate::api::redirect_refused(status), "redirect status {status} is not followed");
             return Ok(reply);
         }
-    }
-
-    /// FUN_1402f4640 / onTransactionResponse: the host's hold becomes the later of it and now,
-    /// plus `delay`, and the retry waits for it.
-    fn hold(&self, url: &Url, delay: Duration) {
-        let mut holds = self.session.host_holds.lock().unwrap();
-        let now = std::time::Instant::now();
-        let e = holds.entry(url.host_str().unwrap_or_default().to_owned()).or_insert(now);
-        *e = (*e).max(now) + delay;
     }
 }
 
@@ -2506,35 +2498,99 @@ fn entry_files(library: &Path, id: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    /// handleRedirect follows 4 redirects; the 5th 302 fails the request.
-    #[tokio::test]
-    async fn the_fifth_redirect_fails() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// A local server answering each request with `f(index, path)` (one request per
+    /// connection), and a Transport on it with the retry table shortened to 1 ms.
+    async fn scripted(f: impl Fn(usize, &str) -> String + Send + Sync + 'static) -> (Transport, std::sync::Arc<AtomicUsize>, Url) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
         let n = count.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((mut c, _)) = l.accept().await else { return };
-                let k = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let k = n.fetch_add(1, SeqCst);
                 let mut buf = [0u8; 4096];
-                let _ = c.read(&mut buf).await;
-                let reply = format!("HTTP/1.1 302 Found\r\nlocation: http://{addr}/sync/v3/files/hop{k}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-                let _ = c.write_all(reply.as_bytes()).await;
+                let got = c.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..got]);
+                let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                let _ = c.write_all(f(k, &path).as_bytes()).await;
             }
         });
         let base = Url::parse(&format!("http://{addr}")).unwrap();
-        let mut api = Api::new(crate::api::Cloud::Bench(base), "d".into(), None).unwrap();
+        let mut api = Api::new(crate::api::Cloud::Bench(base.clone()), "d".into(), None).unwrap();
         api.set_user_token(Some(crate::api::UserToken { raw: "t".into(), exp: i32::MAX as i64, tectonic: None }));
-        let t = Transport::new(api).unwrap();
+        let api = api.with_manager(std::sync::Arc::new(crate::api::Manager::with_retry_base([1, 1, 1, 1])));
+        (Transport::new(api).unwrap(), count, base)
+    }
+
+    fn http(status: &str, headers: &str) -> String {
+        format!("HTTP/1.1 {status}\r\n{headers}content-length: 0\r\nconnection: close\r\n\r\n")
+    }
+
+    /// shouldRetry in the loop: 4 retries, 5 sends; a followed redirect resets the count; a
+    /// 302 without Location is retried while the count allows, then fails.
+    #[tokio::test]
+    async fn exchange_retries_like_the_app() {
+        let (t, n, _) = scripted(|_, _| http("503 Service Unavailable", "")).await;
+        let r = t.send(Method::GET, "/sync/v3/files/a", None, &[], None).await.unwrap();
+        assert_eq!((r.status, n.load(SeqCst)), (503, 5));
+
+        // One 302, then 503s: the redirect resets the count, so 1 + 5 sends.
+        let me = std::sync::Arc::new(std::sync::OnceLock::<Url>::new());
+        let m = me.clone();
+        let (t, n, base) = scripted(move |k, _| match k {
+            0 => http("302 Found", &format!("location: {}sync/v3/files/b2\r\n", m.get().unwrap())),
+            _ => http("503 Service Unavailable", ""),
+        })
+        .await;
+        me.set(base).unwrap();
+        let r = t.send(Method::GET, "/sync/v3/files/b", None, &[], None).await.unwrap();
+        assert_eq!((r.status, n.load(SeqCst)), (503, 6));
+
+        let (t, n, _) = scripted(|_, _| http("302 Found", "")).await;
+        let Err(e) = t.send(Method::GET, "/sync/v3/files/c", None, &[], None).await else { panic!("no Location was followed") };
+        assert!(format!("{e:#}").contains("missing or empty Location"), "{e:#}");
+        assert_eq!(n.load(SeqCst), 5);
+
+        // A broken-off body is retried, except for a reader request (blob downloads).
+        let (t, n, _) = scripted(|_, _| "HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\nshort".into()).await;
+        let r = t.send(Method::GET, "/sync/v3/files/d", None, &[], None).await.unwrap();
+        assert!(r.incomplete);
+        assert_eq!(n.load(SeqCst), 5);
+        n.store(0, SeqCst);
+        let r = t.send_with(Method::GET, "/sync/v3/files/d", None, &[], None, true).await.unwrap();
+        assert!(r.incomplete);
+        assert_eq!(n.load(SeqCst), 1);
+    }
+
+    /// A host's hold delays every request to it, and holds stack (FUN_1402f4640).
+    #[tokio::test]
+    async fn a_held_host_waits() {
+        let (t, _, base) = scripted(|_, _| http("200 OK", "")).await;
+        t.manager.hold(&base, Duration::from_millis(150));
+        t.manager.hold(&base, Duration::from_millis(150));
+        let start = std::time::Instant::now();
+        t.send(Method::GET, "/sync/v3/files/e", None, &[], None).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(300), "{:?}", start.elapsed());
+    }
+
+    /// handleRedirect follows 4 redirects; the 5th 302 fails the request.
+    #[tokio::test]
+    async fn the_fifth_redirect_fails() {
+        let addr = std::sync::Arc::new(std::sync::OnceLock::<Url>::new());
+        let a = addr.clone();
+        let (t, count, base) = scripted(move |k, _| http("302 Found", &format!("location: {}sync/v3/files/hop{k}\r\n", a.get().unwrap()))).await;
+        addr.set(base).unwrap();
         let Err(e) = t.send(Method::GET, "/sync/v3/files/abc", None, &[], None).await else { panic!("a 5th redirect was followed") };
         assert!(format!("{e:#}").contains("Maximum number of redirections"), "{e:#}");
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 5);
+        assert_eq!(count.load(SeqCst), 5);
         // check-files keeps mode 0: the first 302 already fails it.
-        count.store(0, std::sync::atomic::Ordering::SeqCst);
+        count.store(0, SeqCst);
         assert!(t.send(Method::GET, "/sync/v3/missing", None, &[], None).await.is_err());
-        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(count.load(SeqCst), 1);
     }
 
     #[test]
@@ -2563,6 +2619,9 @@ mod tests {
         assert_eq!(retry_delay(0, false, &reply(503, Some("181"), b"", false), false), None);
         // A Retry-After that is not a number: retried with the table delay.
         assert!(ms(retry_delay(0, false, &reply(404, Some("soon"), b"", false), false)).is_some_and(|d| (500..550).contains(&d)));
+        // An empty Retry-After is no header: a 404 then is not retried.
+        assert_eq!(retry_delay(0, false, &reply(404, Some(""), b"", false), false), None);
+        assert!(ms(retry_delay(0, false, &reply(503, Some(" 7 "), b"", false), false)) == Some(7000));
         // A body that breaks off after the status: retried unless a reader takes it.
         assert!(retry_delay(0, false, &reply(200, None, b"", true), false).is_some());
         assert_eq!(retry_delay(0, true, &reply(200, None, b"", true), false), None);

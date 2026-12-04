@@ -139,6 +139,89 @@ pub struct Api {
     shared: Option<tokio::sync::watch::Receiver<Option<UserToken>>>,
     /// Asks auth.rs for a new user token (AuthProvider::refreshAuthToken, FUN_140073ea0).
     refresh: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    /// The http::Manager every request goes through; clones and the sync Transport built from
+    /// this Api share it.
+    pub(crate) manager: std::sync::Arc<Manager>,
+}
+
+/// One request through `manager`, in onTransactionResponse's order (FUN_1402f3cb0): wait for
+/// the host, send, read the body, then shouldRetry (sync::retry_delay). Redirect mode 0, so a
+/// 3xx comes back to the caller, which treats it as http::Error 3 (redirect_refused). Err is a
+/// failure before any status, which is never retried.
+pub(crate) async fn exchange(http: &reqwest::Client, manager: &Manager, build: impl Fn() -> reqwest::RequestBuilder) -> reqwest::Result<crate::sync::Reply> {
+    let mut retries = 0u32;
+    loop {
+        let req = build().build()?;
+        let url = req.url().clone();
+        manager.wait(&url).await;
+        let mut r = http.execute(req).await?;
+        let status = r.status().as_u16();
+        let headers = r.headers().clone();
+        let mut body = Vec::new();
+        let mut incomplete = false;
+        loop {
+            match r.chunk().await {
+                Ok(Some(c)) => body.extend_from_slice(&c),
+                Ok(None) => break,
+                Err(e) => {
+                    log::warn!("Error during response receipt: {e}");
+                    incomplete = true;
+                    break;
+                }
+            }
+        }
+        let reply = crate::sync::Reply { status, headers, body, incomplete };
+        if let Some((delay, _)) = crate::sync::retry_delay_with(manager.retry_base(), retries, false, &reply, false) {
+            retries += 1;
+            log::info!("{}: re-scheduling because of the response status={status} in {} ms", url.path(), delay.as_millis());
+            manager.hold(&url, delay);
+            continue;
+        }
+        return Ok(reply);
+    }
+}
+
+/// The app's http::Manager state that outlives a request: the per-host holds (Manager +0x140)
+/// and the retry delays. Device, room, handwriting, discovery and sync requests all go through
+/// http::Client::send (FUN_14030f700) into one Manager; that the app builds a single Manager
+/// for them is inferred from XoApp's dependency wrapper (FUN_14009c3c0), not traced.
+pub struct Manager {
+    holds: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    retry_base_ms: [u64; 4],
+}
+
+impl Default for Manager {
+    fn default() -> Self {
+        Self::with_retry_base(crate::sync::RETRY_BASE_MS)
+    }
+}
+
+impl Manager {
+    /// A Manager with another retry table (tests shorten it to keep retries fast).
+    pub fn with_retry_base(ms: [u64; 4]) -> Self {
+        Self { holds: Default::default(), retry_base_ms: ms }
+    }
+
+    pub(crate) fn retry_base(&self) -> &[u64; 4] {
+        &self.retry_base_ms
+    }
+
+    /// addTransaction (FUN_1402f3330): wait out the host's hold, if any.
+    pub(crate) async fn wait(&self, url: &Url) {
+        let until = self.holds.lock().unwrap().get(url.host_str().unwrap_or_default()).copied();
+        if let Some(t) = until {
+            tokio::time::sleep_until(t.into()).await;
+        }
+    }
+
+    /// FUN_1402f4640: the host's hold (keyed by host alone) becomes the later of it and now,
+    /// plus `delay`; the retry goes back through addTransaction and waits for it.
+    pub(crate) fn hold(&self, url: &Url, delay: std::time::Duration) {
+        let mut holds = self.holds.lock().unwrap();
+        let now = std::time::Instant::now();
+        let e = holds.entry(url.host_str().unwrap_or_default().to_owned()).or_insert(now);
+        *e = (*e).max(now) + delay;
+    }
 }
 
 /// The Windows app's User-Agent, byte for byte (docs/screenshare-ui.md section 10). Steven's
@@ -161,12 +244,23 @@ impl Api {
         // Qt's own redirect policy is off (setRedirectPolicy(0), FUN_140329200); http's
         // handleRedirect decides, and these requests keep the Request default, mode 0.
         let http = reqwest::Client::builder().user_agent(user_agent()).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self { http, cloud, device_id, device_token, user: None, webapp: None, shared: None, refresh: None })
+        Ok(Self { http, cloud, device_id, device_token, user: None, webapp: None, shared: None, refresh: None, manager: Default::default() })
     }
 
     /// The client every Api request goes through (the app's user agent).
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    /// Use another Manager (tests pass one with short retry delays).
+    pub fn with_manager(mut self, m: std::sync::Arc<Manager>) -> Self {
+        self.manager = m;
+        self
+    }
+
+    /// One request through this Api's Manager (the free function `exchange`).
+    pub(crate) async fn exchange(&self, build: impl Fn() -> reqwest::RequestBuilder) -> reqwest::Result<crate::sync::Reply> {
+        exchange(&self.http, &self.manager, build).await
     }
 
     /// In bench mode, refuse anything but the bench's own host and port.
@@ -210,7 +304,11 @@ impl Api {
             let mut u = self.gateway();
             u.set_path("/discovery/v1/endpoints");
             self.check(&u)?;
-            let v: Value = self.http.get(u).send().await?.error_for_status()?.json().await?;
+            let r = self.exchange(|| self.http.get(u.clone())).await?;
+            ensure!(!r.incomplete, "{}", http_error_text(5));
+            ensure!(!redirect_refused(r.status), "{}", http_error_text(3));
+            ensure!(r.ok(), "discovery failed: {}", r.status);
+            let v: Value = serde_json::from_slice(&r.body)?;
             let host = v["webapp"].as_str().context("discovery reply has no webapp host")?;
             self.webapp = Some(host.to_owned());
         }
@@ -253,20 +351,12 @@ impl Api {
             return Pairing::Failed { result: LoginResult::Ok, message: format!("{e:#}") };
         }
         let body = json!({"deviceID": self.device_id, "deviceDesc": desc, "code": code, "secret": ""});
-        let (status, text, err) = match json_body(self.http.post(u), &body).send().await {
-            Ok(r) if redirect_refused(r.status().as_u16()) => (None, String::new(), Some(3)),
-            Ok(r) => {
-                let status = r.status().as_u16();
-                match r.text().await {
-                    Ok(t) => (Some(status), t, None),
-                    // A failure after the status line is http::Error 5, and setNetworkError
-                    // drops the status (FUN_14030afb0, reply.cpp; sync-cloud.md row 13).
-                    Err(e) => {
-                        log::warn!("device token reply broke off after status {status}: {e:#}");
-                        (None, String::new(), Some(5))
-                    }
-                }
-            }
+        let (status, text, err) = match self.exchange(|| json_body(self.http.post(u.clone()), &body)).await {
+            // A failure after the status line is http::Error 5, and setNetworkError drops the
+            // status (FUN_14030afb0, reply.cpp; sync-cloud.md row 13).
+            Ok(r) if r.incomplete => (None, String::new(), Some(5)),
+            Ok(r) if redirect_refused(r.status) => (None, String::new(), Some(3)),
+            Ok(r) => (Some(r.status), r.text(), None),
             Err(e) => (None, String::new(), Some(net_error(&e.into()))),
         };
         if let (Some(st), None) = (status, err)
@@ -312,11 +402,11 @@ impl Api {
         u.set_path("/token/json/2/user/new");
         self.check(&u)?;
         log::info!("POSTing user/new request");
-        let r = self.http.post(u).bearer_auth(dt).send().await?;
-        let status = r.status().as_u16();
-        ensure!(!redirect_refused(status), "{}", http_error_text(3));
-        let migrate = r.headers().contains_key("rm-migrate-auth-v2");
-        Ok((status, r.text().await?, migrate))
+        let r = self.exchange(|| self.http.post(u.clone()).bearer_auth(&dt)).await?;
+        ensure!(!r.incomplete, "{}", http_error_text(5));
+        ensure!(!redirect_refused(r.status), "{}", http_error_text(3));
+        let migrate = r.headers.contains_key("rm-migrate-auth-v2");
+        Ok((r.status, r.text(), migrate))
     }
 
     /// Authentication::logout's server half (dialogs.md 2.12): POST device/delete with the old
@@ -325,10 +415,9 @@ impl Api {
         let mut u = self.token_base().await.context("Unable to receive hostname and log out")?;
         u.set_path("/token/json/3/device/delete");
         self.check(&u)?;
-        let r = self.http.post(u).bearer_auth(device_token).send().await?;
-        let status = r.status();
-        let text = r.text().await.unwrap_or_default();
-        ensure!(status.is_success(), "Failed to logout: {status}:{text}");
+        let r = self.exchange(|| self.http.post(u.clone()).bearer_auth(device_token)).await?;
+        ensure!(!r.incomplete, "{}", http_error_text(5));
+        ensure!(r.ok(), "Failed to logout: {}:{}", r.status, r.text());
         Ok(())
     }
 
@@ -343,12 +432,12 @@ impl Api {
         let mut u = self.token_base().await?;
         u.set_path("/token/json/2/user/new");
         self.check(&u)?;
-        let r = self.http.post(u).bearer_auth(dt).send().await?;
-        let status = r.status();
-        let text = r.text().await?;
+        let r = self.exchange(|| self.http.post(u.clone()).bearer_auth(&dt)).await?;
+        ensure!(!r.incomplete, "{}", http_error_text(5));
+        let (status, text) = (r.status, r.text());
         // The CLI only reports a 401/403; the app's logout on it is in auth.rs.
-        ensure!(!matches!(status.as_u16(), 401 | 403), "device token rejected ({status}); pair again");
-        ensure!(status.is_success(), "user token request failed: {status} {text}");
+        ensure!(!matches!(status, 401 | 403), "device token rejected ({status}); pair again");
+        ensure!(r.ok(), "user token request failed: {status} {text}");
         self.user = Some(UserToken::parse(&text)?);
         Ok(self.user.as_ref().unwrap())
     }
@@ -389,13 +478,13 @@ impl Api {
         let mut u = self.gateway();
         u.set_path(&format!("/screenshare/v1{path}"));
         self.check(&u)?;
-        let r = json_body(self.http.request(method, u).bearer_auth(tok), &body).send().await?;
-        let status = r.status();
-        let text = r.text().await?;
-        if status.as_u16() == 404 {
+        let r = self.exchange(|| json_body(self.http.request(method.clone(), u.clone()).bearer_auth(&tok), &body)).await?;
+        ensure!(!r.incomplete, "{path}: {}", http_error_text(5));
+        let (status, text) = (r.status, r.text());
+        if status == 404 {
             return Err(anyhow!(NotFound(text)));
         }
-        ensure!(status.is_success(), "{path}: {status} {text}");
+        ensure!(r.ok(), "{path}: {status} {text}");
         Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({})))
     }
 
@@ -683,6 +772,31 @@ mod tests {
         let out = a.device_new("abcdefgh", "desktop-windows").await;
         assert!(matches!(&out, Pairing::Failed { result: LoginResult::Ok, message } if message == "Redirection error"), "{out:?}");
         assert!(!server.join().unwrap(), "the client followed the redirect");
+    }
+
+    /// device/new goes through the Manager: four 503s are retried, the fifth send succeeds;
+    /// a 503 that keeps coming gives up after 5 sends with the 503.
+    #[tokio::test]
+    async fn api_requests_retry_like_the_manager() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+        let server = std::thread::spawn(move || {
+            for k in 0..10 {
+                let (mut c, _) = l.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf).unwrap();
+                let reply = if k == 4 { "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\ntoken" } else { "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n" };
+                c.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let fast = std::sync::Arc::new(Manager::with_retry_base([1, 1, 1, 1]));
+        let mut a = Api::new(Cloud::Bench(base), "d".into(), None).unwrap().with_manager(fast);
+        assert!(matches!(a.device_new("abcdefgh", "desktop-windows").await, Pairing::Token(t) if t == "token"));
+        let out = a.device_new("abcdefgh", "desktop-windows").await;
+        assert!(matches!(&out, Pairing::Failed { result: LoginResult::Ok, .. }), "{out:?}");
+        server.join().unwrap();
     }
 
     #[tokio::test]

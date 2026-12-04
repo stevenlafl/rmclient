@@ -1,7 +1,8 @@
 //! Handwriting conversion against the bench's canned reply: the exact request, the three tries
-//! per task, the 401 requeue, the reply-to-error table, NoTasks and NoText
-//! (docs/traces/handwriting.md section 3, docs/traces/dialogs-shell.md row 11).
-use rmclient::api::{Api, Cloud};
+//! per task with the http Manager's own retries under each, the 401 requeue, the reply-to-error
+//! table, NoTasks and NoText (docs/traces/handwriting.md section 3, docs/traces/dialogs-shell.md
+//! row 11). The Manager's retry delays are shortened to 1 ms.
+use rmclient::api::{Api, Cloud, Manager};
 use rmclient::hwc::job::{ConvertError, Status, Task, run};
 use rmclient::hwc::{Stroke, body, line_text};
 use serde_json::{Value, json};
@@ -17,7 +18,8 @@ impl Bench {
         let base = url::Url::parse(&format!("http://{addr}")).unwrap();
         let c = reqwest::Client::new();
         let code: Value = c.post(base.join("/bench/v1/otc").unwrap()).send().await.unwrap().json().await.unwrap();
-        let mut api = Api::new(Cloud::Bench(base.clone()), "desk-1".into(), None).unwrap();
+        let fast = std::sync::Arc::new(Manager::with_retry_base([1, 1, 1, 1]));
+        let mut api = Api::new(Cloud::Bench(base.clone()), "desk-1".into(), None).unwrap().with_manager(fast);
         api.pair_as(code["code"].as_str().unwrap(), "desktop-windows").await.unwrap();
         api.refresh_user_token().await.unwrap();
         (Bench { base, c }, api)
@@ -69,22 +71,34 @@ async fn a_401_is_requeued_four_times_then_the_task_is_tried_again() {
 #[tokio::test]
 async fn three_failed_tries_end_the_job_and_later_tasks_are_never_sent() {
     let (b, mut api) = Bench::new().await;
-    b.post("/bench/v1/convert/fault", json!({"status": 408, "times": 3})).await;
+    // A 408 is retried by the Manager 4 times under each of the three tries: 15 sends.
+    b.post("/bench/v1/convert/fault", json!({"status": 408, "times": 15})).await;
     let out = run(&mut api, "en_US", tasks(2), true, |_| {}).await.unwrap();
     assert_eq!((out.status, out.error), (Status::Error, ConvertError::ServerError));
-    assert_eq!(b.log().await.len(), 3);
+    assert_eq!(b.log().await.len(), 15);
+}
+
+#[tokio::test]
+async fn the_manager_retries_a_408_under_one_try() {
+    let (b, mut api) = Bench::new().await;
+    b.post("/bench/v1/convert/fault", json!({"status": 408, "times": 4})).await;
+    let out = run(&mut api, "en_US", tasks(1), true, |_| {}).await.unwrap();
+    assert_eq!(out.status, Status::Done);
+    assert_eq!(b.log().await.len(), 5);
 }
 
 #[tokio::test]
 async fn reply_statuses_map_as_the_app_maps_them() {
-    for (status, want) in [(400, ConvertError::AuthenticationError), (500, ConvertError::Unknown), (403, ConvertError::Unknown)] {
+    // 400 and 403 are not in shouldRetry's table: three sends. A 500 is: fifteen.
+    for (status, want, sends) in [(400, ConvertError::AuthenticationError, 3), (500, ConvertError::Unknown, 15), (403, ConvertError::Unknown, 3)] {
         let (b, mut api) = Bench::new().await;
-        b.post("/bench/v1/convert/fault", json!({"status": status, "times": 3})).await;
+        b.post("/bench/v1/convert/fault", json!({"status": status, "times": 15})).await;
         let out = run(&mut api, "en_US", tasks(1), true, |_| {}).await.unwrap();
         assert_eq!((out.status, out.error), (Status::Error, want), "{status}");
+        assert_eq!(b.log().await.len(), sends, "{status}");
     }
     let (b, mut api) = Bench::new().await;
-    b.post("/bench/v1/convert/fault", json!({"status": 500, "times": 3})).await;
+    b.post("/bench/v1/convert/fault", json!({"status": 500, "times": 15})).await;
     let out = run(&mut api, "en_US", tasks(1), false, |_| {}).await.unwrap();
     assert_eq!(out.error, ConvertError::NetworkError, "offline turns any failure into NetworkError");
 }
@@ -103,12 +117,13 @@ async fn a_dropped_connection_is_retried() {
 #[tokio::test]
 async fn a_reply_that_breaks_off_after_its_status_is_unknown_not_a_network_error() {
     // The bench's drop sends a 200 status line, then fails the body: http::Error 5 with the
-    // status dropped, which the app's table gives Unknown after three tries.
+    // status dropped. The Manager retries it (no reader callback) 4 times under each try, and
+    // the app's table gives Unknown after three tries.
     let (b, mut api) = Bench::new().await;
-    b.post("/bench/v1/convert/fault", json!({"drop": true, "times": 3})).await;
+    b.post("/bench/v1/convert/fault", json!({"drop": true, "times": 15})).await;
     let out = run(&mut api, "en_US", tasks(1), true, |_| {}).await.unwrap();
     assert_eq!((out.status, out.error), (Status::Error, ConvertError::Unknown));
-    assert_eq!(b.log().await.len(), 3);
+    assert_eq!(b.log().await.len(), 15);
 }
 
 #[tokio::test]

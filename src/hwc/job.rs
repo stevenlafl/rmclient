@@ -114,21 +114,29 @@ async fn send(api: &mut Api, lang: &str, strokes: &[Stroke]) -> Sent {
     let mut requeued = 0;
     loop {
         let Ok(token) = api.user_token().await else { return Sent::TokenFailure };
+        // The Manager retries under this (shouldRetry; traces/handwriting.md 3).
         let r = api
-            .http()
-            .post(url.clone())
-            .bearer_auth(token)
-            .header("content-type", "application/json")
-            .header("accept", "application/vnd.myscript.jiix")
-            .timeout(TIMEOUT)
-            .body(json.clone())
-            .send()
+            .exchange(|| {
+                api.http()
+                    .post(url.clone())
+                    .bearer_auth(&token)
+                    .header("content-type", "application/json")
+                    .header("accept", "application/vnd.myscript.jiix")
+                    .timeout(TIMEOUT)
+                    .body(json.clone())
+            })
             .await;
         let r = match r {
             Ok(r) => r,
             Err(e) => return Sent::Transport(crate::api::net_error(&e.into())),
         };
-        let status = r.status().as_u16();
+        // After the status line any failure is http::Error 5, and setNetworkError drops the
+        // status (FUN_14030afb0), so this is a transport failure, not a 2xx.
+        if r.incomplete {
+            log::warn!("handwriting reply broke off after status {}", r.status);
+            return Sent::Transport(5);
+        }
+        let status = r.status;
         if status == 401 {
             if requeued >= REQUEUES {
                 return Sent::TokenFailure;
@@ -143,15 +151,7 @@ async fn send(api: &mut Api, lang: &str, strokes: &[Stroke]) -> Sent {
         if crate::api::redirect_refused(status) {
             return Sent::Transport(3);
         }
-        return match r.text().await {
-            Ok(t) => Sent::Reply(status, t),
-            // After the status line any failure is http::Error 5, and setNetworkError drops
-            // the status (FUN_14030afb0), so this is a transport failure, not a 2xx.
-            Err(e) => {
-                log::warn!("handwriting reply broke off after status {status}: {e:#}");
-                Sent::Transport(5)
-            }
-        };
+        return Sent::Reply(status, r.text());
     }
 }
 
