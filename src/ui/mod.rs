@@ -2283,8 +2283,8 @@ impl App {
 
     /// The store set flushed (FUN_1405641a0 on worker +0x730): the timer stops and each page
     /// whose scene is held in memory (dirty) is written, then dropped from memory. Returns the
-    /// pages stored with their sizes. A refused store ("Disk full, not storing") keeps the
-    /// scene in memory, unstored.
+    /// pages stored with their sizes. A store that fails to write keeps the scene in memory,
+    /// unstored (the app's "Disk full" refusal never happens on desktop, document-open.md 4).
     fn flush_stores(&mut self) -> Vec<(String, u64)> {
         let Some(dir) = self.library_dir.clone() else { return Vec::new() };
         let author = self.author;

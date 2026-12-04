@@ -239,12 +239,11 @@ fn add_page(lib: &Library, id: &str, pos: usize, held: &Held, rm: &dyn Fn(&[u8; 
 /// `modifed` to now. That those two reach disk with the store is inferred (the app keeps them
 /// in memory until the entry's next store). Returns the bytes stored, for the lock manager.
 pub fn store_lines(lib: &Library, id: &str, pages: &[(String, Vec<u8>)]) -> Result<u64> {
-    // The app asks the worker's space checker (+0x568, virtual +0x10, not read) and on a
-    // refusal sets the page's status to 5; the 512 MiB rule of the page requests is assumed
-    // (docs/untraced.md).
-    if !enough_space(lib.dir) {
-        bail!("Disk full, not storing");
-    }
+    // doStoreLinesForPage's "Disk full, not storing" asks the worker settings' storage
+    // function (worker +0x530, impl at +0x568), which nothing on desktop sets: the global
+    // settings start it empty and no std::function<bool()> exists in the binary, so the store
+    // never refuses (document-open.md 4). The Document's +0x248 on pageStored is the size-dirty
+    // flag, hence sizeInBytes below.
     let mut d = Open::new(lib, id)?;
     let folder = d.folder(lib);
     std::fs::create_dir_all(&folder)?;
