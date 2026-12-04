@@ -34,7 +34,7 @@ fn main() -> anyhow::Result<()> {
         result = Some(match c.layout {
             Ok(l) => {
                 println!("{}: {} pages", c.href, l.page_count);
-                draw::page(c.doc, l, c.db, page, &|name| rebuild::chapter_image(&b, c.href, name))
+                draw::page(c.doc, l, c.db, page, &|name| rebuild::chapter_image(&b, c.href, name, c.svgs))
             }
             Err(e) => Err(anyhow::anyhow!("{}: layout refused: {e:?}", c.href)),
         });

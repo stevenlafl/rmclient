@@ -142,6 +142,6 @@ pub fn render_into(dir: &Path, id: &str, n: i32, size: (u32, u32), offset: (f64,
     let Some((_, Some(d))) = &r.loaded else { return Ok(None) };
     log::debug!("page {n}: {href} page {} of the {} the index has, {} laid out for drawing", n - f.first_page, f.page_count, d.layout.page_count);
     let book = &r.book;
-    let images = |name: &str| rebuild::chapter_image(book, &href, name);
+    let images = |name: &str| rebuild::chapter_image(book, &href, name, &d.svgs);
     draw::page_into(&d.doc, &d.layout, &r.ctx.db, n - f.first_page, size, offset, target_h, &images).map(Some)
 }

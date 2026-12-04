@@ -166,12 +166,20 @@ fn image_sizes(doc: &qtext::document::Document, book: &Book, href: &str, svgs: &
 }
 
 /// The image QTextImageHandler draws for `name` in chapter `href`: loadResource's bytes, read the
-/// way QImage::loadFromData reads them. Ok(None) when the book has no such file or QImage could
-/// not read its header (Qt draws its file icon then). Err for what the port does not draw yet:
-/// an `svgcache:` cut-out, a `data:` URL, an SVG or ICO file, and an image whose header reads but
-/// that the image crate cannot decode.
-pub fn chapter_image(book: &Book, href: &str, name: &str) -> Result<Option<image::RgbaImage>> {
-    if name.starts_with("svgcache:") || name.starts_with("data:") {
+/// way QImage::loadFromData reads them, or for `svgcache:n` FUN_140711990's image of the cut-out
+/// SVG `svgs[n - 1]`. Ok(None) when the book has no such file, QImage could not read its header,
+/// or the SVG is missing (Qt draws its file icon then). Err for what the port does not draw yet:
+/// an SVG svg::render does not port, a `data:` URL, an SVG or ICO file,
+/// and an image whose header reads but that the image crate cannot decode.
+pub fn chapter_image(book: &Book, href: &str, name: &str, svgs: &[Vec<u8>]) -> Result<Option<image::RgbaImage>> {
+    if let Some(key) = name.strip_prefix("svgcache:") {
+        let Some(svg) = key.parse::<usize>().ok().filter(|n| n.to_string() == key && *n >= 1).and_then(|n| svgs.get(n - 1)) else { return Ok(None) };
+        let page = Page::DESKTOP;
+        let image_box = ((page.width - (page.left + page.right)) as i32, (page.height - (page.top + page.bottom + 15.0)) as i32);
+        let (w, h) = super::svg::image_size(svg, image_box).map_err(|e| anyhow!("img {name}: {e}"))?;
+        return super::svg::render(svg, (w, h)).map(Some).map_err(|e| anyhow!("img {name}: not drawn yet: {e}"));
+    }
+    if name.starts_with("data:") {
         return Err(anyhow!("img {name:.40}: not drawn yet"));
     }
     let Some(b) = book.archive.open(&super::url::resource_path(href, name)) else { return Ok(None) };
@@ -199,6 +207,8 @@ pub struct Chapter<'a> {
     pub fonts: &'a [String],
     /// The fonts the chapter was laid out with, which drawing needs for the same engines.
     pub db: &'a FontDb,
+    /// The cut-out inline SVGs, `svgcache:1` first.
+    pub svgs: &'a [Vec<u8>],
 }
 
 /// FUN_1406ea660 for a desktop import. `db` holds the app's fonts (FontDb::app_fonts); the
@@ -253,7 +263,7 @@ fn lay_out(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, book_css:
         let href = book.manifest.get(idref).map(|i| i.href.clone()).unwrap_or_default();
         let Some(c) = chapter(book, &href, &settings, &styles, page, base_db, &mut db)? else { continue };
         let (doc, layout) = (c.doc, c.layout);
-        observe(&Chapter { href: &href, html: &c.html, doc: &doc, layout: &layout, stylesheets: &styles.by_href, fonts: &styles.font_paths, db: &db });
+        observe(&Chapter { href: &href, html: &c.html, doc: &doc, layout: &layout, stylesheets: &styles.by_href, fonts: &styles.font_paths, db: &db, svgs: &c.svgs });
         let layout = layout.map_err(|e| anyhow!("{href}: layout: {e:?}"))?;
         let block_count = doc.blocks.len() as i32;
         let page_count = layout.page_count;
@@ -283,6 +293,8 @@ struct Loaded {
     html: String,
     doc: qtext::document::Document,
     layout: std::result::Result<qtext::layout::DocumentLayout, qtext::layout::Unsupported>,
+    /// The cut-out inline SVGs, `svgcache:1` first.
+    svgs: Vec<Vec<u8>>,
 }
 
 /// One spine item through FUN_140712990's load, setHtml and layout. None when the item is
@@ -308,13 +320,15 @@ fn chapter(book: &Book, href: &str, settings: &qtext::app::Settings, styles: &St
     let mut doc = qtext::app::build_document(&html, &res, settings, Box::new(metrics)).map_err(|e| anyhow!("{href}: setHtml: {e:?}"))?;
     doc.image_sizes = image_sizes(&doc, book, href, &loaded.svgs, page).map_err(|e| anyhow!("{href}: {e}"))?;
     let layout = qtext::layout::layout(&doc, db);
-    Ok(Some(Loaded { html, doc, layout }))
+    Ok(Some(Loaded { html, doc, layout, svgs: loaded.svgs }))
 }
 
 /// One fragment laid out for drawing: its document and layout, drawn with the context's fonts.
 pub struct Display {
     pub doc: qtext::document::Document,
     pub layout: qtext::layout::DocumentLayout,
+    /// The cut-out inline SVGs, `svgcache:1` first.
+    pub svgs: Vec<Vec<u8>>,
 }
 
 /// An EPubContext as far as drawing needs it: the book's settings, its stylesheet cache
@@ -348,7 +362,7 @@ impl EpubContext {
     pub fn fragment(&mut self, book: &Book, href: &str) -> Result<Option<Display>> {
         let Some(c) = chapter(book, href, &self.settings, &self.styles, Page::DESKTOP, &*self.base_db, &mut self.db)? else { return Ok(None) };
         let layout = c.layout.map_err(|e| anyhow!("{href}: layout: {e:?}"))?;
-        Ok(Some(Display { doc: c.doc, layout }))
+        Ok(Some(Display { doc: c.doc, layout, svgs: c.svgs }))
     }
 }
 
