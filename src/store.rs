@@ -95,6 +95,11 @@ pub struct Settings {
     /// (inferred: the getter's default was not read).
     #[serde(rename = "ShowInactiveWarning", default, skip_serializing_if = "Option::is_none")]
     pub show_inactive_warning: Option<bool>,
+    /// rmclient's own key: the folder of Windows fonts EPUB pagination uses as the system fonts
+    /// Qt falls back to on Windows (docs/epub-port.md 1.4). The app has no such setting; on
+    /// Windows those fonts are simply installed.
+    #[serde(rename = "rmclient/WindowsFontsFolder", default, skip_serializing_if = "Option::is_none")]
+    pub windows_fonts: Option<String>,
 }
 
 /// The sizes the paperSize getter accepts, in its order (table 0x14102b900): reMarkable 1 and
@@ -114,7 +119,7 @@ fn one() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { home_sort_order: 0, grid_zoom: 1.0, paper_size: None, auth_automatic_migrate: None, show_inactive_warning: None }
+        Settings { home_sort_order: 0, grid_zoom: 1.0, paper_size: None, auth_automatic_migrate: None, show_inactive_warning: None, windows_fonts: None }
     }
 }
 

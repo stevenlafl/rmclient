@@ -19,6 +19,8 @@ pub enum Out {
     DiscoverDevice,
     /// Not built yet; the name says what.
     Todo(&'static str),
+    /// Pick the Windows fonts folder (rmclient only, see the General page).
+    PickWindowsFonts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +107,8 @@ pub struct Values<'a> {
     pub language: &'a str,
     pub hwc_language: &'a str,
     pub paper: (u32, u32),
+    /// store::Settings::windows_fonts, empty when unset.
+    pub windows_fonts: &'a str,
 }
 
 /// The settings panel: a stack of pages over the content area (GeneralSettings at the bottom).
@@ -177,6 +181,12 @@ impl Settings {
                 ui.add_space(32.0);
                 go(ui, "Cloud", "Check sync", Some(Page::Cloud));
                 go(ui, "Document paper width", paper_name, Some(Page::PaperWidth));
+                // UX-FIX(GeneralSettings.qml): the app has no such row, since on Windows the
+                // fonts EPUB pagination falls back to are installed; rmclient needs their folder
+                // to paginate books that use them (docs/epub-port.md 1.4).
+                if go(ui, "Windows fonts", if v.windows_fonts.is_empty() { "Not set" } else { v.windows_fonts }, None) {
+                    out.push(Out::PickWindowsFonts);
+                }
                 ui.add_space(32.0);
                 go(ui, "Help", "", Some(Page::Help));
                 go(ui, "About", "", Some(Page::About));
@@ -592,4 +602,38 @@ pub fn placeholder(ui: &mut egui::Ui, title: &str, line: &str) -> bool {
         });
     });
     close
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every text the General page draws.
+    fn general_texts(v: &Values) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut s = Settings::default();
+        s.show();
+        let (mut paper, mut hwc) = (v.paper, String::new());
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            s.ui(ui, v, &mut paper, &mut hwc);
+        });
+        let mut out = out;
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for c in out.shapes {
+            if let egui::epaint::Shape::Text(t) = c.shape {
+                texts.push(t.galley.text().to_string());
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn the_windows_fonts_setting_appears() {
+        let mut v = Values { email: "", subscribed: false, logged_in: true, client_edit: true, language: "English", hwc_language: "en_US", paper: (1404, 1872), windows_fonts: "" };
+        let t = general_texts(&v);
+        assert!(t.iter().any(|x| x == "Windows fonts") && t.iter().any(|x| x == "Not set"), "{t:?}");
+        v.windows_fonts = "/fonts/here";
+        assert!(general_texts(&v).iter().any(|x| x == "/fonts/here"));
+    }
 }

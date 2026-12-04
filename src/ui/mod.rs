@@ -255,6 +255,9 @@ pub struct App {
     deleted_items: u32,
     deleted_window_until: f64,
     paper: (u32, u32),
+    /// store::Settings::windows_fonts, and the folder picker's answer.
+    windows_fonts: String,
+    windows_fonts_pick: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     hwc_language: String,
     clip: Option<Clip>,
     /// movePageSelection, the page overview's page clipboard (main.md 11.2).
@@ -369,6 +372,8 @@ impl App {
             deleted_items: 0,
             deleted_window_until: 0.0,
             paper: crate::store::load_settings().paper_size(),
+            windows_fonts: crate::store::load_settings().windows_fonts.unwrap_or_default(),
+            windows_fonts_pick: Default::default(),
             hwc_language: "en_US".into(),
             clip: None,
             page_clip: None,
@@ -1897,7 +1902,16 @@ impl App {
             language: "English",
             hwc_language: &self.hwc_language.clone(),
             paper: self.paper,
+            windows_fonts: &self.windows_fonts.clone(),
         };
+        if let Some(d) = self.windows_fonts_pick.lock().unwrap().take() {
+            self.windows_fonts = d.to_string_lossy().into_owned();
+            let mut st = crate::store::load_settings();
+            st.windows_fonts = Some(self.windows_fonts.clone());
+            if let Err(e) = crate::store::save_settings(&st) {
+                log::warn!("saving settings: {e:#}");
+            }
+        }
         let mut settings_out = Vec::new();
         let paper_before = self.paper;
         let (settings, paper, hwc) = (&mut self.settings, &mut self.paper, &mut self.hwc_language);
@@ -1972,6 +1986,16 @@ impl App {
                 sheets::Out::RestartTutorial => log::info!("onboarding: not built yet"),
                 sheets::Out::DiscoverDevice => self.recovery.discover(ui.ctx()),
                 sheets::Out::Todo(what) => log::info!("{what}: not built yet"),
+                sheets::Out::PickWindowsFonts => {
+                    let (slot, ctx) = (self.windows_fonts_pick.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || {
+                        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                        if let Some(f) = rt.block_on(rfd::AsyncFileDialog::new().set_title("Choose the Windows fonts folder").pick_folder()) {
+                            *slot.lock().unwrap() = Some(f.path().to_owned());
+                            ctx.request_repaint();
+                        }
+                    });
+                }
             }
         }
     }

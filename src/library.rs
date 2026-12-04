@@ -984,7 +984,16 @@ pub mod edit {
         let b = opened.map_err(fail)?;
         let qrc = crate::text::resources_dir();
         let index = match &qrc {
-            Some(q) => rebuild::rebuild(&b, &|| qtext::fontdb::FontDb::app_fonts(q, qtext::font::Mode::B, qtext::fontdb::Platform::Wine)),
+            Some(q) => {
+                let sys = crate::store::load_settings().windows_fonts.map(std::path::PathBuf::from);
+                rebuild::rebuild(&b, &|| {
+                    let mut db = qtext::fontdb::FontDb::app_fonts(q, qtext::font::Mode::B, qtext::fontdb::Platform::Wine)?;
+                    if let Some(d) = &sys {
+                        db.add_system_dir(d)?;
+                    }
+                    Ok(db)
+                })
+            }
             None => Err(anyhow::anyhow!("no app fonts to lay the book out with")),
         };
         let index = index.map_err(fail)?;
