@@ -2168,6 +2168,9 @@ impl Syncer {
             if res.iter().any(|(_, r)| *r == Res::RemoveLocally) && res.iter().all(|(_, r)| matches!(r, Res::RemoveLocally | Res::RemoveOnServer | Res::Gone)) {
                 remove_entry_dirs(&self.library, id);
             }
+            // onEntryUpdate reads the cover page's coverPageInfo before it reloads a document
+            // that was already in the library (FUN_140135fe0, call at 0x140136563).
+            let cover_before = local_entry.then(|| crate::thumbs::cover_info(&self.library, id));
             for i in order {
                 let (n, r) = &res[i];
                 let sf = s.and_then(|e| e.get(n));
@@ -2334,6 +2337,29 @@ impl Syncer {
                             }
                         }
                     }
+                }
+            }
+            // documentFinished -> processUpdatedPaths -> onEntryUpdate (docs/traces/sync-cloud.md
+            // row 4): with every download in place, the downloaded page files' thumbnails go and
+            // the cover is redrawn when needed (thumbs::entry_updated). The redraw is the
+            // worker's GenerateThumbnail job, so it runs off this task. Inferred: the entry is
+            // in processUpdatedPaths' list when it downloaded or conflicted (its updated
+            // paths); only plain downloads name pages, a conflict's copy being `.remote`.
+            if let Some(before) = &cover_before
+                && res.iter().any(|(_, r)| matches!(r, Res::Download | Res::Conflict))
+            {
+                let pages: Vec<String> = res
+                    .iter()
+                    .filter(|(_, r)| *r == Res::Download)
+                    .filter_map(|(n, _)| crate::thumbs::updated_page_id(n).map(String::from))
+                    .collect();
+                if let Some(cover) = crate::thumbs::entry_updated(&self.library, id, &pages, before) {
+                    let (lib, id) = (self.library.clone(), id.clone());
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(e) = crate::thumbs::generate(&crate::scene::Doc::open(&lib, &id), cover) {
+                            log::warn!("thumbnail of {id} page {cover}: {e:#}");
+                        }
+                    });
                 }
             }
             // onDocumentTransfersFinished (FUN_140204030): an entry's transfers are done; one with

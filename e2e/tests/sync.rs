@@ -763,6 +763,76 @@ async fn a_missing_pdf_follows_deleted_immutable_action() {
     assert!(b.library.join(format!("{doc}.metadata")).exists());
 }
 
+/// onEntryUpdate's thumbnail steps (thumbs::entry_updated): downloaded pages lose their
+/// thumbnails, the cover page's is redrawn, and an EPUB whose `<id>.pdf` alone changed keeps
+/// the thumbnails drawn from the old PDF, as the app does (document-open.md section 6).
+#[tokio::test]
+async fn downloaded_pages_drop_thumbnails_and_a_new_pdf_does_not() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-T", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-t", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("thumbs-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut d = Syncer { t: Transport::new(desk.clone()).unwrap(), library: dir.join("library"), tree_file: dir.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (doc, book) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222");
+    let (p0, p1) = ("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    let page = |id: &str, idx: &str| json!({"id": id, "idx": {"timestamp": "1:2", "value": idx}, "template": {"timestamp": "1:2", "value": "Blank"}});
+    let content = json!({"fileType": "notebook", "formatVersion": 2, "cPages": {"pages": [page(p0, "ba"), page(p1, "bb")]}}).to_string();
+    let book_content = r#"{"fileType":"epub","formatVersion":2,"cPages":{"pages":[{"id":"q0","idx":{"timestamp":"1:2","value":"ba"},"redir":{"timestamp":"1:2","value":0}}]}}"#;
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), content.into_bytes()),
+            (format!("{doc}.metadata"), meta("Notes", "DocumentType", "")),
+            (format!("{doc}/{p0}.rm"), b"page zero".to_vec()),
+            (format!("{doc}/{p1}.rm"), b"page one".to_vec()),
+        ],
+    );
+    docs.insert(
+        book.to_owned(),
+        vec![
+            (format!("{book}.content"), book_content.as_bytes().to_vec()),
+            (format!("{book}.metadata"), meta("Book", "DocumentType", "")),
+            (format!("{book}.pdf"), b"%PDF-1.7 first render".to_vec()),
+        ],
+    );
+    w.publish(&docs).await;
+    d.run(&user).await.unwrap();
+
+    // Thumbnails drawn before the tablet's next changes.
+    let lib = d.library.clone();
+    let thumb = |id: &str, name: &str| lib.join(format!("{id}.thumbnails")).join(name);
+    for (id, name) in [(doc, format!("{p0}.png")), (doc, format!("{p1}.png")), (book, "cover.png".into()), (book, "q0.png".into())] {
+        std::fs::create_dir_all(thumb(id, "")).unwrap();
+        std::fs::write(thumb(id, &name), b"old").unwrap();
+    }
+
+    // Both pages change; the book's `<id>.pdf` is rendered again (a formatting change on the
+    // tablet) and nothing else of it changes.
+    docs.get_mut(doc).unwrap()[2].1 = b"page zero, edited".to_vec();
+    docs.get_mut(doc).unwrap()[3].1 = b"page one, edited".to_vec();
+    docs.get_mut(book).unwrap()[2].1 = b"%PDF-1.7 second render".to_vec();
+    w.publish(&docs).await;
+    let o = d.run(&user).await.unwrap();
+    assert_eq!(o.files_fetched, 3, "{o:?}");
+    assert_eq!(read(&lib, &format!("{book}.pdf")), b"%PDF-1.7 second render");
+    assert!(!thumb(doc, &format!("{p1}.png")).exists(), "an updated page's thumbnail goes");
+    // The cover page (lastOpenedPage 0) is redrawn in place, off the sync task.
+    let cover = thumb(doc, &format!("{p0}.png"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::fs::read(&cover).ok().as_deref() == Some(b"old".as_slice()) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(std::fs::read(&cover).unwrap().starts_with(b"\x89PNG"), "the cover is drawn again");
+    assert_eq!(std::fs::read(thumb(book, "cover.png")).unwrap(), b"old", "a new pdf leaves the cover");
+    assert_eq!(std::fs::read(thumb(book, "q0.png")).unwrap(), b"old", "and the page thumbnails");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// checkSizeAndSetContentLengthRangeHeader (sync-cloud.md row 13): a redirect's
 /// x-goog-content-length-range goes onto the redirected upload as received, one that does not
 /// split into two parts is ignored, and a size outside the range refuses the redirect.

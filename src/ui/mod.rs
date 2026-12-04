@@ -1456,6 +1456,7 @@ impl App {
                     // insertExistingEntry emits entryTimestampModified for each loaded entry.
                     self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
                 }
+                self.library.covers.get_mut().forget_all();
             }
             // main.rs routes them to the sync task; nothing for the UI.
             Event::SyncComplete | Event::NotificationsConnected => {}

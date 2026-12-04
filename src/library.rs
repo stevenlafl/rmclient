@@ -94,7 +94,7 @@ pub(crate) fn disk_size(dir: &Path, id: &str) -> i64 {
 }
 
 /// QJsonValue::toInt(-1): a number that is a whole int, else -1.
-fn qt_to_int_or_minus1(v: &Value) -> i64 {
+pub(crate) fn qt_to_int_or_minus1(v: &Value) -> i64 {
     v.as_f64().filter(|f| f.fract() == 0.0 && *f >= i32::MIN as f64 && *f <= i32::MAX as f64).map_or(-1, |f| f as i64)
 }
 
@@ -262,8 +262,9 @@ pub fn tagged<'a>(all: &'a [Entry], f: u32, tags: &[String]) -> Vec<&'a Entry> {
 }
 
 /// Document::setContentMetadata (document.cpp, FUN_1406669f0): an empty fileType is filled
-/// from the files present, `<id>.pdf` then `<id>.epub`, else notebook (the two paths checked are
-/// inferred from which name each branch picks); then FUN_14065ef70 matches "notebook", "pdf",
+/// from the files present, `<id>.pdf` then `<id>.epub` (suffixes at 0x140666b09 and 0x140666b80),
+/// else notebook, so an EPUB with `<id>.pdf` beside it and no fileType reads as a PDF; then
+/// FUN_14065ef70 matches "notebook", "pdf",
 /// "epub" exactly, and anything else logs "Read fileType is undefined, falling back to Notebook
 /// for" and is a Notebook. A document with no `.content` is treated the same (inferred).
 pub fn file_type(dir: &Path, id: &str, read: &str) -> FileType {

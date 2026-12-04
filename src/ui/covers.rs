@@ -86,6 +86,14 @@ impl Covers {
         self.queued.retain(|(d, _)| d != id);
     }
 
+    /// After a sync, whose onEntryUpdate steps may have removed thumbnails drawn in this
+    /// session (thumbs::entry_updated): the app's scheduled set holds only jobs not yet run,
+    /// so a removed file is requested again. rmclient keeps finished jobs in `queued`, so it
+    /// forgets them all here.
+    pub fn forget_all(&mut self) {
+        self.queued.clear();
+    }
+
     /// Draw page `index`'s thumbnail again (a deferred thumbnail flushed: requestDeferredCompleted
     /// or the worker's 30 s timer), from `scene` when the view still holds the page unstored.
     pub fn refresh(&mut self, ctx: &egui::Context, id: &str, index: usize, scene: Option<(String, Vec<u8>)>) {
@@ -153,6 +161,16 @@ pub(crate) fn crop(w: usize, h: usize, req: (usize, usize)) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
+    /// A sync can remove thumbnails this session drew, so their jobs must be asked again.
+    #[test]
+    fn a_sync_forgets_finished_thumbnail_jobs() {
+        let mut c = super::Covers::default();
+        c.queued.insert(("d".into(), 0));
+        c.queued.insert(("e".into(), 1));
+        c.forget_all();
+        assert!(c.queued.is_empty());
+    }
+
     /// requestImage's crop (FUN_140603df0): a square cell keeps the page's top square, a cell
     /// narrower than the page keeps its left part, a landscape image or no size keeps all.
     #[test]
