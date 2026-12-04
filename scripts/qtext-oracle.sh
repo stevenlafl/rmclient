@@ -25,6 +25,12 @@
 #   qtext-oracle.sh linebreaktest [N] [opts]   compare the first N (default all) cases of the
 #                                              UCD 17.0.0 LineBreakTest.txt with Qt's line breaks
 #
+# QTEXT_ORACLE_FONTS=<dir>: Windows' system fonts are Wine's own plus the fonts in <dir> only.
+# The run uses its own prefix, ../wine-prefix-fonts (created on first use, gitignored), with
+# fontconfig pointed at <dir> alone, since Wine registers every font fontconfig finds as a system
+# font (the main prefix sees all of the host's). QTEXT_ORACLE_FAMILIES=1 adds Qt's family list,
+# with each family's writing systems, to the layout output.
+#
 # Mode A: every screen at 100%, devicePixelRatio 1, so DWrite full hinting (whole-pixel advances).
 # Mode B: a screen above 100%; QT_SCALE_FACTOR=1.25 gives devicePixelRatio 1.25 with the app's
 # PassThrough rounding, so design metrics in 26.6 fixed point. opts is the
@@ -48,8 +54,20 @@ winpath() { local p; p=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); echo "Z:
 # Wine does not import QT_* variables from the Unix environment, so the oracle takes them as
 # QTEXT_ORACLE_* and sets the QT_ names itself. winedbg is disabled so a crash cannot open
 # Wine's crash dialog.
+prefix=$root/wine-prefix
+overrides=winedbg.exe=d
+if [[ -n ${QTEXT_ORACLE_FONTS:-} ]]; then
+    fonts=$(cd "$QTEXT_ORACLE_FONTS" && pwd)
+    prefix=$root/wine-prefix-fonts
+    # No Mono or Gecko install prompt when wineboot creates the prefix.
+    overrides="$overrides;mscoree=d;mshtml=d"
+    mkdir -p "$work/fccache"
+    printf '<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n<fontconfig><dir>%s</dir><cachedir>%s</cachedir></fontconfig>\n' \
+        "$fonts" "$work/fccache" >"$work/fonts.conf"
+    export FONTCONFIG_FILE=$work/fonts.conf
+fi
 run() {
-    (cd "$work" && WINEPREFIX=$root/wine-prefix WINEDEBUG=-all WINEDLLOVERRIDES=winedbg.exe=d \
+    (cd "$work" && WINEPREFIX=$prefix WINEDEBUG=-all WINEDLLOVERRIDES=$overrides \
         WINEPATH="Z:${app//\//\\}" QTEXT_ORACLE_PLATFORMS="Z:${app//\//\\}\\platforms" \
         QTEXT_ORACLE_SCALE_FACTOR=${scale:-} QTEXT_ORACLE_DIRECTION=${direction:-0} \
         QTEXT_ORACLE_PLUGINS=${plugins:-} \
