@@ -650,7 +650,11 @@ pub fn apply_css_declarations(p: &mut Parser, n: usize, decls: &[Declaration]) {
                 Ok(_) => node.char_format.set(prop::FOREGROUND_BRUSH, Value::Other("QBrush".into())),
                 Err(_) => refused = Some("-qt-foreground"),
             },
-            Property::MaximumWidth if node.id == el::IMG => refused = Some("max-width on img"),
+            // QTextImageFormat::setMaximumWidth(extractor.textLength(decl)) (qtexthtmlparser.cpp:1493).
+            Property::MaximumWidth if node.id == el::IMG => {
+                let l = extractor.text_length(decl);
+                node.char_format.set(prop::IMAGE_MAX_WIDTH, Value::Length(l.type_ as i32, l.value));
+            }
             // The table's border brush only reaches the format as a QBrush, which is always set.
             Property::BorderColor => {}
             Property::BorderStyles => {

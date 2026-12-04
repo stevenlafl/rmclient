@@ -347,32 +347,43 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize, rtl: bo
 /// every img, epub.md 3.5): the image is never decoded, its size is (qRound(w), qRound(h)), and
 /// with the default vertical alignment its ascent is the height and its descent 0. A floating
 /// image's item is empty (inlineSize 0 x 0); its frame takes the size.
-/// getSize (qtextimagehandler.cpp:79), without max-width and with no paint device (the app sets
-/// none, so the scale stays 1): a missing width or height comes from the resource's size,
-/// keeping its ratio when the other is given.
+/// getSize (qtextimagehandler.cpp:79) with no paint device (the app sets none, so the scale
+/// stays 1): max-width caps the width, a percentage of the page width less twice the document
+/// margin (0 in the app, which is assumed here); a missing width or height comes from the
+/// resource's size, first scaled down to the cap, keeping its ratio when the other is given.
 fn image_size(doc: &Document, f: &Format) -> (i32, i32) {
     let q_round = crate::css::qstring::q_round;
     let (has_w, has_h) = (f.has(prop::IMAGE_WIDTH), f.has(prop::IMAGE_HEIGHT));
-    let (mut w, mut h) = (q_round(f.double(prop::IMAGE_WIDTH)), q_round(f.double(prop::IMAGE_HEIGHT)));
+    let mut width = q_round(f.double(prop::IMAGE_WIDTH));
+    let h = q_round(f.double(prop::IMAGE_HEIGHT));
+    let mut max = i32::MAX;
+    if f.has(prop::IMAGE_MAX_WIDTH) {
+        let (t, v) = f.length(prop::IMAGE_MAX_WIDTH);
+        // QTextLength::value(100) for a percentage, rawValue otherwise; stored into an int.
+        max = if t == 2 { (doc.page_width * v / 100.0) as i32 } else { v as i32 };
+        width = width.min(max);
+    }
+    let (mut w, mut hh) = (width, h);
     if !has_w || !has_h {
-        let (sw, sh) = doc.image_sizes.get(&f.string(prop::IMAGE_NAME)).copied().unwrap_or((16.0, 16.0));
+        let (mut sw, mut sh) = doc.image_sizes.get(&f.string(prop::IMAGE_NAME)).copied().unwrap_or((16.0, 16.0));
+        if sw > max as f64 {
+            sh = max as f64 * (sh / sw);
+            sw = max as f64;
+        }
         if !has_w {
-            w = if has_h { q_round(h as f64 * (sw / sh)) } else { sw as i32 };
+            w = if has_h { max.min(q_round(h as f64 * (sw / sh))) } else { sw as i32 };
         }
         if !has_h {
-            h = if has_w { q_round(w as f64 * (sh / sw)) } else { sh as i32 };
+            hh = if has_w { q_round(width as f64 * (sh / sw)) } else { sh as i32 };
         }
     }
-    (w, h)
+    (w, hh)
 }
 
 fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_cluster: u16) -> Result<(Item, Option<FloatInfo>), &'static str> {
     let f = f.ok_or("object without a format")?;
     if f.int(prop::OBJECT_TYPE) != 1 {
         return Err("object other than an image");
-    }
-    if f.has(prop::IMAGE_MAX_WIDTH) {
-        return Err("image max-width");
     }
     if f.int(prop::TEXT_VERTICAL_ALIGNMENT) != 0 {
         return Err("image vertical alignment");
