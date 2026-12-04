@@ -39,6 +39,18 @@ impl Client {
         .await
         .unwrap_or_else(|_| panic!("timed out; seen {:?}", self.seen))
     }
+    /// Wait for the accept dialog the way a person meets it: with the notifications socket up.
+    /// The silent join at login runs beside the socket's first connect, and the app ties
+    /// neither to the other (docs/screenshare-ui.md sections 3 and 9), so the dialog can come
+    /// first. The tablet's offer comes back on that socket; an Accept sent before it connects
+    /// loses the offer at the cloud, and the negotiation timer then ends the session without a
+    /// word. Nobody clicks that fast, but a test does, so it waits for the socket too.
+    async fn dialog(&mut self, secs: u64) {
+        self.wait(secs, |e| *e == Event::ServerAvailable).await;
+        if !self.seen.contains(&Event::NotificationsConnected) {
+            self.wait(secs, |e| *e == Event::NotificationsConnected).await;
+        }
+    }
     fn send(&self, c: Cmd) {
         self.cmds.send(c).unwrap();
     }
@@ -63,7 +75,7 @@ async fn viewer_receives_the_tablet_picture() {
 
     // The room exists, so the silent join at login finds it.
     let mut c = start(viewer);
-    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.dialog(10).await;
     c.send(Cmd::Accept);
     c.wait(10, |e| *e == Event::Active(true)).await;
     let end = c.wait(30, |e| matches!(e, Event::Disconnected { .. })).await;
@@ -89,8 +101,13 @@ async fn viewer_waits_for_a_room() {
     let mut c = start(viewer);
     tokio::time::sleep(Duration::from_millis(500)).await;
     // NotificationsConnected goes to the sync task (main.rs), not to the user.
-    let shown: Vec<Event> = std::iter::from_fn(|| c.events.try_recv().ok()).filter(|e| *e != Event::NotificationsConnected).collect();
+    c.seen = std::iter::from_fn(|| c.events.try_recv().ok()).collect();
+    let shown: Vec<&Event> = c.seen.iter().filter(|e| **e != Event::NotificationsConnected).collect();
     assert!(shown.is_empty(), "a silent join must not report anything: {shown:?}");
+    // The room reaches the viewer as ScreenshareRoomCreated, so its socket must be up first.
+    if !c.seen.contains(&Event::NotificationsConnected) {
+        c.wait(10, |e| *e == Event::NotificationsConnected).await;
+    }
 
     let script = Script { width: 64, height: 96, updates: 3, rotation: 0, cursor: (1, 1), ..Default::default() };
     tokio::spawn(run_tablet(tablet, script));
@@ -122,7 +139,7 @@ async fn nothing_reaches_the_tablet_before_accept() {
 
     // The menu join asks again; Accept starts the session.
     c.send(Cmd::JoinActive);
-    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.dialog(10).await;
     c.send(Cmd::Accept);
     c.wait(10, |e| *e == Event::Active(true)).await;
     assert_eq!(offers.load(Ordering::SeqCst), 1);
@@ -139,7 +156,7 @@ async fn closing_the_viewer_stops_and_keeps_listening() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let mut c = start(viewer);
-    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.dialog(10).await;
     c.send(Cmd::Accept);
     c.wait(10, |e| *e == Event::Active(true)).await;
     c.send(Cmd::Stop);
@@ -149,7 +166,7 @@ async fn closing_the_viewer_stops_and_keeps_listening() {
 
     // Still running: the menu join reaches the same room again.
     c.send(Cmd::JoinActive);
-    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.dialog(10).await;
     c.send(Cmd::Accept);
     c.wait(10, |e| *e == Event::Active(true)).await;
 }
@@ -173,14 +190,14 @@ async fn tablet_survives_a_viewer_leaving() {
 
     // First viewer takes one picture and closes its viewer mid-stream.
     let mut a = start(pair_on_bench(&base, "viewer-a", "desktop-windows").await.unwrap());
-    a.wait(10, |e| *e == Event::ServerAvailable).await;
+    a.dialog(10).await;
     a.send(Cmd::Accept);
     a.wait(10, |e| matches!(e, Event::Updated(..))).await;
     a.send(Cmd::Stop);
 
     // A second viewer still gets the stream to the end.
     let mut b = start(pair_on_bench(&base, "viewer-b", "desktop-windows").await.unwrap());
-    b.wait(10, |e| *e == Event::ServerAvailable).await;
+    b.dialog(10).await;
     b.send(Cmd::Accept);
     let end = b.wait(20, |e| matches!(e, Event::Disconnected { .. })).await;
     assert_eq!(end, Event::Disconnected { reason: "Server is shutting down".into(), code: 1 });
@@ -202,7 +219,7 @@ async fn second_channel_is_refused_and_the_first_kept() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let mut c = start(viewer);
-    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.dialog(10).await;
     c.send(Cmd::Accept);
     c.wait(10, |e| *e == Event::Active(true)).await;
     let end = c.wait(30, |e| matches!(e, Event::Disconnected { .. })).await;
@@ -236,7 +253,7 @@ async fn a_channel_after_the_negotiation_timeout_still_goes_live() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let mut c = start(viewer);
-    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    c.dialog(10).await;
     c.send(Cmd::Accept);
     let t = std::time::Instant::now();
     c.wait(25, |e| *e == Event::Active(true)).await;

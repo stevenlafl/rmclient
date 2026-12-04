@@ -33,13 +33,20 @@ async fn main() -> Result<()> {
     let (cmds, crx) = unbounded_channel();
     let (etx, mut events) = unbounded_channel();
     tokio::spawn(engine::run(api, fb.clone(), crx, etx));
-    // The first update after the handshake is the whole screen.
+    // The first update after the handshake is the whole screen. Accept waits for the
+    // notifications socket too: the offer comes back on it, and the login join can finish first.
+    let (mut dialog, mut listening) = (false, false);
     loop {
         match events.recv().await.context("engine stopped")? {
-            Event::ServerAvailable => cmds.send(Cmd::Accept)?,
+            Event::ServerAvailable => dialog = true,
+            Event::NotificationsConnected => listening = true,
             Event::Updated(..) => break,
             Event::Disconnected { reason, code } => bail!("session ended before a picture: {reason} ({code})"),
             _ => {}
+        }
+        if dialog && listening {
+            dialog = false;
+            cmds.send(Cmd::Accept)?;
         }
     }
     {
