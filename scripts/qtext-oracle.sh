@@ -15,6 +15,13 @@
 #   qtext-oracle.sh bidi <hex file> <ltr|rtl>  JSON: QTextEngine::itemize items (position,
 #                                              bidi level, script, flags) and bidiReorder's
 #                                              visual order per hex UTF-16 line
+#   qtext-oracle.sh image <hex file>           one JSON line per file (one hex line each):
+#                                              QImageReader(QBuffer).size() and format(), with
+#                                              the app's imageformats plugins
+#   qtext-oracle.sh url <pairs file>           one JSON line per "hex base<TAB>hex relative"
+#                                              line (UTF-8): QUrl(base).resolved(QUrl(rel))
+#                                              .path(FullyDecoded) as hex UTF-16, plus isValid
+#                                              and toString of it and of both inputs
 #   qtext-oracle.sh linebreaktest [N] [opts]   compare the first N (default all) cases of the
 #                                              UCD 17.0.0 LineBreakTest.txt with Qt's line breaks
 #
@@ -45,7 +52,8 @@ run() {
     (cd "$work" && WINEPREFIX=$root/wine-prefix WINEDEBUG=-all WINEDLLOVERRIDES=winedbg.exe=d \
         WINEPATH="Z:${app//\//\\}" QTEXT_ORACLE_PLATFORMS="Z:${app//\//\\}\\platforms" \
         QTEXT_ORACLE_SCALE_FACTOR=${scale:-} QTEXT_ORACLE_DIRECTION=${direction:-0} \
-        timeout 300 xvfb-run -a wine "$exe" "$@" 2>&1 | grep -v -e radv -e 'X connection to' -e wineusb >&2) || true
+        QTEXT_ORACLE_PLUGINS=${plugins:-} \
+        timeout 300 xvfb-run -a wine "$exe" "$@" 2>&1 | grep -v -e radv -e 'X connection to' -e wineusb -e '^libpng error: ' >&2) || true
 }
 
 mode=${1:-}
@@ -77,6 +85,21 @@ xml)
     [[ $# -eq 2 && -f $2 ]] || { echo "usage: $0 xml <hex document lines>" >&2; exit 2; }
     cp -- "$2" "$work/in.hex"
     run xml in.hex out.json
+    [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
+    cat "$work/out.json"
+    ;;
+image)
+    [[ $# -eq 2 && -f $2 ]] || { echo "usage: $0 image <hex file lines>" >&2; exit 2; }
+    cp -- "$2" "$work/in.hex"
+    plugins="Z:${app//\//\\}"
+    run image in.hex out.json
+    [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
+    cat "$work/out.json"
+    ;;
+url)
+    [[ $# -eq 2 && -f $2 ]] || { echo "usage: $0 url <hex pair lines>" >&2; exit 2; }
+    cp -- "$2" "$work/in.hex"
+    run url in.hex out.json
     [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
     cat "$work/out.json"
     ;;
@@ -143,7 +166,7 @@ print("%d cases, %d match, %d differ" % (len(cases), len(cases) - bad, bad))
 PY
     ;;
 *)
-    sed -n '2,24p' "$0" >&2
+    sed -n '2,31p' "$0" >&2
     exit 2
     ;;
 esac
