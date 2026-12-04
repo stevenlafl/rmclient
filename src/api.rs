@@ -153,7 +153,9 @@ pub(crate) async fn exchange(http: &reqwest::Client, manager: &Manager, build: i
     loop {
         let req = build().build()?;
         let url = req.url().clone();
-        manager.wait(&url).await;
+        if retries == 0 {
+            manager.admit(&url).await;
+        }
         let mut r = http.execute(req).await?;
         let status = r.status().as_u16();
         let headers = r.headers().clone();
@@ -174,53 +176,90 @@ pub(crate) async fn exchange(http: &reqwest::Client, manager: &Manager, build: i
         if let Some((delay, _)) = crate::sync::retry_delay_with(manager.retry_base(), retries, false, &reply, false) {
             retries += 1;
             log::info!("{}: re-scheduling because of the response status={status} in {} ms", url.path(), delay.as_millis());
-            manager.hold(&url, delay);
+            manager.retry_after(&url, delay).await;
             continue;
         }
         return Ok(reply);
     }
 }
 
-/// The app's http::Manager state that outlives a request: the per-host holds (Manager +0x140)
-/// and the retry delays. Device, room, handwriting, discovery and sync requests all go through
-/// http::Client::send (FUN_14030f700) into one Manager; that the app builds a single Manager
-/// for them is inferred from XoApp's dependency wrapper (FUN_14009c3c0), not traced.
+/// The app's http::Manager state that outlives a request: the per-host entries (Manager +0x140,
+/// keyed by QUrl::host alone) and the retry delays. Device, room, handwriting, discovery and
+/// sync requests all go through http::Client::send (FUN_14030f700) into a Manager; that the app
+/// builds a single Manager for them is inferred from XoApp's dependency wrapper
+/// (FUN_14009c3c0), not traced.
 pub struct Manager {
-    holds: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    holds: std::sync::Mutex<std::collections::HashMap<String, Hold>>,
     retry_base_ms: [u64; 4],
+    /// The retry timer's unit: whole seconds in the app; tests shorten it with the table.
+    tick: std::time::Duration,
+}
+
+/// A host's entry: the time it is held until (+0x28) and the spacing for the next new request
+/// (+0x30, ms).
+struct Hold {
+    until: std::time::Instant,
+    spacing_ms: u64,
 }
 
 impl Default for Manager {
     fn default() -> Self {
-        Self::with_retry_base(crate::sync::RETRY_BASE_MS)
+        Self { holds: Default::default(), retry_base_ms: crate::sync::RETRY_BASE_MS, tick: std::time::Duration::from_secs(1) }
     }
 }
 
+/// `d` rounded up to a whole number of `unit`s.
+fn ceil_to(d: std::time::Duration, unit: std::time::Duration) -> std::time::Duration {
+    let (n, u) = (d.as_nanos(), unit.as_nanos());
+    unit * n.div_ceil(u) as u32
+}
+
 impl Manager {
-    /// A Manager with another retry table (tests shorten it to keep retries fast).
+    /// A Manager with another retry table and a 1 ms retry timer unit (tests keep retries fast).
     pub fn with_retry_base(ms: [u64; 4]) -> Self {
-        Self { holds: Default::default(), retry_base_ms: ms }
+        Self { holds: Default::default(), retry_base_ms: ms, tick: std::time::Duration::from_millis(1) }
     }
 
     pub(crate) fn retry_base(&self) -> &[u64; 4] {
         &self.retry_base_ms
     }
 
-    /// addTransaction (FUN_1402f3330): wait out the host's hold, if any.
-    pub(crate) async fn wait(&self, url: &Url) {
-        let until = self.holds.lock().unwrap().get(url.host_str().unwrap_or_default()).copied();
-        if let Some(t) = until {
-            tokio::time::sleep_until(t.into()).await;
-        }
+    /// addTransaction (FUN_1402f3330) for a new request. A held host's request is scheduled at
+    /// the hold plus the spacing, which then shrinks to 0.75 of itself (0x14102b6f0); when
+    /// that time is less than 1 ms away the entry is dropped and the request goes now.
+    pub(crate) async fn admit(&self, url: &Url) {
+        let wait = {
+            let mut holds = self.holds.lock().unwrap();
+            let host = url.host_str().unwrap_or_default();
+            let Some(h) = holds.get_mut(host) else { return };
+            let until = h.until + std::time::Duration::from_millis(h.spacing_ms);
+            h.spacing_ms = (h.spacing_ms as f32 * 0.75) as u64;
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let ms = ceil_to(left, std::time::Duration::from_millis(1));
+            if ms.is_zero() {
+                holds.remove(host);
+                return;
+            }
+            h.until = until;
+            ms
+        };
+        tokio::time::sleep(wait).await;
     }
 
-    /// FUN_1402f4640: the host's hold (keyed by host alone) becomes the later of it and now,
-    /// plus `delay`; the retry goes back through addTransaction and waits for it.
-    pub(crate) fn hold(&self, url: &Url, delay: std::time::Duration) {
-        let mut holds = self.holds.lock().unwrap();
-        let now = std::time::Instant::now();
-        let e = holds.entry(url.host_str().unwrap_or_default().to_owned()).or_insert(now);
-        *e = (*e).max(now) + delay;
+    /// The retry reschedule (FUN_1402f4640): the host's hold becomes the later of it and now,
+    /// plus `delay`, and its spacing `delay`. The transaction's own timer (executeLater
+    /// FUN_14031e330) then fires after the time to that hold, rounded up to whole seconds, and
+    /// executes it directly (findAndExecuteTransaction FUN_1402f4870), not through admit.
+    pub(crate) async fn retry_after(&self, url: &Url, delay: std::time::Duration) {
+        let wait = {
+            let mut holds = self.holds.lock().unwrap();
+            let now = std::time::Instant::now();
+            let h = holds.entry(url.host_str().unwrap_or_default().to_owned()).or_insert(Hold { until: now, spacing_ms: 0 });
+            h.until = h.until.max(now) + delay;
+            h.spacing_ms = delay.as_millis() as u64;
+            ceil_to(h.until - now, self.tick)
+        };
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -774,6 +813,15 @@ mod tests {
         assert!(!server.join().unwrap(), "the client followed the redirect");
     }
 
+    /// The retry timer runs in whole seconds: 500 ms waits 1 s, 3000 ms plus jitter 4 s.
+    #[test]
+    fn retry_waits_round_up_to_seconds() {
+        let s = std::time::Duration::from_secs(1);
+        assert_eq!(ceil_to(std::time::Duration::from_millis(500), s), s);
+        assert_eq!(ceil_to(std::time::Duration::from_millis(3001), s), 4 * s);
+        assert_eq!(ceil_to(std::time::Duration::from_secs(2), s), 2 * s);
+    }
+
     /// device/new goes through the Manager: four 503s are retried, the fifth send succeeds;
     /// a 503 that keeps coming gives up after 5 sends with the 503.
     #[tokio::test]
@@ -790,13 +838,17 @@ mod tests {
                 let reply = if k == 4 { "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\ntoken" } else { "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n" };
                 c.write_all(reply.as_bytes()).unwrap();
             }
+            // No 11th send.
+            l.set_nonblocking(true).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            l.accept().is_err()
         });
         let fast = std::sync::Arc::new(Manager::with_retry_base([1, 1, 1, 1]));
         let mut a = Api::new(Cloud::Bench(base), "d".into(), None).unwrap().with_manager(fast);
         assert!(matches!(a.device_new("abcdefgh", "desktop-windows").await, Pairing::Token(t) if t == "token"));
         let out = a.device_new("abcdefgh", "desktop-windows").await;
         assert!(matches!(&out, Pairing::Failed { result: LoginResult::Ok, .. }), "{out:?}");
-        server.join().unwrap();
+        assert!(server.join().unwrap(), "a sixth send after four retries");
     }
 
     #[tokio::test]

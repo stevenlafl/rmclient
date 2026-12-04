@@ -453,8 +453,9 @@ impl Transport {
         let mut retries = 0u32;
         // handleRedirect keeps the first URL of an authenticated request (+0x160).
         let mut original: Option<Url> = None;
+        // addTransaction admits the request once; retries and redirects execute it directly.
+        self.manager.admit(&url).await;
         loop {
-            self.manager.wait(&url).await;
             let mut rb = self
                 .http
                 .request(req.method.clone(), url.clone())
@@ -504,7 +505,7 @@ impl Transport {
                 }
                 retries += 1;
                 log::info!("{path}: re-scheduling because of the response status={status} in {} ms", delay.as_millis());
-                self.manager.hold(&url, delay);
+                self.manager.retry_after(&url, delay).await;
                 continue;
             }
             if req.follow && (status == 302 || status == 303) {
@@ -519,7 +520,7 @@ impl Transport {
                 if loc.is_empty() {
                     malformed("Redirection response with missing or empty Location header".into())?;
                     retries += 1;
-                    self.manager.hold(&url, Duration::from_millis(retry_base(self.manager.retry_base(), retries, jitter())));
+                    self.manager.retry_after(&url, Duration::from_millis(retry_base(self.manager.retry_base(), retries, jitter()))).await;
                     continue;
                 }
                 redirects += 1;
@@ -529,7 +530,7 @@ impl Transport {
                     _ => {
                         malformed(format!("Illegal redirection url {loc}"))?;
                         retries += 1;
-                        self.manager.hold(&url, Duration::from_millis(retry_base(self.manager.retry_base(), retries, jitter())));
+                        self.manager.retry_after(&url, Duration::from_millis(retry_base(self.manager.retry_base(), retries, jitter()))).await;
                         continue;
                     }
                 };
@@ -2566,15 +2567,22 @@ mod tests {
         assert_eq!(n.load(SeqCst), 1);
     }
 
-    /// A host's hold delays every request to it, and holds stack (FUN_1402f4640).
+    /// Retries stack the host's hold (FUN_1402f4640); a new request goes at the hold plus the
+    /// spacing, which shrinks to 0.75 of itself each time (addTransaction FUN_1402f3330).
     #[tokio::test]
-    async fn a_held_host_waits() {
+    async fn a_held_host_spaces_new_requests() {
         let (t, _, base) = scripted(|_, _| http("200 OK", "")).await;
-        t.manager.hold(&base, Duration::from_millis(150));
-        t.manager.hold(&base, Duration::from_millis(150));
         let start = std::time::Instant::now();
+        t.manager.retry_after(&base, Duration::from_millis(100)).await;
+        t.manager.retry_after(&base, Duration::from_millis(100)).await;
+        // Held until about 200 ms; the next request goes at that plus 100 ms.
         t.send(Method::GET, "/sync/v3/files/e", None, &[], None).await.unwrap();
-        assert!(start.elapsed() >= Duration::from_millis(300), "{:?}", start.elapsed());
+        let first = start.elapsed();
+        assert!(first >= Duration::from_millis(300), "{first:?}");
+        // Then at 300 + 75 ms.
+        t.send(Method::GET, "/sync/v3/files/e", None, &[], None).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(375), "{:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_millis(600), "{:?}", start.elapsed());
     }
 
     /// handleRedirect follows 4 redirects; the 5th 302 fails the request.

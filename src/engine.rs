@@ -137,6 +137,9 @@ struct Engine {
     last_ping: Instant,
     /// The running handwriting conversion (Recognizer +0x28).
     hwc: Option<tokio::task::JoinHandle<()>>,
+    /// join-active replies (loud, result): room requests run as tasks, since the app's are
+    /// asynchronous and the http Manager may retry one for a minute or more.
+    joins: UnboundedSender<(bool, anyhow::Result<Room>)>,
 }
 
 fn timer() -> Interval {
@@ -166,6 +169,7 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
     let (ntx, mut nrx) = unbounded_channel();
     let notifier = tokio::spawn(notifications(api.clone(), ntx));
     let (peer_tx, mut prx) = unbounded_channel();
+    let (joins, mut jrx) = unbounded_channel();
     let mut e = Engine {
         api,
         fb,
@@ -185,6 +189,7 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
         ping_timer: None,
         last_ping: Instant::now(),
         hwc: None,
+        joins,
     };
 
     let mut tokens = e.api.token_changes();
@@ -200,6 +205,7 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
             },
             Some(n) = nrx.recv() => e.notification(n).await,
             Some((id, pe)) = prx.recv() => e.peer_event(id, pe).await,
+            Some((loud, r)) = jrx.recv() => e.joined(loud, r).await,
             _ = tick(&mut e.negotiation_timer) => e.negotiation_tick(),
             _ = tick(&mut e.ping_timer) => e.ping_tick(),
             Ok(()) = token_changed(&mut tokens) => e.reinit_broker().await,
@@ -271,15 +277,27 @@ impl Engine {
     async fn reinit_broker(&mut self) {
         if let Some(room) = self.room.take() {
             log::info!("Deleting room {room}");
-            if let Err(err) = self.api.delete_room(&room).await {
-                log::warn!("delete room failed: {err:#}");
-            }
+            let mut api = self.api.clone();
+            tokio::spawn(async move {
+                if let Err(err) = api.delete_room(&room).await {
+                    log::warn!("delete room failed: {err:#}");
+                }
+            });
         }
     }
 
-    /// RestBroker::joinActiveRoom(loud).
+    /// RestBroker::joinActiveRoom(loud): the request runs as a task; its reply comes back
+    /// through `joins` to `joined`.
     async fn join(&mut self, loud: bool) {
-        match self.api.join_active().await {
+        let (mut api, joins) = (self.api.clone(), self.joins.clone());
+        tokio::spawn(async move {
+            joins.send((loud, api.join_active().await)).ok();
+        });
+    }
+
+    /// The join-active reply's callbacks.
+    async fn joined(&mut self, loud: bool, r: anyhow::Result<Room>) {
+        match r {
             Ok(room) => {
                 self.room = Some(room.id.clone());
                 self.room_joined(room).await;
@@ -322,9 +340,12 @@ impl Engine {
         self.negotiation_timer = Some(timer());
         self.last_signal = Some(Instant::now());
         self.signal_room = Some(room.id.clone());
-        if let Err(err) = self.api.broadcast(&room.id, json!({"type": "request-offer"})).await {
-            log::warn!("request-offer failed: {err:#}");
-        }
+        let (mut api, id) = (self.api.clone(), room.id.clone());
+        tokio::spawn(async move {
+            if let Err(err) = api.broadcast(&id, json!({"type": "request-offer"})).await {
+                log::warn!("request-offer failed: {err:#}");
+            }
+        });
     }
 
     async fn notification(&mut self, n: Notification) {
@@ -420,9 +441,12 @@ impl Engine {
             // app's normal session. The room id itself is still cleared as the app does.
             PeerEvent::Signal(p) => match self.room.clone().or_else(|| self.signal_room.clone()) {
                 Some(room) => {
-                    if let Err(err) = self.api.direct(&room, &id, json!({"type": "webtrc", "payload": p})).await {
-                        log::warn!("direct message failed: {err:#}");
-                    }
+                    let mut api = self.api.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = api.direct(&room, &id, json!({"type": "webtrc", "payload": p})).await {
+                            log::warn!("direct message failed: {err:#}");
+                        }
+                    });
                 }
                 None => log::warn!("no room to send signalling to {id}"),
             },
