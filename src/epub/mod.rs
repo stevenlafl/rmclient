@@ -11,5 +11,6 @@ pub mod load;
 pub mod matcher;
 pub mod path;
 pub mod rebuild;
+pub mod svg;
 pub mod url;
 pub mod xhtml;

@@ -347,13 +347,29 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize, rtl: bo
 /// every img, epub.md 3.5): the image is never decoded, its size is (qRound(w), qRound(h)), and
 /// with the default vertical alignment its ascent is the height and its descent 0. A floating
 /// image's item is empty (inlineSize 0 x 0); its frame takes the size.
+/// getSize (qtextimagehandler.cpp:79), without max-width and with no paint device (the app sets
+/// none, so the scale stays 1): a missing width or height comes from the resource's size,
+/// keeping its ratio when the other is given.
+fn image_size(doc: &Document, f: &Format) -> (i32, i32) {
+    let q_round = crate::css::qstring::q_round;
+    let (has_w, has_h) = (f.has(prop::IMAGE_WIDTH), f.has(prop::IMAGE_HEIGHT));
+    let (mut w, mut h) = (q_round(f.double(prop::IMAGE_WIDTH)), q_round(f.double(prop::IMAGE_HEIGHT)));
+    if !has_w || !has_h {
+        let (sw, sh) = doc.image_sizes.get(&f.string(prop::IMAGE_NAME)).copied().unwrap_or((16.0, 16.0));
+        if !has_w {
+            w = if has_h { q_round(h as f64 * (sw / sh)) } else { sw as i32 };
+        }
+        if !has_h {
+            h = if has_w { q_round(w as f64 * (sh / sw)) } else { sh as i32 };
+        }
+    }
+    (w, h)
+}
+
 fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_cluster: u16) -> Result<(Item, Option<FloatInfo>), &'static str> {
     let f = f.ok_or("object without a format")?;
     if f.int(prop::OBJECT_TYPE) != 1 {
         return Err("object other than an image");
-    }
-    if !f.has(prop::IMAGE_WIDTH) || !f.has(prop::IMAGE_HEIGHT) {
-        return Err("image without width and height (needs decoding)");
     }
     if f.has(prop::IMAGE_MAX_WIDTH) {
         return Err("image max-width");
@@ -361,8 +377,8 @@ fn inline_object(doc: &Document, f: Option<&Format>, position: usize, prev_log_c
     if f.int(prop::TEXT_VERTICAL_ALIGNMENT) != 0 {
         return Err("image vertical alignment");
     }
-    let w = crate::css::qstring::q_round(f.double(prop::IMAGE_WIDTH)) as f64;
-    let h = crate::css::qstring::q_round(f.double(prop::IMAGE_HEIGHT)) as f64;
+    let (w, h) = image_size(doc, f);
+    let (w, h) = (w as f64, h as f64);
     // The frame insertImage made for it: InFlow (0), FloatLeft (1) or FloatRight (2).
     let position_kind = doc.object_for_format(f).map_or(0, |ff| ff.int(prop::CSS_FLOAT));
     let float = match position_kind {

@@ -42,6 +42,10 @@ pub struct Document {
     /// The document's text objects by object index (QTextDocument::object): lists, tables (by
     /// their table format) and image frames; None for a deleted list or the root frame.
     pub objects: Vec<Option<Format>>,
+    /// The deviceIndependentSize of each image resource the document could load, by the image
+    /// format's name (QTextImageHandler's getAs, qtextimagehandler.cpp:55). A name missing here
+    /// is an image Qt could not load: it shows the 16 x 16 file-16.png fallback.
+    pub image_sizes: std::collections::HashMap<String, (f64, f64)>,
 }
 
 impl Document {

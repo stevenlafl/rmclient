@@ -64,6 +64,7 @@ pub fn load_doc(j: &J) -> Document {
         default_font: FontSpec::app_document_font(),
         root_frame: format(&j["rootFrame"]["format"]),
         indent_width: 40.0,
+        image_sizes: Default::default(),
         objects: {
             let mut v: Vec<Option<Format>> = vec![];
             for b in j["blocks"].as_array().unwrap() {

@@ -42,7 +42,7 @@ fn string(s: Option<&[u16]>) -> String {
 }
 
 /// QChar::isSpace: \t to \r, space, U+0085, U+00A0 and the Unicode separators.
-fn qt_is_space(c: char) -> bool {
+pub(crate) fn qt_is_space(c: char) -> bool {
     matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}')
 }
 

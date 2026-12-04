@@ -106,6 +106,57 @@ fn url_fragment(href: &str) -> Option<&str> {
     href.split_once('#').map(|(_, f)| f)
 }
 
+/// The resource sizes Qt's image handler reads for the images that lack a width or height
+/// (qtext's Document::image_sizes): loadResource(ImageResource) (FUN_140713f70) gives an
+/// `svgcache:n` name its cut-out SVG drawn at FUN_140711990's size, and any other name the
+/// book file at baseUrl.resolved(name).path(FullyDecoded), decoded by QImage. A name that loads
+/// nothing is left out (Qt's 16 x 16 fallback). Err for what is not ported: a `data:` URL
+/// (FUN_140713cc0 not read), an SVG or ICO file as an img.
+fn image_sizes(doc: &qtext::document::Document, book: &Book, href: &str, svgs: &[Vec<u8>], page: Page) -> Result<std::collections::HashMap<String, (f64, f64)>, String> {
+    let image_box = ((page.width - (page.left + page.right)) as i32, (page.height - (page.top + page.bottom + 15.0)) as i32);
+    let mut out = std::collections::HashMap::new();
+    let formats = doc.blocks.iter().flat_map(|b| b.ranges.iter().map(|(_, _, f)| f));
+    for f in formats {
+        if f.int(prop::OBJECT_TYPE) != 1 || (f.has(prop::IMAGE_WIDTH) && f.has(prop::IMAGE_HEIGHT)) {
+            continue;
+        }
+        let name = f.string(prop::IMAGE_NAME);
+        if out.contains_key(&name) {
+            continue;
+        }
+        let size = if let Some(key) = name.strip_prefix("svgcache:") {
+            let svg = key.parse::<usize>().ok().filter(|n| n.to_string() == key && *n >= 1).and_then(|n| svgs.get(n - 1));
+            match svg {
+                Some(b) => Some(super::svg::image_size(b, image_box)?),
+                None => {
+                    log::warn!("Couldn't find SVG {key}");
+                    None
+                }
+            }
+        } else if name.starts_with("data:") {
+            return Err(format!("img {name:.40}: a data: URL"));
+        } else {
+            match book.archive.open(&super::url::resource_path(href, &name)) {
+                None => None,
+                Some(b) => {
+                    let head = b.iter().copied().skip_while(u8::is_ascii_whitespace).take(5).collect::<Vec<u8>>();
+                    if head.starts_with(b"<") || b.starts_with(b"\x1f\x8b") || b.starts_with(&[0, 0, 1, 0]) {
+                        return Err(format!("img {name}: an SVG or ICO file"));
+                    }
+                    // The header's size; a file whose header reads but whose data QImage cannot
+                    // decode would get the fallback instead (not handled).
+                    let s = super::imagesize::qimage_size(b);
+                    (s != super::imagesize::INVALID).then_some(s)
+                }
+            }
+        };
+        if let Some((w, h)) = size {
+            out.insert(name, (w as f64, h as f64));
+        }
+    }
+    Ok(out)
+}
+
 /// FUN_1406ea660 for a desktop import. `db` holds the app's fonts (FontDb::app_fonts); the
 /// book's @font-face fonts are added to it. Err when qtext cannot lay out a fragment the way Qt
 /// would (an unported feature), since the page count would then be wrong.
@@ -148,7 +199,8 @@ pub fn rebuild(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>) -> Re
         let html = String::from_utf8(loaded.html).context("writer output")?;
         let res = Resources { base: Url::parse(&href), styles: &styles };
         let metrics = qtext::css_glue::AppMetrics::new(base_db().context("app fonts")?);
-        let doc = qtext::app::build_document(&html, &res, &settings, Box::new(metrics)).map_err(|e| anyhow!("{href}: setHtml: {e:?}"))?;
+        let mut doc = qtext::app::build_document(&html, &res, &settings, Box::new(metrics)).map_err(|e| anyhow!("{href}: setHtml: {e:?}"))?;
+        doc.image_sizes = image_sizes(&doc, book, &href, &loaded.svgs, page).map_err(|e| anyhow!("{href}: {e}"))?;
         let layout = qtext::layout::layout(&doc, &mut db).map_err(|e| anyhow!("{href}: layout: {e:?}"))?;
         let block_count = doc.blocks.len() as i32;
         let page_count = layout.page_count;
@@ -197,7 +249,7 @@ mod tests {
 <spine><itemref idref="a"/><itemref idref="gone"/><itemref idref="b"/></spine></package>"#;
         let ncx = br#"<ncx><navMap><navPoint><navLabel><text>A</text></navLabel><content src="Text/a.xhtml"/></navPoint><navPoint><navLabel><text>B2</text></navLabel><content src="Text/b.xhtml#two"/></navPoint><navPoint><navLabel><text>X</text></navLabel><content src="Text/b.xhtml#nowhere"/></navPoint></navMap></ncx>"#;
         let para = "<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p>".repeat(60);
-        let a = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="../Styles/s.css"/></head><body>{para}</body></html>"#);
+        let a = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="../Styles/s.css"/></head><body><div><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><rect width="100" height="50"/></svg></div>{para}</body></html>"#);
         let b = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{para}<h1 id="two">Two</h1>{para}</body></html>"#);
         let css = b"p { margin: 1em 0; }";
         let archive = super::super::book::Archive::from_files(&[

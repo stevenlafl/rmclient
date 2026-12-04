@@ -117,6 +117,7 @@ pub fn build_document(html: &str, resources: &dyn Resources, s: &Settings, metri
         blocks: imported.blocks,
         indent_width: 40.0,
         objects: imported.objects,
+        image_sizes: Default::default(),
     })
 }
 
