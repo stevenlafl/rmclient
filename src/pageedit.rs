@@ -107,6 +107,12 @@ impl Open {
 /// addPageWithTemplateAndPaperSizeFromPage as addNoteAction calls it (page-edits.md 3.1):
 /// template Blank at `pos` (the page count when out of range). Returns the new current page.
 pub fn add(lib: &Library, id: &str, pos: usize) -> Result<usize> {
+    add_sized(lib, id, pos, DEFAULT_PAPER)
+}
+
+/// addPageWithTemplateAndPageSize with template Blank and an explicit paper size, as
+/// createNewAction and the handwriting conversion call it (doAddPage, page-edits.md 3.1).
+pub fn add_sized(lib: &Library, id: &str, pos: usize, paper: (u32, u32)) -> Result<usize> {
     if !enough_space(lib.dir) {
         bail!("Cannot add page, running out of disk space..");
     }
@@ -120,7 +126,7 @@ pub fn add(lib: &Library, id: &str, pos: usize) -> Result<usize> {
     std::fs::create_dir_all(&folder).with_context(|| format!("Could not create directory {}", folder.display()))?;
     // The app's store timer writes the empty page about 10 s later (page-edits-open.md B);
     // here it is written with the add.
-    crate::sync::write_atomic(&folder.join(format!("{page}.rm")), &blank_page(&lib.author, LAYER_1))?;
+    crate::sync::write_atomic(&folder.join(format!("{page}.rm")), &blank_page_sized(&lib.author, LAYER_1, paper))?;
     d.finish(lib, true, pos as i64)
 }
 
@@ -312,6 +318,17 @@ pub fn move_across(lib: &Library, src: &str, indexes: &[usize], dst: &str, posit
 /// 1872, preferredLayout mode 1), and the tree of a fresh scene: root 0:1 and its first layer
 /// 0:11, labelled `label` (`tr("Layer %1").arg(1)`).
 pub fn blank_page(author: &[u8; 16], label: &str) -> Vec<u8> {
+    blank_page_sized(author, label, DEFAULT_PAPER)
+}
+
+/// The scene's default paper size (the Scene constructor's lwwPaperSizeF).
+pub const DEFAULT_PAPER: (u32, u32) = (1404, 1872);
+
+/// blank_page for a page added with an explicit paper size (doAddPage step 2,
+/// page-edits-open.md C): FUN_1408aa520 sets lwwPaperSizeF with the next tick, 0:14, when the
+/// size differs from the default, and preferredLayout then takes 0:15. The writer FUN_1409f92f0
+/// derives paperSize (field 5, rounded) and paperSizeF (field 7) from the same value.
+pub fn blank_page_sized(author: &[u8; 16], label: &str, paper: (u32, u32)) -> Vec<u8> {
     fn h(s: &str) -> Vec<u8> {
         hex::decode(s.replace(' ', "")).expect("hex")
     }
@@ -327,16 +344,24 @@ pub fn blank_page(author: &[u8; 16], label: &str) -> Vec<u8> {
     block(&mut out, 0x09, 1, 1, &uuids);
     block(&mut out, 0x00, 1, 1, &h("1f0101 2100 3100"));
     block(&mut out, 0x0a, 0, 1, &h("14 01000000 24 00000000 34 00000000 44 00000000 54 00000000"));
-    let info = h(concat!(
+    let sized = paper != DEFAULT_PAPER;
+    let (w, hgt) = (paper.0 as f64, paper.1 as f64);
+    let mut size = w.to_le_bytes().to_vec();
+    size.extend(hgt.to_le_bytes());
+    let mut info = h(concat!(
         "1c 06000000 1f0000 2f0000",
         "2c 05000000 1f0000 2101",
         "3c 05000000 1f0000 2101",
-        "5c 08000000 7c050000 50070000",
-        "6c 28000000 1f0000 2c 20000000 0000000000000000000000000000000000000000000000000000000000000000",
-        "7c 10000000 0000000000f09540 0000000000409d40",
-        "8c01 18000000 1f0000 2c 10000000 0000000000f09540 0000000000409d40",
-        "9c01 09000000 1f000e 2c 01000000 01",
+        "5c 08000000",
     ));
+    info.extend((w.round() as u32).to_le_bytes());
+    info.extend((hgt.round() as u32).to_le_bytes());
+    info.extend(h("6c 28000000 1f0000 2c 20000000 0000000000000000000000000000000000000000000000000000000000000000"));
+    info.extend(h("7c 10000000"));
+    info.extend(&size);
+    info.extend(h(if sized { "8c01 18000000 1f000e 2c 10000000" } else { "8c01 18000000 1f0000 2c 10000000" }));
+    info.extend(&size);
+    info.extend(h(if sized { "9c01 09000000 1f000f 2c 01000000 01" } else { "9c01 09000000 1f000e 2c 01000000 01" }));
     block(&mut out, 0x0d, 0, 1, &info);
     block(&mut out, 0x01, 1, 1, &h("1f000b 2f0000 3101 4c 03000000 1f0001"));
     block(&mut out, 0x02, 1, 2, &h("1f0001 2c 0a000000 1f0000 2c 02000000 0001 3c 05000000 1f0000 2101"));
@@ -376,6 +401,20 @@ pub const X500: [u8; 16] = [0x6b, 0xa7, 0xb8, 0x14, 0x9d, 0xad, 0x11, 0xd1, 0x80
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_explicit_paper_size_stamps_the_size_and_moves_the_layout_tick() {
+        let a = [0x11; 16];
+        assert_eq!(blank_page_sized(&a, "Layer 1", DEFAULT_PAPER), blank_page(&a, "Layer 1"));
+        let b = blank_page_sized(&a, "Layer 1", (954, 1696));
+        let hx = hex::encode(&b);
+        let w = hex::encode(954f64.to_le_bytes()) + &hex::encode(1696f64.to_le_bytes());
+        assert!(hx.contains(&format!("5c08000000{}{}", hex::encode(954u32.to_le_bytes()), hex::encode(1696u32.to_le_bytes()))));
+        assert!(hx.contains(&format!("7c10000000{w}")));
+        assert!(hx.contains(&format!("8c01180000001f000e2c10000000{w}")));
+        assert!(hx.contains("9c01090000001f000f2c0100000001"));
+        assert_eq!(b.len(), blank_page(&a, "Layer 1").len());
+    }
 
     #[test]
     fn uuid_v5_matches_python() {
