@@ -1683,7 +1683,7 @@ impl App {
         if self.hwc_bar.as_ref().is_some_and(|b| b.new_page.is_some_and(|p| p != doc.current)) {
             self.hwc_bar = None;
         }
-        let hwc_out = match &self.hwc_bar {
+        let hwc_out = match &mut self.hwc_bar {
             Some(bar) if bar.doc == doc.id => bar.ui(ui, ui.max_rect(), now),
             _ => None,
         };

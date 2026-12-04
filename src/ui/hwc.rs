@@ -35,6 +35,8 @@ pub struct HwcBar {
     /// hwcFullPage.newPage: set when the converted page was opened (not from the overview),
     /// for goToPage's hide.
     pub new_page: Option<usize>,
+    /// The finished text's icon (finishedModel.textBlock.icon, qrc:/ark/icons/hwc).
+    icon: Option<Option<egui::TextureHandle>>,
 }
 
 /// HandwritingLanguageModel.languageWithRegion (FUN_140399e40): nine codes have a region name,
@@ -70,10 +72,11 @@ pub fn error_message(e: ConvertError) -> &'static str {
 }
 
 pub const BAR_H: f32 = 56.0;
+const ICON: u32 = 24;
 
 impl HwcBar {
     pub fn new(doc: &str, pages: Vec<usize>, lang: &str, tasks: usize, now: f64) -> HwcBar {
-        HwcBar { doc: doc.into(), pages, lang: lang.into(), tasks, started: now, state: State::Processing, finished_at: None, new_page: None }
+        HwcBar { doc: doc.into(), pages, lang: lang.into(), tasks, started: now, state: State::Processing, finished_at: None, new_page: None, icon: None }
     }
 
     pub fn finish(&mut self, state: State, now: f64) {
@@ -97,7 +100,7 @@ impl HwcBar {
 
     /// The bar along the bottom of `view`. The progress bar shows while converting and for
     /// 500 ms after (animationTimer); hidden at once on an error.
-    pub fn ui(&self, ui: &mut egui::Ui, view: Rect, now: f64) -> Option<Out> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, view: Rect, now: f64) -> Option<Out> {
         let r = Rect::from_min_max(Pos2::new(view.min.x, view.max.y - BAR_H), view.max);
         let p = ui.painter();
         p.rect_filled(r, 0.0, pal().dark);
@@ -107,7 +110,21 @@ impl HwcBar {
             State::Done(_) => ("Converted text added as new page".to_string(), "Undo"),
             State::Error(e) => (error_message(e).to_string(), "Close"),
         };
-        p.text(r.left_center() + Vec2::new(24.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(15.0), fg);
+        let mut tx = r.min.x + 24.0;
+        if matches!(self.state, State::Done(_)) {
+            let fgc = fg.to_array();
+            let icon = self.icon.get_or_insert_with(|| {
+                let pm = crate::images::ark_icon("hwc", ICON, fgc)?;
+                let img = egui::ColorImage::from_rgba_premultiplied([ICON as usize, ICON as usize], pm.data());
+                Some(ui.ctx().load_texture("hwc-icon", img, egui::TextureOptions::LINEAR))
+            });
+            if let Some(t) = icon {
+                let ir = Rect::from_center_size(Pos2::new(tx + ICON as f32 / 2.0, r.center().y), Vec2::splat(ICON as f32));
+                p.image(t.id(), ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                tx += ICON as f32 + 12.0;
+            }
+        }
+        p.text(Pos2::new(tx, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(15.0), fg);
         let b = Rect::from_min_size(Pos2::new(r.max.x - 104.0, r.min.y + 8.0), Vec2::new(96.0, BAR_H - 16.0));
         let bar_visible = match self.state {
             State::Processing => true,

@@ -156,6 +156,22 @@ fn missing_icon() -> Option<&'static Pixmap> {
     .as_ref()
 }
 
+/// An `:/ark/icons/<name>` icon (48 x 48, one path or more, filled black, absolute commands
+/// only) drawn `px` square in `rgba`. None without the app's resources or for another shape.
+pub fn ark_icon(name: &str, px: u32, rgba: [u8; 4]) -> Option<Pixmap> {
+    let svg = std::fs::read_to_string(crate::text::resources_dir()?.join("ark/icons").join(name)).ok()?;
+    let mut pm = Pixmap::new(px, px)?;
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+    paint.anti_alias = true;
+    let s = px as f32 / 48.0;
+    for part in svg.split(" d=\"").skip(1) {
+        let path = svg_path(part.split('"').next()?)?;
+        pm.fill_path(&path, &paint, FillRule::Winding, Transform::from_scale(s, s), None);
+    }
+    Some(pm)
+}
+
 /// SVG path data with absolute M, L, H, V, C and Z (all missing_image.svg uses).
 fn svg_path(d: &str) -> Option<tiny_skia::Path> {
     let mut pb = PathBuilder::new();
@@ -416,5 +432,16 @@ mod tests {
         let p = svg_path("M44.9785 42.8574L42.8574 44.9785L3 5.12109ZM6 12.3594V26.083H14C1 2 3 4 5 6Z").unwrap();
         let b = p.bounds();
         assert_eq!((b.left(), b.top()), (1.0, 2.0));
+    }
+
+    #[test]
+    fn the_apps_hwc_icon_draws_inside_its_square() {
+        // Needs the app's resources (scripts/extract.sh), as the bar does; without them the
+        // bar shows no icon.
+        let Some(_) = crate::text::resources_dir() else { return };
+        let pm = ark_icon("hwc", 24, [255, 255, 255, 255]).expect("hwc icon");
+        let inked = pm.pixels().iter().filter(|p| p.alpha() > 128).count();
+        assert!(inked > 40 && inked < 24 * 24 / 2, "{inked} pixels inked");
+        assert!(ark_icon("no-such-icon", 24, [0; 4]).is_none());
     }
 }
