@@ -2964,6 +2964,13 @@ mod tests {
         assert_eq!(app.document.as_ref().unwrap().doc.pages.len(), 2, "deleted");
         assert!(thumb.exists(), "the delete request completed the deferred thumbnail first");
         assert!(app.document.as_ref().unwrap().deferred.is_empty());
+        // Each deferral restarts the one timer (FUN_1405701a0); a page joins the set once.
+        app.defer_page(0, 5.0);
+        app.defer_page(1, 20.0);
+        app.defer_page(0, 25.0);
+        let d = app.document.as_ref().unwrap();
+        assert_eq!(d.deferred, [d.doc.pages[0].0.clone(), d.doc.pages[1].0.clone()]);
+        assert_eq!(d.deferred_at, Some(25.0));
         std::fs::remove_dir_all(&dir).ok();
     }
 
