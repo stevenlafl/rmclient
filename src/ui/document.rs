@@ -411,16 +411,16 @@ impl DocumentView {
         if w == 0 || h == 0 {
             return;
         }
-        let xf = Xform {
-            m11: scale * ppp,
-            m22: scale * ppp,
-            dx: (view.width() as f64 / 2.0 - self.center.0 * scale) * ppp,
-            dy: (view.height() as f64 / 2.0 - self.center.1 * scale) * ppp,
-        };
+        // The app's viewport origin is a whole pixel (FUN_1408e64b0), and its tile grid is
+        // anchored at scene (0, 0), so the pixel textures are phased by that origin.
+        let s = scale * ppp;
+        let (nx, ny) = crate::ink::view_origin(w, h, self.center, s);
+        let xf = Xform { m11: s, m22: s, dx: -nx as f64, dy: -ny as f64 };
         let key = (self.current, (scale * 1e6) as u64, [xf.dx.round() as i64, xf.dy.round() as i64, w as i64, h as i64]);
         if self.tex.as_ref().is_none_or(|(_, k)| *k != key) {
             let page_rect = self.page().map(|p| p.rect());
             let mut c = Canvas::new(w, h, 0xffffffff);
+            c.grid = (nx, ny);
             if let Some((_, p)) = &self.loaded {
                 if let Err(e) = p.draw(&mut c, xf) {
                     self.load_error = Some(format!("{e:#}"));

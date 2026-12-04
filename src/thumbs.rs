@@ -120,7 +120,7 @@ pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
         match epub_page((ow as u32, oh as u32))? {
             Some(pm) => {
                 let px = pm.data().chunks_exact(4).map(|p| 0xff00_0000 | u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2])).collect();
-                Canvas { w: pm.width() as usize, h: pm.height() as usize, px }
+                Canvas { w: pm.width() as usize, h: pm.height() as usize, px, grid: (0, 0) }
             }
             None => Canvas::new(WIDTH as usize, HEIGHT as usize, 0xffffffff),
         }

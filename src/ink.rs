@@ -14,11 +14,17 @@ pub struct Canvas {
     pub w: usize,
     pub h: usize,
     pub px: Vec<u32>,
+    /// The offset from a canvas pixel to the app's target-image pixel, which phases the
+    /// pixel-indexed textures (legacy masks, the Markerv2/Paintbrushv2 permutation, the
+    /// MaskedEraser parity). On screen the app draws into 1024-px tiles anchored at scene
+    /// (0, 0), so a view pixel p is tile pixel p + N, N the snapped view origin (view_origin);
+    /// export and thumbnails render one image from its own top left, (0, 0).
+    pub grid: (i64, i64),
 }
 
 impl Canvas {
     pub fn new(w: usize, h: usize, fill: u32) -> Canvas {
-        Canvas { w, h, px: vec![fill; w * h] }
+        Canvas { w, h, px: vec![fill; w * h], grid: (0, 0) }
     }
 
     /// Bytes in R, G, B, A order (for PNG and egui).
@@ -29,6 +35,19 @@ impl Canvas {
         }
         v
     }
+}
+
+/// The viewport's origin in pixels at scale `s` (FUN_1408e64b0), for a view `w` x `h` device
+/// pixels centred on scene point `focal`: setFocalPoint first puts the focal point on a whole
+/// pixel (round(f s) / s), then N = round(s (f - w 0.5 / s)), rounding half away from zero and
+/// saturating. The scene-to-view transform is then x s - Nx (FUN_1408e6730).
+pub fn view_origin(w: usize, h: usize, focal: (f64, f64), s: f64) -> (i64, i64) {
+    let r = |v: f64| v.round() as i32 as i64;
+    let f = |c: f64, n: usize| {
+        let c = r(c * s) as f64 / s;
+        r(s * (c - n as f64 * 0.5 / s))
+    };
+    (f(focal.0, w), f(focal.1, h))
 }
 
 /// Scene to pixel: x' = m11 x + dx, y' = m22 y + dy. The app's view transform has no rotation
@@ -403,6 +422,10 @@ struct Tess {
     cap: Cap,
     s: f32,
     out: Vec<[V; 3]>,
+    /// A stroke ending on its first point gets a join there. The legacy finish's closing join
+    /// (FUN_140b2c0f0) runs between the same edges and is exactly degenerate for one width, so
+    /// the legacy painters leave it out.
+    close: bool,
 }
 
 impl Tess {
@@ -455,7 +478,9 @@ impl Tess {
             }
         }
         if closed {
-            self.join(p[p.len() - 2], p[0], p[1], lens[0]);
+            if self.close {
+                self.join(p[p.len() - 2], p[0], p[1], lens[0]);
+            }
         } else if p[0].w > 0.0 {
             self.cap(p[1], p[0], lens[0], true);
             self.cap(p[p.len() - 2], p[p.len() - 1], lens[p.len() - 1], false);
@@ -681,7 +706,7 @@ impl<'a> Renderer<'a> {
             Pipe::Markerv2 | Pipe::Paintbrushv2 => (Vary::Legacy, Join::Round, Cap::Round),
             _ => (Vary::Aa, Join::Round, Cap::Round),
         };
-        let mut t = Tess { vary, join, cap, s, out: Vec::new() };
+        let mut t = Tess { vary, join, cap, s, out: Vec::new(), close: true };
         t.run(&pts, s * line.starting_length.unwrap_or(0.0));
         let (w, h) = (self.canvas.w, self.canvas.h);
         let origin = self.xf.map(0.0, 0.0);
@@ -721,6 +746,7 @@ impl<'a> Renderer<'a> {
                 }
             }
             _ => {
+                let grid = self.canvas.grid;
                 let px = &mut self.canvas.px;
                 let snapshot = self.snapshot.as_deref();
                 let cov = &mut self.cov;
@@ -770,7 +796,7 @@ impl<'a> Renderer<'a> {
                             }
                             Pipe::Markerv2 | Pipe::Paintbrushv2 => {
                                 let d = noise(v[0], v[1]);
-                                let n = (perm(perm(y as i64) as i64 + x as i64) + 3 * d) >> 2;
+                                let n = (perm(perm(y as i64 + grid.1) as i64 + x as i64 + grid.0) + 3 * d) >> 2;
                                 let q = v[1].abs() / v[3];
                                 let e = if q < 0.5 { 0.0 } else if q > 1.0 { 1.0 } else { smoothstep((q - 0.5) * 2.0) };
                                 if n as f32 <= (1.0 - e) * v[2] {
@@ -778,7 +804,7 @@ impl<'a> Renderer<'a> {
                                 }
                             }
                             Pipe::MaskedEraser => {
-                                if (x + y) % 2 == 0 {
+                                if (x as i64 + grid.0 + y as i64 + grid.1) & 1 == 0 {
                                     px[i] = 0xffffffff;
                                 }
                             }
@@ -831,12 +857,14 @@ impl<'a> Renderer<'a> {
                 })
                 .collect();
             let cap = if first == 1 { Cap::Round } else { Cap::Butt };
-            let mut t = Tess { vary: Vary::Aa, join: Join::Bevel, cap, s, out: Vec::new() };
+            let mut t = Tess { vary: Vary::Aa, join: Join::Bevel, cap, s, out: Vec::new(), close: false };
             t.run(&pts, 0.0);
+            let grid = self.canvas.grid;
             let px = &mut self.canvas.px;
             for tri in &t.out {
                 raster_legacy(tri, w, h, |x, y| {
-                    if !on || mask[(y & 63) * 64 + (x & 63)] == 0 {
+                    let (gx, gy) = ((x as i64 + grid.0) & 63, (y as i64 + grid.1) & 63);
+                    if !on || mask[(gy * 64 + gx) as usize] == 0 {
                         px[y * w + x] = col;
                     }
                 });
@@ -860,7 +888,7 @@ impl<'a> Renderer<'a> {
                 P { x: x as f32, y: y as f32, w: (1.0 / s) * (q.width as f32 * 0.25 * s + 0.75), a: [0.0, 0.0] }
             })
             .collect();
-        let mut t = Tess { vary: Vary::Ants { f0 }, join: Join::Round, cap: Cap::Round, s, out: Vec::new() };
+        let mut t = Tess { vary: Vary::Ants { f0 }, join: Join::Round, cap: Cap::Round, s, out: Vec::new(), close: true };
         t.run(&pts, s * line.starting_length.unwrap_or(0.0));
         let (w, h) = (self.canvas.w, self.canvas.h);
         let mut done = vec![false; w * h];
@@ -1039,6 +1067,74 @@ mod tests {
         let mut c = Canvas::new(100, 100, 0xffffffff);
         Renderer::new(&mut c, xf).line(&legacy(2, 9, Some(0x80ff0000), &[(10.0, 50.0), (90.0, 50.0)], 255, 40), 2, 9);
         assert_eq!(c.px[50 * 100 + 50], 0x80ff0000);
+    }
+
+    /// FUN_1408e64b0's origin: the focal point snapped to a whole pixel, then
+    /// round(s (f - w 0.5 / s)) half away from zero.
+    #[test]
+    fn view_origin_rounds_like_the_app() {
+        assert_eq!(view_origin(100, 50, (0.0, 0.0), 1.0), (-50, -25));
+        assert_eq!(view_origin(101, 51, (0.0, 0.0), 1.0), (-51, -26), "-50.5 rounds away from zero");
+        assert_eq!(view_origin(100, 100, (0.3, 0.7), 1.0), (-50, -49), "the focal point snaps first");
+        assert_eq!(view_origin(100, 100, (10.0, 10.0), 2.0), (-30, -30));
+        // 1.37 x 10 = 13.7 -> 14, then 1.37 (14 / 1.37 - 50 / 1.37) = -36.
+        assert_eq!(view_origin(100, 100, (10.0, 10.0), 1.37), (-36, -36));
+    }
+
+    /// The legacy grain follows the app's target pixel, not the canvas's: a stroke drawn 37 px
+    /// further left with the grid moved 37 px gives the same pixels shifted.
+    #[test]
+    fn legacy_mask_is_phased_by_the_grid() {
+        if legacy_masks().is_none() {
+            eprintln!("skipping: no app images");
+            return;
+        }
+        let pts = [(60.0, 100.0), (100.0, 100.0), (140.0, 100.0)];
+        let draw = |dx: f64, grid: (i64, i64)| {
+            let mut c = Canvas::new(200, 200, 0xffffffff);
+            c.grid = grid;
+            Renderer::new(&mut c, Xform { m11: 1.0, m22: 1.0, dx, dy: 0.0 }).line(&legacy(1, 0, None, &pts, 0, 160), 1, 0);
+            c
+        };
+        let (a, b) = (draw(0.0, (0, 0)), draw(-37.0, (37, 0)));
+        for y in 0..200 {
+            for x in 37..200 {
+                assert_eq!(a.px[y * 200 + x], b.px[y * 200 + x - 37], "({x}, {y})");
+            }
+        }
+        assert!(a.px.iter().any(|&p| p != 0xffffffff));
+    }
+
+    /// MaskedEraser (22) writes where the target pixel's x + y is even.
+    #[test]
+    fn masked_eraser_parity_uses_the_grid() {
+        let mut c = Canvas::new(40, 20, 0xff000000);
+        c.grid = (1, 0);
+        Renderer::new(&mut c, Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 }).line(&line(22, 0, &[(5.0, 10.0), (35.0, 10.0)]), 22, 0);
+        let row: Vec<bool> = (10..30).map(|x| c.px[10 * 40 + x] == 0xffffffff).collect();
+        assert!(row.iter().enumerate().all(|(i, &w)| w == ((i + 10 + 1 + 10) % 2 == 0)), "{row:?}");
+    }
+
+    /// A legacy Pencil sub-stroke that ends on its start draws no closing join: [a, b, a] paints
+    /// what the two segments paint.
+    #[test]
+    fn closed_legacy_substroke_adds_nothing() {
+        if legacy_masks().is_none() {
+            eprintln!("skipping: no app images");
+            return;
+        }
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        let mut c = Canvas::new(200, 200, 0xffffffff);
+        Renderer::new(&mut c, xf).line(&legacy(1, 0, None, &[(50.0, 100.0), (150.0, 60.0), (50.0, 100.0)], 255, 80), 1, 0);
+        let mut t = Tess { vary: Vary::Aa, join: Join::Bevel, cap: Cap::Butt, s: 1.0, out: Vec::new(), close: false };
+        let p = |x, y| P { x, y, w: 20.0, a: [0.0, 0.0] };
+        t.run(&[p(50.0, 100.0), p(150.0, 60.0), p(50.0, 100.0)], 0.0);
+        let open = t.out.len();
+        t.close = true;
+        t.out.clear();
+        t.run(&[p(50.0, 100.0), p(150.0, 60.0), p(50.0, 100.0)], 0.0);
+        assert!(t.out.len() > open, "the pipeline stroke closes with a join");
+        assert!(c.px.iter().any(|&p| p != 0xffffffff));
     }
 
     /// Pencil (1) at pressure 0 paints exactly where pencil<k>-light is 0, k from the point.
