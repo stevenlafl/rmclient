@@ -241,14 +241,17 @@ struct BlockFonts<'a> {
 }
 
 impl Fonts for BlockFonts<'_> {
+    // Item::font is a QFontEngineMulti: bearings come from the engine the glyph's high byte
+    // names, the rest from engine 0 (qfontengine.cpp:2218-2222, 2398-2426).
     fn right_bearing(&self, font: usize, glyph: u32) -> f64 {
-        self.db.engine(font).right_bearing(glyph)
+        let e = self.db.multi_engine(font, (glyph >> 24) as usize).expect("a glyph's engine is loaded");
+        self.db.engine(e).right_bearing(glyph & 0x00ff_ffff)
     }
     fn min_right_bearing(&self, font: usize) -> f64 {
-        self.db.engine(font).min_right_bearing()
+        self.db.engine(self.db.multi_engine0(font)).min_right_bearing()
     }
     fn average_char_width(&self, font: usize) -> Fixed {
-        self.db.engine(font).average_char_width()
+        self.db.engine(self.db.multi_engine0(font)).average_char_width()
     }
     fn default_height(&self) -> (Fixed, Fixed, Fixed) {
         let e = self.db.engine(self.block_engine);
@@ -320,7 +323,9 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize, rtl: bo
             Flags::Object => {
                 let f = b.ranges.iter().find(|(st, len, _)| si.position >= *st && si.position < st + len).map(|r| &r.2);
                 let prev_lc = items.last().and_then(|it: &Item| it.log_clusters.last().copied()).unwrap_or(0);
-                let (item, float) = inline_object(doc, f, si.position, prev_lc).map_err(|w| Unsupported::Feature(index, w))?;
+                let (mut item, float) = inline_object(doc, f, si.position, prev_lc).map_err(|w| Unsupported::Feature(index, w))?;
+                // layout_helper reads the object item's font engine too (its minRightBearing).
+                item.font = db.multi_for(&resolve_font(f.unwrap_or(&b.char_format), &doc.default_font), si.script).map_err(Unsupported::Font)?;
                 items.push(item);
                 floats.push(float);
                 continue;
@@ -335,8 +340,8 @@ fn shape_block(doc: &Document, b: &Block, db: &mut FontDb, index: usize, rtl: bo
         if f.is_some_and(|f| matches!(f.int(prop::TEXT_VERTICAL_ALIGNMENT), 1 | 2)) {
             return Err(Unsupported::Feature(index, "superscript or subscript"));
         }
-        let e = db.engine_for(&spec).map_err(Unsupported::Font)?;
-        items.push(shape_text(s, si, end - si.position, db.engine(e), e).map_err(Unsupported::Shape)?);
+        let m = db.multi_for(&spec, si.script).map_err(Unsupported::Font)?;
+        items.push(shape_text(s, si, end - si.position, db, m).map_err(Unsupported::Shape)?);
         floats.push(None);
     }
     Ok((items, script_items.iter().map(|si| (si.position, si.script)).collect(), floats))

@@ -4,26 +4,32 @@
 //!   layout_para <font file> <pixel size> <A|B> <line width>
 use qtext::breaks::{char_attributes, opt};
 use qtext::fixed::Fixed;
-use qtext::font::{Engine, Face, Mode};
+use qtext::font::{Face, Mode};
+use qtext::fontdb::{FontDb, FontSpec, Platform};
 use qtext::itemize::{itemize, ItemizeOptions};
 use qtext::line::{self, Fonts, TextOption};
 use qtext::shape::shape_text;
 use std::io::Read;
-use std::sync::Arc;
 
-struct One(Engine);
+struct One(FontDb, usize);
+impl One {
+    fn e0(&self) -> &qtext::font::Engine {
+        self.0.engine(self.0.multi_engine0(self.1))
+    }
+}
 impl Fonts for One {
-    fn right_bearing(&self, _: usize, g: u32) -> f64 {
-        self.0.right_bearing(g)
+    fn right_bearing(&self, m: usize, g: u32) -> f64 {
+        self.0.engine(self.0.multi_engine(m, (g >> 24) as usize).unwrap()).right_bearing(g & 0xff_ffff)
     }
     fn min_right_bearing(&self, _: usize) -> f64 {
-        self.0.min_right_bearing()
+        self.e0().min_right_bearing()
     }
     fn average_char_width(&self, _: usize) -> Fixed {
-        self.0.average_char_width()
+        self.e0().average_char_width()
     }
     fn default_height(&self) -> (Fixed, Fixed, Fixed) {
-        (self.0.ascent(), self.0.descent(), self.0.leading())
+        let e = self.e0();
+        (e.ascent(), e.descent(), e.leading())
     }
     fn tab_width(&self, _: usize, _: Fixed) -> Fixed {
         unimplemented!("tabs")
@@ -32,19 +38,25 @@ impl Fonts for One {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let face = Arc::new(Face::new(std::fs::read(&a[1]).unwrap()).unwrap());
     let mode = if a[3] == "A" { Mode::A } else { Mode::B };
-    let fonts = One(Engine::new(face, a[2].parse().unwrap(), mode));
+    let path = std::path::Path::new(&a[1]);
+    let family = Face::new(std::fs::read(path).unwrap()).unwrap().family;
+    let mut db = FontDb::new(mode, Platform::Wine);
+    db.add_file(path).unwrap();
+    let spec = FontSpec { families: vec![family], pixel_size: a[2].parse::<f64>().unwrap() as i32, ..FontSpec::app_document_font() };
     let width: f64 = a[4].parse().unwrap();
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text).unwrap();
     let s: Vec<u16> = text.trim_end_matches('\n').encode_utf16().collect();
     let script_items = itemize(&s, &[], ItemizeOptions { object_handlers: true, ..Default::default() }).expect("itemize");
     let mut items = Vec::new();
+    let mut m = 0;
     for (k, si) in script_items.iter().enumerate() {
         let end = script_items.get(k + 1).map_or(s.len(), |n| n.position);
-        items.push(shape_text(&s, si, end - si.position, &fonts.0, 0).expect("shape"));
+        m = db.multi_for(&spec, si.script).expect("font");
+        items.push(shape_text(&s, si, end - si.position, &mut db, m).expect("shape"));
     }
+    let fonts = One(db, m);
     let attrs = char_attributes(&s, opt::TEXT_ENGINE);
     let mut e = line::Engine {
         string: &s,

@@ -27,11 +27,22 @@ pub enum Mode {
 /// One font file's tables, parsed once.
 pub struct Face {
     data: Arc<[u8]>,
+    /// The face's index in a collection (.ttc), 0 for a single font.
+    index: u32,
+    /// The writing systems Qt reads from OS/2 (writingSystemsFromOS2Table), a bit per
+    /// QFontDatabase::WritingSystem.
+    pub writing_systems: u64,
     pub upem: u16,
     typo: (i16, i16, i16),
     win: (u16, u16),
     hhea: (i16, i16, i16),
     use_typo_metrics: bool,
+    /// DWRITE_FONT_METRICS ascent, descent and lineGap as Wine computes them (proton-wine
+    /// dlls/dwrite/opentype.c:2005-2060 opentype_get_font_metrics).
+    dwrite: (i32, i32, i32),
+    /// An EBLC, CBLC or bdat table: QFontEngine::initializeHeightMetrics then keeps DWrite's
+    /// metrics as they are.
+    embedded_bitmaps: bool,
     min_rsb: i16,
     x_avg_char_width: i16,
     /// DWRITE_FONT_METRICS.xHeight as Wine fills it: OS/2 sxHeight from version 2, else upem/2
@@ -50,8 +61,20 @@ pub struct Face {
 
 impl Face {
     pub fn new(data: Vec<u8>) -> Result<Face, read_fonts::ReadError> {
-        let data: Arc<[u8]> = data.into();
-        let f = FontRef::new(&data)?;
+        Face::from_index(data.into(), 0)
+    }
+
+    /// The number of faces in a file: a collection's count, else 1.
+    pub fn count(data: &[u8]) -> Result<u32, read_fonts::ReadError> {
+        Ok(match read_fonts::FileRef::new(data)? {
+            read_fonts::FileRef::Font(_) => 1,
+            read_fonts::FileRef::Collection(c) => c.len(),
+        })
+    }
+
+    /// Face `index` of a font file or collection.
+    pub fn from_index(data: Arc<[u8]>, index: u32) -> Result<Face, read_fonts::ReadError> {
+        let f = FontRef::from_index(&data, index)?;
         let os2 = f.os2()?;
         let hhea = f.hhea()?;
         let upem = f.head()?.units_per_em();
@@ -61,7 +84,27 @@ impl Face {
         if weight <= 9 {
             weight *= 100;
         }
+        // opentype_get_font_metrics: win ascent and descent, a line gap from hhea's spread beyond
+        // them, or the typo values when fsSelection says USE_TYPO_METRICS.
+        let (ha, hd, hg) = (hhea.ascender().to_i16() as i32, hhea.descender().to_i16() as i32, hhea.line_gap().to_i16() as i32);
+        let dwrite = if fs & 0x80 != 0 {
+            let td = os2.s_typo_descender() as i32;
+            (os2.s_typo_ascender() as i32, if td < 0 { -td } else { 0 }, os2.s_typo_line_gap() as i32)
+        } else {
+            let (wa, wd) = (os2.us_win_ascent() as i32, (os2.us_win_descent() as i16 as i32).abs());
+            // table_read_be_word gives the hhea ascender unsigned and the line gap unsigned.
+            let gap = (ha as u16 as i32) + hd.abs() + (hg as u16 as i32) - wa - wd;
+            (wa, wd, gap.max(0))
+        };
+        let tag = |t: &[u8; 4]| f.table_data(read_fonts::types::Tag::new(t)).is_some();
+        let embedded_bitmaps = tag(b"EBLC") || tag(b"CBLC") || tag(b"bdat");
+        let writing_systems = writing_systems_from_os2(
+            [os2.ul_unicode_range_1(), os2.ul_unicode_range_2(), os2.ul_unicode_range_3(), os2.ul_unicode_range_4()],
+            os2.ul_code_page_range_1(),
+        );
         Ok(Face {
+            index,
+            writing_systems,
             x_height: if sx == 0 { upem as i32 / 2 } else { sx },
             family: family_name(&f, fs & 0x100 == 0),
             weight,
@@ -71,15 +114,17 @@ impl Face {
             win: (os2.us_win_ascent(), os2.us_win_descent()),
             hhea: (hhea.ascender().to_i16(), hhea.descender().to_i16(), hhea.line_gap().to_i16()),
             use_typo_metrics: os2.fs_selection().bits() & 0x80 != 0,
+            dwrite,
+            embedded_bitmaps,
             min_rsb: hhea.min_right_side_bearing().to_i16(),
             x_avg_char_width: os2.x_avg_char_width(),
-            hb: harfrust::Font::new(harfrust::font::Blob::from(data.to_vec()), 0).ok_or(read_fonts::ReadError::MalformedData("harfrust"))?,
+            hb: harfrust::Font::new(harfrust::font::Blob::from(data.to_vec()), index).ok_or(read_fonts::ReadError::MalformedData("harfrust"))?,
             data: data.clone(),
         })
     }
 
     pub fn font_ref(&self) -> FontRef<'_> {
-        FontRef::new(&self.data).expect("parsed in new")
+        FontRef::from_index(&self.data, self.index).expect("parsed in new")
     }
 
     pub fn data(&self) -> &[u8] {
@@ -157,11 +202,19 @@ impl Engine {
         Fixed::from_real(du / self.face.upem as f64 * self.pixel_size)
     }
 
-    /// QFontEngine::initializeHeightMetrics: hhea, then OS/2 overriding it, then rounding when
-    /// the engine has no subpixel positions (mode A).
+    /// QWindowsFontEngineDirectWrite::initializeHeightMetrics: DWrite's metrics, then, unless the
+    /// font has embedded bitmaps, QFontEngine's: hhea, then OS/2 overriding it, then rounding
+    /// when the engine has no subpixel positions (mode A).
     fn initialize_height_metrics(&mut self) {
         let upem = self.face.upem as f64;
         let px = self.pixel_size;
+        let (da, dd, dg) = self.face.dwrite;
+        self.ascent = self.design_to_logical(da as f64);
+        self.descent = self.design_to_logical(dd as f64);
+        self.leading = self.design_to_logical(dg as f64);
+        if self.face.embedded_bitmaps {
+            return;
+        }
         // processHheaTable
         let (a, d, l) = self.face.hhea;
         if !(a == 0 && d == 0) {
@@ -308,4 +361,59 @@ mod ft_tests {
         assert_eq!(ft_hinted_advance(592, 38, 1000), 23);
         assert_eq!(ft_hinted_advance(546, 38, 1000), 21);
     }
+}
+
+/// QFontDatabase::WritingSystem values used here.
+pub mod ws {
+    pub const LATIN: u32 = 1;
+    pub const SYMBOL: u32 = 30;
+    pub const COUNT: u32 = 34;
+}
+
+/// QPlatformFontDatabase::writingSystemsFromOS2Table and writingSystemsFromTrueTypeBits
+/// (qplatformfontdatabase.cpp:435-608). `code_pages` is None for an OS/2 table shorter than 86
+/// bytes (version 0), which Qt reads as no writing system at all.
+pub fn writing_systems_from_os2(unicode: [u32; 4], code_pages: Option<u32>) -> u64 {
+    // requiredUnicodeBits, by writing system; the second bit is 127 for every entry.
+    const REQUIRED: [u8; 34] = [
+        127, 0, 7, 9, 10, 11, 13, 71, 72, 15, 16, 17, 18, 19, 20, 21, 22, 23, 73, 24, 25, 70, 74, 26, 80, 126, 126, 126, 56, 0, 126,
+        78, 79, 14,
+    ];
+    let Some(cp) = code_pages else { return 0 };
+    let mut w = 0u64;
+    let mut has_script = false;
+    for (i, &bit) in REQUIRED.iter().enumerate() {
+        if bit != 126 && unicode[bit as usize / 32] & (1 << (bit & 31)) != 0 {
+            w |= 1 << i;
+            has_script = true;
+        }
+    }
+    // (code page bits, writing system): Latin1/CentralEurope/Turkish/Baltic, Cyrillic, Greek,
+    // Hebrew, Arabic, Thai, Vietnamese, Simplified and Traditional Chinese, Japanese, Korean.
+    for (mask, s) in [
+        (1u32 | 1 << 1 | 1 << 4 | 1 << 7, 1),
+        (1 << 2, 3),
+        (1 << 3, 2),
+        (1 << 5, 5),
+        (1 << 6, 6),
+        (1 << 16, 19),
+        (1 << 8, 29),
+        (1 << 18, 25),
+        (1 << 20, 26),
+        (1 << 17, 27),
+        (1 << 19 | 1 << 21, 28),
+    ] {
+        if cp & mask != 0 {
+            w |= 1 << s;
+            has_script = true;
+        }
+    }
+    if cp & (1 << 31) != 0 {
+        w = 0;
+        has_script = false;
+    }
+    if !has_script {
+        w |= 1 << ws::SYMBOL;
+    }
+    w
 }

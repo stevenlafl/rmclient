@@ -4,6 +4,8 @@
 //! ranges, and the list or table object its formats name),
 //! then lays out qtext's own document and diffs the layout.
 //!   compare_import <html> <oracle json> <qrc dir> <A|B> [ltr|rtl]
+//! QTEXT_SYSTEM_FONTS, a colon-separated list of folders, registers their fonts as the Windows
+//! system fonts (FontDb::add_system_dir), to match an oracle run with QTEXT_ORACLE_FONTS.
 #[path = "common/oracle.rs"]
 mod oracle;
 use qtext::font::Mode;
@@ -35,7 +37,15 @@ fn main() {
     let mode = if a[4] == "A" { Mode::A } else { Mode::B };
     let qt = oracle::load_doc(&j);
     let qrc = std::path::Path::new(&a[3]);
-    let metrics = qtext::css_glue::AppMetrics::new(FontDb::app_fonts(qrc, mode, Platform::Wine).unwrap());
+    let fonts = || {
+        let mut db = FontDb::app_fonts(qrc, mode, Platform::Wine).unwrap();
+        for d in std::env::var("QTEXT_SYSTEM_FONTS").unwrap_or_default().split(':').filter(|d| !d.is_empty()) {
+            db.add_system_dir(std::path::Path::new(d)).unwrap();
+            db.complete = true;
+        }
+        db
+    };
+    let metrics = qtext::css_glue::AppMetrics::new(fonts());
     // The book's direction, as the oracle's block pass got it (QTEXT_ORACLE_DIRECTION).
     let settings = qtext::app::Settings { direction: (a.get(5).map(String::as_str) == Some("rtl")) as i32, ..Default::default() };
     let port = match qtext::app::build_document(&html, &qtext::html::NoResources, &settings, Box::new(metrics)) {
@@ -102,7 +112,7 @@ fn main() {
     let model_ok = bad == 0;
     println!("model: {} blocks, {bad} differ", qt.blocks.len());
 
-    let mut db = FontDb::app_fonts(qrc, mode, Platform::Wine).unwrap();
+    let mut db = fonts();
     let l = match qtext::layout::layout(&port, &mut db) {
         Ok(l) => l,
         Err(e) => {

@@ -141,14 +141,54 @@ pub const FALLBACK_FAMILY: &str = "Tahoma";
 pub struct FontDb {
     pub mode: Mode,
     pub platform: Platform,
+    /// Whether the registered fonts are all the system fonts there are. Qt gives a character no
+    /// font has the matched font's glyph 0 (notdef); that is only Windows' answer if Windows has
+    /// no other font, so by default such a character refuses the layout instead.
+    pub complete: bool,
     faces: Vec<Registered>,
     engines: Vec<Engine>,
     cache: HashMap<(usize, u64, bool), usize>,
+    multis: Vec<Multi>,
+    multi_cache: HashMap<(usize, Vec<String>, u32, i32, bool), usize>,
+}
+
+/// A QFontEngineMulti: the matched engine, then one slot per fallback family, each loaded the
+/// first time a character needs it (qfontengine.cpp:1838-1981).
+struct Multi {
+    engine0: usize,
+    spec: FontSpec,
+    /// request.fallBackFamilies: the rest of the CSS family list, not filtered.
+    request_fallbacks: Vec<String>,
+    /// The slot families: request_fallbacks then the platform fallbacks for the matched family.
+    slots: Vec<String>,
+    /// Per slot: not loaded yet, a Box engine (None) or an engine.
+    engines: Vec<Option<Option<usize>>>,
+}
+
+/// QWindowsFontDatabaseBase::extraTryFontsForFamily's other_tryFonts, the list for a user
+/// locale that is not Chinese, Japanese or Korean (qwindowsfontdatabasebase.cpp:968-976). The
+/// other lists are not ported: the user's locale is assumed to be none of those.
+const OTHER_TRY_FONTS: [&str; 6] = ["Arial", "MS UI Gothic", "Gulim", "SimSun", "PMingLiU", "Arial Unicode MS"];
+
+/// scriptForWritingSystem (qfontdatabase.cpp:358-393), as QChar::Script values.
+const SCRIPT_FOR_WRITING_SYSTEM: [u8; 34] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 32, 38, 38, 38, 26, 3, 2, 30, 31, 66];
+
+/// qt_writing_system_for_script, with fallbacksForFamily's mapping of "none" to Any (0).
+pub fn writing_system_for_script(script: u8) -> u32 {
+    SCRIPT_FOR_WRITING_SYSTEM.iter().position(|&s| s == script).unwrap_or(0) as u32
+}
+
+/// QString::compare(Qt::CaseInsensitive): UTF-16 code units compared after case folding.
+fn compare_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    let fold = |s: &str| -> Vec<u16> {
+        s.encode_utf16().map(|u| char::from_u32(u as u32).and_then(|c| c.to_lowercase().next()).map_or(u, |c| c as u32 as u16)).collect()
+    };
+    fold(a).cmp(&fold(b))
 }
 
 impl FontDb {
     pub fn new(mode: Mode, platform: Platform) -> FontDb {
-        FontDb { mode, platform, faces: vec![], engines: vec![], cache: HashMap::new() }
+        FontDb { mode, platform, complete: false, faces: vec![], engines: vec![], cache: HashMap::new(), multis: vec![], multi_cache: HashMap::new() }
     }
 
     /// QFontDatabase::addApplicationFont for one face: family, weight and style from the file's
@@ -168,13 +208,13 @@ impl FontDb {
         Ok(family)
     }
 
-    /// The Windows system fonts: every .ttf in `dir` (Windows' Fonts folder, or
+    /// The Windows system fonts: every OpenType file (.ttf, .ttc, .otf, .otc) in `dir` (Windows' Fonts folder, or
     /// scripts/windows-fonts.sh's), sorted by file name, each face named as DWrite names it.
     pub fn add_system_dir(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
         let mut files: Vec<_> = std::fs::read_dir(dir)?
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ttf")))
+            .filter(|p| p.extension().is_some_and(|e| ["ttf", "ttc", "otf", "otc"].iter().any(|x| e.eq_ignore_ascii_case(x))))
             .collect();
         files.sort();
         for f in files {
@@ -183,10 +223,15 @@ impl FontDb {
         Ok(())
     }
 
-    /// QFontDatabase::addApplicationFont for a file: family, weight and style as DWrite reads them.
+    /// QFontDatabase::addApplicationFont for a file: every face in it (a collection has
+    /// several), each with family, weight and style as DWrite reads them.
     pub fn add_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        let face = Face::new(std::fs::read(path)?).map_err(|e| std::io::Error::other(format!("{}: {e:?}", path.display())))?;
-        self.faces.push(Registered { family: face.family.clone(), weight: face.weight, italic: face.italic, face: Arc::new(face) });
+        let bad = |e: read_fonts::ReadError| std::io::Error::other(format!("{}: {e:?}", path.display()));
+        let data: Arc<[u8]> = std::fs::read(path)?.into();
+        for i in 0..Face::count(&data).map_err(bad)? {
+            let face = Face::from_index(data.clone(), i).map_err(bad)?;
+            self.faces.push(Registered { family: face.family.clone(), weight: face.weight, italic: face.italic, face: Arc::new(face) });
+        }
         Ok(())
     }
 
@@ -254,7 +299,16 @@ impl FontDb {
             .find(|f| self.faces.iter().any(|r| r.family.eq_ignore_ascii_case(f)))
             .ok_or_else(|| Unsupported::Family(spec.families.clone()))?
             .to_string();
-        let family = &family;
+        self.single_engine(&family, spec)
+    }
+
+    fn has_family(&self, family: &str) -> bool {
+        self.faces.iter().any(|r| r.family.eq_ignore_ascii_case(family))
+    }
+
+    /// findFont for a registered family: the closest style, at the spec's size, with DWrite's
+    /// bold simulation when a weight of 600 or more gets a lighter face.
+    fn single_engine(&mut self, family: &str, spec: &FontSpec) -> Result<usize, Unsupported> {
         let best = self
             .faces
             .iter()
@@ -278,6 +332,129 @@ impl FontDb {
 
     pub fn engine(&self, i: usize) -> &Engine {
         &self.engines[i]
+    }
+
+    /// The registered family names in QFontDatabasePrivate's order: sorted case-insensitively
+    /// (QFontDatabasePrivate::family's binary insertion), each with its writing systems (the
+    /// union over its faces) and whether it has an italic and an upright face.
+    fn families(&self) -> Vec<(String, u64, bool, bool)> {
+        let mut out: Vec<(String, u64, bool, bool)> = Vec::new();
+        for r in &self.faces {
+            match out.iter_mut().find(|f| f.0.eq_ignore_ascii_case(&r.family)) {
+                Some(f) => {
+                    f.1 |= r.face.writing_systems;
+                    f.2 |= r.italic;
+                    f.3 |= !r.italic;
+                }
+                None => out.push((r.family.clone(), r.face.writing_systems, r.italic, !r.italic)),
+            }
+        }
+        out.sort_by(|a, b| compare_case_insensitive(&a.0, &b.0));
+        out
+    }
+
+    /// The static fallbacksForFamily (qfontdatabase.cpp:679-714) over
+    /// QWindowsDirectWriteFontDatabase::fallbacksForFamily (qwindowsdirectwritefontdatabase.cpp:
+    /// 393-407) with style hint AnyStyle: familyForStyleHint (Tahoma), extraTryFontsForFamily,
+    /// then QPlatformFontDatabase::fallbacksForFamily (every family with the script's writing
+    /// system, those with a face in the requested style first), keeping registered names only.
+    /// familiesForScript adds a family for emoji only, which the itemizer refuses.
+    pub fn fallbacks_for_family(&self, family: &str, italic: bool, script: u8) -> Vec<String> {
+        let families = self.families();
+        let mut list: Vec<String> = vec![FALLBACK_FAMILY.into()];
+        let family_ws = families.iter().find(|f| f.0.eq_ignore_ascii_case(family)).map_or(0, |f| f.1);
+        if family_ws & (1 << crate::font::ws::SYMBOL) == 0 {
+            list.extend(OTHER_TRY_FONTS.iter().filter(|f| self.has_family(f)).map(|f| f.to_string()));
+        }
+        list.push("Segoe UI Emoji".into());
+        list.push("Segoe UI Symbol".into());
+        let ws = writing_system_for_script(script);
+        let mut preferred = Vec::new();
+        let mut other = Vec::new();
+        for (name, w, has_italic, has_upright) in &families {
+            if ws != 0 && w & (1 << ws) == 0 {
+                continue;
+            }
+            // One entry per style; a name in both lists changes nothing, as the first match wins.
+            if (italic && *has_italic) || (!italic && *has_upright) {
+                preferred.push(name.clone());
+            }
+            if (italic && *has_upright) || (!italic && *has_italic) {
+                other.push(name.clone());
+            }
+        }
+        list.extend(preferred);
+        list.extend(other);
+        list.retain(|f| self.has_family(f));
+        list
+    }
+
+    /// QFontDatabasePrivate::loadEngine's QFontEngineMulti for a text item: the engine
+    /// engine_for matched, with the item's script (the fallback list depends on its writing
+    /// system). Item::font holds the returned id.
+    pub fn multi_for(&mut self, spec: &FontSpec, script: u8) -> Result<usize, Unsupported> {
+        // QFontPrivate::engineForScript loads Latin (and Unknown and Inherited) as Common, so
+        // Latin text falls back over every family, symbol fonts included (qfont.cpp:246-247).
+        let script = if script <= 3 { 2 } else { script };
+        let engine0 = self.engine_for(spec)?;
+        let request_fallbacks: Vec<String> = spec.families.iter().skip(1).cloned().collect();
+        let ws = writing_system_for_script(script);
+        let key = (engine0, request_fallbacks.clone(), ws, spec.weight, spec.italic);
+        if let Some(&m) = self.multi_cache.get(&key) {
+            return Ok(m);
+        }
+        let matched = self.engines[engine0].face.family.clone();
+        let mut slots = request_fallbacks.clone();
+        slots.extend(self.fallbacks_for_family(&matched, spec.italic, script));
+        let engines = vec![None; slots.len()];
+        self.multis.push(Multi { engine0, spec: spec.clone(), request_fallbacks, slots, engines });
+        self.multi_cache.insert(key, self.multis.len() - 1);
+        Ok(self.multis.len() - 1)
+    }
+
+    /// QFontEngineMulti::engine(0).
+    pub fn multi_engine0(&self, m: usize) -> usize {
+        self.multis[m].engine0
+    }
+
+    /// The engine behind slot `at` (1-based, as the glyph's high byte), None for a Box engine.
+    pub fn multi_engine(&self, m: usize, at: usize) -> Option<usize> {
+        if at == 0 {
+            return Some(self.multis[m].engine0);
+        }
+        self.multis[m].engines[at - 1].expect("slot loaded before use")
+    }
+
+    pub fn multi_slots(&self, m: usize) -> usize {
+        self.multis[m].slots.len()
+    }
+
+    /// QFontEngineMulti::ensureEngineAt and loadEngine: findFont for the slot's family with
+    /// NoFontMerging and Script_Common. A family nobody registered goes through findFont's step
+    /// 4: the request's fallBackFamilies, then fallbacksForFamily for that name, first
+    /// registered one; none gives a Box engine, which glyph lookup skips.
+    pub fn ensure_multi_engine(&mut self, m: usize, at: usize) -> Result<Option<usize>, Unsupported> {
+        if at == 0 {
+            return Ok(Some(self.multis[m].engine0));
+        }
+        if let Some(e) = self.multis[m].engines[at - 1] {
+            return Ok(e);
+        }
+        let name = self.multis[m].slots[at - 1].clone();
+        let spec = self.multis[m].spec.clone();
+        let family = if self.has_family(&name) {
+            Some(name)
+        } else {
+            let mut list = self.multis[m].request_fallbacks.clone();
+            list.extend(self.fallbacks_for_family(&name, spec.italic, 2));
+            list.into_iter().find(|f| self.has_family(f))
+        };
+        let e = match family {
+            Some(f) => Some(self.single_engine(&f, &spec)?),
+            None => None,
+        };
+        self.multis[m].engines[at - 1] = Some(e);
+        Ok(e)
     }
 
     /// The document's block char format font, resolved.
