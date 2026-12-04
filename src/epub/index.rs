@@ -120,8 +120,8 @@ impl Index {
 }
 
 /// FUN_1400a6640: with both values non-zero, |a - b| * 1e12 <= min(|a|, |b|) (qFuzzyCompare's
-/// rule); otherwise the values compare as Qt's qFuzzyIsNull on the difference (inferred: the
-/// zero branch was not read, and page sizes are never zero here).
+/// rule); otherwise qFuzzyIsNull(a - b), |a - b| <= 1e-12 (0x1400a665b-0x1400a667b, 1e-12 at
+/// 0x14102b6d8). A file cut right after the version reads a stored size of 0 and takes it.
 fn fuzzy_equal(a: f64, b: f64) -> bool {
     if a == 0.0 || b == 0.0 {
         return (a - b).abs() <= 1e-12;

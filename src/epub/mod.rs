@@ -9,6 +9,7 @@ pub mod draw;
 pub mod embolden;
 pub mod imagesize;
 pub mod index;
+pub mod kzip;
 pub mod load;
 pub mod matcher;
 pub mod pages;

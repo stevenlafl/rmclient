@@ -6,49 +6,53 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::dom::{Dom, NodeId};
+use super::kzip::{self, Node};
 use super::path::{clean_path, file_info_path};
 
-/// The book's files. The app's archive (FUN_1406f6c20) splits a path on '/' with empty parts
-/// skipped and walks the folders by name, so a leading or doubled '/' is ignored and a `..` or
-/// `.` part is looked up as a folder name and never found. Names compare exactly (inferred:
-/// FUN_14072d5f0 was not read). Built from the zip entries with the `zip` crate; how the app's
-/// own zip reader treats duplicate names, name encodings and damaged archives was not traced.
+/// The book's files, as KZip reads them (kzip.rs). The app's archive (FUN_1406f6c20) splits a
+/// path on '/' with empty parts skipped, finds each folder with KArchiveDirectory::entry
+/// (FUN_14072d5f0) and the file with file() (FUN_14072dca0): exact, case-sensitive names, each
+/// part cleaned again, so a `..` part is found only when the archive holds a ".." folder.
 #[derive(Debug, Default)]
 pub struct Archive {
-    files: HashMap<String, Vec<u8>>,
-}
-
-fn key(path: &str) -> String {
-    path.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+    root: HashMap<String, Node>,
 }
 
 impl Archive {
     pub fn from_zip(bytes: &[u8]) -> anyhow::Result<Archive> {
-        let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
-        let mut files = HashMap::new();
-        for i in 0..z.len() {
-            let mut f = z.by_index(i)?;
-            if f.is_dir() {
-                continue;
-            }
-            let mut data = Vec::with_capacity(f.size() as usize);
-            std::io::Read::read_to_end(&mut f, &mut data)?;
-            files.insert(key(f.name()), data);
-        }
-        Ok(Archive { files })
+        kzip::open(bytes).map(|root| Archive { root }).map_err(|e| anyhow::anyhow!(e))
     }
 
     #[cfg(test)]
     pub fn from_files(files: &[(&str, &[u8])]) -> Archive {
-        Archive { files: files.iter().map(|(p, b)| (key(p), b.to_vec())).collect() }
+        let mut root = HashMap::new();
+        for (p, b) in files {
+            let mut dir = &mut root;
+            let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+            for f in &parts[..parts.len() - 1] {
+                let Node::Dir(d) = dir.entry(f.to_string()).or_insert_with(|| Node::Dir(HashMap::new())) else { panic!() };
+                dir = d;
+            }
+            dir.insert(parts[parts.len() - 1].to_string(), Node::File(Some(b.to_vec()), b.len() as u32));
+        }
+        Archive { root }
     }
 
     /// FUN_1406f6bf0: the file at `path`, or None ("Unable to find file").
     pub fn open(&self, path: &str) -> Option<&[u8]> {
-        if path.is_empty() || path.split('/').any(|s| s == "." || s == "..") {
-            return None;
+        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let (last, folders) = parts.split_last()?;
+        let mut dir = &self.root;
+        for f in folders {
+            match kzip::lookup(dir, f)? {
+                Node::Dir(d) => dir = d,
+                Node::File(..) => return None,
+            }
         }
-        self.files.get(&key(path)).map(|v| v.as_slice())
+        match kzip::lookup(dir, last)? {
+            Node::File(d, _) => d.as_deref(),
+            Node::Dir(_) => None,
+        }
     }
 }
 
