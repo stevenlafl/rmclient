@@ -774,6 +774,17 @@ async fn a_redirect_carries_its_content_length_range() {
         }
     }
     assert_eq!(signed().await, ["0, 100000", ""], "as received; the invalid one is not sent");
+
+    // An expired signature (FUN_14031f890): back to the original URL with auth, and the range
+    // header the redirect set goes there too.
+    let body = "page after expiry";
+    std::fs::write(a.library.join(format!("{doc}/p9.rm")), body).unwrap();
+    let h = sha(body.as_bytes());
+    fault(json!({"path": format!("/sync/v3/files/{h}"), "redirect": origin, "range": "0, 100000"})).await.unwrap();
+    fault(json!({"path": format!("/bench/v1/signed/sync/v3/files/{h}"), "expiredToken": true})).await.unwrap();
+    a.run(&user).await.unwrap();
+    let ranges: Vec<String> = c.get(base.join("/bench/v1/sync/ranges").unwrap()).send().await.unwrap().json().await.unwrap();
+    assert_eq!(ranges.iter().filter(|r| *r == "0, 100000").count(), 1, "{ranges:?}");
     std::fs::remove_dir_all(&tmp).ok();
 }
 

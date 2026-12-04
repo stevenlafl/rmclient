@@ -498,10 +498,11 @@ impl Transport {
             self.session.note_reply(reply.status, &reply.headers);
             if let Some((delay, expired)) = retry_delay_with(self.manager.retry_base(), retries, req.reader, &reply, original.is_some()) {
                 if expired && let Some(o) = original.take() {
-                    // FUN_14031f890: back to the URL before the redirects, with auth.
+                    // FUN_14031f890: back to the URL before the redirects, with auth (request
+                    // +0x14 = 1). Header 28 stays: x-goog-content-length-range set by the redirect
+                    // goes to the original URL too.
                     url = o;
                     auth = true;
-                    range = None;
                 }
                 retries += 1;
                 log::info!("{path}: re-scheduling because of the response status={status} in {} ms", delay.as_millis());
