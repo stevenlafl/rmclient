@@ -193,6 +193,9 @@ pub struct Manager {
     retry_base_ms: [u64; 4],
     /// The retry timer's unit: whole seconds in the app; tests shorten it with the table.
     tick: std::time::Duration,
+    /// The token timer (+0xe0, FUN_140301540): single-shot, 30 s, started by the first requeue
+    /// and not restarted while it runs, so every waiter shares one window.
+    token_deadline: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 /// A host's entry: the time it is held until (+0x28) and the spacing for the next new request
@@ -204,7 +207,7 @@ struct Hold {
 
 impl Default for Manager {
     fn default() -> Self {
-        Self { holds: Default::default(), retry_base_ms: crate::sync::RETRY_BASE_MS, tick: std::time::Duration::from_secs(1) }
+        Self { holds: Default::default(), retry_base_ms: crate::sync::RETRY_BASE_MS, tick: std::time::Duration::from_secs(1), token_deadline: Default::default() }
     }
 }
 
@@ -217,7 +220,7 @@ fn ceil_to(d: std::time::Duration, unit: std::time::Duration) -> std::time::Dura
 impl Manager {
     /// A Manager with another retry table and a 1 ms retry timer unit (tests keep retries fast).
     pub fn with_retry_base(ms: [u64; 4]) -> Self {
-        Self { holds: Default::default(), retry_base_ms: ms, tick: std::time::Duration::from_millis(1) }
+        Self { holds: Default::default(), retry_base_ms: ms, tick: std::time::Duration::from_millis(1), token_deadline: Default::default() }
     }
 
     pub(crate) fn retry_base(&self) -> &[u64; 4] {
@@ -521,9 +524,11 @@ impl Api {
 
     /// A token newer than the current one: with an auth task, requestTokenRefresh
     /// (FUN_1402f53c0) and wait for authTokenChanged, as a requeued transaction waits in state
-    /// 1, at most 30 s (the Manager's token timer, +0xe0; that its expiry fails the request
-    /// with http::Error 4 is inferred); without an auth task, fetch it directly. Used by every
-    /// 401 requeue (sync.rs exchange, hwc/job.rs send).
+    /// 1, until the Manager's token timer runs out (+0xe0, one 30 s window shared by every
+    /// waiter); its tail FUN_140301540 fails them with http::Error 4, as does a token being
+    /// cleared. Without an auth task, fetch it directly. Used by every 401 requeue (sync.rs
+    /// exchange, hwc/job.rs send, room_call). APPROX: the app's sweep also fails authenticated
+    /// requests in flight or in a retry delay; here only the waiters fail.
     pub async fn new_user_token(&mut self) -> Result<String> {
         if let Some(mut rx) = self.shared.clone() {
             // Marked seen before asking, so a token that arrives at once still wakes changed().
@@ -532,8 +537,20 @@ impl Api {
                 self.refresh_user_token().await?;
                 return Ok(self.user.as_ref().unwrap().raw.clone());
             }
-            match tokio::time::timeout(std::time::Duration::from_secs(30), rx.changed()).await {
-                Ok(Ok(())) => return self.user_token().await,
+            // Whether an arriving token stops the timer was not traced; a run-out window is
+            // started afresh by the next requeue.
+            let deadline = {
+                let mut d = self.manager.token_deadline.lock().unwrap();
+                let now = tokio::time::Instant::now();
+                match *d {
+                    Some(t) if t > now => t,
+                    _ => *d.insert(now + std::time::Duration::from_secs(30)),
+                }
+            };
+            let got = tokio::time::timeout_at(deadline, rx.changed()).await;
+            let has = rx.borrow().is_some();
+            match got {
+                Ok(Ok(())) if has => return self.user_token().await,
                 _ => anyhow::bail!("{}", http_error_text(4)),
             }
         }
@@ -779,6 +796,35 @@ impl Notification {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Manager's token timer is one 30 s window: a requeue at 0 s and one at 20 s both fail
+    /// with http::Error 4 at 30 s, and a cleared token fails a waiter at once.
+    #[tokio::test(start_paused = true)]
+    async fn requeues_share_one_token_window() {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let (rtx, mut rrx) = tokio::sync::mpsc::unbounded_channel();
+        let a = Api::new(Cloud::Bench(Url::parse("http://127.0.0.1:9").unwrap()), "d".into(), None).unwrap().with_shared_token(rx, rtx);
+        let t0 = tokio::time::Instant::now();
+        let mut a1 = a.clone();
+        let first = tokio::spawn(async move { (a1.new_user_token().await, tokio::time::Instant::now()) });
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let mut a2 = a.clone();
+        let second = tokio::spawn(async move { (a2.new_user_token().await, tokio::time::Instant::now()) });
+        for j in [first, second] {
+            let (r, at) = j.await.unwrap();
+            assert_eq!(r.unwrap_err().to_string(), http_error_text(4));
+            assert_eq!(at - t0, std::time::Duration::from_secs(30));
+        }
+        assert_eq!((rrx.try_recv(), rrx.try_recv()), (Ok(()), Ok(())));
+        // A clear (logout) while waiting fails at once.
+        let mut a3 = a.clone();
+        let third = tokio::spawn(async move { (a3.new_user_token().await, tokio::time::Instant::now()) });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let t1 = tokio::time::Instant::now();
+        tx.send_modify(|t| *t = None);
+        let (r, at) = third.await.unwrap();
+        assert!(r.is_err() && at == t1);
+    }
 
     /// The sync checker's internet check: any status outside 400-599 passes; a 4xx or 5xx
     /// fails with no http::Error; no server is a transport error (10). (A 5xx is retried by the
