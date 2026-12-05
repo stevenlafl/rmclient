@@ -1681,18 +1681,16 @@ pub fn image_ids(bytes: &[u8]) -> Result<(Id, Id, Option<Id>)> {
     Ok((ts, change, mv))
 }
 
-/// The table's body with one entry added (FUN_140a277d0: the key, the file name at change ID
-/// `ts`, no rect), or a new table holding only it. The entries already there keep their bytes.
+/// The table's body with one entry added (FUN_140a277d0), or a new table holding only it. The
+/// entries already there keep their bytes. The entry is written as the table writer
+/// FUN_1409ec960 writes every entry: the key, field 1 the name LWW at change ID `ts`, and field 2
+/// the rect LWW (FUN_1409fa190), always present, with the optional rect absent: its timestamp
+/// then a sub-block holding the optional's flag 0 (`2c .. 1f <rect_ts> 2c 02000000 1100`).
+/// persist (FUN_14094c420) zeroes the whole rect LWW, so a placed or pasted picture's entry has
+/// `rect_ts` 0:0 (`1f 00 00`); SceneInlineImageInsertAction (FUN_140a46990) gives it a tick.
 /// Inferred: the new entry goes last; the app keeps the table in a hash map, whose write order
 /// was not traced.
-pub fn images_table_add(body: Option<&[u8]>, key: [u8; 16], name: &str, ts: Id) -> Result<Vec<u8>> {
-    images_table_add_entry(body, key, name, ts, None)
-}
-
-/// images_table_add with the entry's field 2 when `rect_ts` is given: the rect LWW as
-/// FUN_1409fa190 writes an absent rect, its timestamp then a sub-block holding the optional's
-/// flag 0 (`2c .. 1f <ts> 2c 02000000 1100`).
-pub fn images_table_add_entry(body: Option<&[u8]>, key: [u8; 16], name: &str, ts: Id, rect_ts: Option<Id>) -> Result<Vec<u8>> {
+pub fn images_table_add(body: Option<&[u8]>, key: [u8; 16], name: &str, ts: Id, rect_ts: Id) -> Result<Vec<u8>> {
     let (mut entries, mut inner_rest, mut outer_rest) = (Vec::new(), Vec::new(), Vec::new());
     if let Some(body) = body {
         let mut r = Rd::new(body, 0, body.len(), Default::default());
@@ -1719,17 +1717,20 @@ pub fn images_table_add_entry(body: Option<&[u8]>, key: [u8; 16], name: &str, ts
                 ts.write(w, 1);
                 w.sub(2, |w| Str { encoding: 1, bytes: name.as_bytes().to_vec() }.write_body(w));
             });
-            if let Some(c) = rect_ts {
-                w.sub(2, |w| {
-                    c.write(w, 1);
-                    w.sub(2, |w| 0u8.write(w, 1));
-                });
-            }
+            images_table_rect(w, rect_ts);
         });
         w.bytes(&inner_rest);
     });
     w.bytes(&outer_rest);
     Ok(w.v)
+}
+
+/// A table entry's field 2 as FUN_1409fa190 writes it with the optional rect absent.
+fn images_table_rect(w: &mut Wr, ts: Id) {
+    w.sub(2, |w| {
+        ts.write(w, 1);
+        w.sub(2, |w| 0u8.write(w, 1));
+    });
 }
 
 /// The table body with only the entries whose key `keep` accepts, each kept entry's bytes and
@@ -1783,8 +1784,8 @@ pub fn images_table(body: &[u8]) -> Result<Vec<([u8; 16], String)>> {
     Ok(out)
 }
 
-/// The table's block body (version 3) for the given entries, with no rect (the app writes it
-/// absent, images.md "Corrections").
+/// The table's block body (version 3) for the given entries, each with its rect LWW at 0:0 and
+/// no rect, as persist (FUN_14094c420) enters them.
 pub fn write_images_table(entries: &[([u8; 16], String)], ts: Id) -> Vec<u8> {
     let mut w = Wr::default();
     w.sub(1, |w| {
@@ -1796,6 +1797,7 @@ pub fn write_images_table(entries: &[([u8; 16], String)], ts: Id) -> Vec<u8> {
                     ts.write(w, 1);
                     w.sub(2, |w| Str { encoding: 1, bytes: name.as_bytes().to_vec() }.write_body(w));
                 });
+                images_table_rect(w, Id::default());
             });
         }
     });

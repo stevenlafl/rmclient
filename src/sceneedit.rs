@@ -920,7 +920,7 @@ impl PageScene {
         let key = crate::images::braced(&p.key);
         let action = self.with_text(|t| t.insert_inline_image(pos, &key))??;
         let (b, c) = (self.tick(), self.tick());
-        let body = match lines::images_table_add_entry(self.images_table(), p.key, &p.name, b, Some(c)) {
+        let body = match lines::images_table_add(self.images_table(), p.key, &p.name, b, c) {
             Ok(b) => b,
             Err(e) => {
                 log::warn!("image table not updated: {e:#}");
@@ -939,11 +939,12 @@ impl PageScene {
         Some(TextEdit::new(action))
     }
 
-    /// FUN_140a277d0 with the tick FUN_14094c420 takes for it: the persisted picture's key and
-    /// file name entered in the table (a new table, version 3, when there is none).
+    /// FUN_140a277d0 with the one tick FUN_14094c420 takes for it: the persisted picture's key
+    /// and file name entered in the table (a new table, version 3, when there is none), its rect
+    /// LWW zeroed (timestamp 0:0, no rect; FUN_14094c420 takes no tick for it).
     fn add_image_entry(&mut self, p: &Persisted) -> Result<()> {
         let ts = self.tick();
-        let body = lines::images_table_add(self.images_table(), p.key, &p.name, ts)?;
+        let body = lines::images_table_add(self.images_table(), p.key, &p.name, ts, Id::default())?;
         match self.rest.iter_mut().find(|b| b.tag == lines::tag::SCENE_IMAGES_TABLE) {
             Some(b) => b.body = BlockBody::Raw(body),
             None => self.rest.push(Block { tag: lines::tag::SCENE_IMAGES_TABLE, version: 3, min_version: 3, extra_header: Vec::new(), body: BlockBody::Raw(body) }),

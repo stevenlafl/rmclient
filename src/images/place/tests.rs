@@ -91,9 +91,9 @@ fn persist_writes_the_file_and_the_stale_marker() {
 #[test]
 fn table_add_appends_an_entry() {
     let ts = Id { author: 1, counter: 9 };
-    let one = crate::lines::images_table_add(None, [1; 16], "a.png", ts).unwrap();
+    let one = crate::lines::images_table_add(None, [1; 16], "a.png", ts, Default::default()).unwrap();
     assert_eq!(crate::lines::images_table(&one).unwrap(), vec![([1; 16], "a.png".to_string())]);
-    let two = crate::lines::images_table_add(Some(&one), [2; 16], "b.jpg", ts).unwrap();
+    let two = crate::lines::images_table_add(Some(&one), [2; 16], "b.jpg", ts, Default::default()).unwrap();
     assert_eq!(crate::lines::images_table(&two).unwrap(), vec![([1; 16], "a.png".to_string()), ([2; 16], "b.jpg".to_string())]);
     // Same bytes as the full writer for the same entries.
     assert_eq!(two, crate::lines::write_images_table(&[([1; 16], "a.png".into()), ([2; 16], "b.jpg".into())], ts));

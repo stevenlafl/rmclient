@@ -356,7 +356,7 @@ pub fn placed(key: [u8; 16], c: (f32, f32), w: f32, h: f32, deg: f32) -> ImageVa
 
 /// An empty page (crate::pageedit::blank_page) with a SceneImagesTable after SceneInfo and
 /// the items at the end of the first layer, IDs from author 1. For tests and the screenshot
-/// script; placing images in the app's own way is not built.
+/// script (sceneedit::PageScene::place_image places a picture the app's way).
 pub fn page_with(table: &[([u8; 16], String)], items: &[ImageValue]) -> Vec<u8> {
     use crate::lines::{Block, BlockBody, File, Id, Item, ItemValue, Sub};
     let mut f = File::read(&crate::pageedit::blank_page(&[0x22; 16], "Layer 1")).expect("blank page reads");
@@ -660,6 +660,48 @@ mod tests {
         let d = crate::text::Doc::from_root(rt.unwrap(), &|_| [0x22; 16]);
         assert_eq!(d.image_keys(), [[5; 16]]);
         assert!(s.with_text(|t| t.pictures.contains_key(&[5; 16])).unwrap());
+    }
+
+    /// A floating picture's table entry (persist FUN_14094c420 -> FUN_140a277d0, written by
+    /// FUN_1409ec960) has the inline entry's shape: field 2 is always there, and differs only
+    /// in its timestamp, which persist zeroes (0:0) where SceneInlineImageInsertAction ticks.
+    /// place_image takes four ticks, none for the rect. No page the app or the tablet wrote
+    /// with a picture is in the repo, so the bytes are built from the writer's calls.
+    #[test]
+    fn a_floating_picture_entry_has_the_inline_entry_shape() {
+        fn sub(tag: u8, body: &[u8]) -> Vec<u8> {
+            [&[tag][..], &(body.len() as u32).to_le_bytes(), body].concat()
+        }
+        // FUN_1409ec960's entry: key, field 1 (FUN_1409fa800: ID, string), field 2
+        // (FUN_1409fa190: ID, the optional's flag 0).
+        fn entry(key: [u8; 16], name_ts: u64, rect: &[u8]) -> Vec<u8> {
+            let name = [&[0x1f, 1, name_ts as u8][..], &sub(0x2c, &[&[5u8, 1][..], b"x.png"].concat())].concat();
+            let rect = [rect, &sub(0x2c, &[0x11, 0])].concat();
+            sub(0x0c, &[&key[..], &sub(0x1c, &name), &sub(0x2c, &rect)].concat())
+        }
+        let pic = place::Picture { w: 2, h: 1, rgba: vec![255; 8], alpha: false };
+        let p = place::Persisted { key: [5; 16], name: "x.png".into(), size: (2, 1), pic };
+        let page = page_with_text(&[], &[("ab", 0)], &[]);
+        let mut floating = crate::sceneedit::PageScene::load(&page, &[0x22; 16]).unwrap();
+        let c0 = floating.clock;
+        assert!(c0 < 0x70, "one-byte counters below");
+        floating.place_image(crate::lines::Id { author: 0, counter: 11 }, &p, (0.0, 0.0)).unwrap();
+        assert_eq!(floating.clock, c0 + 4, "table entry, field 2, key, insert");
+        let want = sub(0x1c, &[&[1u8][..], &entry(p.key, c0 + 1, &[0x1f, 0, 0])].concat());
+        assert_eq!(floating.images_table().unwrap(), want);
+        let f = crate::lines::File::read(&floating.write()).unwrap();
+        let stored = f.blocks.iter().find_map(|b| match &b.body {
+            crate::lines::BlockBody::Raw(t) if b.tag == crate::lines::tag::SCENE_IMAGES_TABLE => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(stored, Some(want), "as stored");
+        // The inline path: object tick A, name B, rect C (FUN_140a46990). Its rect and flag
+        // come from the action (FUN_14092fa60's last argument, pasteText's caller); rmclient
+        // writes them absent, as a_pasted_inline_picture_enters_text_and_table asserts.
+        let mut inline = crate::sceneedit::PageScene::load(&page, &[0x22; 16]).unwrap();
+        inline.insert_inline_image(1, &p).unwrap();
+        let want = sub(0x1c, &[&[1u8][..], &entry(p.key, c0 + 2, &[0x1f, 1, c0 as u8 + 3])].concat());
+        assert_eq!(inline.images_table().unwrap(), want);
     }
 
     /// A page whose text has an inline picture on disk: the scene lays it out and draws it
