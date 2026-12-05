@@ -21,6 +21,7 @@ mod screenshare;
 mod sheets;
 mod checker;
 mod update;
+mod whatsnew;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -33,11 +34,23 @@ use eframe::egui::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::engine::{Cmd, Event, SharedFb};
+use crate::i18n::tr;
 use crate::rfb::rgb565_to_rgb32;
 use actions::{A, Ctx};
 use screenshare::{Picture, focus_button, sheet, viewer_id};
 
 pub(crate) use palette::pal;
+
+/// logoutBlocker (LogoutConfirmDialog.qml:30-52): Colors.light over window.contentItem (the
+/// menu bar stays), `Please wait...` centred at confirmDialogFontSize (29 x 0.5) in gray1. It
+/// takes every click while up.
+fn logout_cover(ui: &mut egui::Ui) {
+    let r = ui.max_rect();
+    ui.interact(r, ui.scope_id().with("logout-cover"), egui::Sense::click_and_drag());
+    ui.painter().rect_filled(r, 0.0, pal().light);
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, tr("LogoutConfirmDialog", "Please wait..."), egui::FontId::proportional(14.5), pal().dark);
+}
+
 /// NotificationManager.show: default timeout 4000 ms.
 const TOAST_SECS: f64 = 4.0;
 
@@ -291,6 +304,10 @@ impl ExportJob {
 pub struct App {
     /// The time of the current pass (egui's input time), for the worker's timers.
     clock: f64,
+    /// LogoutConfirmDialog's runTimer (150 ms after accept): when it fires.
+    logout_at: Option<f64>,
+    /// logoutBlocker: the "Please wait..." cover, up from accept to the next loggedInChanged.
+    logout_cover: bool,
     cmds: UnboundedSender<Cmd>,
     events: Receiver<Event>,
     requests: Option<UnboundedSender<Request>>,
@@ -354,6 +371,7 @@ pub struct App {
     /// store::Settings::windows_fonts, and the folder picker's answer.
     windows_fonts: String,
     windows_fonts_pick: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    /// Settings.handwritingConversionLanguage, as read from the store (row 4).
     hwc_language: String,
     /// hwcFullPage: the page conversion's notification bar while it is visible.
     hwc_bar: Option<hwc::HwcBar>,
@@ -366,6 +384,10 @@ pub struct App {
     /// sync::writes_allowed for this cloud. Off, the library is read-only: an edit could not
     /// go up, and would only wait to conflict.
     writable: bool,
+    /// The folders LanguageSettings loads translations from (i18n::translation_dirs).
+    translation_dirs: Vec<std::path::PathBuf>,
+    /// whatsNewDialog's state, from PlatformApp.whatsNewJson().
+    whats_new: whatsnew::WhatsNew,
     /// A toast set where the frame time is not at hand; its timeout starts when drawn.
     toast_pending: bool,
     /// The naming dialog's text field and whether it just opened (select all, focus).
@@ -482,14 +504,18 @@ impl App {
             paper: crate::store::load_settings().paper_size(),
             windows_fonts: crate::store::load_settings().windows_fonts.unwrap_or_default(),
             windows_fonts_pick: Default::default(),
-            hwc_language: "en_US".into(),
+            hwc_language: crate::store::load_settings().handwriting_conversion_language(sheets::hwc_valid),
             hwc_bar: None,
             clip: None,
             page_clip: None,
             author: crate::pageedit::uuid_v5(&crate::pageedit::X500, b""),
             sync_kick: None,
             clock: 0.0,
+            logout_at: None,
+            logout_cover: false,
             writable: true,
+            translation_dirs: Vec::new(),
+            whats_new: Default::default(),
             toast_pending: false,
             naming_text: String::new(),
             naming_fresh: false,
@@ -882,6 +908,38 @@ impl App {
         self
     }
 
+    /// Where the Language page's choice loads its translation from (main.rs has already
+    /// started LanguageSettings from them).
+    pub fn with_translations(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
+        self.translation_dirs = dirs;
+        self
+    }
+
+    /// whatsNewDialog at startup (WhatsNewDialog.qml:25-38): the JSON from the resources
+    /// (`:/misc/whatsnew_desktop.json`), and the automatic show with `Get started` when
+    /// `showFirstTime` and shouldShowWhatsNew(version) against `WhatsNewVersionRead`.
+    pub fn with_whats_new(mut self, resources: Option<&std::path::Path>) -> Self {
+        self.whats_new = whatsnew::WhatsNew::from_json(&whatsnew::read_json(resources));
+        if self.whats_new.auto_show(crate::store::load_settings().whats_new_version_read.as_deref()) && self.dialog.is_none() {
+            self.dialog = Some(Dialog::WhatsNew);
+        }
+        self
+    }
+
+    /// `LanguageSettings.languageCode = code` from the Language page (FUN_14046feb0): on a
+    /// change, the translation is active from the next frame and languageCodeChanged's
+    /// handler (PlatformApp lambda FUN_140047c40) saves `LanguageCode`. A code whose
+    /// translation does not load changes and stores nothing.
+    fn set_language(&mut self, code: &str) {
+        if crate::i18n::set_language_code(code, &self.translation_dirs) == crate::i18n::Set::Changed {
+            let mut st = crate::store::load_settings();
+            st.language_code = Some(code.to_owned());
+            if let Err(e) = crate::store::save_settings(&st) {
+                log::warn!("saving settings: {e:#}");
+            }
+        }
+    }
+
     /// The client id the authorId derives from: UUIDv5 in the X.500 namespace (setDeviceId
     /// FUN_1404d6290).
     pub fn with_open_with(mut self, data: std::path::PathBuf) -> Self {
@@ -1155,6 +1213,10 @@ impl App {
     }
 
     fn auth_event(&mut self, ctx: &egui::Context, e: AuthEvent) {
+        // logoutBlocker hides on Authentication.loggedInChanged (LogoutConfirmDialog.qml:39-41).
+        if matches!(e, AuthEvent::LoggedOut | AuthEvent::LoginFinished { .. }) {
+            self.logout_cover = false;
+        }
         match e {
             AuthEvent::LoginFinished { result, message, error } => match error {
                 // loggedIn: the wizard hides unless the account has no tablet.
@@ -1361,6 +1423,11 @@ impl App {
             A::SignOut => {
                 // LoginWizard clears its code field when the action triggers.
                 self.wizard.code.clear();
+                // signOutAction (ActionManager.qml:340-349): an open document view hides first,
+                // as its own Close does, before the confirmation shows.
+                if self.document.is_some() {
+                    self.hide_document(ctx);
+                }
                 self.dialog = Some(Dialog::LogoutConfirm);
             }
             A::OpenSupportPage => self.open_url("https://support.remarkable.com"),
@@ -1731,7 +1798,9 @@ impl App {
             None => {}
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(pal().light)).show(ui, |ui| {
-            if self.accept_dialog {
+            if self.logout_cover {
+                logout_cover(ui);
+            } else if self.accept_dialog {
                 self.accept_sheet(ui);
             } else if self.disconnect_dialog {
                 self.disconnect_sheet(ui);
@@ -1976,30 +2045,7 @@ impl App {
         for o in outs {
             match o {
                 document::Out::Close => {
-                    // onClosed: hwcFullPage.cancel().
-                    self.hwc_cancel();
-                    let Some(doc) = self.document.as_mut() else { return };
-                    // onDeactivated: viewport.close(), LibraryController.setLastOpenedPage(id,
-                    // currentPage); onClosed clears the library selection.
-                    let (id, page) = (doc.id.clone(), doc.current);
-                    let author = self.author;
-                    self.local_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, &id, page));
-                    // clearDocumentAndWorker stops the upload timer and queues a
-                    // DocumentLockManagerTask, which locks the entry and marks it
-                    // store-on-unlock; its execute completes the deferred work (the stores,
-                    // which request nothing while +0x51 is set, and the thumbnails; a page only
-                    // viewed gets none), and its unlock runs storeChangesAndUpload: one upload
-                    // request per close (document-open.md 4).
-                    let deferred = self.take_deferred();
-                    self.flush_stores();
-                    self.document = None;
-                    if self.writable {
-                        self.request_upload(&id);
-                    }
-                    for i in deferred {
-                        self.library.covers.get_mut().refresh(ui.ctx(), &id, i, None);
-                    }
-                    self.library.selection.clear();
+                    self.hide_document(ui.ctx());
                     return;
                 }
                 document::Out::NotBuilt(what) => log::info!("document view: {what} is not built yet"),
@@ -2375,6 +2421,66 @@ impl App {
         }
     }
 
+    /// documentView.hide(): the view's Close, and signOutAction before its confirmation.
+    fn hide_document(&mut self, ctx: &egui::Context) {
+        // onClosed: hwcFullPage.cancel().
+        self.hwc_cancel();
+        let Some(doc) = self.document.as_mut() else { return };
+        // onDeactivated: viewport.close(), LibraryController.setLastOpenedPage(id,
+        // currentPage); onClosed clears the library selection.
+        let (id, page) = (doc.id.clone(), doc.current);
+        let author = self.author;
+        self.local_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, &id, page));
+        // clearDocumentAndWorker stops the upload timer and queues a
+        // DocumentLockManagerTask, which locks the entry and marks it
+        // store-on-unlock; its execute completes the deferred work (the stores,
+        // which request nothing while +0x51 is set, and the thumbnails; a page only
+        // viewed gets none), and its unlock runs storeChangesAndUpload: one upload
+        // request per close (document-open.md 4).
+        let deferred = self.take_deferred();
+        self.flush_stores();
+        self.document = None;
+        if self.writable {
+            self.request_upload(&id);
+        }
+        for i in deferred {
+            self.library.covers.get_mut().refresh(ctx, &id, i, None);
+        }
+        self.library.selection.clear();
+    }
+
+    /// LogoutConfirmDialog's runTimer: 150 ms after accept, the wizard goes to its intro page
+    /// and PlatformApp.logout() runs.
+    fn logout_timer(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(t) = self.logout_at else { return };
+        if now < t {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(t - now));
+            return;
+        }
+        self.logout_at = None;
+        // loginWizard.state = login, then intro.
+        self.wizard.page = login::Page::Intro;
+        self.platform_logout();
+    }
+
+    /// PlatformApp::logout (FUN_14003ca70), the steps the UI owns, then the rest in auth.rs.
+    /// Step 1 (DotFiles FUN_1404ca160, docs/traces/sync-cloud.md row 12): each open
+    /// document's worker has its export and EPUB layout cancel tokens tripped and
+    /// DocumentWorker::completeJobs (FUN_140557370) finishes its pending writes, so they land
+    /// before step 5 deletes the library. That has to happen here, before the request goes: by
+    /// LoggedOut, auth.rs has already cleared the library and a later store would write the old
+    /// user's pages back into it. Steps 2 to 6 run in auth.rs logout.
+    fn platform_logout(&mut self) {
+        for j in &self.exports {
+            j.cancel.store(true, Ordering::SeqCst);
+        }
+        if self.document.is_some() {
+            self.flush_stores();
+            self.flush_deferred_now();
+        }
+        self.request(Request::Logout);
+    }
+
     /// The open view goes without its Close (another document opened over it, the app
     /// quitting): the worker still completes its deferred work (clearDocumentAndWorker on a
     /// document change, ~DocumentWorker FUN_1405500f0 at shutdown), so held scenes are stored
@@ -2727,12 +2833,13 @@ impl App {
 
     fn library_screen(&mut self, ui: &mut egui::Ui, c: &Ctx) {
         let ctx = ui.ctx().clone();
+        let language = crate::i18n::language_code();
         let values = sheets::Values {
             email: &self.email,
             subscribed: false,
             logged_in: self.logged_in,
             client_edit: self.client_edit,
-            language: "English",
+            language: &language,
             hwc_language: &self.hwc_language.clone(),
             paper: self.paper,
             windows_fonts: &self.windows_fonts.clone(),
@@ -2748,7 +2855,7 @@ impl App {
         }
         let mut settings_out = Vec::new();
         let paper_before = self.paper;
-        let (settings, paper, hwc) = (&mut self.settings, &mut self.paper, &mut self.hwc_language);
+        let (settings, paper) = (&mut self.settings, &mut self.paper);
         let open = settings.open();
         // RecoveryPopup ignores Escape (line 14); the page under it must not see it either.
         let popup = self.recovery.visible;
@@ -2756,7 +2863,7 @@ impl App {
             if popup {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             }
-            settings_out = settings.ui(ui, &values, paper, hwc)
+            settings_out = settings.ui(ui, &values, paper)
         };
         // A dialog or popup over the library (the tag popup, the delete confirmation, What's new)
         // takes keyboard focus in the app, so the grid's Keys handler and Ctrl+F see nothing
@@ -2765,6 +2872,9 @@ impl App {
         grid.active &= self.dialog.is_none();
         self.library.excluded = self.entries.iter().filter(|e| self.inactivity.is_excluded(&e.id)).map(|e| e.id.clone()).collect();
         let outs = self.library.ui(ui, &grid, &self.entries, if open { Some(&mut draw) } else { None });
+        if let Some(code) = self.settings.take_language() {
+            self.set_language(code);
+        }
         self.selected_inactive(ui);
         if self.paper != paper_before {
             // The paperSize setter writes "PaperSize" when the value changes.
@@ -2819,8 +2929,16 @@ impl App {
                 sheets::Out::WhatsNew => self.dialog = Some(Dialog::WhatsNew),
                 sheets::Out::RestartTutorial => log::info!("onboarding: not built yet"),
                 sheets::Out::DiscoverDevice => self.recovery.discover(ui.ctx()),
-                sheets::Out::Todo(what) => log::info!("{what}: not built yet"),
                 sheets::Out::CheckSync => self.start_check(),
+                sheets::Out::SetHwcLanguage(code) => {
+                    // The setter writes on every click (docs/traces/dialogs-shell.md row 4).
+                    let mut st = crate::store::load_settings();
+                    st.set_handwriting_conversion_language(code, sheets::hwc_valid);
+                    if let Err(e) = crate::store::save_settings(&st) {
+                        log::warn!("saving settings: {e:#}");
+                    }
+                    self.hwc_language = st.handwriting_conversion_language(sheets::hwc_valid);
+                }
                 sheets::Out::PickWindowsFonts => {
                     let (slot, ctx) = (self.windows_fonts_pick.clone(), ui.ctx().clone());
                     std::thread::spawn(move || {
@@ -2839,10 +2957,19 @@ impl App {
         let Some(d) = self.dialog else { return };
         let close = match d {
             Dialog::LogoutConfirm => {
-                let line = format!("Logging out {} will remove all documents from this app.", self.email);
-                match sheets::confirm(ui, "Log out?", &line, "Log out") {
+                // The text is rich text with the email in bold; drawn plain here.
+                let line = tr("LogoutConfirmDialog", "Logging out <b>%1</b> will remove all documents from this app.").replace("%1", &self.email).replace("<b>", "").replace("</b>", "");
+                match sheets::confirm(ui, &tr("LogoutConfirmDialog", "Log out?"), &line, &tr("LogoutConfirmDialog", "Log out")) {
                     Some(true) => {
-                        self.request(Request::Logout);
+                        // onAccepted: show logoutBlocker, then runTimer (150 ms). Without an
+                        // auth handler (tests) there is no loggedInChanged to hide the cover.
+                        if self.requests.is_some() {
+                            self.logout_cover = true;
+                            self.logout_at = Some(ui.input(|i| i.time) + 0.15);
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+                        } else {
+                            log::warn!("no handler for logout yet");
+                        }
                         true
                     }
                     Some(false) => true,
@@ -2854,7 +2981,24 @@ impl App {
                 "About",
                 &format!("reMarkable for {}\n{}", std::env::consts::OS, sheets::version_text()),
             ),
-            Dialog::WhatsNew => sheets::placeholder(ui, "What's new", "Release notes for rmclient are not written yet."),
+            Dialog::WhatsNew => {
+                let mut url = None;
+                let closed = whatsnew::ui(ui, &self.whats_new, &mut url);
+                if let Some(u) = url {
+                    self.open_url(&u);
+                }
+                if closed == Some(whatsnew::Close::Read)
+                    && let Some(v) = self.whats_new.read_marker()
+                {
+                    // markWhatsNewAsRead: PlatformHelpers.setValue(WhatsNewVersionRead, version).
+                    let mut st = crate::store::load_settings();
+                    st.whats_new_version_read = Some(v.to_owned());
+                    if let Err(e) = crate::store::save_settings(&st) {
+                        log::warn!("saving settings: {e:#}");
+                    }
+                }
+                closed.is_some()
+            }
             Dialog::Naming("New folder") => match sheets::naming(ui, "New folder", &mut self.naming_text, std::mem::take(&mut self.naming_fresh), None) {
                 Some(true) => {
                     let (name, parent) = (self.naming_text.clone(), self.library.dir.clone());
@@ -3137,6 +3281,7 @@ impl eframe::App for App {
         let now = ctx.input(|i| i.time);
         self.clock = now;
         self.document_timers(ctx, now);
+        self.logout_timer(ctx, now);
         if let Some(wait) = self.inactivity.tick(&self.entries, now, crate::sync_report::now_ms()) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.max(1.0)));
         }
@@ -4483,6 +4628,227 @@ mod tests {
         ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest())).textures_delta.clear();
         assert_eq!(app.entries.len(), before + 1);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// One library-screen frame at `time` with `events`; returns every text drawn with its rect.
+    fn settings_frame(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+        let input = egui::RawInput { time: Some(time), events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 900.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = app.ctx();
+            app.library_screen(ui, &c);
+        });
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for c in out.shapes {
+            if let egui::epaint::Shape::Text(t) = c.shape {
+                texts.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2())));
+            }
+        }
+        texts
+    }
+
+    /// Clicks the text `label` drawn by the settings page at `time` (press, then release).
+    fn click_setting(app: &mut App, ctx: &egui::Context, time: f64, label: &str) {
+        let texts = settings_frame(app, ctx, time, vec![]);
+        let at = texts.iter().find(|t| t.0 == label).unwrap_or_else(|| panic!("{label} not drawn: {texts:?}")).1.center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        settings_frame(app, ctx, time + 0.01, vec![egui::Event::PointerMoved(at), button(true)]);
+        settings_frame(app, ctx, time + 0.02, vec![button(false)]);
+    }
+
+    /// HwcLanguagePicker: a click stores `HandwritingConversion/Language` (dropping the legacy
+    /// key) and the conversion uses it; the page hides 500 ms later. A new App reads it back.
+    #[test]
+    fn the_handwriting_language_is_stored_and_read_back() {
+        let mut st = crate::store::load_settings();
+        st.language_hwr = Some("de_DE".into());
+        crate::store::save_settings(&st).unwrap();
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut app = App::new(tx, rx, SharedFb::default(), true);
+        assert_eq!(app.hwc_language, "de_DE", "LanguageHWR is read first");
+        app.settings.show();
+        let general = settings_frame(&mut app, &ctx, 1.0, vec![]);
+        assert!(general.iter().any(|t| t.0 == "Handwriting conversion") && general.iter().any(|t| t.0 == "German (DE)"), "{general:?}");
+        app.settings.stack.push(sheets::Page::Handwriting);
+        click_setting(&mut app, &ctx, 2.0, "French (FR)");
+        assert_eq!(app.hwc_language, "fr_FR");
+        let st = crate::store::load_settings();
+        assert_eq!((st.language_hwr.as_deref(), st.hwc_language.as_deref()), (None, Some("fr_FR")));
+        settings_frame(&mut app, &ctx, 2.3, vec![]);
+        assert_eq!(app.settings.stack.len(), 2, "still up before 500 ms");
+        settings_frame(&mut app, &ctx, 2.6, vec![]);
+        assert_eq!(app.settings.stack, vec![sheets::Page::General], "hidden after 500 ms");
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        assert_eq!(App::new(tx, rx, SharedFb::default(), true).hwc_language, "fr_FR");
+    }
+
+    /// LanguagePicker: the four codes in the app's order; a click checks the language, the
+    /// page hides 300 ms later and only then applies it, which stores `LanguageCode` and
+    /// retranslates at once. A language whose translation does not load changes nothing.
+    #[test]
+    fn the_language_page_switches_and_stores_the_language() {
+        use crate::i18n::tests::{qm, translations};
+        let (_t, dirs) = translations(&[
+            ("en", qm(&[])),
+            ("de", qm(&[("GeneralSettings", "Language", "", &[Some("Sprache")]), ("LanguagePicker", "Language", "", &[Some("Sprache")])])),
+        ]);
+        crate::i18n::start(None, "C", &dirs);
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_translations(dirs);
+        app.settings.show();
+        let general = settings_frame(&mut app, &ctx, 1.0, vec![]);
+        let row = general.iter().position(|t| t.0 == "Language").unwrap_or_else(|| panic!("{general:?}"));
+        assert_eq!(general[row + 1].0, "English", "the row's status is the display name");
+        app.settings.stack.push(sheets::Page::Language);
+        let page = settings_frame(&mut app, &ctx, 1.1, vec![]);
+        let names: Vec<&str> = page.iter().map(|t| t.0.as_str()).filter(|t| ["English", "Deutsch", "Fran\u{e7}ais", "Espa\u{f1}ol"].contains(t)).collect();
+        assert_eq!(names, ["English", "Deutsch", "Fran\u{e7}ais", "Espa\u{f1}ol"]);
+        // No reMarkable_fr.qm: nothing changes, nothing is stored.
+        click_setting(&mut app, &ctx, 2.0, "Fran\u{e7}ais");
+        settings_frame(&mut app, &ctx, 2.4, vec![]);
+        assert_eq!(app.settings.stack, vec![sheets::Page::General]);
+        settings_frame(&mut app, &ctx, 2.5, vec![]);
+        assert_eq!((crate::i18n::language_code().as_str(), crate::store::load_settings().language_code), ("en", None));
+        app.settings.stack.push(sheets::Page::Language);
+        click_setting(&mut app, &ctx, 3.0, "Deutsch");
+        assert_eq!(crate::i18n::language_code(), "en", "pending until the page closes");
+        settings_frame(&mut app, &ctx, 3.2, vec![]);
+        assert_eq!(app.settings.stack.len(), 2, "still up before 300 ms");
+        settings_frame(&mut app, &ctx, 3.35, vec![]);
+        let general = settings_frame(&mut app, &ctx, 3.4, vec![]);
+        assert_eq!(crate::i18n::language_code(), "de");
+        assert_eq!(crate::store::load_settings().language_code.as_deref(), Some("de"));
+        let row = general.iter().position(|t| t.0 == "Sprache").unwrap_or_else(|| panic!("retranslated: {general:?}"));
+        assert_eq!(general[row + 1].0, "Deutsch");
+        // Back before the timer applies it too (onClosed).
+        app.settings.stack.push(sheets::Page::Language);
+        click_setting(&mut app, &ctx, 4.0, "English");
+        app.settings.hide();
+        settings_frame(&mut app, &ctx, 4.05, vec![]);
+        assert_eq!(crate::store::load_settings().language_code.as_deref(), Some("en"));
+    }
+
+    /// whatsNewDialog: shown at start with Get started when the JSON asks and the version is
+    /// unread; Get started stores the version, so the next start does not show it; Escape
+    /// hides without storing.
+    #[test]
+    fn whats_new_shows_once_per_version() {
+        let res = std::env::temp_dir().join(format!("rmclient-whatsnew-app-{}", std::process::id()));
+        std::fs::create_dir_all(res.join("misc")).unwrap();
+        std::fs::write(res.join(whatsnew::JSON_PATH), r#"{"version": "7.5", "showFirstTime": true, "list": ["<b>New</b> thing"]}"#).unwrap();
+        let app = || {
+            let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let (_, rx) = std::sync::mpsc::channel();
+            App::new(tx, rx, SharedFb::default(), true).with_whats_new(Some(&res))
+        };
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput { time: Some(time), events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 900.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.dialogs(ui));
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|c| match c.shape {
+                egui::epaint::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut a = app();
+        assert_eq!(a.dialog, Some(Dialog::WhatsNew));
+        let texts = frame(&mut a, 1.0, vec![]);
+        assert!(texts.iter().any(|t| t.0 == "Update 7.5") && texts.iter().any(|t| t.0 == "New thing"), "{texts:?}");
+        // Escape: hidden, not stored, so it shows again.
+        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        frame(&mut a, 1.1, vec![esc]);
+        assert_eq!((a.dialog, crate::store::load_settings().whats_new_version_read), (None, None));
+        let mut a = app();
+        assert_eq!(a.dialog, Some(Dialog::WhatsNew));
+        let texts = frame(&mut a, 2.0, vec![]);
+        let at = texts.iter().find(|t| t.0 == "Get started").unwrap_or_else(|| panic!("{texts:?}")).1.center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut a, 2.1, vec![egui::Event::PointerMoved(at), button(true)]);
+        frame(&mut a, 2.2, vec![button(false)]);
+        assert_eq!((a.dialog, crate::store::load_settings().whats_new_version_read.as_deref()), (None, Some("7.5")));
+        assert_eq!(app().dialog, None, "read: no automatic show");
+        // From the menu it still opens, without Get started.
+        let mut a = app();
+        a.run(&ctx, A::WhatsNew);
+        let texts = frame(&mut a, 3.0, vec![]);
+        assert!(texts.iter().any(|t| t.0 == "Update 7.5") && !texts.iter().any(|t| t.0 == "Get started"), "{texts:?}");
+        std::fs::remove_dir_all(&res).ok();
+    }
+
+    /// Logout with an open document: Log out hides the view first (its stores land and its
+    /// upload is asked, as Close does); accepting shows the cover and sends nothing for
+    /// 150 ms; then step 1 completes the open document's pending stores before the logout
+    /// request goes; LoggedOut drops the cover.
+    #[test]
+    fn logout_hides_the_document_and_completes_its_writes_first() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e1";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = std::sync::mpsc::channel();
+        let (ktx, mut krx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-logout-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_sync_kick(Arc::new(Mutex::new(Some(ktx)))).with_auth(req_tx, auth_rx);
+        app.email = "a@b.c".into();
+        let rm = |p: &str| dir.join(D).join(format!("{p}.rm"));
+        let add = |app: &mut App| {
+            app.document.as_mut().unwrap().overview = Some(overview::PageOverview::open(0));
+            app.page_add(&ctx);
+            app.document.as_ref().unwrap().doc.pages.last().unwrap().0.clone()
+        };
+        app.open_document(&ctx, D, None);
+        let p1 = add(&mut app);
+        while krx.try_recv().is_ok() {}
+        assert!(!rm(&p1).exists(), "held, not stored yet");
+        app.run(&ctx, A::SignOut);
+        assert!(app.document.is_none() && rm(&p1).exists(), "signOutAction hid the view, which stored the page");
+        assert_eq!(krx.try_recv().map(|r| r.entries).ok(), Some(vec![D.to_string()]), "the hide's upload request");
+        assert_eq!(app.dialog, Some(Dialog::LogoutConfirm));
+        // A document open when the logout runs (not through signOutAction).
+        app.open_document(&ctx, D, None);
+        let p2 = add(&mut app);
+        assert!(!rm(&p2).exists());
+        let frame = |app: &mut App, time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput { time: Some(time), events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 900.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.dialogs(ui));
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|c| match c.shape {
+                egui::epaint::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let texts = frame(&mut app, 5.0, vec![]);
+        assert!(texts.iter().any(|t| t.0 == "Logging out a@b.c will remove all documents from this app."), "{texts:?}");
+        let at = texts.iter().find(|t| t.0 == "Log out").unwrap_or_else(|| panic!("{texts:?}")).1.center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut app, 5.01, vec![egui::Event::PointerMoved(at), button(true)]);
+        frame(&mut app, 5.02, vec![button(false)]);
+        assert!(app.dialog.is_none() && app.logout_cover, "accepted: the cover is up");
+        app.wizard.page = login::Page::MissingDevice;
+        app.logout_timer(&ctx, 5.1);
+        assert!(req_rx.try_recv().is_err(), "nothing before 150 ms");
+        assert!(!rm(&p2).exists());
+        app.logout_timer(&ctx, 5.2);
+        assert!(matches!(req_rx.try_recv(), Ok(Request::Logout)), "PlatformApp.logout after 150 ms");
+        assert!(rm(&p2).exists(), "step 1 stored the open document's page before the request");
+        assert!(app.document.as_ref().unwrap().doc.pending.is_empty() && app.document.as_ref().unwrap().stores.is_empty());
+        assert_eq!(app.wizard.page, login::Page::Intro);
+        assert!(app.logout_cover, "up until loggedInChanged");
+        app.auth_event(&ctx, AuthEvent::LoggedOut);
+        assert!(!app.logout_cover);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// RecoveryPopup ignores Escape, so the Recovery page under it must stay.

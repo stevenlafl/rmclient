@@ -5,6 +5,23 @@
 use eframe::egui;
 
 use super::actions::{self, A, Ctx};
+use crate::i18n::tr;
+
+/// The qsTr context of an action's text: ActionManager.qml, except `Add page`, which the
+/// document view (DocumentView.qml) or the page overview (PageOverview.qml) gives.
+fn action_context(text: &str, c: &Ctx) -> &'static str {
+    match text {
+        "Add page" if c.page_overview => "PageOverview",
+        "Add page" => "DocumentView",
+        _ => "ActionManager",
+    }
+}
+
+/// An action's text as drawn.
+pub fn action_text(a: A, c: &Ctx) -> String {
+    let t = actions::props(a, c).text;
+    tr(action_context(t, c), t)
+}
 
 /// Menu items that are not actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +64,7 @@ fn item(ui: &mut egui::Ui, c: &Ctx, a: A, visible: Option<bool>, picked: &mut Op
     if !visible.unwrap_or(pr.visible) {
         return;
     }
-    let b = egui::Button::new(pr.text).shortcut_text(actions::shortcut_text(a, c));
+    let b = egui::Button::new(action_text(a, c)).shortcut_text(actions::shortcut_text(a, c));
     if ui.add_enabled(pr.enabled, b).clicked() {
         *picked = Some(Picked::Action(a));
         ui.close();
@@ -71,7 +88,7 @@ pub fn bar(ui: &mut egui::Ui, c: &Ctx, info: &Info) -> Option<Picked> {
     use Item::*;
     let mut picked = None;
     egui::MenuBar::new().ui(ui, |ui| {
-        ui.menu_button("Document", |ui| {
+        ui.menu_button(tr("DesktopMenuBar", "Document"), |ui| {
             items(
                 ui,
                 c,
@@ -93,7 +110,7 @@ pub fn bar(ui: &mut egui::Ui, c: &Ctx, info: &Info) -> Option<Picked> {
                 &mut picked,
             );
         });
-        ui.menu_button("Edit", |ui| {
+        ui.menu_button(tr("DesktopMenuBar", "Edit"), |ui| {
             let en = |a| actions::props(a, c).enabled;
             items(
                 ui,
@@ -125,7 +142,7 @@ pub fn bar(ui: &mut egui::Ui, c: &Ctx, info: &Info) -> Option<Picked> {
                 &mut picked,
             );
         });
-        ui.menu_button("View", |ui| {
+        ui.menu_button(tr("DesktopMenuBar", "View"), |ui| {
             items(
                 ui,
                 c,
@@ -142,9 +159,9 @@ pub fn bar(ui: &mut egui::Ui, c: &Ctx, info: &Info) -> Option<Picked> {
                 &mut picked,
             );
         });
-        ui.menu_button("Account", |ui| {
+        ui.menu_button(tr("DesktopMenuBar", "Account"), |ui| {
             if info.name != info.email {
-                let t = if info.has_user { info.name } else { "Not signed in" };
+                let t = if info.has_user { info.name.to_owned() } else { tr("DesktopMenuBar", "Not signed in") };
                 ui.add_enabled(false, egui::Button::new(t));
             }
             // Never empty because of the " " separator, so only UserInfo.id decides.
@@ -153,19 +170,19 @@ pub fn bar(ui: &mut egui::Ui, c: &Ctx, info: &Info) -> Option<Picked> {
             }
             item(ui, c, A::SignOut, None, &mut picked);
         });
-        ui.menu_button("Help", |ui| {
+        ui.menu_button(tr("DesktopMenuBar", "Help"), |ui| {
             item(ui, c, A::About, None, &mut picked);
             item(ui, c, A::OpenSupportPage, None, &mut picked);
-            if ui.button("What's new").clicked() {
+            if ui.button(tr("DesktopMenuBar", "What's new")).clicked() {
                 picked = Some(Picked::Extra(Extra::WhatsNew));
                 ui.close();
             }
-            if info.client_edit && !info.onboarding_visible && ui.button("Restart the tutorial").clicked() {
+            if info.client_edit && !info.onboarding_visible && ui.button(tr("DesktopMenuBar", "Restart the tutorial")).clicked() {
                 picked = Some(Picked::Extra(Extra::RestartTutorial));
                 ui.close();
             }
             item(ui, c, A::CheckForUpdates, None, &mut picked);
-            let b = egui::Button::new("Join active Screen Share session");
+            let b = egui::Button::new(tr("DesktopMenuBar", "Join active Screen Share session"));
             if ui.add_enabled(!info.screen_share_active, b).clicked() {
                 picked = Some(Picked::Action(A::JoinScreenShare));
                 ui.close();
@@ -173,4 +190,31 @@ pub fn bar(ui: &mut egui::Ui, c: &Ctx, info: &Info) -> Option<Picked> {
         });
     });
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every action text the menus can show is a message of its context in the app's German
+    /// translation (skipped without the extracted resources).
+    #[test]
+    fn action_texts_are_in_the_apps_translations() {
+        let dirs = crate::i18n::app_dirs();
+        if dirs.len() < 2 || crate::i18n::set_language_code("de", &dirs) != crate::i18n::Set::Changed {
+            return;
+        }
+        let mut c = Ctx::default();
+        let mut untranslated = Vec::new();
+        for overview in [false, true] {
+            c.page_overview = overview;
+            for &a in actions::WITH_SHORTCUTS.iter().chain([A::SignOut, A::About, A::OpenSupportPage, A::CheckForUpdates, A::WhatsNew, A::CreateQuicksheet, A::EmptyTrash].iter()) {
+                let t = actions::props(a, &c).text;
+                if !t.is_empty() && action_text(a, &c) == t {
+                    untranslated.push((a, t));
+                }
+            }
+        }
+        assert!(untranslated.is_empty(), "{untranslated:?}");
+    }
 }

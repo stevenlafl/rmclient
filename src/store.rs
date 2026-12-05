@@ -73,7 +73,7 @@ pub fn save(cloud: &Cloud, p: &Profile) -> Result<()> {
 
 /// App settings the app keeps in QSettings, shared by every cloud profile:
 /// $XDG_CONFIG_HOME/rmclient/settings.json, keyed by the app's setting names.
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Settings {
     /// Settings key 8 (getter FUN_14038abc0, setter FUN_14038ac40), a LibraryView.SortOrder.
     #[serde(rename = "HomeSortOrder", default)]
@@ -100,7 +100,25 @@ pub struct Settings {
     /// Windows those fonts are simply installed.
     #[serde(rename = "rmclient/WindowsFontsFolder", default, skip_serializing_if = "Option::is_none")]
     pub windows_fonts: Option<String>,
+    /// PlatformHelpers key 5 `LanguageCode`: the UI language LanguageSettings last activated
+    /// (docs/traces/dialogs-shell.md row 3). Unset, startup uses the system locale's language.
+    #[serde(rename = "LanguageCode", default, skip_serializing_if = "Option::is_none")]
+    pub language_code: Option<String>,
+    /// The legacy handwriting conversion key, read before `HandwritingConversion/Language` and
+    /// removed by the setter (row 4). Read it with `handwriting_conversion_language()`.
+    #[serde(rename = "LanguageHWR", default, skip_serializing_if = "Option::is_none")]
+    pub language_hwr: Option<String>,
+    /// Settings.handwritingConversionLanguage (getter FUN_14038b360, setter FUN_14038b4e0).
+    #[serde(rename = "HandwritingConversion/Language", default, skip_serializing_if = "Option::is_none")]
+    pub hwc_language: Option<String>,
+    /// PlatformHelpers key 4 `WhatsNewVersionRead`: the What's new version last closed with its
+    /// close icon or `Get started` (dialogs.md 3.6).
+    #[serde(rename = "WhatsNewVersionRead", default, skip_serializing_if = "Option::is_none")]
+    pub whats_new_version_read: Option<String>,
 }
+
+/// HandwritingLanguageModel::defaultCode (FUN_140399b80).
+pub const HWC_DEFAULT: &str = "en_US";
 
 /// The sizes the paperSize getter accepts, in its order (table 0x14102b900): reMarkable 1 and
 /// 2, Paper Pro, Paper Pro Move.
@@ -111,6 +129,25 @@ impl Settings {
     pub fn paper_size(&self) -> (u32, u32) {
         self.paper_size.filter(|p| PAPER_SIZES.contains(p)).unwrap_or(PAPER_SIZES[0])
     }
+
+    /// The handwritingConversionLanguage getter (FUN_14038b360): `LanguageHWR` when the store
+    /// has it, else `HandwritingConversion/Language`; a code `valid` rejects
+    /// (HandwritingLanguageModel::validCode FUN_140399bf0, exact membership in its list), or
+    /// none, gives `en_US`.
+    pub fn handwriting_conversion_language(&self, valid: impl Fn(&str) -> bool) -> String {
+        let v = if self.language_hwr.is_some() { &self.language_hwr } else { &self.hwc_language };
+        v.as_deref().filter(|c| valid(c)).unwrap_or(HWC_DEFAULT).to_owned()
+    }
+
+    /// The setter (FUN_14038b4e0): remove `LanguageHWR`, write `HandwritingConversion/Language`
+    /// as the code when valid, else `en_US`. It writes on every call, with no equal-value
+    /// check. Returns whether the getter's value changed (the change signal).
+    pub fn set_handwriting_conversion_language(&mut self, code: &str, valid: impl Fn(&str) -> bool) -> bool {
+        let before = self.handwriting_conversion_language(&valid);
+        self.language_hwr = None;
+        self.hwc_language = Some(if valid(code) { code } else { HWC_DEFAULT }.to_owned());
+        self.handwriting_conversion_language(&valid) != before
+    }
 }
 
 fn one() -> f32 {
@@ -119,7 +156,18 @@ fn one() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { home_sort_order: 0, grid_zoom: 1.0, paper_size: None, auth_automatic_migrate: None, show_inactive_warning: None, windows_fonts: None }
+        Settings {
+            home_sort_order: 0,
+            grid_zoom: 1.0,
+            paper_size: None,
+            auth_automatic_migrate: None,
+            show_inactive_warning: None,
+            windows_fonts: None,
+            language_code: None,
+            language_hwr: None,
+            hwc_language: None,
+            whats_new_version_read: None,
+        }
     }
 }
 
@@ -127,8 +175,19 @@ fn settings_path() -> Result<PathBuf> {
     Ok(config_base()?.join("rmclient").join("settings.json"))
 }
 
+// Unit tests never touch the user's settings.json: each test thread gets its own in-memory
+// store, starting from the defaults.
+#[cfg(test)]
+thread_local! {
+    static TEST_SETTINGS: std::cell::RefCell<Settings> = std::cell::RefCell::new(Settings::default());
+}
+
 /// Missing or unreadable settings give the defaults (logged), as QSettings does.
 pub fn load_settings() -> Settings {
+    #[cfg(test)]
+    if true {
+        return TEST_SETTINGS.with(|s| s.borrow().clone());
+    }
     let Ok(p) = settings_path() else { return Settings::default() };
     match std::fs::read(&p) {
         Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
@@ -140,6 +199,11 @@ pub fn load_settings() -> Settings {
 }
 
 pub fn save_settings(s: &Settings) -> Result<()> {
+    #[cfg(test)]
+    if true {
+        TEST_SETTINGS.with(|t| *t.borrow_mut() = s.clone());
+        return Ok(());
+    }
     let p = settings_path()?;
     std::fs::create_dir_all(p.parent().unwrap())?;
     let tmp = p.with_extension("json.tmp");
@@ -176,5 +240,40 @@ mod tests {
         assert!(j.get("PaperSize").is_none() && j.get("Auth/automaticMigrate").is_none());
         let back: Settings = serde_json::from_value(serde_json::json!({"PaperSize": [1620, 2160], "Auth/automaticMigrate": true})).unwrap();
         assert_eq!((back.paper_size(), back.auth_automatic_migrate), ((1620, 2160), Some(true)));
+    }
+
+    /// Row 4: `LanguageHWR` wins while present, an invalid code reads as en_US, and the setter
+    /// drops the legacy key, writes the new one (en_US for an invalid code) and reports a change.
+    #[test]
+    fn handwriting_language_reads_and_writes_like_the_app() {
+        let valid = |c: &str| ["en_US", "de_DE", "fr_FR"].contains(&c);
+        let mut s = Settings::default();
+        assert_eq!(s.handwriting_conversion_language(valid), "en_US");
+        s.hwc_language = Some("fr_FR".into());
+        assert_eq!(s.handwriting_conversion_language(valid), "fr_FR");
+        s.language_hwr = Some("de_DE".into());
+        assert_eq!(s.handwriting_conversion_language(valid), "de_DE", "the legacy key is read first");
+        s.language_hwr = Some("xx_XX".into());
+        assert_eq!(s.handwriting_conversion_language(valid), "en_US", "an invalid legacy code is not skipped");
+        assert!(s.set_handwriting_conversion_language("fr_FR", valid));
+        assert_eq!((s.language_hwr.as_deref(), s.hwc_language.as_deref()), (None, Some("fr_FR")));
+        assert!(!s.set_handwriting_conversion_language("fr_FR", valid), "same value: written, no change signal");
+        assert!(s.set_handwriting_conversion_language("nope", valid));
+        assert_eq!(s.hwc_language.as_deref(), Some("en_US"));
+        let j = serde_json::to_value(&s).unwrap();
+        assert_eq!((j["HandwritingConversion/Language"].as_str(), j.get("LanguageHWR")), (Some("en_US"), None));
+        let back: Settings = serde_json::from_value(serde_json::json!({"LanguageHWR": "de_DE"})).unwrap();
+        assert_eq!(back.handwriting_conversion_language(valid), "de_DE");
+    }
+
+    /// Unit tests get a per-thread store, never the user's file.
+    #[test]
+    fn tests_never_touch_the_real_settings_file() {
+        let mut s = load_settings();
+        s.hwc_language = Some("de_DE".into());
+        save_settings(&s).unwrap();
+        assert_eq!(load_settings().hwc_language.as_deref(), Some("de_DE"));
+        let other = std::thread::spawn(|| load_settings().hwc_language).join().unwrap();
+        assert_eq!(other, None);
     }
 }

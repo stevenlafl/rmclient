@@ -5,6 +5,7 @@
 use eframe::egui::{self, Color32, Key, RichText, Sense, Vec2};
 
 use super::pal;
+use crate::i18n::tr;
 
 
 /// What a sheet asks the app to do.
@@ -17,12 +18,12 @@ pub enum Out {
     RestartTutorial,
     /// "Start recovery": deviceRecovery.discoverDevice().
     DiscoverDevice,
-    /// Not built yet; the name says what.
-    Todo(&'static str),
     /// CheckSyncDialog's button: onDevice = false, then startCheck().
     CheckSync,
     /// Pick the Windows fonts folder (rmclient only, see the General page).
     PickWindowsFonts,
+    /// HwcLanguagePicker: `Settings.handwritingConversionLanguage = code` on the click.
+    SetHwcLanguage(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,24 @@ pub enum Page {
 }
 
 impl Page {
+    /// The page's title as drawn: its QML file's qsTr (pages whose title the app has no
+    /// translation for keep the English text).
+    fn title_tr(self) -> String {
+        let t = self.title();
+        match self {
+            Page::General => tr("GeneralSettings", "General settings"),
+            Page::Account => tr("AccountDialog", "Account"),
+            Page::Language => tr("LanguagePicker", "Language"),
+            Page::Handwriting => tr("HwcLanguagePicker", "Handwriting conversion language"),
+            Page::PaperWidth => tr("PaperSizeDialog", "Document paper width"),
+            Page::Help => tr("HelpDialog", "Help"),
+            Page::Recovery => tr("RecoverySettings", "Recovery"),
+            Page::About => tr("AboutSettingsDialog", "About"),
+            Page::Legal => tr("AboutSettingsDialog", "Legal information"),
+            Page::Cloud => t.to_owned(),
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Page::General => "General settings",
@@ -100,12 +119,18 @@ pub const HWC_LANGUAGES: [(&str, &str); 33] = [
     ("sv_SE", "Swedish"),
 ];
 
+/// HandwritingLanguageModel::validCode (FUN_140399bf0): exact membership in the list.
+pub fn hwc_valid(code: &str) -> bool {
+    HWC_LANGUAGES.iter().any(|l| l.0 == code)
+}
+
 /// Values shown by the settings pages that come from services (UserInfo, Settings).
 pub struct Values<'a> {
     pub email: &'a str,
     pub subscribed: bool,
     pub logged_in: bool,
     pub client_edit: bool,
+    /// LanguageSettings.languageCode.
     pub language: &'a str,
     pub hwc_language: &'a str,
     pub paper: (u32, u32),
@@ -119,6 +144,13 @@ pub struct Values<'a> {
 #[derive(Default)]
 pub struct Settings {
     pub stack: Vec<Page>,
+    /// A picker's hide timer (egui time it fires), started by a click: 300 ms on
+    /// LanguagePicker, 500 ms on HwcLanguagePicker.
+    hide_at: Option<f64>,
+    /// LanguagePicker's pendingLanguageCode: the clicked code, applied when the page closes.
+    pending_language: Option<&'static str>,
+    /// A pending language whose page has closed, for the app to apply (take_language).
+    closed_language: Option<&'static str>,
 }
 
 impl Settings {
@@ -134,23 +166,52 @@ impl Settings {
 
     pub fn hide(&mut self) {
         self.stack.clear();
+        self.closed();
+    }
+
+    /// Closes the top page, as its Back button, Escape or a picker's timer do.
+    fn pop(&mut self) {
+        self.stack.pop();
+        self.closed();
+    }
+
+    /// LanguagePicker.onClosed: a pending language is applied however the page closes (the
+    /// timer, Back, or the whole panel hiding).
+    fn closed(&mut self) {
+        self.hide_at = None;
+        if let Some(c) = self.pending_language.take() {
+            self.closed_language = Some(c);
+        }
+    }
+
+    /// The language to set as `LanguageSettings.languageCode`, once its picker has closed.
+    pub fn take_language(&mut self) -> Option<&'static str> {
+        self.closed_language.take()
     }
 
     /// Draws the top page into `ui`. Escape is disabled on the top-level page and hides
     /// a nested page (SettingsDialog: nested pages keep SheetDialog's default onEscape).
-    pub fn ui(&mut self, ui: &mut egui::Ui, v: &Values, v_paper: &mut (u32, u32), v_hwc: &mut String) -> Vec<Out> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, v: &Values, v_paper: &mut (u32, u32)) -> Vec<Out> {
         let mut out = Vec::new();
         let Some(&page) = self.stack.last() else { return out };
         let nested = self.stack.len() > 1;
+        let now = ui.input(|i| i.time);
+        if let Some(t) = self.hide_at {
+            if now >= t {
+                self.pop();
+                return out;
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(t - now));
+        }
         if nested && ui.input(|i| i.key_pressed(Key::Escape)) {
-            self.stack.pop();
+            self.pop();
             return out;
         }
         ui.painter().rect_filled(ui.max_rect(), 0.0, pal().light);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(8.0);
-            if nested && ui.button("\u{2039} Back").clicked() {
-                self.stack.pop();
+            if nested && ui.button(format!("\u{2039} {}", tr("SettingsDialog", "Back"))).clicked() {
+                self.pop();
                 return;
             }
             ui.add_space(8.0);
@@ -158,16 +219,16 @@ impl Settings {
                 ui.add_space(64.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(500.0);
-                    ui.label(RichText::new(page.title()).size(20.0).color(pal().dark));
+                    ui.label(RichText::new(page.title_tr()).size(20.0).color(pal().dark));
                     ui.add_space(32.0);
-                    self.page(ui, page, v, v_paper, v_hwc, &mut out);
+                    self.page(ui, page, v, v_paper, now, &mut out);
                 });
             });
         });
         out
     }
 
-    fn page(&mut self, ui: &mut egui::Ui, page: Page, v: &Values, paper: &mut (u32, u32), hwc: &mut String, out: &mut Vec<Out>) {
+    fn page(&mut self, ui: &mut egui::Ui, page: Page, v: &Values, paper: &mut (u32, u32), now: f64, out: &mut Vec<Out>) {
         let mut go = |ui: &mut egui::Ui, label: &str, status: &str, to: Option<Page>| -> bool {
             let clicked = cell_row(ui, label, status);
             if clicked && let Some(p) = to {
@@ -178,13 +239,13 @@ impl Settings {
         match page {
             Page::General => {
                 let paper_name = PAPER_SIZES.iter().find(|p| p.1 == v.paper.0).map(|p| p.0).unwrap_or("");
-                go(ui, "Account", v.email, Some(Page::Account));
-                go(ui, "Language", v.language, Some(Page::Language));
+                go(ui, &tr("GeneralSettings", "Account"), v.email, Some(Page::Account));
+                go(ui, &tr("GeneralSettings", "Language"), &crate::i18n::display_name(v.language), Some(Page::Language));
                 let hwc_name = HWC_LANGUAGES.iter().find(|l| l.0 == v.hwc_language).map(|l| l.1).unwrap_or("English (US)");
-                go(ui, "Handwriting conversion", hwc_name, Some(Page::Handwriting));
+                go(ui, &tr("GeneralSettings", "Handwriting conversion"), hwc_name, Some(Page::Handwriting));
                 ui.add_space(32.0);
-                go(ui, "Cloud", "Check sync", Some(Page::Cloud));
-                go(ui, "Document paper width", paper_name, Some(Page::PaperWidth));
+                go(ui, "Cloud", &tr("GeneralSettings", "Check sync"), Some(Page::Cloud));
+                go(ui, &tr("GeneralSettings", "Document paper width"), paper_name, Some(Page::PaperWidth));
                 // UX-FIX(GeneralSettings.qml): the app has no such row, since on Windows the
                 // fonts EPUB pagination falls back to are installed; rmclient needs their folder
                 // to paginate books that use them (docs/epub-port.md 1.4).
@@ -192,41 +253,48 @@ impl Settings {
                     out.push(Out::PickWindowsFonts);
                 }
                 ui.add_space(32.0);
-                go(ui, "Help", "", Some(Page::Help));
-                go(ui, "About", "", Some(Page::About));
+                go(ui, &tr("GeneralSettings", "Help"), "", Some(Page::Help));
+                go(ui, &tr("GeneralSettings", "About"), "", Some(Page::About));
             }
             Page::Account => {
-                info_box(ui, v.email, "Your login details for your reMarkable account.");
-                if ui.button("Log out").clicked() {
+                info_box(ui, v.email, &tr("AccountDialog", "Your login details for your reMarkable account."));
+                if ui.button(tr("AccountDialog", "Log out")).clicked() {
                     out.push(Out::ConfirmLogout);
                 }
                 if v.logged_in && v.subscribed {
                     ui.add_space(32.0);
-                    info_box(ui, "", "You have unlimited cloud storage, sync, and access to all note-taking features in the mobile and desktop apps.");
+                    info_box(ui, "", &tr("AccountDialog", "You have unlimited cloud storage, sync, and access to all note-taking features in the mobile and desktop apps."));
                 }
             }
             Page::Language => {
-                // LanguageSettings.availableLanguageCodes: the qrc's de, en, es, fr (inferred).
-                for name in ["Deutsch", "English", "Español", "Français"] {
-                    if ui.radio(v.language == name, name).clicked() {
-                        out.push(Out::Todo("switch the UI language"));
+                // LanguagePicker.qml: LanguageSettings.availableLanguageCodes, each labelled with
+                // getLanguageDisplayName; a click checks it as pending and hides the page after
+                // 300 ms, and the page's onClosed applies it.
+                for code in crate::i18n::AVAILABLE {
+                    let checked = self.pending_language.unwrap_or(v.language) == code;
+                    if ui.radio(checked, crate::i18n::display_name(code)).clicked() {
+                        self.pending_language = Some(code);
+                        self.hide_at = Some(now + 0.3);
                     }
                 }
             }
             Page::Handwriting => {
+                // HwcLanguagePicker.qml: the click sets the setting at once, then the page hides
+                // after 500 ms.
                 for (code, name) in HWC_LANGUAGES {
-                    if ui.radio(hwc.as_str() == code, name).clicked() {
-                        *hwc = code.into();
+                    if ui.radio(v.hwc_language == code, name).clicked() {
+                        out.push(Out::SetHwcLanguage(code));
+                        self.hide_at = Some(now + 0.5);
                     }
                 }
             }
             Page::Cloud => {
                 // CheckSyncDialog.qml: spacing 32 on desktop.
                 let c = v.checker;
-                let line = if c.error() { "There was an issue with your last sync. Click 'Check sync' to try again." } else { "Check if your application is syncing:" };
+                let line = if c.error() { tr("CheckSyncDialog", "There was an issue with your last sync. Click 'Check sync' to try again.") } else { tr("CheckSyncDialog", "Check if your application is syncing:") };
                 ui.label(RichText::new(line).size(16.0).color(pal().dark));
                 ui.add_space(32.0);
-                if !c.running() && ui.button("Check sync").clicked() {
+                if !c.running() && ui.button(tr("CheckSyncDialog", "Check sync")).clicked() {
                     out.push(Out::CheckSync);
                 }
                 if !c.status.text.is_empty() {
@@ -242,18 +310,18 @@ impl Settings {
                 }
             }
             Page::Help => {
-                if go(ui, "FAQ and support", "", None) {
+                if go(ui, &tr("HelpDialog", "FAQ and support"), "", None) {
                     out.push(Out::OpenUrl("https://support.remarkable.com"));
                 }
                 if v.client_edit {
-                    if go(ui, "What's new", "", None) {
+                    if go(ui, &tr("HelpDialog", "What's new"), "", None) {
                         out.push(Out::WhatsNew);
                     }
-                    if go(ui, "Restart the tutorial", "", None) {
+                    if go(ui, &tr("HelpDialog", "Restart the tutorial"), "", None) {
                         out.push(Out::RestartTutorial);
                     }
                 }
-                go(ui, "Recovery", "", Some(Page::Recovery));
+                go(ui, &tr("HelpDialog", "Recovery"), "", Some(Page::Recovery));
             }
             Page::Recovery => {
                 ui.label(
@@ -263,19 +331,19 @@ impl Settings {
                 );
                 ui.add_space(32.0);
                 for t in [
-                    "Connect your device to a computer with a USB-C cable.",
-                    "Hold the power button for 30 seconds, followed by a short press.",
-                    "Start recovery. It can take up to 20 minutes to complete.",
+                    tr("RecoverySettings", "Connect your device to a computer with a USB-C cable."),
+                    tr("RecoverySettings", "Hold the power button for 30 seconds, followed by a short press."),
+                    tr("RecoverySettings", "Start recovery. It can take up to 20 minutes to complete."),
                 ] {
                     ui.label(RichText::new(t).size(14.0).color(pal().dark));
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Read more on ").size(14.0).color(pal().dark));
+                    ui.label(RichText::new(tr("RecoverySettings", "Read more on ")).size(14.0).color(pal().dark));
                     if ui.link(RichText::new("support.remarkable.com").size(14.0).color(pal().dark)).clicked() {
                         out.push(Out::OpenUrl("https://support.remarkable.com"));
                     }
                 });
-                if ui.button("Start recovery").clicked() {
+                if ui.button(tr("RecoverySettings", "Start recovery")).clicked() {
                     out.push(Out::DiscoverDevice);
                 }
             }
@@ -289,8 +357,8 @@ impl Settings {
 
 /// AboutSettingsDialog's one cell. `reMarkable for %1` takes Qt.platform.os.
 fn about(ui: &mut egui::Ui, stack: &mut Vec<Page>) {
-    cell_row(ui, &format!("reMarkable for {}", std::env::consts::OS), &version_text());
-    if cell_row(ui, "Show legal information", "") {
+    cell_row(ui, &tr("AboutSettingsDialog", "reMarkable for %1").replace("%1", std::env::consts::OS), &version_text());
+    if cell_row(ui, &tr("AboutSettingsDialog", "Show legal information"), "") {
         stack.push(Page::Legal);
     }
 }
@@ -388,7 +456,7 @@ pub fn confirm(ui: &mut egui::Ui, title: &str, line: &str, accept: &str) -> Opti
             ui.add_space(32.0);
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - 2.0 * 183.0 - 16.0).max(0.0) / 2.0);
-                if ui.add(egui::Button::new(RichText::new("Cancel").size(15.0)).min_size(Vec2::new(183.0, 32.0))).clicked() {
+                if ui.add(egui::Button::new(RichText::new(tr("ConfirmDialog", "Cancel")).size(15.0)).min_size(Vec2::new(183.0, 32.0))).clicked() {
                     res = Some(false);
                 }
                 let b = egui::Button::new(RichText::new(accept).size(15.0).color(pal().light)).fill(pal().dark).min_size(Vec2::new(183.0, 32.0));
@@ -528,19 +596,19 @@ pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<
     ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(15.0)), |ui| {
         if p.create_mode {
             ui.add_space(20.0);
-            let field = ui.add(egui::TextEdit::singleline(&mut p.input).hint_text("Enter tag name").char_limit(20).desired_width(f32::INFINITY));
+            let field = ui.add(egui::TextEdit::singleline(&mut p.input).hint_text(tr("TagSelectionPopup", "Enter tag name")).char_limit(20).desired_width(f32::INFINITY));
             if !field.has_focus() && !field.lost_focus() {
                 field.request_focus();
             }
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             ui.add_space(20.0);
             ui.horizontal(|ui| {
-                let create = ui.add(egui::Button::new(RichText::new("Create").color(pal().light)).fill(pal().dark).min_size(Vec2::new(150.0, 32.0))).clicked();
+                let create = ui.add(egui::Button::new(RichText::new(tr("TagSelectionPopup", "Create")).color(pal().light)).fill(pal().dark).min_size(Vec2::new(150.0, 32.0))).clicked();
                 if (create || enter) && p.create(all) {
                     p.create_mode = false;
                     res = Some(true);
                 }
-                if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(150.0, 32.0))).clicked() {
+                if ui.add(egui::Button::new(tr("TagSelectionPopup", "Cancel")).min_size(Vec2::new(150.0, 32.0))).clicked() {
                     p.create_mode = false;
                 }
             });
@@ -566,11 +634,11 @@ pub fn tag_popup(ui: &mut egui::Ui, p: &mut TagPopup, all: &[String]) -> Option<
             // viewAllVisible: the Flow is taller than its box (here the 200 px scroll area), or
             // the list was cut at maxTagsInPopup.
             let overflow = flow.content_size.y > flow.inner_rect.height() + 0.5 || p.visible_tags.len() > MAX_TAGS_IN_POPUP;
-            if overflow && ui.button("View all \u{203a}").clicked() {
+            if overflow && ui.button(format!("{} \u{203a}", tr("TagSelectionPopup", "View all"))).clicked() {
                 p.show_all = true;
             }
             ui.add_space(15.0);
-            if ui.button("+ New tag").clicked() {
+            if ui.button(format!("+ {}", tr("TagSelectionPopup", "New tag"))).clicked() {
                 p.create_mode = true;
                 p.input.clear();
             }
@@ -588,9 +656,9 @@ fn all_tags(ui: &mut egui::Ui, p: &mut TagPopup, r: egui::Rect) {
     ui.painter().rect_filled(r, 0.0, pal().light);
     let head = egui::Rect::from_min_size(r.min, Vec2::new(r.width(), 64.0));
     ui.painter().rect_filled(head, 0.0, pal().dark);
-    ui.painter().text(head.center(), egui::Align2::CENTER_CENTER, "Your tags", egui::FontId::proportional(18.0), pal().light);
+    ui.painter().text(head.center(), egui::Align2::CENTER_CENTER, tr("TagSelectionPopup", "Your tags"), egui::FontId::proportional(18.0), pal().light);
     ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(head.min + Vec2::new(16.0, 16.0), Vec2::new(120.0, 32.0))), |ui| {
-        if ui.add(egui::Button::new(RichText::new("Close").color(pal().light)).frame(false)).clicked() {
+        if ui.add(egui::Button::new(RichText::new(tr("TagSelectionPopup", "Close")).color(pal().light)).frame(false)).clicked() {
             p.show_all = false;
         }
     });
@@ -654,15 +722,15 @@ pub fn naming(ui: &mut egui::Ui, title: &str, text: &mut String, fresh: bool, co
             // pair, -1 `Last page visited` (the default) and 0 `First page`.
             if let Some(cover) = cover {
                 ui.add_space(16.0);
-                ui.label(RichText::new("Notebook cover").size(18.0).color(pal().dark));
-                for (v, label) in [(-1, "Last page visited"), (0, "First page")] {
+                ui.label(RichText::new(tr("NamingDialog", "Notebook cover")).size(18.0).color(pal().dark));
+                for (v, label) in [(-1, tr("NamingDialog", "Last page visited")), (0, tr("NamingDialog", "First page"))] {
                     if ui.radio(*cover == v, RichText::new(label).size(15.0).color(pal().dark)).clicked() {
                         *cover = v;
                     }
                 }
             }
             ui.add_space(24.0);
-            let b = egui::Button::new(RichText::new("Create").size(15.0).color(pal().light)).fill(pal().dark).min_size(Vec2::new(183.0, 32.0));
+            let b = egui::Button::new(RichText::new(tr("NamingDialog", "Create")).size(15.0).color(pal().light)).fill(pal().dark).min_size(Vec2::new(183.0, 32.0));
             if (ui.add(b).clicked() || enter) && !text.trim().is_empty() {
                 res = Some(true);
             }
@@ -707,9 +775,9 @@ mod tests {
         if page != Page::General {
             s.stack.push(page);
         }
-        let (mut paper, mut hwc) = (v.paper, String::new());
+        let mut paper = v.paper;
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            s.ui(ui, v, &mut paper, &mut hwc);
+            s.ui(ui, v, &mut paper);
         });
         let mut out = out;
         out.textures_delta.clear();
@@ -728,7 +796,7 @@ mod tests {
     fn the_cloud_page_follows_the_checker() {
         let mut c = crate::ui::checker::Checker::default();
         fn v(c: &crate::ui::checker::Checker) -> Values<'_> {
-            Values { email: "", subscribed: false, logged_in: true, client_edit: true, language: "English", hwc_language: "en_US", paper: (1404, 1872), windows_fonts: "", checker: c }
+            Values { email: "", subscribed: false, logged_in: true, client_edit: true, language: "en", hwc_language: "en_US", paper: (1404, 1872), windows_fonts: "", checker: c }
         }
         let t = page_texts(&v(&c), Page::Cloud);
         assert!(t.iter().any(|x| x == "Check if your application is syncing:") && t.iter().any(|x| x == "Check sync"), "{t:?}");
@@ -744,7 +812,7 @@ mod tests {
     #[test]
     fn the_windows_fonts_setting_appears() {
         let c = crate::ui::checker::Checker::default();
-        let mut v = Values { email: "", subscribed: false, logged_in: true, client_edit: true, language: "English", hwc_language: "en_US", paper: (1404, 1872), windows_fonts: "", checker: &c };
+        let mut v = Values { email: "", subscribed: false, logged_in: true, client_edit: true, language: "en", hwc_language: "en_US", paper: (1404, 1872), windows_fonts: "", checker: &c };
         let t = general_texts(&v);
         assert!(t.iter().any(|x| x == "Windows fonts") && t.iter().any(|x| x == "Not set"), "{t:?}");
         v.windows_fonts = "/fonts/here";

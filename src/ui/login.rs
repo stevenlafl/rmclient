@@ -6,6 +6,7 @@ use eframe::egui::{self, Key, RichText, Vec2};
 
 use super::pal;
 use crate::api::LoginResult;
+use crate::i18n::tr;
 
 /// The production login page, `"https://" + NetworkClient.loginUrl + "#desktop"`
 /// (dialogs.md 2.4).
@@ -185,12 +186,13 @@ impl Wizard {
         ui.painter().rect_filled(r, 0.0, pal().light);
         match self.page {
             Page::Intro => {
+                // The %1 is the untranslated "desktop app." (LoginWizard.qml:226).
                 if option_page(
                     ui,
-                    "Working across devices",
-                    "Log in to your account to access your files in the desktop app.",
+                    &tr("LoginWizard", "Working across devices"),
+                    &tr("LoginWizard", "Log in to your account to access your files in the %1").replace("%1", "desktop app."),
                     None,
-                    "Log in",
+                    &tr("LoginWizard", "Log in"),
                     None,
                 ) == Some(Button::Primary)
                 {
@@ -202,8 +204,8 @@ impl Wizard {
                 let now = ui.input(|i| i.time);
                 let start = *self.waiting_since.get_or_insert(now);
                 column(ui, 280.0, |ui| {
-                    ui.label(RichText::new("Pairing your device.").size(20.0).strong().color(pal().dark));
-                    ui.label(RichText::new("Please wait...").size(20.0).strong().color(pal().dark));
+                    ui.label(RichText::new(tr("LoginWizard", "Pairing your device.")).size(20.0).strong().color(pal().dark));
+                    ui.label(RichText::new(tr("LoginWizard", "Please wait...")).size(20.0).strong().color(pal().dark));
                     ui.add_space(10.0);
                     // Cosmetic: fills over 10 s and nothing happens when full (dialogs.md 2.6).
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(183.0, 4.0), egui::Sense::hover());
@@ -218,7 +220,10 @@ impl Wizard {
                 });
             }
             Page::Help => {
-                match option_page(ui, &self.help_title.clone(), &self.help_content.clone(), Some("Contact support"), "Log in", Some("Back")) {
+                // The title is the app's source text with its <br> drawn as a line break. The
+                // help contents are rewritten from the app's rich text, so they stay English.
+                let title = tr("LoginWizard", &self.help_title.replace('\n', "<br>")).replace("<br>", "\n");
+                match option_page(ui, &title, &self.help_content.clone(), Some("Contact support"), &tr("LoginWizard", "Log in"), Some(&tr("LoginWizard", "Back"))) {
                     Some(Button::Primary) => self.log_in(&mut out),
                     Some(Button::Secondary) => {
                         self.page = if logged_in { Page::MissingDevice } else { Page::Login };
@@ -233,11 +238,11 @@ impl Wizard {
             Page::MissingDevice => {
                 match option_page(
                     ui,
-                    "Account without paper tablet",
-                    "You're logged in to the app, but it seems like your reMarkable isn't paired to this email address. Please try again or log in with a different account.",
-                    Some("reMarkable is already paired"),
-                    "Log out",
-                    Some("Retry"),
+                    &tr("LoginWizard", "Account without paper tablet"),
+                    &tr("LoginWizard", "You're logged in to the app, but it seems like your reMarkable isn't paired to this email address. Please try again or log in with a different account."),
+                    Some(&tr("LoginWizard", "reMarkable is already paired")),
+                    &tr("LoginWizard", "Log out"),
+                    Some(&tr("LoginWizard", "Retry")),
                 ) {
                     Some(Button::Primary) => {
                         out.push(Out::SignOut);
@@ -259,11 +264,11 @@ impl Wizard {
         let waiting = self.page == Page::Waiting;
         column(ui, 280.0, |ui| {
             ui.add_space(32.0);
-            ui.label(RichText::new("Enter verification code").size(20.0).color(pal().dark));
+            ui.label(RichText::new(tr("TokenEntryDialog", "Enter verification code")).size(20.0).color(pal().dark));
             ui.add_space(33.0);
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.code)
-                    .hint_text("Verification code")
+                    .hint_text(tr("TokenEntryDialog", "Verification code"))
                     .desired_width(280.0)
                     .min_size(Vec2::new(280.0, 48.0 * 0.5 + 8.0)),
             );
@@ -273,13 +278,14 @@ impl Wizard {
             let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if !self.error.is_empty() {
                 ui.add_space(8.0);
-                ui.label(RichText::new(&self.error).size(16.0).color(pal().dark));
+                // errorText holds one of tokenConfirmed's qsTr texts, kept here as the source.
+                ui.label(RichText::new(tr("LoginWizard", &self.error)).size(16.0).color(pal().dark));
             }
             ui.add_space(32.0);
             let enabled = !self.code.is_empty() && !waiting;
             let pair = ui.add_enabled(
                 enabled,
-                egui::Button::new(RichText::new("Pair the app").size(15.0).color(pal().light))
+                egui::Button::new(RichText::new(tr("TokenEntryDialog", "Pair the app")).size(15.0).color(pal().light))
                     .fill(pal().dark)
                     .min_size(Vec2::new(155.0, 32.0)),
             );
@@ -287,7 +293,7 @@ impl Wizard {
                 self.confirm(out);
             }
             ui.add_space(32.0);
-            if ui.link(RichText::new("Get a new code").size(16.0).underline().color(pal().dark)).clicked() {
+            if ui.link(RichText::new(tr("TokenEntryDialog", "Get a new code")).size(16.0).underline().color(pal().dark)).clicked() {
                 self.code.clear();
                 out.push(Out::OpenUrl(LOGIN_URL));
             }
