@@ -355,6 +355,8 @@ struct LineL {
     x: f64,
     top: f64,
     ascent: f64,
+    /// The line's height (search's per-character rects).
+    h: f64,
 }
 
 struct BlockL {
@@ -380,6 +382,33 @@ impl Layout {
     pub fn line_count(&self) -> usize {
         self.blocks.iter().map(|b| b.lines.len()).sum()
     }
+}
+
+/// Doc::find over any UTF-16 text.
+pub fn find_in(units: &[u16], term: &str) -> Vec<usize> {
+    let fold = |c: char| {
+        let mut l = c.to_lowercase();
+        match (l.next(), l.next()) {
+            (Some(x), None) => x,
+            _ => c,
+        }
+    };
+    // The text's code points with their UTF-16 positions.
+    let mut text: Vec<(usize, char)> = Vec::new();
+    let mut at = 0;
+    for c in char::decode_utf16(units.iter().copied()) {
+        let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+        text.push((at, fold(c)));
+        at += c.len_utf16();
+    }
+    let needle: Vec<char> = term.chars().map(fold).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    (0..text.len())
+        .filter(|&i| text.len() - i >= needle.len() && text[i..i + needle.len()].iter().map(|p| p.1).eq(needle.iter().copied()))
+        .map(|i| text[i].0)
+        .collect()
 }
 
 /// The load-time marker check FUN_140aab3c0 (end of FUN_140917ea0, before the replay): over
@@ -648,7 +677,7 @@ impl Doc {
             let lines = wrap_lines(text, &adv, wrap - indent)
                 .into_iter()
                 .map(|(ls, le)| {
-                    let l = LineL { ls, le, x: MARGIN + indent, top: y, ascent };
+                    let l = LineL { ls, le, x: MARGIN + indent, top: y, ascent, h: raw };
                     y += lh;
                     l
                 })
@@ -706,6 +735,45 @@ impl Doc {
         }
         let (x0, y0) = self.origin();
         Some((x0, y0, x0 + self.text_width, y0 + lay.height))
+    }
+
+    /// Where `term` occurs, as UTF-16 positions: QString::indexOf(term, from,
+    /// Qt::CaseInsensitive) over toPlainText from 0, then from each hit + 1, so hits overlap
+    /// (FUN_1405f6c80, observed). The term is not trimmed. APPROX: Qt compares case-folded
+    /// code points; this folds each code point to its lowercase when that is one code point
+    /// (the same for every script but a few, such as long s and final sigma).
+    pub fn find(&self, term: &str) -> Vec<usize> {
+        find_in(&self.units, term)
+    }
+
+    /// The rects of `len` units from `start`, one per line, top to bottom (DocumentSearchController
+    /// maybeAccumulateGlyphMetrics FUN_1405f5920 over FUN_140931ed0, observed): each character
+    /// but U+FFFC gives (its left edge, the line's top, its advance, the line height), width 0
+    /// for whitespace; they are grouped by line and each group united. Inferred: the line
+    /// height is the layout's single line step (ascent + descent + leading, ceiled).
+    pub fn range_rects(&self, lay: &Layout, start: usize, len: usize) -> Vec<(f64, f64, f64, f64)> {
+        let (x0, y0) = self.origin();
+        let mut out: Vec<(f64, (f64, f64, f64, f64))> = Vec::new();
+        for i in start..(start + len).min(self.units.len()) {
+            let u = self.units[i];
+            if u == OBJECT || u == u16::from(b'\n') {
+                continue;
+            }
+            let Some(bl) = lay.blocks.iter().rev().find(|b| b.start <= i) else { continue };
+            let j = i - bl.start;
+            let Some(l) = bl.lines.iter().find(|l| j >= l.ls && j < l.le) else { continue };
+            let x = x0 + l.x + bl.adv[l.ls..j].iter().sum::<f64>();
+            let blank = char::from_u32(u32::from(u)).is_some_and(char::is_whitespace);
+            let w = if blank { 0.0 } else { bl.adv[j] };
+            let top = y0 + l.top;
+            let r = (x, top, x + w, top + l.h);
+            match out.iter_mut().find(|(t, _)| *t == top) {
+                Some((_, a)) => *a = (a.0.min(r.0), a.1.min(r.1), a.2.max(r.2), a.3.max(r.3)),
+                None => out.push((top, r)),
+            }
+        }
+        out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        out.into_iter().map(|(_, r)| (r.0, r.1, r.2 - r.0, r.3 - r.1)).collect()
     }
 
     /// The text as FUN_14093bb80 paints it, in scene units: black glyph runs (Qt's layout

@@ -1,7 +1,7 @@
 //! The document view: DocumentView.qml and DocumentViewport.qml (docs/app/main.md 10.1, 10.2),
-//! drawing pages with crate::scene. This slice shows pages and moves between them; text mode,
-//! the selection tool, layers, search, conversion, the page overview and ChildWindows are not
-//! built (ISSUES.md, Document view).
+//! drawing pages with crate::scene. This slice shows pages and moves between them, and searches
+//! them (super::searchbar); text mode, the selection tool, layers and ChildWindows are not built
+//! (ISSUES.md, Document view).
 
 use crate::ink::{Canvas, Xform};
 use crate::scene;
@@ -70,6 +70,14 @@ pub struct DocumentView {
     viewport: Rect,
     /// The PageOverview sheet while it is visible.
     pub overview: Option<super::overview::PageOverview>,
+    /// SearchResultsHeader and its controller.
+    pub search: super::searchbar::SearchBar,
+    /// The page the search bar last saw (its currentPage binding and Connections).
+    search_page: usize,
+    /// A hit's rect to scroll into view once the page is centred (resultLocationChanged).
+    scroll_to: Option<crate::search::Rect>,
+    /// The highlights the page texture was drawn with.
+    highlights: Vec<(crate::search::Rect, bool)>,
 }
 
 impl DocumentView {
@@ -110,12 +118,18 @@ impl DocumentView {
             bottom_bar: 0.0,
             viewport: Rect::NOTHING,
             overview: None,
+            search: super::searchbar::SearchBar::new(0),
+            search_page: 0,
+            scroll_to: None,
+            highlights: Vec::new(),
         };
         // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
         // then not a page and setLastOpenedPage clamps on close.
         let n = last_opened_page.max(0) as usize;
         v.current = n.min(v.doc.pages.len().saturating_sub(1));
         v.opened_page = n;
+        v.search = super::searchbar::SearchBar::new(v.current);
+        v.search_page = v.current;
         v
     }
 
@@ -252,7 +266,11 @@ impl DocumentView {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, pal().surface);
         let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEADER_H));
-        self.header(ui, header, can_edit, &mut out);
+        // Ctrl+F (DocumentView.qml:586-590) and the bar's own shortcuts come before the field.
+        let mut ev = if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) { self.search.toggle() } else { Vec::new() };
+        ev.extend(self.search.keys(ui));
+        self.header(ui, header, can_edit, &mut out, &mut ev);
+        self.search_frame(ui, now, ev);
         let view = Rect::from_min_max(Pos2::new(rect.min.x, header.max.y), rect.max);
         self.viewport = view;
         let resp = ui.interact(view, ui.scope_id().with("doc-viewport"), Sense::click_and_drag());
@@ -262,6 +280,9 @@ impl DocumentView {
         if !self.centred {
             self.center = (r.0 + r.2 / 2.0, (view.height() as f64 / 2.0 - TOP_PADDING as f64) / scale);
             self.centred = true;
+        }
+        if let Some(r) = self.scroll_to.take() {
+            self.scroll_into_view(ui, view, scale, r);
         }
         self.input(ui, &resp, view, scale, now, &mut out);
         let scale = vs * self.scale_factor;
@@ -324,7 +345,48 @@ impl DocumentView {
         }
     }
 
-    fn header(&mut self, ui: &mut egui::Ui, r: Rect, can_edit: bool, out: &mut Vec<Out>) {
+    /// The search's frame: the queued pages run for a few milliseconds, then the controller's
+    /// events (openPage, resultLocationChanged) and page changes are applied until none is left.
+    fn search_frame(&mut self, ui: &egui::Ui, now: f64, mut ev: Vec<crate::search::Event>) {
+        if self.search.ctl.running {
+            ev.extend(self.search.ctl.step(&self.doc, std::time::Duration::from_millis(8)));
+            ui.ctx().request_repaint();
+        }
+        loop {
+            if self.current != self.search_page {
+                self.search_page = self.current;
+                ev.extend(self.search.page_changed(self.current, self.doc.pages.len()));
+            }
+            if ev.is_empty() {
+                break;
+            }
+            for e in std::mem::take(&mut ev) {
+                match e {
+                    // SearchResultsHeader.onOpenPage: documentViewport.setCurrentPage.
+                    crate::search::Event::OpenPage(p) => self.go_to_page(p, now),
+                    crate::search::Event::ResultLocation(r) => self.scroll_to = Some(r),
+                }
+            }
+        }
+    }
+
+    /// onResultLocationChanged: scrollToMakeSceneRectangleVisible(rect, 0, 100, 0, 100), in
+    /// device pixels as the viewport item is sized (main.md 10.2).
+    fn scroll_into_view(&mut self, ui: &egui::Ui, view: Rect, scale: f64, r: crate::search::Rect) {
+        let ppp = ui.ctx().pixels_per_point() as f64;
+        let s = scale * ppp;
+        let (w, h) = (view.width() as f64 * ppp, view.height() as f64 * ppp);
+        let x = (r.0 - self.center.0) * s + w / 2.0;
+        let y = (r.1 - self.center.1) * s + h / 2.0;
+        // QRectF::toRect: rounded corners.
+        let (x0, y0) = (x.round() as i32, y.round() as i32);
+        let rr = (x0, y0, (x + r.2 * s).round() as i32 - x0, (y + r.3 * s).round() as i32 - y0);
+        let (dx, dy) = crate::search::scroll_into_view(rr, (0, 100, 0, 100), (w.round() as i32, h.round() as i32));
+        self.center.0 -= f64::from(dx) / s;
+        self.center.1 -= f64::from(dy) / s;
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, r: Rect, can_edit: bool, out: &mut Vec<Out>, ev: &mut Vec<crate::search::Event>) {
         let p = ui.painter();
         p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, pal().toolbar_gray));
         let font = FontId::proportional(15.0);
@@ -338,16 +400,18 @@ impl DocumentView {
             out.push(Out::Close);
         }
         p.text(back.right_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, &self.name, font, pal().ink);
-        // Right side, right to left (main.md 10.1 header table, search bar hidden).
+        // Right side, right to left (main.md 10.1 header table). While the search bar shows,
+        // only Page overview stays.
         let note = self.note_page();
+        let tools = !self.search.visible;
         let buttons: [(&'static str, &'static str, bool); 7] = [
-            ("Search", "\u{2315}", true),
-            ("Add page", "+", can_edit),
+            ("Search", "\u{2315}", tools),
+            ("Add page", "+", can_edit && tools),
             ("Page overview", "\u{25a6}", true),
-            ("Layers and templates", "\u{2261}", can_edit),
-            ("Convert to text", "A", can_edit && note),
-            ("Selection tool", "\u{2b1a}", can_edit),
-            ("Text", "T", can_edit && note),
+            ("Layers and templates", "\u{2261}", can_edit && tools),
+            ("Convert to text", "A", can_edit && note && tools),
+            ("Selection tool", "\u{2b1a}", can_edit && tools),
+            ("Text", "T", can_edit && note && tools),
         ];
         let mut x = r.max.x - 8.0;
         for (tip, glyph, visible) in buttons {
@@ -361,7 +425,13 @@ impl DocumentView {
                 ui.painter().rect_filled(b, 4.0, pal().toolbar_gray);
             }
             ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), pal().ink);
-            if resp.clicked() {
+            if resp.clicked() && tip == "Search" {
+                self.search.show();
+            } else if resp.clicked() {
+                if tip == "Page overview" {
+                    // openPageOverview(): the search bar hides first.
+                    ev.extend(self.search.dismiss());
+                }
                 out.push(match tip {
                     "Page overview" => Out::Overview,
                     "Convert to text" => Out::Convert,
@@ -369,6 +439,21 @@ impl DocumentView {
                     _ => Out::NotBuilt(tip),
                 });
             }
+        }
+        if self.search.visible {
+            // Between two fill spacers: preferred width min(page width, half the header), at
+            // least 500 (DocumentView.qml:566-573).
+            let page_w = if self.viewport.width() > 0.0 {
+                let vs = self.viewport_scale(self.viewport.size());
+                (self.page().map(|p| p.rect().2).unwrap_or(scene::DEFAULT_PAPER.0) * vs * self.scale_factor) as f32
+            } else {
+                f32::INFINITY
+            };
+            let (left, right) = (back.max.x + 8.0, x - 4.0);
+            let w = page_w.min(r.width() / 2.0).max(500.0).min(right - left);
+            let cx = (left + right) / 2.0;
+            let br = Rect::from_min_max(Pos2::new(cx - w / 2.0, r.min.y), Pos2::new(cx + w / 2.0, r.max.y - 1.0));
+            ev.extend(self.search.ui(ui, br, self.current, self.doc.pages.len()));
         }
     }
 
@@ -471,6 +556,18 @@ impl DocumentView {
         let (nx, ny) = crate::ink::view_origin(w, h, self.center, s);
         let xf = Xform { m11: s, m22: s, dx: -nx as f64, dy: -ny as f64 };
         let key = (self.current, (scale * 1e6) as u64, [xf.dx.round() as i64, xf.dy.round() as i64, w as i64, h as i64]);
+        // PageSearchResultOverlayItem (DocumentView.qml:376-384): while the bar shows, the
+        // filtered hits (the current page's), the active one in its own colour.
+        let hl: Vec<(crate::search::Rect, bool)> = if self.search.visible {
+            let ctl = &self.search.ctl;
+            ctl.filtered.iter().enumerate().flat_map(|(i, h)| h.rects.iter().map(move |r| (*r, i as i64 == ctl.filtered_index))).collect()
+        } else {
+            Vec::new()
+        };
+        if hl != self.highlights {
+            self.highlights = hl;
+            self.tex = None;
+        }
         if self.tex.as_ref().is_none_or(|(_, k)| *k != key) {
             let page_rect = self.page().map(|p| p.rect());
             let mut c = Canvas::new(w, h, 0xffffffff);
@@ -492,6 +589,12 @@ impl DocumentView {
                         }
                     }
                 }
+            }
+            for &((x, y, rw, rh), active) in &self.highlights {
+                let (x0, y0) = xf.map(x, y);
+                let (x1, y1) = xf.map(x + rw, y + rh);
+                let col = if active { super::searchbar::ACTIVE } else { super::searchbar::HIGHLIGHT };
+                crate::search::darken(&mut c, (x0, y0, x1 - x0, y1 - y0), col);
             }
             let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &c.rgba());
             let tex = ui.ctx().load_texture("document-page", img, egui::TextureOptions::NEAREST);

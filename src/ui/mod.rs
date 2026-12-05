@@ -17,6 +17,7 @@ mod overview;
 mod palette;
 mod recovery;
 mod screenshare;
+mod searchbar;
 mod sheets;
 mod checker;
 mod update;
