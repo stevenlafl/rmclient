@@ -1964,7 +1964,7 @@ async fn an_added_page_syncs_and_its_page_file_follows_the_store() {
 }
 
 /// Text mode on a tablet's page: the desktop types into the page's root text (createRootDocument
-/// then its edits, docs/traces/text-mode.md), the store set writes the scene, and a second
+/// then its edits and a checkbox click, docs/traces/text-mode.md), the store set writes the scene, and a second
 /// desktop reads back the same text, styles and CRDT items, with the tablet's items untouched
 /// and our author added after the tablet's.
 #[tokio::test]
@@ -1995,13 +1995,20 @@ async fn text_typed_in_text_mode_syncs_as_root_text() {
     a.run(&user).await.unwrap();
     let rm = format!("{doc}/p1.rm");
 
-    // Text mode on: a Title root, then "Hi" typed, bold over "i", Enter, "x" as a bullet.
+    // Text mode on: a Title root, then "Hi" typed, bold over "i", Enter, "x" as a bullet,
+    // then a checkbox "c" with an indented one "d" under it, and a click on "c" (the batch
+    // action writes c checked and d derived-checked, state 3 in fields 2 and 3).
     let mut ed = Editor::open_page(Some(&read(&a.library, &rm)), false, &me).unwrap();
     assert!(ed.ensure_root());
     ed.insert(0, "Hi", (false, false)).unwrap();
     ed.toggle_char_style(1, 2, CharStyle::Bold).unwrap();
     ed.insert(2, "\nx", (false, false)).unwrap();
     ed.cycle_paragraph_style(4, 4, 4, ParagraphStyle::BULLET).unwrap();
+    let cb = |props: u32| ParagraphStyle { kind: 3, props };
+    ed.insert(4, "\nc\nd", (false, false)).unwrap();
+    ed.set_paragraph_style(5, 5, cb(0x010)).unwrap();
+    ed.set_paragraph_style(7, 7, cb(0x011)).unwrap();
+    ed.toggle_checkbox(5).unwrap();
     let bytes = ed.write_page().unwrap();
     let lib = rmclient::pageedit::Library { dir: &a.library, author: me };
     rmclient::pageedit::store_lines(&lib, doc, &[("p1".to_string(), bytes.clone())]).unwrap();
@@ -2012,9 +2019,10 @@ async fn text_typed_in_text_mode_syncs_as_root_text() {
 
     let got = read(&b.library, &rm);
     let back = Editor::open_page(Some(&got), false, &me).unwrap();
-    assert_eq!(String::from_utf16_lossy(&back.units()), "Hi\nx");
+    assert_eq!(String::from_utf16_lossy(&back.units()), "Hi\nx\nc\nd");
     assert_eq!(back.paragraph_style_at(0), ParagraphStyle::TITLE);
     assert_eq!(back.paragraph_style_at(4), ParagraphStyle::BULLET);
+    assert_eq!((back.paragraph_style_at(5), back.paragraph_style_at(7)), (cb(0x110), cb(0x311)));
     assert_eq!((back.format_at(1), back.format_at(2)), ((false, false), (true, false)));
     assert_eq!(back.to_root(), ed.to_root());
     // The tablet stays author 1 and we join as 2: our items carry author 2.

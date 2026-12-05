@@ -665,6 +665,29 @@ impl TextMode {
     }
 }
 
+impl TextMode {
+    /// The lent editor's checkbox links (Scene::linkAt's fallback, crate::checkbox::links),
+    /// from the current layout. None without an editor or the app's fonts.
+    pub fn checkbox_links(&self) -> Option<Vec<crate::links::SceneLink>> {
+        let (d, lay) = self.view.as_ref()?;
+        Some(crate::checkbox::links(d, lay.as_ref()?))
+    }
+
+    /// toggleCheckboxByIndex(index) (FUN_140449870 for index >= 0, lambda FUN_140435200,
+    /// FUN_140988a80): one SceneTextBatchParagraphFormatAction pushed with FUN_1408f3c70, its
+    /// own undo step (its merge, 0x14043a970, refuses). A click is not a key action, so
+    /// editingText (textEdited) and the cursor stay as the press left them.
+    pub fn toggle_checkbox(&mut self, index: i32) -> Edit {
+        if index < 0 {
+            return Edit::None;
+        }
+        let Some(a) = self.ed.as_mut().and_then(|e| e.toggle_checkbox(index)) else { return Edit::None };
+        self.refresh();
+        self.pushed.push(Push::Fold(vec![a]));
+        Edit::Pushed
+    }
+}
+
 /// The foldout, top to bottom (TextFormattingMenu.qml model): style, a stand-in for its icon,
 /// and the per-style baseline offset.
 const MENU: [(ParagraphStyle, &str, f32); 7] = [

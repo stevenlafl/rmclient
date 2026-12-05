@@ -4939,6 +4939,80 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A click on a checkbox (DocumentViewport onPressed/onClicked, toggleCheckboxByIndex,
+    /// docs/traces/text-mode.md B.4): read-only, nothing; with editing, the press turns text
+    /// mode on and the click checks the parent and derives its child, one undo step on the
+    /// scene's stack, stored with the page.
+    #[test]
+    fn a_checkbox_click_toggles_it_and_its_child() {
+        use crate::textedit::{Editor, ParagraphStyle};
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e9";
+        let cb = |indent: u32, st: u32| ParagraphStyle { kind: 3, props: indent | 1 << 4 | st << 8 };
+        let mut ed = Editor::open_page(None, false, &[5; 16]).unwrap();
+        assert!(ed.ensure_root());
+        ed.insert(0, "Task\nsub", (false, false)).unwrap();
+        ed.set_paragraph_style(0, 0, cb(0, 0)).unwrap();
+        ed.set_paragraph_style(5, 5, cb(1, 0)).unwrap();
+        let bytes = ed.write_page().unwrap();
+        let doc = Editor::open_page(Some(&bytes), false, &[5; 16]).unwrap().doc();
+        let Some(lay) = doc.layout() else { return };
+        let link = crate::checkbox::links(&doc, &lay)[0].clone();
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-checkbox-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let rm = dir.join(D).join("A.rm");
+        std::fs::write(&rm, &bytes).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.open_document(&ctx, D, None);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        let click = |app: &mut App| {
+            frame(app, vec![]);
+            let v = app.document.as_ref().unwrap().view().unwrap();
+            let (x, y, w, h) = link.rect;
+            let c = v.rect.center();
+            let at = Pos2::new(c.x + ((x + w / 2.0 - v.center.0) * v.scale) as f32, c.y + ((y + h / 2.0 - v.center.1) * v.scale) as f32);
+            frame(app, vec![egui::Event::PointerMoved(at)]);
+            frame(app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+            frame(app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        };
+        let styles = |app: &App| {
+            let d = app.document.as_ref().unwrap();
+            let b = d.doc.pending.get("A").cloned().unwrap_or_else(|| std::fs::read(&rm).unwrap());
+            Editor::open_page(Some(&b), true, &app.author).unwrap().paragraphs()
+        };
+        // canEditDocuments off: the link is there, the toggle is not.
+        click(&mut app);
+        assert!(!app.document.as_ref().unwrap().text.active);
+        assert_eq!(styles(&app), [(0, cb(0, 0)), (5, cb(1, 0))]);
+        app.client_edit = true;
+        click(&mut app);
+        assert!(app.document.as_ref().unwrap().text.active, "the press turns text mode on");
+        assert_eq!(styles(&app), [(0, cb(0, 1)), (5, cb(1, 3))]);
+        assert_eq!(app.document.as_ref().unwrap().stores, ["A".to_string()], "the push defers the store");
+        // One undo step takes both back.
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        frame(&mut app, vec![egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: ctrl }]);
+        assert_eq!(styles(&app), [(0, cb(0, 0)), (5, cb(1, 0))]);
+        frame(&mut app, vec![egui::Event::Key { key: egui::Key::Y, physical_key: None, pressed: true, repeat: false, modifiers: ctrl }]);
+        assert_eq!(styles(&app), [(0, cb(0, 1)), (5, cb(1, 3))]);
+        // A second click (after the double-click timer) unchecks both; the stored page holds it.
+        click(&mut app);
+        assert_eq!(styles(&app), [(0, cb(0, 0)), (5, cb(1, 0))]);
+        app.document_timers(&ctx, 1000.0);
+        let back = Editor::open_page(Some(&std::fs::read(&rm).unwrap()), false, &app.author).unwrap();
+        assert_eq!(back.paragraphs(), [(0, cb(0, 0)), (5, cb(1, 0))]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Text edits go onto the scene's action stack (docs/traces/text-mode.md D): Ctrl+Z in text
     /// mode undoes the typed word (its characters merged into one insert), Ctrl+Y redoes it,
     /// and Edit > Undo takes the same stack; the stored page holds what the stack left.

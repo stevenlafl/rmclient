@@ -1001,6 +1001,21 @@ impl Doc {
     }
 }
 
+impl Doc {
+    /// Each block's first unit, paragraph format and block rect top-left in scene units:
+    /// FUN_140939f10 translates the layout's blockBoundingRect by the text origin, and the
+    /// rect's top-left is the block layout's position (documentMargin, the first line's top),
+    /// the R the list markers are painted from (prims).
+    pub fn block_origins(&self, lay: &Layout) -> Vec<(usize, Option<Para>, (f64, f64))> {
+        let (x0, y0) = self.origin();
+        lay.blocks
+            .iter()
+            .zip(&self.blocks)
+            .filter_map(|(bl, &(start, para))| bl.lines.first().map(|f| (start, para, (x0 + MARGIN, y0 + f.top))))
+            .collect()
+    }
+}
+
 /// A numbered item's label by style (FUN_140943ca0's caller): 0 decimal, 1 letters (bijective
 /// base 26 from A), 2 Roman numerals.
 fn list_number(n: i32, style: u8) -> String {
