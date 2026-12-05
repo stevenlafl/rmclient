@@ -465,7 +465,7 @@ pub(crate) mod tests {
         let mut checked = 0;
         let mut missing = Vec::new();
         let mut files: Vec<PathBuf> = vec![src_dir.join("i18n.rs")];
-        files.extend(std::fs::read_dir(src_dir.join("ui")).unwrap().flatten().map(|e| e.path()));
+        files.extend(rs_files(&src_dir.join("ui")));
         for f in files {
             let text = std::fs::read_to_string(&f).unwrap();
             for (i, _) in text.match_indices("tr(\"") {
@@ -494,4 +494,20 @@ pub(crate) mod tests {
         assert!(checked > 20, "found only {checked} calls");
         assert!(missing.is_empty(), "not in reMarkable_de.qm: {missing:#?}");
     }
+}
+
+/// The .rs files under `dir`, subdirectories included, sorted (for source scans in tests).
+#[cfg(test)]
+pub(crate) fn rs_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(rs_files(&p));
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
 }

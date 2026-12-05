@@ -11,6 +11,9 @@ use std::path::Path;
 use super::pal;
 use super::textmode::{self, TextMode};
 
+// The context menu, link clicks, pinch, scrollbars and the loading indicator (main.md 10.1, 10.2).
+mod viewbits;
+
 const TOP_PADDING: f32 = 10.0;
 const BOTTOM_PADDING: f32 = 100.0;
 const MIN_SCALE: f64 = 0.5;
@@ -34,9 +37,12 @@ pub enum Out {
     /// A text action went through page `index`'s scene action stack: the stack's changed()
     /// defers the page's store and thumbnail (onModifiedPageId, FUN_140565180).
     PageEdited(usize),
-    /// One of the selection's contextual buttons: the action it triggers (onCut, onCopy,
-    /// onConvert, onDeleteSelection, DocumentViewport.qml 1295-1298).
+    /// An action triggered from the view: one of the selection's contextual buttons (onCut,
+    /// onCopy, onConvert, onDeleteSelection, DocumentViewport.qml 1295-1298) or a context menu
+    /// item's triggered() (viewbits.rs).
     Act(super::actions::A),
+    /// SceneLinkHandler.onOpenUrl: PlatformHelpers.openUrl(url) (viewbits.rs).
+    OpenUrl(String),
 }
 
 /// The current page's scene held for editing, with its action stack (scene +0x368). One per
@@ -122,6 +128,8 @@ pub struct DocumentView {
     /// started from, or the one a store wrote), so only a file a sync replaced is read into a
     /// held page (the app's dirty mark).
     pub file_base: std::collections::HashMap<String, u64>,
+    /// Context menu, links, pinch, scrollbars, loading indicator (viewbits.rs).
+    pub(crate) bits: viewbits::Bits,
 }
 
 pub fn file_hash(b: &[u8]) -> u64 {
@@ -184,6 +192,7 @@ impl DocumentView {
             edited: Vec::new(),
             view: None,
             file_base: Default::default(),
+            bits: Default::default(),
         };
         // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
         // then not a page and setLastOpenedPage clamps on close.
@@ -370,7 +379,8 @@ impl DocumentView {
         if let Some(r) = self.scroll_to.take() {
             self.scroll_into_view(ui, view, scale, r);
         }
-                self.input(ui, &resp, view, scale, now, can_edit, r, &mut out);
+        self.input(ui, &resp, view, scale, now, can_edit, r, &mut out);
+        self.bits_input(ui, &resp, view, scale, now, &mut out);
         let scale = vs * self.scale_factor;
         self.clamp(view, scale, r);
         self.view = Some(super::selection::View { rect: view, center: self.center, scale });
@@ -388,6 +398,7 @@ impl DocumentView {
             self.error_overlay(ui, view, &e);
         }
         self.page_label(ui, view, now);
+        self.bits_overlay(ui, view, rect, now);
         out
     }
 

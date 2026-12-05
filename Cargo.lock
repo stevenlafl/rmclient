@@ -3848,6 +3848,7 @@ dependencies = [
  "harfrust",
  "hex",
  "image",
+ "kurbo",
  "libc",
  "log",
  "md-5",

@@ -42,6 +42,14 @@ pub struct Palette {
     /// Colors.selectionToolBlue: the selection box over the page, which is paper white in
     /// both themes, so the same in both.
     pub selection_blue: Color32,
+    /// The Basic style's scrollbar handle, mid #BDBDBD and dark (pressed) #353637
+    /// (qquickbasictheme.cpp); Basic controls do not follow the app's theme, so the same in both.
+    pub scrollbar_mid: Color32,
+    pub scrollbar_dark: Color32,
+    /// The onboarding's "Find more tips" link, `<font color=#111111>` (OnboardingClientEdit.qml:68).
+    /// UX-FIX(OnboardingClientEdit.qml:68): the app keeps #111111 on a card that turns dark in
+    /// dark mode, which hides the link; the dark theme takes the theme's text colour.
+    pub onboarding_link: Color32,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
@@ -65,6 +73,9 @@ pub const LIGHT: Palette = Palette {
     surface: Color32::WHITE,
     ink: Color32::BLACK,
     selection_blue: rgb(0x35, 0xa7, 0xff),
+    scrollbar_mid: rgb(0xbd, 0xbd, 0xbd),
+    scrollbar_dark: rgb(0x35, 0x36, 0x37),
+    onboarding_link: rgb(0x11, 0x11, 0x11),
 };
 
 pub const DARK: Palette = Palette {
@@ -84,6 +95,9 @@ pub const DARK: Palette = Palette {
     surface: rgb(0x37, 0x32, 0x2f),
     ink: rgb(0xf9, 0xf6, 0xf1),
     selection_blue: rgb(0x35, 0xa7, 0xff),
+    scrollbar_mid: rgb(0xbd, 0xbd, 0xbd),
+    scrollbar_dark: rgb(0x35, 0x36, 0x37),
+    onboarding_link: rgb(0xf9, 0xf6, 0xf1),
 };
 
 static IS_DARK: AtomicBool = AtomicBool::new(false);
@@ -105,9 +119,8 @@ mod tests {
     #[test]
     fn ui_files_take_colours_from_the_palette() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
-        for f in std::fs::read_dir(&dir).unwrap() {
-            let p = f.unwrap().path();
-            if p.file_name().is_some_and(|n| n == "palette.rs") || p.extension().is_none_or(|e| e != "rs") {
+        for p in crate::i18n::rs_files(&dir) {
+            if p.file_name().is_some_and(|n| n == "palette.rs") {
                 continue;
             }
             let s = std::fs::read_to_string(&p).unwrap();

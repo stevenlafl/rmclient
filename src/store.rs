@@ -115,6 +115,10 @@ pub struct Settings {
     /// close icon or `Get started` (dialogs.md 3.6).
     #[serde(rename = "WhatsNewVersionRead", default, skip_serializing_if = "Option::is_none")]
     pub whats_new_version_read: Option<String>,
+    /// Onboarding.clientEdit.completed: Settings.setRawValue("Onboarding", "ClientEdit"), stored
+    /// as `Onboarding/ClientEdit` (OnboardingState.qml; ui/onboarding.rs). Unset reads false.
+    #[serde(rename = "Onboarding/ClientEdit", default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_client_edit: Option<bool>,
 }
 
 /// HandwritingLanguageModel::defaultCode (FUN_140399b80).
@@ -167,6 +171,7 @@ impl Default for Settings {
             language_hwr: None,
             hwc_language: None,
             whats_new_version_read: None,
+            onboarding_client_edit: None,
         }
     }
 }
@@ -240,6 +245,9 @@ mod tests {
         assert!(j.get("PaperSize").is_none() && j.get("Auth/automaticMigrate").is_none());
         let back: Settings = serde_json::from_value(serde_json::json!({"PaperSize": [1620, 2160], "Auth/automaticMigrate": true})).unwrap();
         assert_eq!((back.paper_size(), back.auth_automatic_migrate), ((1620, 2160), Some(true)));
+        let o: Settings = serde_json::from_value(serde_json::json!({"Onboarding/ClientEdit": true})).unwrap();
+        assert_eq!(o.onboarding_client_edit, Some(true));
+        assert!(j.get("Onboarding/ClientEdit").is_none());
     }
 
     /// Row 4: `LanguageHWR` wins while present, an invalid code reads as en_US, and the setter
