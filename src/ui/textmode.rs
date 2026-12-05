@@ -90,6 +90,8 @@ pub struct TextMode {
     /// The input method's preedit text at the cursor (setPreeditText, FUN_140934940): drawn
     /// there, never written to the text.
     pub preedit: Option<String>,
+    /// ENHANCEMENT: the format bar (ui/fmtbar.rs), shown while text mode is on.
+    pub bar: super::fmtbar::Bar,
     /// Scene +0x2e0, the items' rect (PageScene::items_rect), taken by the view as it lends
     /// the editor; the content rect +0x2c0 is it united with the text's box.
     pub content: Option<(f64, f64, f64, f64)>,
@@ -122,6 +124,7 @@ impl TextMode {
         self.active = false;
         self.anchor = self.cursor;
         self.menu_open = false;
+        self.bar.foldout = false;
         self.pending = None;
     }
 
@@ -711,18 +714,34 @@ impl TextMode {
         self.one(r, now)
     }
 
+    /// TextFormattingUtils.checkTextStyle's bold and italic: with a selection
+    /// textSelectionStyles, FUN_1409412e0's "fully" over it (FUN_1409561a0 stores its first
+    /// result there, _global.c:1603437-1603438); else textStyles, the pending format at the
+    /// cursor or the format there (FUN_140930600).
+    pub fn char_styles(&self) -> (bool, bool) {
+        let (a, b) = self.range();
+        let Some(ed) = self.ed.as_ref() else { return (false, false) };
+        if a < b {
+            return ed.range_format(a, b);
+        }
+        self.pending.unwrap_or_else(|| ed.format_at(a))
+    }
+
     /// setTextStyle(Bold or Italic).
     pub fn char_style(&mut self, c: CharStyle, now: f64) -> Edit {
         let (a, b) = self.range();
-        let Some(ed) = self.ed.as_mut() else { return Edit::None };
         if a == b {
-            let cur = self.pending.unwrap_or_else(|| ed.format_at(a));
+            if self.ed.is_none() {
+                return Edit::None;
+            }
+            let cur = self.char_styles();
             self.pending = Some(match c {
                 CharStyle::Bold => (!cur.0, cur.1),
                 CharStyle::Italic => (cur.0, !cur.1),
             });
             return Edit::None;
         }
+        let Some(ed) = self.ed.as_mut() else { return Edit::None };
         let r = ed.toggle_char_style(a, b, c);
         self.one(r, now)
     }
@@ -955,9 +974,9 @@ impl TextMode {
         p.rect_filled(Rect::from_min_size(Pos2::new(top.x - w / 2.0, top.y), Vec2::new(w, (h * scale) as f32)), 0.0, Color32::BLACK);
     }
 
-    /// Whether a point is on the formatting menu.
+    /// Whether a point is on the formatting menu or the format bar.
     pub fn over_menu(&self, p: Pos2) -> bool {
-        self.active && self.menu_rects.iter().any(|r| r.contains(p))
+        self.active && (self.menu_rects.iter().any(|r| r.contains(p)) || self.bar.over(p))
     }
 
     /// When the next blink flips, for a repaint.
