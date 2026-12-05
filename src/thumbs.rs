@@ -599,6 +599,11 @@ mod tests {
     #[test]
     fn an_epub_page_0_thumbnail_is_its_cover_and_a_page_without_source_is_white() {
         use std::io::Write;
+        // The EPUB renderer lays the book out with the app's fonts (extracted/, gitignored).
+        if crate::text::resources_dir().is_none() {
+            eprintln!("skipping: no app fonts");
+            return;
+        }
         let t = std::env::temp_dir().join(format!("rmcover-{}", std::process::id()));
         std::fs::create_dir_all(&t).unwrap();
         let id = "22222222-2222-4222-8222-222222222222";
