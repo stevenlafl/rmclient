@@ -20,7 +20,8 @@ pub enum LoadType {
     NotIfPreviouslyFailed = 1,
 }
 
-/// DocumentIO::LoadErrorType (meta 0x140c98ce0). rmclient records PotentiallyUnstable and
+/// DocumentIO::LoadErrorType (meta 0x140c98ce0). rmclient records LegacyLinesConversionFailed
+/// (library::load_entry_writes), PotentiallyUnstable and
 /// Unspecified (an EPUB renderer's failed initialize).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadErrorType {
@@ -89,7 +90,7 @@ pub fn load_error(dir: &Path, id: &str) -> Option<LoadErrorType> {
     ERRORS.lock().unwrap_or_else(|e| e.into_inner()).get(&key(dir, id)).copied()
 }
 
-fn set_load_error(dir: &Path, id: &str, t: Option<LoadErrorType>) {
+pub(crate) fn set_load_error(dir: &Path, id: &str, t: Option<LoadErrorType>) {
     let mut all = ERRORS.lock().unwrap_or_else(|e| e.into_inner());
     match t {
         Some(t) => all.insert(key(dir, id), t),

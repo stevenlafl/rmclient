@@ -1783,7 +1783,8 @@ impl App {
         }
         // requestOpenDocument (main.qml:147-169): a load error other than PotentiallyUnstable
         // shows unableToViewDialog with its description instead of opening, before the password
-        // check. rmclient records 5 and 15 (crate::docload); 5 opens, and 15 (a failed
+        // check. rmclient records 1, 5 and 15 (crate::docload; 1 from the legacy notebook step
+        // of the entry load, lines_legacy::convert_notebook); 5 opens, and 15 (a failed
         // initialize) keeps the book closed until the error goes with the process, as in the
         // app, where nothing else loads it Unconditional. A locked document shows the password
         // dialog first, on every open (the flag is never cleared, pdf-password.md 3).
