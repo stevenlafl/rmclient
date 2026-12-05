@@ -3,7 +3,7 @@
 //! SceneKeyHandlerActions, and TextFormattingMenu.qml (docs/traces/text-mode.md).
 
 use crate::text;
-use crate::textedit::{self, Action, CharStyle, Editor, ParagraphStyle};
+use crate::textedit::{Action, CharStyle, Editor, ParagraphStyle};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 
 /// What a text edit asks of the view.
@@ -13,17 +13,28 @@ pub enum Edit {
     /// The page's scene changed without an undo-stack push (createRootDocument's Title, which
     /// runs its action directly): held, not deferred.
     Held,
-    /// An action went through the scene's action stack: the stack's changed() defers the
-    /// page's store and thumbnail (FUN_1408b0700 -> onModifiedPageId). The action is the last
-    /// record in TextMode::pushed.
+    /// Actions for the scene's action stack: the stack's changed() defers the page's store
+    /// and thumbnail (FUN_1408b0700 -> onModifiedPageId). They wait in TextMode::pushed.
     Pushed,
+}
+
+/// How the view pushes one key's actions onto the scene's action stack.
+#[derive(Debug)]
+pub enum Push {
+    /// FUN_1408f3c70 for each, between the stack's mark (FUN_140a4f2f0) and its fold
+    /// (FUN_140a4f300 -> FUN_1408f3920): two or more new entries become one macro, while an
+    /// action the top entry absorbed (its merge) adds none.
+    Fold(Vec<Action>),
+    /// stack::pushAndMerge (FUN_1408f4040): joined with the top entry.
+    Merge(Action),
 }
 
 #[derive(Default)]
 pub struct TextMode {
     /// cursorActive.
     pub active: bool,
-    /// The page the editor holds, and the editor.
+    /// The page text mode is on, and the page's root text editor while the view lends it
+    /// (the editor lives in the page's held scene, ui/document.rs with_text).
     pub page: Option<String>,
     pub ed: Option<Editor>,
     view: Option<(text::Doc, Option<text::Layout>)>,
@@ -42,15 +53,8 @@ pub struct TextMode {
     /// mainMouse's click counting: count, when the 500 ms timer started, the first press.
     clicks: (u32, f64, Pos2),
     dragging: bool,
-    /// Every pushed text action of this view, in order: the hook the scene undo stack
-    /// connects to (see Action).
-    pub pushed: Vec<Action>,
-    /// Editors of other pages of this document, kept as the app's scene cache keeps their
-    /// scenes (and so their clocks) while the document is open.
-    cache: std::collections::HashMap<String, (Editor, Option<Vec<u8>>)>,
-    /// The page bytes the editor was opened from or last wrote: when the page's bytes are
-    /// something else (a sync, a conversion, a store's merge), the editor reopens from them.
-    last: Option<Vec<u8>>,
+    /// The actions of the last edit, for the view to push onto the scene's action stack.
+    pub pushed: Vec<Push>,
     /// Where the formatting menu was drawn last frame: presses there are the menu's.
     menu_rects: Vec<Rect>,
 }
@@ -82,53 +86,21 @@ impl TextMode {
         self.pending = None;
     }
 
-    /// Puts the editor aside (another page shown).
+    /// Another page shown: the view's layout goes.
     pub fn forget(&mut self) {
-        if let (Some(p), Some(ed)) = (self.page.take(), self.ed.take()) {
-            self.cache.insert(p, (ed, self.last.take()));
-        }
-        self.last = None;
+        self.page = None;
         self.view = None;
     }
 
-    /// Makes the editor hold `page` as `bytes` (its scene: the held bytes, else the file): the
-    /// editor it already has when that one last saw these bytes, else a fresh one opened from
-    /// them.
-    pub fn attach(&mut self, page: &str, bytes: Option<&[u8]>, held: bool, author: &[u8; 16]) {
-        if self.page.as_deref() != Some(page) {
-            self.forget();
-            if let Some((ed, last)) = self.cache.remove(page) {
-                self.page = Some(page.to_string());
-                self.ed = Some(ed);
-                self.last = last;
-            }
+    /// The lent editor's state taken in: the layout again, the cursor kept inside the text,
+    /// and the cursor an undo or redo left (FUN_140a4a2f0).
+    pub fn sync(&mut self) {
+        if let Some(h) = self.ed.as_mut().and_then(|e| e.cursor_hint.take()) {
+            self.cursor = h;
+            self.anchor = h;
         }
-        if self.ed.is_some() && self.last.as_deref() == bytes {
-            if self.view.is_none() {
-                self.refresh();
-            }
-            self.clamp();
-            return;
-        }
-        if self.ed.is_some() {
-            log::info!("text mode: page {page} changed under the editor; reopened");
-        }
-        match textedit::Editor::open_page(bytes, held, author) {
-            Ok(ed) => {
-                self.page = Some(page.to_string());
-                self.ed = Some(ed);
-                self.last = bytes.map(<[u8]>::to_vec);
-                self.refresh();
-                self.clamp();
-            }
-            Err(e) => {
-                log::warn!("text mode: page {page}: {e:#}");
-                self.page = None;
-                self.ed = None;
-                self.last = None;
-                self.view = None;
-            }
-        }
+        self.refresh();
+        self.clamp();
     }
 
     /// Keeps the cursor and anchor inside the text.
@@ -162,13 +134,6 @@ impl TextMode {
         if created { Edit::Held } else { Edit::None }
     }
 
-    /// The page's bytes with the editor's text written in.
-    pub fn page_bytes(&mut self) -> Option<Vec<u8>> {
-        let b = self.ed.as_ref()?.write_page().map_err(|e| log::warn!("text mode: write: {e:#}")).ok()?;
-        self.last = Some(b.clone());
-        Some(b)
-    }
-
     fn moved(&mut self, now: f64) {
         self.editing = false;
         self.menu_open = false;
@@ -176,42 +141,51 @@ impl TextMode {
         self.pending = None;
     }
 
-    fn apply(&mut self, a: Option<Action>, now: f64) -> Edit {
+    fn apply(&mut self, steps: Vec<Push>, now: f64) -> Edit {
         self.blink = now;
-        match a {
-            Some(a) => {
-                self.editing = true;
-                self.refresh();
-                self.pushed.push(a);
-                Edit::Pushed
-            }
-            None => Edit::None,
+        let steps: Vec<Push> = steps.into_iter().filter(|p| !matches!(p, Push::Fold(v) if v.is_empty())).collect();
+        if steps.is_empty() {
+            return Edit::None;
         }
+        self.editing = true;
+        self.refresh();
+        self.pushed.extend(steps);
+        Edit::Pushed
+    }
+
+    /// One action pushed on its own.
+    fn one(&mut self, a: Option<Action>, now: f64) -> Edit {
+        self.apply(vec![Push::Fold(a.into_iter().collect())], now)
     }
 
     /// FUN_140952940: the selection (if any) removed and `s` inserted at the cursor with the
-    /// pending FormatState or the one there, as one undo step; not yet recorded.
-    fn insert_action(&mut self, s: &str) -> Option<Action> {
+    /// pending FormatState or the one there, then the range formats the insert needs, each
+    /// its own push (folded into one entry by the caller).
+    fn insert_action(&mut self, s: &str) -> Vec<Action> {
         let (a, b) = self.range();
-        let ed = self.ed.as_mut()?;
+        let Some(ed) = self.ed.as_mut() else { return Vec::new() };
         let mut acts: Vec<Action> = Vec::new();
         if a < b {
             acts.extend(ed.remove(a, b));
         }
         let fmt = self.pending.take().unwrap_or_else(|| ed.format_at(a));
         let before = ed.len();
-        acts.extend(ed.insert(a, s, fmt));
+        match ed.insert(a, s, fmt) {
+            Some(Action::Group(v)) => acts.extend(v),
+            Some(x) => acts.push(x),
+            None => {}
+        }
         let to = a + (ed.len() - before);
         self.cursor = to;
         self.anchor = to;
-        group(acts)
+        acts
     }
 
     /// handleKeyStroke (FUN_14094fad0): the insert, then after a typed space the auto-format
     /// (FUN_14094d080), its own undo step.
     fn type_text(&mut self, s: &str, now: f64) -> Edit {
         let a = self.insert_action(s);
-        let first = self.apply(a, now);
+        let first = self.apply(vec![Push::Fold(a)], now);
         if s != " " {
             return first;
         }
@@ -251,7 +225,9 @@ impl TextMode {
         acts.extend(ed.set_paragraph_style(start, start, style));
         self.cursor = start;
         self.anchor = start;
-        self.apply(group(acts), now)
+        // FUN_140949960 pushes one SceneMacroAction.
+        let m = if acts.len() > 1 { Some(Action::Group(acts)) } else { acts.pop() };
+        self.one(m, now)
     }
 
     /// keyAction for one SceneKeyHandlerAction (docs/traces/text-mode.md C.2): typing,
@@ -272,7 +248,9 @@ impl TextMode {
                 if self.cursor >= len {
                     return Edit::None;
                 }
-                self.remove_range(self.cursor, next_char(&units, self.cursor), now)
+                let c = self.cursor;
+                let r = self.ed.as_mut().and_then(|e| e.remove_char(c, next_char(&units, c), false));
+                self.one(r, now)
             }
             Key::DeleteWord { back } => {
                 if self.has_selection() {
@@ -301,10 +279,12 @@ impl TextMode {
             Key::SetStyle(s) => {
                 let (a, b) = self.range();
                 let r = self.ed.as_mut().and_then(|e| e.set_paragraph_style(a, b, s));
-                self.apply(r, now)
+                self.one(r, now)
             }
             Key::Style(s) => self.paragraph_style(s, now),
             Key::Char(c) => self.char_style(c, now),
+            // keyAction's Undo and Redo go to the scene's stack (the view's).
+            Key::Undo | Key::Redo => Edit::None,
         }
     }
 
@@ -314,7 +294,7 @@ impl TextMode {
             self.cursor = a;
             self.anchor = a;
         }
-        self.apply(r, now)
+        self.one(r, now)
     }
 
     /// Backspace or Delete over a selection (handleKeyDelete): one remove of [lo, hi); when
@@ -327,13 +307,13 @@ impl TextMode {
         let keep = hi != units.len() && units[hi] != nl && (lo == 0 || units[lo - 1] == nl);
         let saved = ed.paragraph_style_at(hi);
         let before = ed.paragraph_style_at(self.cursor);
-        let mut acts: Vec<Action> = ed.remove(lo, hi).into_iter().collect();
+        let mut steps = vec![Push::Fold(ed.remove(lo, hi).into_iter().collect())];
         if keep && before != saved {
-            acts.extend(ed.set_paragraph_style(lo, lo, saved));
+            steps.extend(ed.set_paragraph_style(lo, lo, saved).map(Push::Merge));
         }
         self.cursor = lo;
         self.anchor = lo;
-        self.apply(group(acts), now)
+        self.apply(steps, now)
     }
 
     /// handleKeyDelete for Backspace (docs/traces/text-mode.md C.2c).
@@ -349,7 +329,7 @@ impl TextMode {
         // "backspace infront of list item, remove formatting": the paragraph becomes Paragraph.
         if at_start && Editor::is_list_style(style) {
             let r = ed.set_paragraph_style(pos, pos, ParagraphStyle::PARAGRAPH);
-            return self.apply(r, now);
+            return self.one(r, now);
         }
         if pos == 0 {
             return Edit::None;
@@ -357,13 +337,13 @@ impl TextMode {
         // At the start of a non-empty paragraph after an empty one, its style survives.
         let keep = pos < units.len() && units[pos] != nl && units[pos - 1] == nl && (pos <= 1 || units[pos - 2] == nl);
         let to = prev_char(units, pos);
-        let mut acts: Vec<Action> = ed.remove(to, pos).into_iter().collect();
+        let mut steps = vec![Push::Fold(ed.remove_char(to, pos, true).into_iter().collect())];
         if keep && ed.paragraph_style_at(to) != style {
-            acts.extend(ed.set_paragraph_style(to, to, style));
+            steps.extend(ed.set_paragraph_style(to, to, style).map(Push::Merge));
         }
         self.cursor = to;
         self.anchor = to;
-        self.apply(group(acts), now)
+        self.apply(steps, now)
     }
 
     /// handleKeyEnter (FUN_14094f2d0): in an empty list item one level out (or Paragraph);
@@ -381,18 +361,19 @@ impl TextMode {
         if list && at_start && !not_end {
             let (a, b) = self.range();
             let r = self.ed.as_mut().and_then(|e| e.set_paragraph_style(a, b, Editor::outdented(style)));
-            return self.apply(r, now);
+            return self.one(r, now);
         }
-        let mut acts: Vec<Action> = self.insert_action("\n").into_iter().collect();
+        let acts = self.insert_action("\n");
         if acts.is_empty() {
             return Edit::None;
         }
+        let mut steps = vec![Push::Fold(acts)];
         if list || not_end {
             // "merge newline with formatting": pushAndMerge, one undo step with the insert.
             let c = self.cursor;
-            acts.extend(self.ed.as_mut().and_then(|e| e.set_paragraph_style(c, c, Editor::unchecked(style))));
+            steps.extend(self.ed.as_mut().and_then(|e| e.set_paragraph_style(c, c, Editor::unchecked(style))).map(Push::Merge));
         }
-        self.apply(group(acts), now)
+        self.apply(steps, now)
     }
 
     /// Tab and Shift+Tab (indentParagraph / unindentParagraph): a list or an indented text
@@ -403,7 +384,7 @@ impl TextMode {
         let (a, b) = (self.cursor.min(self.anchor), self.cursor.max(self.anchor));
         if ed.indents(self.cursor) {
             let r = if back { ed.unindent(a, b) } else { ed.indent(a, b) };
-            return self.apply(r, now);
+            return self.one(r, now);
         }
         if !back {
             return self.type_text("\t", now);
@@ -419,7 +400,7 @@ impl TextMode {
         let (a, b) = self.range();
         let c = self.cursor;
         let r = self.ed.as_mut().and_then(|e| e.cycle_paragraph_style(a, b, c, s));
-        self.apply(r, now)
+        self.one(r, now)
     }
 
     /// setTextStyle(Bold or Italic).
@@ -435,7 +416,7 @@ impl TextMode {
             return Edit::None;
         }
         let r = ed.toggle_char_style(a, b, c);
-        self.apply(r, now)
+        self.one(r, now)
     }
 
     /// The cursor position a move operation (SceneTextItem::MoveOperation) goes to.
@@ -518,6 +499,15 @@ impl TextMode {
         self.clicks.0 += 1;
         self.clicks.1 = now;
         self.dragging = false;
+    }
+
+    /// The text position under a scene point: the layout's hit test, else the end of the text
+    /// (APPROX without the app's fonts).
+    pub fn pos_at(&self, scene: (f64, f64)) -> usize {
+        match self.view.as_ref() {
+            Some((d, Some(lay))) => d.hit(lay, scene.0, scene.1),
+            _ => self.len(),
+        }
     }
 
     /// A drag with the button held, past the first click: the cursor follows with KeepAnchor.
@@ -710,11 +700,13 @@ pub enum Key {
     /// Ctrl+5 to Ctrl+7 and the menu: cycleParagraphStyle.
     Style(ParagraphStyle),
     Char(CharStyle),
+    /// Ctrl+Z (and Key_Undo); Ctrl+Y or Ctrl+Shift+Z (and Key_Redo).
+    Undo,
+    Redo,
 }
 
 /// The text-mode keys of one frame, from egui's events (docs/traces/text-mode.md C.1). Exact
-/// modifier tests are exact, as the handler's are. Copy, cut, paste, undo and redo are not
-/// built here.
+/// modifier tests are exact, as the handler's are. Copy, cut and paste are not built here.
 pub fn keys(i: &egui::InputState) -> Vec<Key> {
     let mut out = Vec::new();
     for e in &i.events {
@@ -742,6 +734,9 @@ pub fn keys(i: &egui::InputState) -> Vec<Key> {
                     K::A if only_ctrl => Some(Key::SelectAll),
                     K::B if only_ctrl => Some(Key::Char(CharStyle::Bold)),
                     K::I if only_ctrl => Some(Key::Char(CharStyle::Italic)),
+                    K::Z if only_ctrl => Some(Key::Undo),
+                    K::Y if only_ctrl => Some(Key::Redo),
+                    K::Z if ctrl_shift => Some(Key::Redo),
                     K::Enter if m.shift => Some(Key::LineBreak),
                     K::Enter => Some(Key::Return),
                     K::Tab => Some(Key::Tab { back: m.shift && !m.ctrl && !m.alt }),
@@ -764,15 +759,6 @@ pub fn keys(i: &egui::InputState) -> Vec<Key> {
         }
     }
     out
-}
-
-/// One undo step's actions (the app folds them into a SceneMacroAction, FUN_1408f3920).
-fn group(mut acts: Vec<Action>) -> Option<Action> {
-    match acts.len() {
-        0 => None,
-        1 => acts.pop(),
-        _ => Some(Action::Group(acts)),
-    }
 }
 
 fn is_word(u: u16) -> bool {
@@ -834,7 +820,8 @@ mod tests {
     /// Text mode on a fresh page (Title root), no fonts needed.
     fn on() -> TextMode {
         let mut t = TextMode::default();
-        t.attach("p", None, true, &[7; 16]);
+        t.page = Some("p".into());
+        t.ed = Some(Editor::open_page(None, true, &[7; 16]).unwrap());
         t.active = true;
         assert!(matches!(t.ensure_root(), Edit::Held));
         t
@@ -864,7 +851,7 @@ mod tests {
         assert_eq!(text(&t), "T\na\n");
         assert_eq!(style(&t), ParagraphStyle::BULLET);
         let e = t.key(Key::Return, 0.0);
-        assert!(matches!(e, Edit::Pushed) && matches!(t.pushed.last(), Some(Action::Paragraph { .. })));
+        assert!(matches!(e, Edit::Pushed) && matches!(t.pushed.last(), Some(Push::Fold(v)) if matches!(v[..], [Action::Paragraph { .. }])));
         assert_eq!(text(&t), "T\na\n");
         assert_eq!(style(&t), ParagraphStyle::PARAGRAPH);
     }
@@ -900,7 +887,7 @@ mod tests {
         t.cursor = 4;
         typed(&mut t, "X");
         assert_eq!((text(&t), t.cursor, t.anchor), ("hXo".to_string(), 2, 2));
-        assert!(matches!(t.pushed.last(), Some(Action::Group(g)) if g.len() == 2));
+        assert!(matches!(t.pushed.last(), Some(Push::Fold(g)) if g.len() == 2));
         t.anchor = 0;
         t.cursor = 3;
         typed(&mut t, " ");

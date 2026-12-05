@@ -378,6 +378,10 @@ pub struct App {
     password: Option<PasswordDialog>,
     name: String,
     client_edit: bool,
+    /// The system clipboard for text/html, kept open so this process keeps serving what it set
+    /// (X11 and Wayland data offers live with their owner); the last HTML set, for tests.
+    clipboard: Option<arboard::Clipboard>,
+    clipboard_html: Option<String>,
     /// egui's input time at the last frame, for timers started outside a frame's input.
     ui_time: f64,
     /// DocumentSync.syncChecker (Settings, Cloud, Check sync).
@@ -522,6 +526,8 @@ impl App {
             password: None,
             name: String::new(),
             client_edit: false,
+            clipboard: None,
+            clipboard_html: None,
             ui_time: 0.0,
             checker: Default::default(),
             deleted_items: 0,
@@ -2290,6 +2296,24 @@ impl App {
         }
     }
 
+    /// Clipboard::setText with only text/html set (FUN_140607560: text/plain only when the
+    /// clipboard's plain text is non-empty, which the conversion leaves empty). Tests keep it
+    /// off the desktop's clipboard.
+    fn set_clipboard_html(&mut self, html: String) {
+        self.clipboard_html = Some(html.clone());
+        if cfg!(test) {
+            return;
+        }
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().map_err(|e| log::warn!("no system clipboard: {e}")).ok();
+        }
+        if let Some(c) = self.clipboard.as_mut()
+            && let Err(e) = c.set_html(html, None::<String>)
+        {
+            log::warn!("clipboard: {e}");
+        }
+    }
+
     /// convertSelectionToTextAction (DocumentViewport.qml 660-670): the selection's clones go
     /// to startSelectionToolJob, hwcSelection shows, and the strokes are deleted (one undo
     /// step) and the selection ends.
@@ -2298,6 +2322,7 @@ impl App {
         let lang = self.hwc_language.clone();
         let Some(d) = self.document.as_mut() else { return };
         let strokes = d.selection_strokes();
+        let origin = d.selection_origin();
         let page = d.current;
         let range = crate::hwc::strokes_range(&strokes);
         // setupTasks with page index 0 (FUN_14017b9c0).
@@ -2308,6 +2333,7 @@ impl App {
         log::info!("{} tasks, estimated conversion time: {} ms", tasks.len(), tasks.len() * 20000);
         let mut bar = hwc::HwcBar::new(&id, vec![page], &lang, tasks.len(), now);
         bar.selection = true;
+        bar.origin = origin;
         self.hwc_bar = Some(bar);
         self.send(Cmd::Convert { lang, tasks });
         self.document_edits(ctx);
@@ -2402,16 +2428,26 @@ impl App {
             return;
         }
         if bar.selection {
-            // onFinishedChanged: Clipboard.text = formattedTextToClipboardText() (APPROX: the
-            // plain text only, not the HTML form of handwriting-selection.md 2), then on a
-            // note page selectionConversionFinished pastes it into the page's text at the
-            // selection's place. That paste needs the root text editor, which is not built
-            // (ISSUES.md, Document view).
-            ctx.copy_text(out.plain_text());
-            log::info!("selection conversion finished; pasting into the page text is not built");
-            let page = bar.pages.first().copied().unwrap_or(0);
+            // onFinishedChanged (DocumentView.qml 917-970): Clipboard.text =
+            // formattedTextToClipboardText(), one paragraph per block with its "\n"s removed,
+            // which reaches the system clipboard as text/html only (handwriting.md 6); then on
+            // an editable note page selectionConversionFinished pastes it at the selection.
+            let paras: Vec<crate::textedit::ClipParagraph> = out
+                .pages
+                .values()
+                .flat_map(|l| crate::hwc::blocks(l.clone()))
+                .map(|b| (crate::hwc::apply::paragraph_style(b.kind), b.text().replace('\n', "")))
+                .collect();
+            let (page, origin, doc) = (bar.pages.first().copied().unwrap_or(0), bar.origin, bar.doc.clone());
+            self.set_clipboard_html(crate::textedit::clipboard_html(&paras));
             if let Some(bar) = self.hwc_bar.as_mut() {
                 bar.finish(hwc::State::Done(page), now);
+            }
+            let can_edit = self.client_edit;
+            if let (true, Some(origin), Some(d)) = (can_edit, origin, self.document.as_mut().filter(|d| d.id == doc && d.current == page && d.note_page())) {
+                let mut outs = Vec::new();
+                d.paste_conversion(origin, &paras, now, &mut outs);
+                self.document_edits(ctx);
             }
             return;
         }
@@ -4326,6 +4362,56 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The selection's Convert to text (DocumentView.qml 917-970): the strokes go when the job
+    /// starts; at the finish the clipboard gets the HTML form, and the text is pasted into the
+    /// page's root text in text mode, one undo step with the strokes' delete, so one Undo
+    /// brings the strokes back and takes the text out.
+    #[test]
+    fn a_converted_selection_is_pasted_into_the_page_text() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e9";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = stroke_notebook("selpaste", D);
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        let frame = |app: &mut App| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))), ..Default::default() };
+            ctx.run_ui(input, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        frame(&mut app);
+        let d = app.document.as_mut().unwrap();
+        d.selection_mode = true;
+        d.add_selection_rect((-100_000, -100_000, 200_000, 200_000), false);
+        let strokes = d.selection_strokes().len();
+        assert!(strokes > 0);
+        app.run(&ctx, A::ConvertSelectionToText);
+        assert!(app.document.as_mut().unwrap().selection_strokes().is_empty(), "the strokes went at the start");
+        let word = |t: &str, brk: bool| crate::hwc::Word { rect: crate::hwc::Rect { x: 100.0, y: 100.0, w: 50.0, h: 40.0 }, text: t.into(), brk };
+        let mut pages = std::collections::BTreeMap::new();
+        pages.insert(0, vec![vec![word("Buy", false), word(" milk", true)]]);
+        let out = crate::hwc::job::Outcome { status: crate::hwc::job::Status::Done, error: crate::hwc::job::ConvertError::NoError, pages };
+        app.converted(&ctx, out);
+        assert_eq!(app.clipboard_html.as_deref(), Some("<html><meta charset=\"utf-8\" /><p>Buy milk</p></html>"));
+        let d = app.document.as_ref().unwrap();
+        assert!(d.text.active, "selectionConversionFinished sets cursorActive");
+        let held = d.doc.pending.get(&d.doc.pages[0].0).cloned().unwrap();
+        let ed = crate::textedit::Editor::open_page(Some(&held), true, &app.author).unwrap();
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "Buy milk");
+        // KeepStyle: the Title paragraph takes the block's Paragraph style.
+        assert_eq!(ed.paragraph_style_at(0), crate::textedit::ParagraphStyle::PARAGRAPH);
+        app.run(&ctx, A::Undo);
+        let d = app.document.as_mut().unwrap();
+        let held = d.doc.pending.get(&d.doc.pages[0].0).cloned().unwrap();
+        let ed = crate::textedit::Editor::open_page(Some(&held), true, &app.author).unwrap();
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "", "the paste is undone");
+        d.selection_mode = true;
+        d.add_selection_rect((-100_000, -100_000, 200_000, 200_000), false);
+        assert_eq!(d.selection_strokes().len(), strokes, "with the strokes' delete");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// onUndoAvailableChanged: after a page conversion opens the new page, its first undoable
     /// edit hides the finished hwcFullPage.
     #[test]
@@ -4493,6 +4579,61 @@ mod tests {
             }
         }
         assert!(!app.document.as_ref().unwrap().text.active, "textEditButton toggles textMode");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Text edits go onto the scene's action stack (docs/traces/text-mode.md D): Ctrl+Z in text
+    /// mode undoes the typed word (its characters merged into one insert), Ctrl+Y redoes it,
+    /// and Edit > Undo takes the same stack; the stored page holds what the stack left.
+    #[test]
+    fn text_mode_typing_is_undone_through_the_scene_stack() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e8";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-textundo-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        app.enter_text_mode(0.0);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        // egui-winit sets ctrl and command together on Linux.
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let key = |k: egui::Key, m: egui::Modifiers| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        let text = |app: &App| {
+            let d = app.document.as_ref().unwrap();
+            let b = d.doc.pending.get("A").cloned().unwrap();
+            String::from_utf16_lossy(&crate::textedit::Editor::open_page(Some(&b), true, &app.author).unwrap().units())
+        };
+        frame(&mut app, vec![]);
+        for t in ["a", "b", " ", "c"] {
+            frame(&mut app, vec![egui::Event::Text(t.into())]);
+        }
+        assert_eq!(text(&app), "ab c");
+        frame(&mut app, vec![key(egui::Key::Z, ctrl)]);
+        assert_eq!(text(&app), "ab ", "the word after the space is its own step");
+        frame(&mut app, vec![key(egui::Key::Z, ctrl)]);
+        assert_eq!(text(&app), "");
+        assert!(app.document.as_ref().unwrap().text.active, "undo keeps text mode");
+        frame(&mut app, vec![key(egui::Key::Y, ctrl)]);
+        assert_eq!(text(&app), "ab ");
+        // Typing after the redo goes on at the cursor the redo left.
+        frame(&mut app, vec![egui::Event::Text("d".into())]);
+        assert_eq!(text(&app), "ab d");
+        app.run(&ctx, A::Undo);
+        assert_eq!(text(&app), "ab ");
+        app.document_timers(&ctx, 1000.0);
+        let rm = dir.join(D).join("A.rm");
+        let ed = crate::textedit::Editor::open_page(Some(&std::fs::read(&rm).unwrap()), false, &app.author).unwrap();
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "ab ");
         std::fs::remove_dir_all(&dir).ok();
     }
 

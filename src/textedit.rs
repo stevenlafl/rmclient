@@ -33,6 +33,11 @@ impl Node {
         Id { author: self.id.author, counter: self.id.counter + self.len - 1 }
     }
 
+    /// Whether the node's ID run holds `x` (FUN_14092f830).
+    fn holds(&self, x: Id) -> bool {
+        self.id.author == x.author && self.id.counter <= x.counter && x.counter < self.id.counter + self.len
+    }
+
     /// Live characters the node holds.
     pub fn live(&self) -> usize {
         if self.deleted { 0 } else { self.units.len() }
@@ -65,6 +70,14 @@ pub struct Editor {
     base: Option<RootText>,
     /// The page the text belongs to, for writing it back.
     page: Option<Page>,
+    /// The remap at text +0x498 (FUN_140abbda0 records, FUN_140abc2b0 resolves): one entry
+    /// per ID an undo or redo re-inserted under a new ID, old to new, followed in chains.
+    remap: std::collections::HashMap<Id, Id>,
+    /// The text changed since it was opened: the page's writer then writes this root text and
+    /// refreshes PageStats from it (FUN_1408a9050).
+    pub edited: bool,
+    /// Where an undo or redo left the cursor (FUN_140a4a2f0), for the view to take.
+    pub cursor_hint: Option<usize>,
 }
 
 /// The page around the root text.
@@ -141,7 +154,7 @@ impl Editor {
                 f.entries.clear();
             }
         }
-        Editor { nodes, formats, buckets, clock, base: Some(base), page: None }
+        Editor { nodes, formats, buckets, clock, base: Some(base), page: None, remap: Default::default(), edited: false, cursor_hint: None }
     }
 
     /// The RootText the writer (FUN_14091ff90) emits: the nodes in list order, the format map
@@ -184,12 +197,14 @@ impl Editor {
 
     /// FUN_1408e43e0: one tick of the tree clock.
     fn tick(&mut self) -> Id {
+        self.edited = true;
         self.clock.counter += 1;
         self.clock
     }
 
     /// FUN_1408e4400: `n` consecutive IDs.
     fn take(&mut self, n: u64) -> (Id, Id) {
+        self.edited = true;
         let first = Id { author: self.clock.author, counter: self.clock.counter + 1 };
         self.clock.counter += n;
         (first, self.clock)
@@ -242,7 +257,7 @@ fn our_author(f: &lines::File, author: &[u8; 16]) -> anyhow::Result<u16> {
 /// the root text width. For a scene this view holds (`held`, made by doAddPage or a
 /// conversion, never read back), the clock is every tick it took, so SceneInfo and format
 /// timestamps count too (preferredLayout's 0:14 on a fresh page).
-fn clock_counter(f: &lines::File, held: bool) -> u64 {
+pub(crate) fn clock_counter(f: &lines::File, held: bool) -> u64 {
     use lines::BlockBody as B;
     let mut c = 10u64;
     let mut up = |x: Option<Id>| {
@@ -330,7 +345,7 @@ impl Editor {
         let loads = stats.unwrap_or(0);
         let mut ed = match &rt {
             Some(rt) => Editor::from_root(rt, &uuid, clock),
-            None => Editor { nodes: Vec::new(), formats: Vec::new(), buckets: 8, clock, base: None, page: None },
+            None => Editor { nodes: Vec::new(), formats: Vec::new(), buckets: 8, clock, base: None, page: None, remap: Default::default(), edited: false, cursor_hint: None },
         };
         // Our UUID joins the table at its new index (getOrAdd) when the file lacks it.
         let mut file = file;
@@ -367,18 +382,9 @@ impl Editor {
                 }
             }
         }
-        let (chars, lines_n) = if self.has_root() {
-            let d = self.doc();
-            let n = match d.layout() {
-                Some(l) => l.line_count() as u32,
-                None => {
-                    log::warn!("no app fonts: textLines counted as one per paragraph");
-                    d.paragraph_count() as u32
-                }
-            };
-            (Some(d.char_count() as u32 + 1), Some(n))
-        } else {
-            (None, None)
+        let (chars, lines_n) = match self.stats() {
+            Some((c, n)) => (Some(c), Some(n)),
+            None => (None, None),
         };
         for b in &mut f.blocks {
             if let lines::BlockBody::PageStats(ps) = &mut b.body {
@@ -390,6 +396,23 @@ impl Editor {
             }
         }
         Ok(f.write())
+    }
+
+    /// PageStats' textChars (characterCount) and textLines (the laid-out line count) as
+    /// FUN_1408a9050 refreshes them before a write; None without a root text.
+    pub fn stats(&self) -> Option<(u32, u32)> {
+        if !self.has_root() {
+            return None;
+        }
+        let d = self.doc();
+        let n = match d.layout() {
+            Some(l) => l.line_count() as u32,
+            None => {
+                log::warn!("no app fonts: textLines counted as one per paragraph");
+                d.paragraph_count() as u32
+            }
+        };
+        Some((d.char_count() as u32 + 1, n))
     }
 
     /// The text laid out for drawing and cursor positions (text.rs).
@@ -541,24 +564,46 @@ impl CharStyle {
     }
 }
 
-/// What one pushed text action did, the hook for the scene's undo stack (feat/selection):
-/// one value per action the app pushes through FUN_1408f3c70. Undo and redo are themselves
-/// CRDT edits (redo re-inserts with new IDs, root-text-edit.md 4.1); their writes
-/// (FUN_140a4aed0, FUN_140a4b020 and the range action's undo) are not traced, so nothing here
-/// replays them yet.
+/// One pushed text action (the app pushes each through FUN_1408f3c70), with what its undo and
+/// redo need. Undo and redo are CRDT edits of their own (docs/traces/text-mode.md D): an insert's
+/// undo deletes its IDs, its redo re-inserts the text under new IDs; a remove's undo re-inserts
+/// under new IDs; style actions write again with a new tick.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    /// SceneTextInsertAction: `text` at `pos`, IDs first..=last.
+    /// SceneTextInsertAction: `text` at `pos`, its IDs first..=last (the latest redo's).
     Insert { pos: usize, first: Id, last: Id, text: String },
-    /// A remove: the live units [pos, pos + len) deleted, their IDs.
-    Remove { pos: usize, ids: Vec<Id>, text: String },
+    /// SceneTextRemoveAction, or SceneTextRemoveCharAction when `dir` is set (Some(true)
+    /// backward): the live units removed from `pos`, as the ID runs they had; the paragraph
+    /// formats of the removed newlines, for undo; and the IDs the last undo re-inserted them
+    /// under (+0x38/+0x40), which the next redo deletes.
+    Remove { pos: usize, pieces: Vec<Piece>, formats: Vec<(Id, ParagraphStyle)>, dir: Option<bool>, back: Option<(Id, Id)> },
     /// SceneTextParagraphFormatAction (or the batch one): per paragraph key, the old and new
     /// style and the tick it took.
     Paragraph { changes: Vec<(Id, ParagraphStyle, ParagraphStyle, Id)> },
-    /// SceneTextRangeFormatAction: the markers it inserted (add) or deleted (remove).
-    Format { pos: usize, len: usize, style: CharStyle, add: bool, markers: Vec<Id> },
-    /// Several actions pushed for one user step (typing's insert then its range format).
+    /// SceneTextRangeFormatAction: the markers its last run added and the ones it deleted
+    /// (ID and format code), which undo and redo swap (FUN_140aba250).
+    Format { pos: usize, len: usize, style: CharStyle, add: bool, added: Vec<(Id, i32)>, removed: Vec<(Id, i32)> },
+    /// A SceneMacroAction: several actions undone and redone as one.
     Group(Vec<Action>),
+}
+
+/// A removed stretch of one node: its first ID and units (one U+FFFC for an inline object).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piece {
+    pub first: Id,
+    pub units: Vec<u16>,
+    pub code: i32,
+    orig: Option<TextValue>,
+}
+
+impl Action {
+    /// The text a remove took, in text order.
+    pub fn removed_text(&self) -> String {
+        match self {
+            Action::Remove { pieces, .. } => String::from_utf16_lossy(&pieces.iter().flat_map(|p| p.units.iter().copied()).collect::<Vec<_>>()),
+            _ => String::new(),
+        }
+    }
 }
 
 /// FormatState counts (b, i, a), root-text.md 2.2.
@@ -912,7 +957,7 @@ impl Editor {
                 } else if n.code == sc {
                     if count == 0 && in_run {
                         let m = self.marker(ec);
-                        markers.push(m.id);
+                        markers.push((m.id, m.code));
                         self.link(i, 0, m);
                         i += 1;
                         in_run = false;
@@ -924,7 +969,7 @@ impl Editor {
                 i += 1;
             } else {
                 let m = self.marker(sc);
-                markers.push(m.id);
+                markers.push((m.id, m.code));
                 let at = self.link(i, off, m);
                 i = at + 1;
                 off = 0;
@@ -933,7 +978,7 @@ impl Editor {
         }
         if in_run {
             let m = self.marker(ec);
-            markers.push(m.id);
+            markers.push((m.id, m.code));
             match last_char {
                 Some(c) if p > end => {
                     let l = self.nodes[c].units.len();
@@ -944,17 +989,72 @@ impl Editor {
                 }
             }
         }
-        (!markers.is_empty()).then_some(Action::Format { pos, len, style, add: true, markers })
+        (!markers.is_empty()).then_some(Action::Format { pos, len, style, add: true, added: markers, removed: Vec::new() })
+    }
+
+    /// The live marker pairs of `style`, as (start node, end node, start position, end
+    /// position): a start opens a pair and the end whose ID is the start's + 1 closes it, the
+    /// load check's rule (FUN_140aab3c0, root-text.md 2.2).
+    fn pairs(&self, style: CharStyle) -> Vec<(usize, usize, usize, usize)> {
+        let (sc, ec) = style.codes();
+        let mut open: Vec<(usize, usize)> = Vec::new();
+        let mut out = Vec::new();
+        let mut acc = 0;
+        for (i, n) in self.nodes.iter().enumerate() {
+            if n.deleted {
+                continue;
+            }
+            if n.code == sc {
+                open.push((i, acc));
+            } else if n.code == ec {
+                let want = Id { author: n.id.author, counter: n.id.counter.wrapping_sub(1) };
+                if let Some(k) = open.iter().position(|&(j, _)| self.nodes[j].id == want) {
+                    let (j, p) = open.remove(k);
+                    out.push((j, i, p, acc));
+                }
+            } else if !Self::is_marker(n) {
+                acc += n.units.len();
+            }
+        }
+        out.sort_by_key(|p| (p.2, p.0));
+        out
     }
 
     /// FUN_140ab4710, the range format's remove: every live marker pair of `style` covering
-    /// part of [pos, pos + len) is deleted, and the styled parts outside the range get fresh
-    /// pairs (root-text.md 2.2; its boundary comparisons were read only in outline).
+    /// part of [pos, pos + len) is deleted (tombstoned, no tick), then the styled parts of
+    /// those pairs outside the range get fresh pairs through the range add, in text order
+    /// (root-text.md 2.2). Inferred: the order the app takes the fresh pairs' ticks in and how
+    /// it treats nested pairs of one style; FUN_140ab4710 was read only in outline.
     fn range_remove(&mut self, pos: usize, len: usize, style: CharStyle) -> Option<Action> {
-        let _ = (pos, len, style);
-        // Not built: the remove path's writes are not traced closely enough to send.
-        log::info!("text: removing a character style is not built (FUN_140ab4710 untraced)");
-        None
+        let end = pos + len;
+        let hit: Vec<(usize, usize, usize, usize)> = self.pairs(style).into_iter().filter(|&(_, _, a, b)| a < end && b > pos && a < b).collect();
+        if hit.is_empty() {
+            return None;
+        }
+        let mut removed = Vec::new();
+        let mut outside = Vec::new();
+        let ids: Vec<(Id, i32, Id, i32)> = hit.iter().map(|&(s, e, _, _)| (self.nodes[s].id, self.nodes[s].code, self.nodes[e].id, self.nodes[e].code)).collect();
+        for (&(_, _, a, b), &(sid, sc, eid, ec)) in hit.iter().zip(&ids) {
+            self.delete_run(sid, 1);
+            self.delete_run(eid, 1);
+            removed.push((sid, sc));
+            removed.push((eid, ec));
+            if a < pos {
+                outside.push((a, pos));
+            }
+            if b > end {
+                outside.push((end, b));
+            }
+        }
+        outside.sort();
+        let mut added = Vec::new();
+        for (a, b) in outside {
+            if let Some(Action::Format { added: m, .. }) = self.range_add(a, b - a, style) {
+                added.extend(m);
+            }
+        }
+        self.edited = true;
+        Some(Action::Format { pos, len, style, add: false, added, removed })
     }
 
     /// setTextStyle over a selection (FUN_140954a40): remove when every character already has
@@ -971,7 +1071,10 @@ impl Editor {
     /// crdt::TextDocument::removeText (FUN_140ab8970, FUN_140ab92c0): the live characters of
     /// [a, b) are tombstoned (FUN_14093d670), splitting nodes at the range's edges; markers and
     /// deleted runs are skipped, so a styled run's marker pair stays live. No clock tick. A
-    /// deletion that reaches a node's end joins a deleted run continuing its IDs.
+    /// deletion that reaches a node's end joins a deleted run continuing its IDs. The action
+    /// keeps each removed newline's paragraph format for its undo (the collector
+    /// FUN_140a9edd0; inferred: FUN_140a92940's "not the default" is an entry that reads as
+    /// neither the plain nor the Paragraph style).
     pub fn remove(&mut self, a: usize, b: usize) -> Option<Action> {
         let b = b.min(self.len());
         if a >= b {
@@ -979,8 +1082,8 @@ impl Editor {
         }
         let (mut i, mut off, _) = self.locate(a);
         let mut left = b - a;
-        let mut ids = Vec::new();
-        let mut text = Vec::new();
+        let mut pieces = Vec::new();
+        let mut formats = Vec::new();
         while left > 0 && i < self.nodes.len() {
             let n = &self.nodes[i];
             if n.deleted || Self::is_marker(n) {
@@ -995,24 +1098,53 @@ impl Editor {
             if k < self.nodes[i].units.len() {
                 self.split(i, k);
             }
-            let n = &mut self.nodes[i];
-            ids.extend((0..n.len).map(|j| Id { author: n.id.author, counter: n.id.counter + j }));
-            text.extend(n.units.drain(..));
-            n.deleted = true;
-            n.orig = None;
-            // FUN_14092e6d0 on the node after: a deleted run that continues these IDs.
-            if let Some(next) = self.nodes.get(i + 1).cloned() {
-                let n = &self.nodes[i];
-                if next.deleted && next.id.author == n.id.author && next.id.counter == n.last().counter + 1 && next.left == n.last() && next.right == n.right {
-                    self.nodes[i].len += next.len;
-                    self.nodes.remove(i + 1);
+            let n = &self.nodes[i];
+            for (j, &u) in n.units.iter().enumerate() {
+                if u == u16::from(b'\n') {
+                    let id = Id { author: n.id.author, counter: n.id.counter + j as u64 };
+                    let s = self.style_of(id);
+                    if self.formats.iter().any(|f| f.char_id == id) && s != ParagraphStyle::PLAIN && s != ParagraphStyle::PARAGRAPH {
+                        formats.push((id, s));
+                    }
                 }
             }
+            let n = &self.nodes[i];
+            pieces.push(Piece { first: n.id, units: n.units.clone(), code: n.code, orig: n.orig.clone() });
+            self.tombstone(i);
             left -= k;
             off = 0;
             i += 1;
         }
-        Some(Action::Remove { pos: a, ids, text: String::from_utf16_lossy(&text) })
+        self.edited = true;
+        Some(Action::Remove { pos: a, pieces, formats, dir: None, back: None })
+    }
+
+    /// handleKeyDelete's one-character remove (SceneTextRemoveCharAction, FUN_140930540):
+    /// the remove of [a, b), marked backward or forward for the stack's merge.
+    pub fn remove_char(&mut self, a: usize, b: usize, back: bool) -> Option<Action> {
+        let mut r = self.remove(a, b)?;
+        if let Action::Remove { dir, .. } = &mut r {
+            *dir = Some(back);
+        }
+        Some(r)
+    }
+
+    /// FUN_14093d670 on the whole node `i`: deleted, and joined with a deleted run after it
+    /// that continues its IDs (FUN_14092e6d0).
+    fn tombstone(&mut self, i: usize) {
+        let n = &mut self.nodes[i];
+        n.units.clear();
+        n.deleted = true;
+        n.orig = None;
+        n.code = 0;
+        if let Some(next) = self.nodes.get(i + 1).cloned() {
+            let n = &self.nodes[i];
+            if next.deleted && next.id.author == n.id.author && next.id.counter == n.last().counter + 1 && next.left == n.last() && next.right == n.right {
+                self.nodes[i].len += next.len;
+                self.nodes.remove(i + 1);
+            }
+        }
+        self.edited = true;
     }
 
     /// setParagraphStyle(style) at the cursor or over a selection (FUN_140954780): without a
@@ -1072,6 +1204,477 @@ impl Editor {
 
     pub fn is_list_style(s: ParagraphStyle) -> bool {
         s.is_list() && s.list_kind() <= 2
+    }
+}
+
+/// One paragraph of a SceneClipboardText (+0x30) as the conversion fills it: its style and one
+/// fragment of plain text (format code 0) with every "\n" removed (handwriting.md 6).
+pub type ClipParagraph = (ParagraphStyle, String);
+
+/// FUN_140a15d30 with FUN_140a133f0: the text/html form of clipboard paragraphs of plain text
+/// (docs/traces/handwriting-selection.md 2.2-2.3). The text goes in unescaped, as the app
+/// writes it. Inferred: "NumberedListIndented then NumberedList" (FUN_1408b6340's types 10 and
+/// 9) read as a numbered style with an indent followed by one without.
+pub fn clipboard_html(paras: &[ClipParagraph]) -> String {
+    let mut o = String::from("<html><meta charset=\"utf-8\" />");
+    let mut depth = 0u32;
+    let mut no_li: Vec<u32> = Vec::new();
+    let mut tag = String::new();
+    let mut prev: Option<ParagraphStyle> = None;
+    fn close_lists(o: &mut String, depth: &mut u32, no_li: &mut Vec<u32>, tag: &str) {
+        while *depth > 0 {
+            match no_li.iter().position(|&d| d == *depth) {
+                Some(k) => {
+                    no_li.remove(k);
+                }
+                None => o.push_str("</li>"),
+            }
+            o.push_str(&format!("</{}>", if tag.is_empty() { "ul" } else { tag }));
+            *depth -= 1;
+        }
+    }
+    let runs = |o: &mut String, t: &str| {
+        o.push_str(&t.replace('\u{2028}', "<br/>"));
+        if t.chars().all(|c| c == '\u{2028}') {
+            o.push_str("<br/>");
+        }
+    };
+    for (st, text) in paras {
+        let (bullet, checkbox, numbered) = (st.is_list() && st.list_kind() == 0, st.is_list() && st.list_kind() == 1, st.is_list() && st.list_kind() == 2);
+        if !bullet && !numbered {
+            close_lists(&mut o, &mut depth, &mut no_li, &tag);
+            if checkbox {
+                let checked = st.state() == 1;
+                let margin = if st.indent() != 0 { " style='margin-left: 5.5em;'" } else { "" };
+                o.push_str(&format!("<input type='checkbox'{}{}>", if checked { " checked" } else { "" }, margin));
+                if checked {
+                    o.push_str("<s>");
+                }
+                o.push_str("&nbsp;");
+                runs(&mut o, text);
+                if checked {
+                    o.push_str("</s>");
+                }
+                o.push_str("</input><br/>");
+                continue;
+            }
+            let t = match (st.kind, st.props & 0xff) {
+                (2, 1) => "h1",
+                (2, 2) => "h3",
+                (2, 3) => "h2",
+                _ => "p",
+            };
+            if t == "p" {
+                o.push_str("<p>");
+            } else {
+                let w = if *st == ParagraphStyle::TITLE { 300 } else if *st == ParagraphStyle::SUBHEADING2 { 500 } else { 400 };
+                o.push_str(&format!("<{t} style=\" font-weight:{w};\">"));
+            }
+            runs(&mut o, text);
+            o.push_str(&format!("</{t}>"));
+            continue;
+        }
+        let restart = match prev {
+            None => true,
+            Some(p) => {
+                let pb = p.is_list() && p.list_kind() == 0;
+                let pn = p.is_list() && p.list_kind() == 2;
+                (bullet && !pb) || (numbered && !pn) || (pn && p.indent() > 0 && numbered && st.indent() == 0)
+            }
+        };
+        if restart {
+            close_lists(&mut o, &mut depth, &mut no_li, &tag);
+            tag = if bullet { "ul".into() } else { "ol".into() };
+        }
+        prev = Some(*st);
+        let t = if bullet { "ul" } else { "ol" };
+        let target = st.indent() + 1;
+        if depth < target {
+            while depth < target {
+                o.push_str(&format!("<{t}>"));
+                if target - depth < 2 {
+                    o.push_str("<li>");
+                } else {
+                    no_li.push(depth + 1);
+                }
+                depth += 1;
+            }
+        } else {
+            while depth > target {
+                match no_li.iter().position(|&d| d == depth) {
+                    Some(k) => {
+                        no_li.remove(k);
+                    }
+                    None => o.push_str("</li>"),
+                }
+                o.push_str("</ul>");
+                depth -= 1;
+            }
+            match no_li.iter().position(|&d| d == depth) {
+                Some(k) => {
+                    no_li.remove(k);
+                }
+                None => o.push_str("</li>"),
+            }
+            o.push_str("<li>");
+        }
+        runs(&mut o, text);
+    }
+    close_lists(&mut o, &mut depth, &mut no_li, &tag);
+    o.push_str("</html>");
+    o
+}
+
+impl Editor {
+    /// pasteClipboardContent(KeepStyle, MergeWithPreviousAction) of plain paragraphs at `pos`
+    /// (FUN_1409502d0, handwriting.md 6): `over` "\n"s first (the overscroll); a leading "\n"
+    /// when the first paragraph's style differs and `pos` is inside a paragraph; per paragraph
+    /// "\n" before all but the first, then its style where it differs (FUN_14092ffa0(.., 0, 1)),
+    /// then its text with has-format 1 and code 0. Returns the actions, in order, and the
+    /// cursor after. Inferred: each piece is its own action as on the page path, folded by the
+    /// caller into the one merged undo step.
+    pub fn paste(&mut self, pos: usize, over: usize, paras: &[ClipParagraph]) -> (Vec<Action>, usize) {
+        let mut acts = Vec::new();
+        let mut at = pos.min(self.len());
+        let push = |ed: &mut Editor, at: &mut usize, s: &str, acts: &mut Vec<Action>| {
+            let before = ed.len();
+            match ed.insert(*at, s, (false, false)) {
+                Some(Action::Group(v)) => acts.extend(v),
+                Some(x) => acts.push(x),
+                None => {}
+            }
+            *at += ed.len() - before;
+        };
+        if over > 0 {
+            push(self, &mut at, &"\n".repeat(over), &mut acts);
+        }
+        if let Some((st, _)) = paras.first() {
+            let units = self.units();
+            let start = at == 0 || units.get(at - 1) == Some(&u16::from(b'\n'));
+            if self.paragraph_style_at(at) != *st && !start {
+                push(self, &mut at, "\n", &mut acts);
+            }
+        }
+        for (k, (st, text)) in paras.iter().enumerate() {
+            if k > 0 {
+                push(self, &mut at, "\n", &mut acts);
+            }
+            if self.paragraph_style_at(at) != *st {
+                acts.extend(self.set_paragraph_style(at, at, *st));
+            }
+            let t: String = text.chars().filter(|&c| c != '\n').collect();
+            if !t.is_empty() {
+                push(self, &mut at, &t, &mut acts);
+            }
+        }
+        (acts, at)
+    }
+}
+
+/// The stack's merge of a text action into the one under it (vtable +0x20), true when `top`
+/// absorbed `next`:
+/// - inserts (FUN_140a448a0): `next` is one UTF-16 unit, `top`'s last unit is not "\n" and not
+///   a space (QChar::isSpace), `next` starts where `top` ends and its ID follows `top`'s last;
+/// - one-character removes (FUN_140a44a50): `next` is a one-character remove of under three
+///   units in one ID run that took no formatted newline and no inline object, at `top`'s
+///   position - 1 when `top` went backward, at `top`'s position when forward. Inferred: the
+///   joined action keeps the runs in text order, which sets the IDs its undo gives them.
+pub fn merge(top: &mut Action, next: &Action) -> bool {
+    match (top, next) {
+        (Action::Insert { pos, last, text, .. }, Action::Insert { pos: np, first: nf, last: nl, text: nt }) => {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let Some(&back) = units.last() else { return false };
+            let space = char::from_u32(u32::from(back)).is_some_and(char::is_whitespace);
+            if nt.encode_utf16().count() >= 2 || back == u16::from(b'\n') || space || *np != *pos + units.len() {
+                return false;
+            }
+            if nf.author != last.author || nf.counter != last.counter + 1 {
+                return false;
+            }
+            log::debug!("- combined insert {text}+{nt}");
+            text.push_str(nt);
+            *last = *nl;
+            true
+        }
+        (Action::Remove { pos, pieces, dir: Some(d), back: None, .. }, Action::Remove { pos: np, pieces: np_pieces, formats: nfmt, dir: Some(_), .. }) => {
+            let n: usize = np_pieces.iter().map(|p| p.units.len()).sum();
+            if np_pieces.len() != 1 || n >= 3 || !nfmt.is_empty() || np_pieces.iter().any(|p| p.code == -1) || pieces.iter().any(|p| p.code == -1) {
+                return false;
+            }
+            if *d {
+                if *np + 1 != *pos {
+                    return false;
+                }
+                let mut v = np_pieces.clone();
+                v.append(pieces);
+                *pieces = v;
+                *pos = *np;
+            } else {
+                if *np != *pos {
+                    return false;
+                }
+                pieces.extend(np_pieces.iter().cloned());
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Undo and redo of the text actions (docs/traces/text-mode.md D). Every function takes the
+/// scene's clock as the editor holds it and leaves the cursor hint (FUN_140a4a2f0).
+impl Editor {
+    /// FUN_140abc2b0: an ID through the remap, followed while it maps.
+    fn resolve(&self, mut id: Id) -> Id {
+        let mut n = 0;
+        while let Some(&to) = self.remap.get(&id) {
+            id = to;
+            n += 1;
+            if n > 1 << 20 {
+                break;
+            }
+        }
+        id
+    }
+
+    /// FUN_140abc180: the run first..first+n-1 through the remap, as runs of consecutive IDs.
+    fn runs(&self, first: Id, n: u64) -> Vec<(Id, u64)> {
+        let mut out: Vec<(Id, u64)> = Vec::new();
+        for k in 0..n {
+            let id = self.resolve(Id { author: first.author, counter: first.counter + k });
+            match out.last_mut() {
+                Some((f, l)) if f.author == id.author && f.counter + *l == id.counter => *l += 1,
+                _ => out.push((id, 1)),
+            }
+        }
+        out
+    }
+
+    /// FUN_140abbda0: old..old+n-1 recorded as new..new+n-1.
+    fn record(&mut self, old: Id, n: u64, new: Id) {
+        for k in 0..n {
+            self.remap.insert(Id { author: old.author, counter: old.counter + k }, Id { author: new.author, counter: new.counter + k });
+        }
+    }
+
+    fn node_of(&self, id: Id) -> Option<usize> {
+        self.nodes.iter().position(|n| n.holds(id))
+    }
+
+    /// The live position of an ID: the live units before it, plus its offset when live.
+    fn pos_of(&self, id: Id) -> usize {
+        let mut acc = 0;
+        for n in &self.nodes {
+            if n.holds(id) {
+                return acc + if n.deleted || Self::is_marker(n) { 0 } else { (id.counter - n.id.counter) as usize };
+            }
+            acc += n.live();
+        }
+        acc
+    }
+
+    /// FUN_140ab90e0: the live IDs first..first+n-1 tombstoned, node by node (split at the
+    /// run's edges), with no tick. IDs already deleted are left as they are.
+    fn delete_run(&mut self, first: Id, n: u64) {
+        let mut k = 0;
+        while k < n {
+            let id = Id { author: first.author, counter: first.counter + k };
+            let Some(mut i) = self.node_of(id) else {
+                k += 1;
+                continue;
+            };
+            let off = id.counter - self.nodes[i].id.counter;
+            let take = (self.nodes[i].len - off).min(n - k);
+            if self.nodes[i].deleted {
+                k += take;
+                continue;
+            }
+            if off > 0 {
+                self.split(i, off as usize);
+                i += 1;
+            }
+            if take < self.nodes[i].len {
+                self.split(i, take as usize);
+            }
+            self.tombstone(i);
+            k += take;
+        }
+    }
+
+    /// FUN_140ab3620 (and FUN_140ab3340 for an inline object): `units` re-inserted under the
+    /// IDs from `new`, each part right after the last of the old IDs it replaces (the node
+    /// holding them split there), "reinserted in whole after id" when the old run is one
+    /// node's, "reinserted part" per node otherwise. An old ID no longer held anywhere puts
+    /// the rest at the end (inferred).
+    fn reinsert(&mut self, old: Id, units: &[u16], code: i32, orig: Option<TextValue>, new: Id) {
+        let total = units.len() as u64;
+        let mut k = 0u64;
+        while k < total {
+            let id = Id { author: old.author, counter: old.counter + k };
+            let (at, take) = match self.node_of(id) {
+                Some(i) => {
+                    let off = id.counter - self.nodes[i].id.counter;
+                    let take = (self.nodes[i].len - off).min(total - k);
+                    if off + take < self.nodes[i].len {
+                        self.split(i, (off + take) as usize);
+                    }
+                    (i + 1, take)
+                }
+                None => {
+                    log::warn!("Bad re-insert action: {id} not found");
+                    (self.nodes.len(), total - k)
+                }
+            };
+            let part = units[k as usize..(k + take) as usize].to_vec();
+            let whole = k == 0 && take == total;
+            let node = Node {
+                id: Id { author: new.author, counter: new.counter + k },
+                left: NONE,
+                right: NONE,
+                len: take,
+                deleted: false,
+                code,
+                units: part,
+                orig: if whole { orig.clone() } else { None },
+                tag: 0x0c,
+            };
+            self.link(at, 0, node);
+            k += take;
+        }
+        self.edited = true;
+    }
+
+    /// The action's undo (stack::undo calls it on the top entry).
+    pub fn undo(&mut self, a: &mut Action) {
+        match a {
+            // FUN_140a4aed0: the inserted IDs, through the remap, deleted.
+            Action::Insert { first, last, .. } => {
+                let n = last.counter - first.counter + 1;
+                for (f, l) in self.runs(*first, n) {
+                    self.delete_run(f, l);
+                }
+                self.cursor_hint = Some(self.pos_of(self.resolve(*first)));
+            }
+            // FUN_140a4c290: one range of new IDs for the whole text, each piece re-inserted
+            // after its old IDs and recorded in the remap, then one tick per removed newline's
+            // format, written on its new ID (FUN_140ab0910).
+            Action::Remove { pieces, formats, back, .. } => {
+                let n: u64 = pieces.iter().map(|p| p.units.len() as u64).sum();
+                if n == 0 {
+                    return;
+                }
+                let (nf, nl) = self.take(n);
+                let mut k = 0u64;
+                for p in pieces.iter() {
+                    let at = Id { author: nf.author, counter: nf.counter + k };
+                    self.reinsert(p.first, &p.units, p.code, p.orig.clone(), at);
+                    self.record(p.first, p.units.len() as u64, at);
+                    k += p.units.len() as u64;
+                }
+                for (id, style) in formats.iter() {
+                    let key = self.resolve(*id);
+                    self.set_style(key, *style);
+                }
+                *back = Some((nf, nl));
+                self.cursor_hint = Some(self.pos_of(nl) + 1);
+            }
+            // FUN_140a4b020 -> FUN_140a4a140 -> FUN_140a442c0: per change the key through the
+            // remap, one tick, the other style written.
+            Action::Paragraph { changes } => {
+                for c in changes.iter_mut() {
+                    c.0 = self.resolve(c.0);
+                    let (_, ts) = self.set_style(c.0, c.1);
+                    c.3 = ts;
+                }
+            }
+            Action::Format { added, removed, .. } => self.swap_markers(added, removed),
+            Action::Group(v) => {
+                for x in v.iter_mut().rev() {
+                    self.undo(x);
+                }
+            }
+        }
+    }
+
+    /// The action's redo after an undo (its first redo is the edit that made it).
+    pub fn redo(&mut self, a: &mut Action) {
+        match a {
+            // FUN_140a46f50, later redo: a new range for the text, each remapped piece of the
+            // old range re-inserted after its old IDs, old -> new recorded.
+            Action::Insert { first, last, text, pos } => {
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let n = last.counter - first.counter + 1;
+                let (nf, nl) = self.take(n);
+                let mut k = 0u64;
+                for (f, l) in self.runs(*first, n) {
+                    let at = Id { author: nf.author, counter: nf.counter + k };
+                    let end = ((k + l) as usize).min(units.len());
+                    self.reinsert(f, &units[k as usize..end], 0, None, at);
+                    k += l;
+                }
+                self.record(*first, n, nf);
+                *first = nf;
+                *last = nl;
+                *pos = self.pos_of(nf);
+                self.cursor_hint = Some(self.pos_of(nl) + 1);
+            }
+            // FUN_140a499b0 with +0x38 set: the IDs the undo re-inserted, through the remap,
+            // deleted again.
+            Action::Remove { back, pos, .. } => {
+                if let Some((f, l)) = back.take() {
+                    for (a, n) in self.runs(f, l.counter - f.counter + 1) {
+                        self.delete_run(a, n);
+                    }
+                }
+                self.cursor_hint = Some(*pos);
+            }
+            Action::Paragraph { changes } => {
+                for c in changes.iter_mut() {
+                    c.0 = self.resolve(c.0);
+                    let (_, ts) = self.set_style(c.0, c.2);
+                    c.3 = ts;
+                }
+            }
+            Action::Format { added, removed, .. } => self.swap_markers(added, removed),
+            Action::Group(v) => {
+                for x in v.iter_mut() {
+                    self.redo(x);
+                }
+            }
+        }
+    }
+
+    /// FUN_140aba250, a range format's undo and later redo: the markers it added are deleted
+    /// ("undo format: found item to delete"), the ones it deleted are inserted again, each
+    /// right after its old ID with a new tick in list order, so a deleted pair comes back as a
+    /// pair (end = start + 1); then the two lists trade places. Inferred: the placement after
+    /// the old ID, as the text re-insert does.
+    fn swap_markers(&mut self, added: &mut Vec<(Id, i32)>, removed: &mut Vec<(Id, i32)>) {
+        for (id, _) in added.iter_mut() {
+            *id = self.resolve(*id);
+            self.delete_run(*id, 1);
+        }
+        let mut back = Vec::new();
+        for &(old, code) in removed.iter() {
+            let new = self.tick();
+            let at = match self.node_of(old) {
+                Some(i) => {
+                    let off = old.counter - self.nodes[i].id.counter;
+                    if off + 1 < self.nodes[i].len {
+                        self.split(i, (off + 1) as usize);
+                    }
+                    i + 1
+                }
+                None => {
+                    log::warn!("Unable to insert marker for id {old}");
+                    continue;
+                }
+            };
+            self.link(at, 0, Node { id: new, left: NONE, right: NONE, len: 1, deleted: false, code, units: Vec::new(), orig: None, tag: 0x0c });
+            back.push((new, code));
+        }
+        *removed = std::mem::take(added);
+        *added = back;
     }
 }
 
@@ -1208,7 +1811,7 @@ mod tests {
         let mut ed = fresh();
         ed.insert(0, "hello", (false, false)).unwrap();
         let a = ed.toggle_char_style(1, 3, CharStyle::Bold).unwrap();
-        assert_eq!(a, Action::Format { pos: 1, len: 2, style: CharStyle::Bold, add: true, markers: vec![id(1, 21), id(1, 22)] });
+        assert_eq!(a, Action::Format { pos: 1, len: 2, style: CharStyle::Bold, add: true, added: vec![(id(1, 21), 1), (id(1, 22), 2)], removed: Vec::new() });
         let t: Vec<_> = items(&ed).into_iter().map(|i| (i.4.unwrap_or_default(), i.5)).collect();
         assert_eq!(t, vec![("h".into(), 0), (String::new(), 1), ("el".into(), 0), (String::new(), 2), ("lo".into(), 0)]);
         assert_eq!(ed.range_format(1, 3), (true, false));
@@ -1223,7 +1826,7 @@ mod tests {
         let clock = ed.clock;
         let a = ed.remove(1, 3).unwrap();
         assert_eq!(ed.clock, clock);
-        assert!(matches!(a, Action::Remove { pos: 1, ref text, .. } if text == "el"));
+        assert!(matches!(a, Action::Remove { pos: 1, .. }) && a.removed_text() == "el");
         assert_eq!(
             items(&ed),
             vec![
@@ -1280,5 +1883,216 @@ mod tests {
         assert_eq!(Editor::outdented(ParagraphStyle { kind: 3, props: 0x011 }), ParagraphStyle { kind: 3, props: 0x010 });
         assert_eq!(Editor::outdented(ParagraphStyle::BULLET), ParagraphStyle::PARAGRAPH);
         assert_eq!(Editor::unchecked(ParagraphStyle { kind: 3, props: 0x111 }), ParagraphStyle { kind: 3, props: 0x011 });
+    }
+
+    /// Written and read back, the text, its bold and italic, and its paragraph styles are the
+    /// editor's, and every live marker is in a pair.
+    fn round_trips(ed: &Editor) {
+        let rt = ed.to_root();
+        let back = Editor::from_root(&rt, &|_| [7; 16], Id::default());
+        assert_eq!(back.units(), ed.units());
+        let n = ed.len();
+        let (d, e) = (ed.doc(), back.doc());
+        for k in 0..n {
+            assert_eq!(d.fmt(k), e.fmt(k), "format at {k}");
+            assert_eq!(ed.paragraph_style_at(k), back.paragraph_style_at(k), "paragraph at {k}");
+        }
+        for style in [CharStyle::Bold, CharStyle::Italic] {
+            let live = ed.nodes.iter().filter(|x| !x.deleted && (x.code == style.codes().0 || x.code == style.codes().1)).count();
+            assert_eq!(live, 2 * ed.pairs(style).len(), "unpaired {style:?} marker");
+        }
+    }
+
+    fn text(ed: &Editor) -> String {
+        String::from_utf16_lossy(&ed.units())
+    }
+
+    /// An insert's undo deletes its IDs with no tick; its redo takes new IDs, re-inserts the
+    /// text after the old ones and records the remap, so a second undo finds the new IDs.
+    #[test]
+    fn insert_undo_and_redo() {
+        let mut ed = fresh();
+        ed.insert(0, "ab", (false, false)).unwrap();
+        let mut a = ed.insert(2, "c", (false, false)).unwrap();
+        let clock = ed.clock;
+        ed.undo(&mut a);
+        assert_eq!(text(&ed), "ab");
+        assert_eq!(ed.clock, clock);
+        ed.redo(&mut a);
+        assert_eq!(text(&ed), "abc");
+        assert_eq!(ed.clock.counter, clock.counter + 1);
+        assert!(matches!(a, Action::Insert { first, .. } if first == Id { author: 1, counter: clock.counter + 1 }));
+        round_trips(&ed);
+        ed.undo(&mut a);
+        assert_eq!(text(&ed), "ab");
+        assert_eq!(ed.cursor_hint, Some(2));
+        round_trips(&ed);
+    }
+
+    /// Typing merges into one insert while each character follows the last and is not a
+    /// space; a space starts the next action.
+    #[test]
+    fn inserts_merge_until_a_space() {
+        let mut ed = fresh();
+        let mut top = ed.insert(0, "a", (false, false)).unwrap();
+        assert!(merge(&mut top, &ed.insert(1, "b", (false, false)).unwrap()));
+        assert!(merge(&mut top, &ed.insert(2, " ", (false, false)).unwrap()));
+        assert!(!merge(&mut top, &ed.insert(3, "c", (false, false)).unwrap()));
+        assert!(matches!(&top, Action::Insert { text, .. } if text == "ab "));
+        ed.undo(&mut top);
+        assert_eq!(text(&ed), "c");
+        ed.redo(&mut top);
+        assert_eq!(text(&ed), "ab c");
+        round_trips(&ed);
+    }
+
+    /// A remove's undo re-inserts the text under one new range (ticks) after its old IDs, and
+    /// its redo deletes those again.
+    #[test]
+    fn remove_undo_and_redo() {
+        let mut ed = fresh();
+        ed.insert(0, "hello", (false, false)).unwrap();
+        let mut a = ed.remove(1, 4).unwrap();
+        assert_eq!(text(&ed), "ho");
+        let c = ed.clock.counter;
+        ed.undo(&mut a);
+        assert_eq!(text(&ed), "hello");
+        assert_eq!(ed.clock.counter, c + 3);
+        assert_eq!(ed.cursor_hint, Some(4));
+        round_trips(&ed);
+        ed.redo(&mut a);
+        assert_eq!(text(&ed), "ho");
+        ed.undo(&mut a);
+        assert_eq!(text(&ed), "hello");
+        round_trips(&ed);
+    }
+
+    /// Backspaces merge into one remove; undone they come back in text order.
+    #[test]
+    fn backspaces_merge() {
+        let mut ed = fresh();
+        ed.insert(0, "abcd", (false, false)).unwrap();
+        let mut top = ed.remove_char(3, 4, true).unwrap();
+        assert!(merge(&mut top, &ed.remove_char(2, 3, true).unwrap()));
+        assert!(merge(&mut top, &ed.remove_char(1, 2, true).unwrap()));
+        assert_eq!(text(&ed), "a");
+        ed.undo(&mut top);
+        assert_eq!(text(&ed), "abcd");
+        round_trips(&ed);
+    }
+
+    /// A removed formatted newline gets its style back on its new ID at undo, one tick.
+    #[test]
+    fn remove_undo_restores_the_newlines_format() {
+        let mut ed = fresh();
+        ed.insert(0, "a\nb", (false, false)).unwrap();
+        ed.set_paragraph_style(2, 2, ParagraphStyle::BULLET).unwrap();
+        let mut a = ed.remove(1, 2).unwrap();
+        assert_eq!(text(&ed), "ab");
+        let c = ed.clock.counter;
+        ed.undo(&mut a);
+        assert_eq!(text(&ed), "a\nb");
+        assert_eq!(ed.clock.counter, c + 2);
+        assert_eq!(ed.paragraph_style_at(2), ParagraphStyle::BULLET);
+        round_trips(&ed);
+    }
+
+    /// Paragraph undo writes the old style with a new tick; back to plain it writes an explicit
+    /// code-0 entry (FUN_140ab0910 never erases).
+    #[test]
+    fn paragraph_undo_swaps() {
+        let mut ed = fresh();
+        ed.insert(0, "a\nb", (false, false)).unwrap();
+        let n = ed.formats.len();
+        let mut a = ed.set_paragraph_style(2, 2, ParagraphStyle::BULLET).unwrap();
+        ed.undo(&mut a);
+        assert_eq!(ed.paragraph_style_at(2), ParagraphStyle::from_old(0));
+        assert_eq!(ed.formats.len(), n + 1);
+        ed.redo(&mut a);
+        assert_eq!(ed.paragraph_style_at(2), ParagraphStyle::BULLET);
+        round_trips(&ed);
+    }
+
+    /// Bold off in the middle of a bold run: the pair goes, fresh pairs wrap the parts left
+    /// (root-text.md 2.2); undo deletes those and puts a pair back.
+    #[test]
+    fn bold_off_in_the_middle() {
+        let mut ed = fresh();
+        ed.insert(0, "hello", (false, false)).unwrap();
+        ed.toggle_char_style(0, 5, CharStyle::Bold).unwrap();
+        let mut a = ed.toggle_char_style(1, 3, CharStyle::Bold).unwrap();
+        assert!(matches!(&a, Action::Format { add: false, added, removed, .. } if added.len() == 4 && removed.len() == 2));
+        let d = ed.doc();
+        let bold: Vec<bool> = (0..5).map(|k| d.fmt(k).unwrap().0).collect();
+        assert_eq!(bold, [true, false, false, true, true]);
+        round_trips(&ed);
+        ed.undo(&mut a);
+        assert_eq!(ed.range_format(0, 5), (true, false));
+        round_trips(&ed);
+        ed.redo(&mut a);
+        assert_eq!(ed.range_format(1, 3), (false, false));
+        assert_eq!(ed.range_format(3, 5), (true, false));
+        round_trips(&ed);
+        // Bold off over all of it leaves no live marker.
+        ed.toggle_char_style(0, 1, CharStyle::Bold).unwrap();
+        ed.toggle_char_style(3, 5, CharStyle::Bold).unwrap();
+        assert!(ed.pairs(CharStyle::Bold).is_empty());
+        round_trips(&ed);
+    }
+
+    /// Typing plain inside bold text takes the typed text out of the bold (FUN_14094b280).
+    #[test]
+    fn plain_typing_in_bold_removes_it() {
+        let mut ed = fresh();
+        ed.insert(0, "ab", (true, false)).unwrap();
+        ed.insert(1, "x", (false, false)).unwrap();
+        assert_eq!(text(&ed), "axb");
+        let d = ed.doc();
+        let bold: Vec<bool> = (0..3).map(|k| d.fmt(k).unwrap().0).collect();
+        assert_eq!(bold, [true, false, true]);
+        round_trips(&ed);
+    }
+
+    /// handwriting-selection.md 2.4's worked examples.
+    #[test]
+    fn clipboard_html_matches_the_worked_examples() {
+        let p = |st: ParagraphStyle, t: &str| (st, t.to_string());
+        let h = clipboard_html(&[
+            p(ParagraphStyle::SUBHEADING, "Notes"),
+            p(ParagraphStyle::PARAGRAPH, "Buy milk"),
+            p(ParagraphStyle::BULLET, "a"),
+            p(ParagraphStyle::BULLET, "b"),
+            p(ParagraphStyle::CHECKBOX, "c"),
+        ]);
+        assert_eq!(h, "<html><meta charset=\"utf-8\" /><h2 style=\" font-weight:400;\">Notes</h2><p>Buy milk</p><ul><li>a</li><li>b</li></ul><input type='checkbox'>&nbsp;c</input><br/></html>");
+        let ind = ParagraphStyle { kind: 3, props: 1 };
+        let h = clipboard_html(&[p(ParagraphStyle::BULLET, "a"), p(ind, "b"), p(ParagraphStyle::BULLET, "c")]);
+        assert_eq!(h, "<html><meta charset=\"utf-8\" /><ul><li>a<ul><li>b</li></ul></li><li>c</li></ul></html>");
+        assert_eq!(clipboard_html(&[p(ParagraphStyle::BULLET, "")]), "<html><meta charset=\"utf-8\" /><ul><li><br/></li></ul></html>");
+        assert_eq!(clipboard_html(&[p(ParagraphStyle::TITLE, "T")]), "<html><meta charset=\"utf-8\" /><h1 style=\" font-weight:300;\">T</h1></html>");
+        let checked = ParagraphStyle { kind: 3, props: 0x111 };
+        assert_eq!(clipboard_html(&[p(checked, "x")]), "<html><meta charset=\"utf-8\" /><input type='checkbox' checked style='margin-left: 5.5em;'><s>&nbsp;x</s></input><br/></html>");
+    }
+
+    /// The paste on a fresh Title root (handwriting-selection.md 6): per paragraph its style
+    /// then its text, "\n" between, none after the last.
+    #[test]
+    fn paste_styles_then_inserts_each_paragraph() {
+        let mut ed = fresh();
+        let c = ed.clock.counter;
+        let (acts, end) = ed.paste(0, 0, &[(ParagraphStyle::SUBHEADING, "Notes".into()), (ParagraphStyle::PARAGRAPH, "Hi".into())]);
+        assert_eq!(text(&ed), "Notes\nHi");
+        assert_eq!(end, 8);
+        assert_eq!(ed.paragraph_style_at(0), ParagraphStyle::SUBHEADING);
+        // Paragraph on the new key ticks but writes nothing (the default style, FUN_140ab0910).
+        assert_eq!(ed.paragraph_style_at(6), ParagraphStyle::PLAIN);
+        // Subheading c+1, "Notes" c+2..c+6, "\n" c+7, Paragraph tick c+8, "Hi" c+9..c+10.
+        assert_eq!(ed.clock.counter, c + 10);
+        let mut g = Action::Group(acts);
+        ed.undo(&mut g);
+        assert_eq!(text(&ed), "");
+        ed.redo(&mut g);
+        assert_eq!(text(&ed), "Notes\nHi");
+        round_trips(&ed);
     }
 }

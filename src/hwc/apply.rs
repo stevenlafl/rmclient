@@ -37,6 +37,11 @@ fn format_of(kind: Kind) -> Option<Format> {
     }
 }
 
+/// The block's style as the root text editor holds it (FUN_1408b4ee0 of the button type).
+pub fn paragraph_style(kind: Kind) -> crate::textedit::ParagraphStyle {
+    format_of(kind).map_or(crate::textedit::ParagraphStyle::PARAGRAPH, |f| crate::textedit::ParagraphStyle::of(&f))
+}
+
 /// The root text after inserting `blocks` into a new, empty one. `clock` is the scene's tree
 /// clock on entry (author index in the top bits as an Id). Returns the root text, the clock
 /// after, and the number of characters (UTF-16 units) inserted.

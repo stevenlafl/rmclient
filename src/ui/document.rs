@@ -142,6 +142,10 @@ pub struct DocumentView {
     /// scene's loads plus one; rmclient drops a stored page from memory, so reading that file
     /// back takes the one off (scene_from_disk).
     stored_this_open: std::collections::HashSet<String>,
+    /// Scenes of other pages of this document, with the bytes they were last written as: the
+    /// app's scene cache keeps a page's scene (and so its clock) while the document is open,
+    /// though goToPageId drops its history.
+    stash: std::collections::HashMap<String, (Vec<u8>, crate::sceneedit::PageScene)>,
 }
 
 /// Stored page bytes with PageStats loads one lower: the scene the writer wrote them from.
@@ -220,6 +224,7 @@ impl DocumentView {
             layers: None,
             layers_button: None,
             stored_this_open: Default::default(),
+            stash: Default::default(),
         };
         // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
         // then not a page and setLastOpenedPage clamps on close.
@@ -323,9 +328,12 @@ impl DocumentView {
         // selection (onUpdatingChanged) and drops the page's scene and its history. The
         // scale factor and centre stay.
         self.text.exit();
-        self.text.forget();
         self.end_item_selection();
-        self.editor = None;
+        self.reclaim_text();
+        self.text.forget();
+        if let Some(e) = self.editor.take() {
+            self.stash.insert(e.page, (e.bytes, e.scene));
+        }
         self.current = n;
         self.label_until = now + PAGE_LABEL_MS;
         self.centred = false;
@@ -799,38 +807,71 @@ impl DocumentView {
         self.text_edited(e, now, out);
     }
 
-    /// The editor on the current note page's scene as it is now (the held bytes, else the
-    /// page file). False when there is none (not a note page, or a page it cannot edit).
+    /// The root text editor of the current note page's scene, lent to text mode (the held
+    /// bytes, else the page file). False when there is none (not a note page, or a page it
+    /// cannot edit).
     fn text_editor(&mut self) -> bool {
         if !self.note_page() {
             return false;
         }
         let Some(pid) = self.doc.pages.get(self.current).map(|p| p.0.clone()) else { return false };
-        let (bytes, held) = match self.doc.pending.get(&pid) {
-            Some(b) => (Some(b.clone()), true),
-            None => (self.scene_from_disk(&pid).ok(), false),
-        };
-        self.text.attach(&pid, bytes.as_deref(), held, &self.author);
+        if self.text.ed.is_some() && self.text.page.as_deref() == Some(pid.as_str()) && self.editor.as_ref().is_some_and(|e| e.page == pid && e.bytes == self.page_bytes(&pid)) {
+            return true;
+        }
+        let Some(e) = self.editor() else { return false };
+        let ed = e.scene.lend_text();
+        let fresh = self.text.page.as_deref() != Some(pid.as_str());
+        self.text.page = Some(pid);
+        self.text.ed = ed;
+        if fresh {
+            self.text.cursor = 0;
+            self.text.anchor = 0;
+        }
+        self.text.sync();
         self.text.ed.is_some()
     }
 
-    /// After a text edit: the scene is held in memory with the edit (its bytes in the
-    /// pending map), and a pushed action defers the page's store.
+    /// Text mode's editor back into the page's scene (before the stack or the writer uses it).
+    fn reclaim_text(&mut self) {
+        let Some(ed) = self.text.ed.take() else { return };
+        match self.editor.as_mut().filter(|e| Some(&e.page) == self.text.page.as_ref()) {
+            Some(e) => e.scene.return_text(ed),
+            None => log::debug!("text editor of a scene no longer held dropped"),
+        }
+    }
+
+    /// After a text edit: the actions go onto the scene's stack (a pushed action defers the
+    /// page's store, FUN_1408b0700), and the scene is held in memory with the edit.
+    /// ensureRootDocument's create is held but pushes nothing and marks nothing edited.
     fn text_edited(&mut self, e: textmode::Edit, _now: f64, out: &mut Vec<Out>) {
-        let pushed = match e {
-            textmode::Edit::None => return,
-            textmode::Edit::Held => false,
-            textmode::Edit::Pushed => true,
-        };
-        let Some(pid) = self.text.page.clone() else { return };
-        if let Some(b) = self.text.page_bytes() {
-            self.doc.pending.insert(pid, b);
-            self.loaded = None;
-            self.tex = None;
+        if matches!(e, textmode::Edit::None) {
+            return;
         }
-        if pushed {
-            out.push(Out::PageEdited(self.current));
+        let steps = std::mem::take(&mut self.text.pushed);
+        self.reclaim_text();
+        let Some(ed) = self.editor.as_mut() else { return };
+        for p in steps {
+            match p {
+                textmode::Push::Fold(v) => {
+                    let m = ed.stack.mark();
+                    for a in v {
+                        ed.stack.push(Box::new(crate::sceneedit::TextEdit::new(a)), &mut ed.scene);
+                    }
+                    ed.stack.fold(m);
+                }
+                textmode::Push::Merge(a) => ed.stack.push_and_merge(Box::new(crate::sceneedit::TextEdit::new(a)), &mut ed.scene),
+            }
         }
+        match e {
+            textmode::Edit::Pushed => {
+                self.stored();
+                out.push(Out::PageEdited(self.current));
+            }
+            _ => {
+                self.held();
+            }
+        }
+        self.text_editor();
     }
 
     /// The SceneView's keys in text mode: SceneKeyHandler actions to keyAction; PageUp and
@@ -858,6 +899,20 @@ impl DocumentView {
         }
         let mut moved = false;
         for k in keys {
+            // Ctrl+Z and Ctrl+Y in text mode are the scene's undo and redo (keyAction).
+            match k {
+                textmode::Key::Undo => {
+                    self.undo();
+                    moved = true;
+                    continue;
+                }
+                textmode::Key::Redo => {
+                    self.redo();
+                    moved = true;
+                    continue;
+                }
+                _ => {}
+            }
             let e = self.text.key(k, now);
             self.text_edited(e, now, out);
             moved = true;
@@ -1021,13 +1076,22 @@ impl DocumentView {
     /// The current page's editable scene, loaded (or loaded again when another writer replaced
     /// the page, which drops its history) on first use.
     fn editor(&mut self) -> Option<&mut Editor> {
+        self.reclaim_text();
         let pid = self.doc.pages.get(self.current)?.0.clone();
         let bytes = self.page_bytes(&pid);
         if self.editor.as_ref().is_none_or(|e| e.page != pid || e.bytes != bytes) {
             if let Ok(file) = std::fs::read(self.doc.dir.join(&self.id).join(format!("{pid}.rm"))) {
                 self.file_base.insert(pid.clone(), file_hash(&file));
             }
-            match crate::sceneedit::PageScene::load(&bytes, &self.author) {
+            // The page's scene kept from an earlier visit, when nothing replaced it since.
+            if let Some((b, scene)) = self.stash.remove(&pid)
+                && b == bytes
+            {
+                self.editor = Some(Editor { page: pid, bytes, scene, stack: crate::undo::Stack::new() });
+                return self.editor.as_mut();
+            }
+            let held = self.doc.pending.contains_key(&pid);
+            match crate::sceneedit::PageScene::load_held(&bytes, &self.author, held) {
                 Ok(scene) => self.editor = Some(Editor { page: pid, bytes, scene, stack: crate::undo::Stack::new() }),
                 Err(e) => {
                     // A legacy page is edited after its migration, which rmclient does not
@@ -1051,6 +1115,8 @@ impl DocumentView {
         let scene = scene_of_stored(written);
         if let Some(e) = self.editor.as_mut().filter(|e| e.page == page) {
             e.bytes = scene;
+        } else if let Some(s) = self.stash.get_mut(page) {
+            s.0 = scene;
         }
     }
 
@@ -1063,16 +1129,23 @@ impl DocumentView {
 
     /// The stack's changed(): the edited scene is held for the store set and drawn again.
     fn stored(&mut self) {
-        let Some(e) = self.editor.as_mut() else { return };
+        let Some(pid) = self.held() else { return };
+        if !self.edited.contains(&pid) {
+            self.edited.push(pid);
+        }
+    }
+
+    /// The scene written and held in memory, drawn again; the page id.
+    fn held(&mut self) -> Option<String> {
+        self.reclaim_text();
+        let e = self.editor.as_mut()?;
         let bytes = e.scene.write();
         e.bytes = bytes.clone();
         let pid = e.page.clone();
         self.doc.pending.insert(pid.clone(), bytes);
-        if !self.edited.contains(&pid) {
-            self.edited.push(pid);
-        }
         self.loaded = None;
         self.tex = None;
+        Some(pid)
     }
 
     /// The pages edited since last asked, as indexes (onModifiedPageId).
@@ -1244,6 +1317,7 @@ impl DocumentView {
         let Some(e) = self.editor() else { return };
         if e.stack.undo(&mut e.scene) {
             self.stored();
+            self.text_after_undo();
         }
     }
 
@@ -1251,6 +1325,15 @@ impl DocumentView {
         let Some(e) = self.editor() else { return };
         if e.stack.redo(&mut e.scene) {
             self.stored();
+            self.text_after_undo();
+        }
+    }
+
+    /// In text mode the editor goes back to text mode, with the cursor the undo left.
+    fn text_after_undo(&mut self) {
+        if self.text.active {
+            self.text.editing = true;
+            self.text_editor();
         }
     }
 
@@ -1325,6 +1408,40 @@ impl DocumentView {
 
     /// The strokes a selection conversion sends (startSelectionToolJob with the clones): the
     /// page job's line filter over cloneSelectedItems' copies (handwriting-selection.md 1.2).
+    /// The selection box's top-left in view pixels (the rect selectionConversionFinished keeps).
+    pub fn selection_origin(&self) -> Option<Pos2> {
+        let (h, v) = (self.tool.handler.as_ref()?, self.view?);
+        Some(v.to_view((h.rect.0, h.rect.1)))
+    }
+
+    /// selectionConversionFinished (DocumentViewport.qml 726-737) on an editable note page:
+    /// text mode on (ensureRootDocument, the Title root held with no undo action), the cursor
+    /// at `origin` + 50 view px down mapped with the view as it is now (FUN_14093a750 with
+    /// OverscrollAllowed), then pasteClipboardContent(KeepStyle, MergeWithPreviousAction):
+    /// the paste's actions as one entry joined with the one under it, the strokes' delete.
+    /// APPROX: the overscroll (handwriting-selection.md 5.2) is not built; the cursor goes to
+    /// the hit-tested position, which 5.3 finds is also the app's result on a page with no
+    /// other ink below the text.
+    pub fn paste_conversion(&mut self, origin: Pos2, paras: &[crate::textedit::ClipParagraph], now: f64, out: &mut Vec<Out>) -> bool {
+        let Some(v) = self.view else { return false };
+        self.set_text_mode(true, now, out);
+        if !self.text.active || !self.text_editor() {
+            return false;
+        }
+        let pos = self.text.pos_at(v.to_scene(origin + Vec2::new(0.0, 50.0)));
+        let Some(ed) = self.text.ed.as_mut() else { return false };
+        let (acts, end) = ed.paste(pos, 0, paras);
+        if acts.is_empty() {
+            return false;
+        }
+        self.text.cursor = end;
+        self.text.anchor = end;
+        self.text.editing = true;
+        self.text.pushed.push(textmode::Push::Merge(crate::textedit::Action::Group(acts)));
+        self.text_edited(textmode::Edit::Pushed, now, out);
+        true
+    }
+
     pub fn selection_strokes(&mut self) -> Vec<crate::hwc::Stroke> {
         let items = self.clone_selection();
         items
