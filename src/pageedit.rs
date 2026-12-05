@@ -121,6 +121,42 @@ impl Open {
     }
 }
 
+/// recoverUnmappedPages (FUN_140665210, docs/traces/page-edits.md 1.1), the step of
+/// Document::loadAuxiliaryData after moveIndexedLinesToUuid, with the FUN_14065e890 call after
+/// it, for a format 2 document. The names are the document folder's files (FileSystem slot
+/// 0xb0 with flags 1: QDir Files | NoDotAndDotDot, no name filter); APPROX(0x1403c06b0): QDir
+/// NoSort gives NTFS's order there, taken here as sorted by name. When something changed it
+/// logs "Recovered unmapped UUID page files in {}" and stores as requestStoreChangesAndUpload
+/// does (Entry signal 25), without a new lastModified. APPROX(0x140665210): a format 1
+/// document's v1 list is not grown (its PageMap is built only when a worker is made).
+pub fn recover_unmapped_pages(lib: &Library, id: &str) -> Result<bool> {
+    safe(id)?;
+    let content = std::fs::read(lib.dir.join(format!("{id}.content"))).unwrap_or_default();
+    let v: Value = serde_json::from_slice(&content).unwrap_or_default();
+    if v.get("formatVersion").and_then(Value::as_i64) != Some(2) {
+        return Ok(false);
+    }
+    let mut names: Vec<String> = std::fs::read_dir(lib.dir.join(id))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|f| f.file_name().into_string().ok())
+        .collect();
+    if names.is_empty() {
+        return Ok(false);
+    }
+    names.sort();
+    let mut o = Open::new(lib, id)?;
+    let doc = Doc { author: lib.author, last_opened_page: o.meta_page() };
+    if !o.edit.recover_unmapped(&names, &doc) {
+        return Ok(false);
+    }
+    log::warn!("Recovered unmapped UUID page files in {id}");
+    o.save(lib, false)?;
+    Ok(true)
+}
+
 /// LibraryController.setLastOpenedPage (FUN_1404e21d0 -> Document::setLastOpenedPage
 /// FUN_140667db0, docs/traces/document-open.md 4): on formatVersion 2 content the cPages
 /// `lastOpened` register takes the page's id, its timestamp our author with the register's own

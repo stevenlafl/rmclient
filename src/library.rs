@@ -495,7 +495,8 @@ pub fn fresh_content() -> Vec<u8> {
 ///   a PDF or EPUB whose `.content` was lost becomes a notebook with no pages, as in the app.
 /// - loadAuxiliaryData FUN_1406611a0: the legacy notebook conversion (convert_notebook), then,
 ///   when no `<id>.lines` was there before it, moveIndexedLinesToUuid (move_indexed_lines),
-///   which renames index-named pages and stores `.content`.
+///   which renames index-named pages and stores `.content`; then recoverUnmappedPages
+///   (pageedit::recover_unmapped_pages) with `author` as the document author.
 /// - setDownloadErrorOnConflict FUN_140683d90: when the entry has no failure and has a
 ///   conflict copy, `<id>.failure` is written, if missing, with tr("Entry has unresolved
 ///   conflict") in Latin-1. Both tests read the cache when it knows the id, else the disk:
@@ -503,7 +504,7 @@ pub fn fresh_content() -> Vec<u8> {
 ///   `<id><ext>.remote` for the nine entry suffixes (erroneousFileFinder FUN_14083fae0).
 /// - removeDirtyToken FUN_140683990: `<id>.dirty` is removed ("Removing dirty token during
 ///   load: {}").
-pub fn load_entry_writes(dir: &Path) {
+pub fn load_entry_writes(dir: &Path, author: [u8; 16]) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let cache = build_cache(dir);
     let mut seen = std::collections::HashSet::new();
@@ -565,6 +566,9 @@ pub fn load_entry_writes(dir: &Path) {
                 crate::docload::set_load_error(dir, &id, Some(crate::docload::LoadErrorType::LegacyLinesConversionFailed));
             }
             if legacy_steps && !had_lines && let Err(e) = crate::lines_legacy::move_indexed_lines(dir, &id) {
+                log::warn!("{id}: {e:#}");
+            }
+            if legacy_steps && let Err(e) = crate::pageedit::recover_unmapped_pages(&crate::pageedit::Library { dir, author }, &id) {
                 log::warn!("{id}: {e:#}");
             }
         }
@@ -1966,7 +1970,7 @@ mod tests {
         for id in ["L", "T", "U"] {
             w(&format!("{id}.dirty"), b"");
         }
-        load_entry_writes(&dir);
+        load_entry_writes(&dir, [0; 16]);
         let want = "{\n    \"coverPageNumber\": -1,\n    \"customZoomCenterX\": 0,\n    \"customZoomCenterY\": 936,\n    \"customZoomOrientation\": \"portrait\",\n    \"customZoomPageHeight\": 1872,\n    \"customZoomPageWidth\": 1404,\n    \"customZoomScale\": 1,\n    \"documentMetadata\": {\n    },\n    \"extraMetadata\": {\n    },\n    \"fileType\": \"notebook\",\n    \"fontName\": \"\",\n    \"formatVersion\": 1,\n    \"lineHeight\": 100,\n    \"orientation\": \"portrait\",\n    \"originalPageCount\": -1,\n    \"pageCount\": 0,\n    \"pageTags\": [\n    ],\n    \"redirectionPageMap\": [\n    ],\n    \"sizeInBytes\": \"0\",\n    \"tags\": [\n    ],\n    \"textAlignment\": \"justify\",\n    \"textScale\": 1,\n    \"zoomMode\": \"bestFit\"\n}\n";
         for id in ["A", "B", "C", "P"] {
             assert_eq!(String::from_utf8(std::fs::read(dir.join(format!("{id}.content"))).unwrap()).unwrap(), want, "{id}");
