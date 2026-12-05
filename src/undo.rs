@@ -18,6 +18,9 @@
 //!   changed since last asked (undoAvailableChanged / redoAvailableChanged, which
 //!   HwcNotificationBar's hwcFullPage listens to).
 //! - [`Stack::clear`] (stack::clear FUN_1408f2ee0).
+//! - [`Stack::mark`] and [`Stack::fold`] (FUN_140a4f2f0 / FUN_140a4f300, FUN_1408f3920
+//!   "stack::merge count="): the entries pushed since the mark, when two or more, become one
+//!   SceneMacroAction; an action the top entry absorbed adds no entry.
 //!
 //! Every call that ran an action reports it, so the caller can do what the stack's changed()
 //! does in the app: defer the page's store and thumbnail (onModifiedPageId, document-open.md 4).
@@ -34,25 +37,34 @@ pub trait Edit<T> {
     }
     /// A name for the log.
     fn name(&self) -> &'static str;
+    /// The action as Any, for a merge that needs the other action's own type.
+    fn as_any(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
 }
 
-/// Two actions undone and redone as one (pushAndMerge).
-struct Joined<T> {
-    first: Box<dyn Edit<T>>,
-    second: Box<dyn Edit<T>>,
+/// A SceneMacroAction: actions undone in reverse and redone in order as one entry (pushAndMerge,
+/// the fold). Its merge is its last action's (FUN_1408f2f90).
+struct Macro<T> {
+    items: Vec<Box<dyn Edit<T>>>,
 }
 
-impl<T> Edit<T> for Joined<T> {
+impl<T> Edit<T> for Macro<T> {
     fn redo(&mut self, t: &mut T) {
-        self.first.redo(t);
-        self.second.redo(t);
+        for a in &mut self.items {
+            a.redo(t);
+        }
     }
     fn undo(&mut self, t: &mut T) {
-        self.second.undo(t);
-        self.first.undo(t);
+        for a in self.items.iter_mut().rev() {
+            a.undo(t);
+        }
+    }
+    fn merge(&mut self, next: &mut Box<dyn Edit<T>>) -> bool {
+        self.items.last_mut().is_some_and(|a| a.merge(next))
     }
     fn name(&self) -> &'static str {
-        self.first.name()
+        "macro"
     }
 }
 
@@ -94,10 +106,24 @@ impl<T: 'static> Stack<T> {
         log::debug!("stack::pushAndMerge {}", action.name());
         action.redo(target);
         match self.undo.pop() {
-            Some(first) => self.undo.push(Box::new(Joined { first, second: action })),
+            Some(first) => self.undo.push(Box::new(Macro { items: vec![first, action] })),
             None => self.undo.push(action),
         }
         self.redo.clear();
+    }
+
+    /// FUN_140a4f2f0: the depth to fold back to.
+    pub fn mark(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// FUN_140a4f300 -> FUN_1408f3920: two or more entries pushed since `mark` become one.
+    pub fn fold(&mut self, mark: usize) {
+        if self.undo.len() >= mark + 2 {
+            log::debug!("stack::merge count={}", self.undo.len() - mark);
+            let items = self.undo.split_off(mark);
+            self.undo.push(Box::new(Macro { items }));
+        }
     }
 
     /// stack::undo. False when there is nothing to undo ("stack::undo, not available!").
@@ -191,6 +217,25 @@ mod tests {
         assert!(!s.undo(&mut v));
         assert!(v.is_empty());
         assert_eq!(s.take_changed(), Some((false, true)));
+    }
+
+    #[test]
+    fn fold_makes_one_entry() {
+        let mut s = Stack::new();
+        let mut v = Vec::new();
+        s.push(Box::new(Add(1)), &mut v);
+        let m = s.mark();
+        s.push(Box::new(Add(2)), &mut v);
+        s.push(Box::new(Add(3)), &mut v);
+        s.fold(m);
+        s.undo(&mut v);
+        assert_eq!(v, [1]);
+        // One new entry is left as it is.
+        let m = s.mark();
+        s.push(Box::new(Add(4)), &mut v);
+        s.fold(m);
+        s.undo(&mut v);
+        assert_eq!(v, [1]);
     }
 
     #[test]

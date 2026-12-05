@@ -1957,6 +1957,66 @@ async fn text_typed_in_text_mode_syncs_as_root_text() {
     assert!(items.iter().all(|i| i.id.unwrap().author == 2), "{items:?}");
 }
 
+/// Text undo and bold removal on the wire (docs/traces/text-mode.md D, root-text.md 2.2): an
+/// undone insert leaves its IDs deleted, a remove undone comes back under new IDs, and bold
+/// taken off the middle of a run leaves two fresh pairs. A second desktop reads the same CRDT
+/// items, text and formats back.
+#[tokio::test]
+async fn text_undo_and_bold_removal_sync_as_root_text() {
+    use rmclient::textedit::{CharStyle, Editor};
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-TUNDO", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-tundo", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("textundo-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (mut a, mut b) = (syncer("a"), syncer("b"));
+    let me = [7u8; 16];
+    let doc = "45454545-4545-4545-8545-454545454545";
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), br#"{"fileType":"notebook","formatVersion":1,"pageCount":1,"pages":["p1"]}"#.to_vec()),
+            (format!("{doc}.metadata"), meta("Notes", "DocumentType", "")),
+            (format!("{doc}/p1.rm"), rmclient::pageedit::blank_page(&[5u8; 16], "Layer 1")),
+        ],
+    );
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    let rm = format!("{doc}/p1.rm");
+
+    let mut ed = Editor::open_page(Some(&read(&a.library, &rm)), false, &me).unwrap();
+    assert!(ed.ensure_root());
+    ed.insert(0, "Hello", (false, false)).unwrap();
+    let mut extra = ed.insert(5, "!", (false, false)).unwrap();
+    ed.undo(&mut extra);
+    let mut cut = ed.remove(1, 3).unwrap();
+    ed.undo(&mut cut);
+    ed.toggle_char_style(0, 5, CharStyle::Bold).unwrap();
+    ed.toggle_char_style(1, 3, CharStyle::Bold).unwrap();
+    assert_eq!(String::from_utf16_lossy(&ed.units()), "Hello");
+    let bytes = ed.write_page().unwrap();
+    let lib = rmclient::pageedit::Library { dir: &a.library, author: me };
+    rmclient::pageedit::store_lines(&lib, doc, &[("p1".to_string(), bytes)]).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert!(o.files_uploaded >= 1 && o.hash_mismatches.is_empty(), "{o:?}");
+    let o = b.run(&user).await.unwrap();
+    assert!(o.conflicts.is_empty(), "{o:?}");
+
+    let back = Editor::open_page(Some(&read(&b.library, &rm)), false, &me).unwrap();
+    assert_eq!(String::from_utf16_lossy(&back.units()), "Hello");
+    assert_eq!(back.to_root(), ed.to_root());
+    let bold: Vec<bool> = (0..5).map(|k| back.doc().fmt(k).unwrap().0).collect();
+    assert_eq!(bold, [true, false, false, true, true]);
+    // The undone "!" stays as a deleted run; the re-inserted "el" took new IDs.
+    let items = back.to_root().text.unwrap().items.unwrap().items;
+    assert!(items.iter().any(|i| i.deleted_length == Some(1)), "{items:?}");
+}
+
 /// The page overview's Tag (PageOverview tagPopup.onAccepted -> setPageTags): the page tag goes
 /// up with the document's `.content` and another desktop reads it back on the same page, which
 /// is what its TagFilter and the card's tags show (library.rs tags_for_page).

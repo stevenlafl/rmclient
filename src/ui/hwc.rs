@@ -41,6 +41,9 @@ pub struct HwcBar {
     pub selection: bool,
     /// hwcFullPage.doneAndUndoStackCleared.
     pub undo_cleared: bool,
+    /// The selection's top-left in view pixels when the job started (the QML's rect, which
+    /// stays after the selection closes; selectionConversionFinished maps it at the finish).
+    pub origin: Option<egui::Pos2>,
 }
 
 /// HandwritingLanguageModel.languageWithRegion (FUN_140399e40): nine codes have a region name,
@@ -80,7 +83,7 @@ const ICON: u32 = 24;
 
 impl HwcBar {
     pub fn new(doc: &str, pages: Vec<usize>, lang: &str, tasks: usize, now: f64) -> HwcBar {
-        HwcBar { doc: doc.into(), pages, lang: lang.into(), tasks, started: now, state: State::Processing, finished_at: None, new_page: None, icon: None, selection: false, undo_cleared: false }
+        HwcBar { doc: doc.into(), pages, lang: lang.into(), tasks, started: now, state: State::Processing, finished_at: None, new_page: None, icon: None, selection: false, undo_cleared: false, origin: None }
     }
 
     pub fn finish(&mut self, state: State, now: f64) {

@@ -97,16 +97,34 @@ pub struct PageScene {
     parents: Vec<Id>,
     /// This computer's author index (scene +0x288).
     pub author: u16,
-    /// The tree clock's counter (tree +0xc8).
+    /// The tree clock's counter (tree +0xc8): the one counter every scene edit, text included,
+    /// takes its IDs from.
     pub clock: u64,
     uuids: HashMap<u16, [u8; 16]>,
+    /// The root text open for editing (SceneTextItem at scene +0x278), None when the page's
+    /// text cannot be edited (textedit refuses it). Text mode borrows it (lend_text).
+    pub text: Option<crate::textedit::Editor>,
 }
 
 impl PageScene {
     /// The page `bytes` as the worker holds it after loadPage and initPage, with `author` (the
     /// library's author UUID) registered.
     pub fn load(bytes: &[u8], author: &[u8; 16]) -> Result<PageScene> {
+        Self::load_held(bytes, author, false)
+    }
+
+    /// `load` for bytes that are either a page file (`held` false) or a scene this view holds
+    /// unstored, whose clock counts every tick it took (textedit::clock_counter).
+    pub fn load_held(bytes: &[u8], author: &[u8; 16], held: bool) -> Result<PageScene> {
         let f = File::read(bytes)?;
+        let floor = crate::textedit::clock_counter(&f, held);
+        let text = match crate::textedit::Editor::open_page(Some(bytes), held, author) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log::info!("root text not editable: {e:#}");
+                None
+            }
+        };
         let uuids: HashMap<u16, [u8; 16]> = f.authors().map(|a| (a.index, a.uuid)).collect();
         let mut rest = Vec::new();
         let mut by_parent: HashMap<Id, Vec<(Block, Item)>> = HashMap::new();
@@ -186,7 +204,10 @@ impl PageScene {
             }
             seqs.insert(*p, seq);
         }
-        let mut s = PageScene { rest, seqs, parents, author: 0, clock, uuids };
+        // The reader's raises (docs/traces/text-mode.md A.1): reset to 10, node LWW timestamps
+        // included, and for a held scene every tick it took.
+        let clock = clock.max(floor);
+        let mut s = PageScene { rest, seqs, parents, author: 0, clock, uuids, text };
         s.set_author(author);
         Ok(s)
     }
@@ -324,6 +345,43 @@ impl PageScene {
         id
     }
 
+    /// Text mode borrows the root text editor, with the scene's clock.
+    pub fn lend_text(&mut self) -> Option<crate::textedit::Editor> {
+        let mut t = self.text.take()?;
+        t.clock = Id { author: self.author, counter: self.clock };
+        Some(t)
+    }
+
+    /// The editor back, and the ticks it took into the scene's clock.
+    pub fn return_text(&mut self, t: crate::textedit::Editor) {
+        self.clock = self.clock.max(t.clock.counter);
+        self.text = Some(t);
+    }
+
+    /// `f` on the root text editor with the scene's clock (an undo or redo of a text action).
+    pub fn with_text<R>(&mut self, f: impl FnOnce(&mut crate::textedit::Editor) -> R) -> Option<R> {
+        let mut t = self.lend_text()?;
+        let r = f(&mut t);
+        self.return_text(t);
+        Some(r)
+    }
+
+    /// The RootText block the writer emits: the edited text's when it changed, else the one
+    /// read.
+    fn root_text_blocks(&self) -> Vec<Block> {
+        let read: Vec<Block> = self.rest.iter().filter(|b| matches!(b.body, BlockBody::RootText(_))).cloned().collect();
+        match &self.text {
+            Some(t) if t.edited && t.has_root() => {
+                let body = BlockBody::RootText(t.to_root());
+                match read.into_iter().next() {
+                    Some(b) => vec![Block { body, ..b }],
+                    None => vec![Block { tag: lines::tag::ROOT_TEXT, version: 1, min_version: 1, extra_header: Vec::new(), body }],
+                }
+            }
+            _ => read,
+        }
+    }
+
     /// The page file as the writer (FUN_140a094e0) emits this scene.
     pub fn write(&self) -> Vec<u8> {
         let uuid = |a: u16| self.uuid(a);
@@ -339,7 +397,7 @@ impl PageScene {
             _ => unreachable!(),
         });
         out.extend(moves.into_iter().cloned());
-        out.extend(self.rest.iter().filter(|b| matches!(b.body, BlockBody::RootText(_))).cloned());
+        out.extend(self.root_text_blocks());
         let mut nodes: Vec<&Block> = self.rest.iter().filter(|b| matches!(b.body, BlockBody::TreeNode(_))).collect();
         let node_id = |b: &Block| match &b.body {
             BlockBody::TreeNode(n) => n.id.unwrap_or_default(),
@@ -366,6 +424,15 @@ impl PageScene {
             lines::tag::SCENE_IMAGES_TABLE,
         ];
         out.extend(self.rest.iter().filter(|b| !known.contains(&b.tag) && !matches!(b.body, BlockBody::TreeMove(_) | BlockBody::TreeNode(_) | BlockBody::RootText(_))).cloned());
+        // FUN_1408a9050 before the write: textChars and textLines from the edited text.
+        if let Some((chars, n)) = self.text.as_ref().filter(|t| t.edited).and_then(|t| t.stats()) {
+            for b in &mut out {
+                if let BlockBody::PageStats(ps) = &mut b.body {
+                    ps.fields[2] = Some(chars);
+                    ps.fields[3] = Some(n);
+                }
+            }
+        }
         File { version_field: *b"6          ", blocks: out, leftovers: Vec::new(), truncated_tail: Vec::new() }.write()
     }
 
@@ -471,6 +538,49 @@ impl crate::undo::Edit<PageScene> for SwapItems {
     }
     fn name(&self) -> &'static str {
         self.name
+    }
+}
+
+/// A text action on the scene's stack (docs/traces/text-mode.md D). Text mode already made the
+/// edit, so the first redo does nothing; undo and later redos run the action's CRDT undo and
+/// redo on the scene's root text with the scene's clock.
+pub struct TextEdit {
+    pub action: crate::textedit::Action,
+    first: bool,
+}
+
+impl TextEdit {
+    pub fn new(action: crate::textedit::Action) -> TextEdit {
+        TextEdit { action, first: true }
+    }
+}
+
+impl crate::undo::Edit<PageScene> for TextEdit {
+    fn redo(&mut self, s: &mut PageScene) {
+        if std::mem::take(&mut self.first) {
+            return;
+        }
+        s.with_text(|t| t.redo(&mut self.action));
+    }
+    fn undo(&mut self, s: &mut PageScene) {
+        s.with_text(|t| t.undo(&mut self.action));
+    }
+    fn merge(&mut self, next: &mut Box<dyn crate::undo::Edit<PageScene>>) -> bool {
+        let Some(n) = next.as_any().and_then(|a| a.downcast_mut::<TextEdit>()) else { return false };
+        crate::textedit::merge(&mut self.action, &n.action)
+    }
+    fn name(&self) -> &'static str {
+        match self.action {
+            crate::textedit::Action::Insert { .. } => "insert text",
+            crate::textedit::Action::Remove { dir: Some(_), .. } => "remove char",
+            crate::textedit::Action::Remove { .. } => "remove text",
+            crate::textedit::Action::Paragraph { .. } => "paragraph format",
+            crate::textedit::Action::Format { .. } => "range format",
+            crate::textedit::Action::Group(_) => "macro",
+        }
+    }
+    fn as_any(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 }
 
