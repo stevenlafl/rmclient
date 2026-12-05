@@ -1525,6 +1525,13 @@ fn tag_icon(p: &egui::Painter, c: egui::Pos2, color: Color32) {
 /// a "+N" pill at the bottom right for the rest.
 fn thumbnail_tags(ui: &egui::Ui, cover: egui::Rect, tags: &[(String, i64)]) {
     let max = if cover.width() > 100.0 { 3 } else { 0 };
+    let names: Vec<&str> = tags.iter().map(|t| t.0.as_str()).collect();
+    thumbnail_tag_pills(ui, cover, &names, max);
+}
+
+/// ThumbnailTags with `max` pills (maxItems) over `cover`; the page overview's cards set 3
+/// (PageGridItem.qml:97-103).
+pub(super) fn thumbnail_tag_pills(ui: &egui::Ui, cover: egui::Rect, tags: &[&str], max: usize) {
     let shown = &tags[..tags.len().min(max)];
     let hidden = tags.len() - shown.len();
     let p = ui.painter();
@@ -1533,7 +1540,7 @@ fn thumbnail_tags(ui: &egui::Ui, cover: egui::Rect, tags: &[(String, i64)]) {
     let hidden_w = h * 1.3;
     let mut bottom = cover.bottom() - 10.0;
     // The Grid flows top to bottom and is anchored at the bottom: the first tag is the top one.
-    for (i, (t, _)) in shown.iter().enumerate().rev() {
+    for (i, t) in shown.iter().enumerate().rev() {
         let mut maxw = cover.width() - 20.0 + 5.0;
         if hidden > 0 && i == 2 {
             maxw -= hidden_w;
