@@ -199,6 +199,8 @@ fn html_escape(s: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VPath {
     pub color: u32,
+    /// A merged text highlight (4.3), which the PDF painter can turn into an annotation.
+    pub highlight: bool,
     pub darken: bool,
     pub kind: Style,
     /// Each run starts with a moveTo; no close.
@@ -265,6 +267,7 @@ pub fn vectorize(scene: &Scene) -> Vec<VPath> {
             };
             out.push(VPath {
                 color,
+                highlight: false,
                 darken,
                 kind: Style::Stroke { width: first.width as f64 * 0.25, cap, join },
                 runs: vec![p.iter().map(|q| (q.x as f64 + off.0, q.y as f64 + off.1)).collect()],
@@ -284,7 +287,7 @@ pub fn vectorize(scene: &Scene) -> Vec<VPath> {
                 && let Some(pic) = scene.images.get(&v.key)
             {
                 let m = [g[0], g[1], g[2], g[3], g[4] + off.0, g[5] + off.1];
-                out.push(VPath { color: 0, darken: false, kind: Style::Image { pic, m }, runs: Vec::new() });
+                out.push(VPath { color: 0, highlight: false, darken: false, kind: Style::Image { pic, m }, runs: Vec::new() });
             }
         }
         ItemValue::Glyph(g) => {
@@ -328,6 +331,7 @@ fn merge_highlights(mut h: Vec<(u32, [f64; 4])>) -> Vec<VPath> {
     by.into_iter()
         .map(|(c, rs)| VPath {
             color: over_white(c),
+            highlight: true,
             darken: true,
             kind: Style::Fill { even_odd: false },
             runs: rs.into_iter().map(|[l, t, r, b]| vec![(l, t), (r, t), (r, b), (l, b)]).collect(),
@@ -413,7 +417,7 @@ fn trace(scene: &Scene, colors: &HashMap<u32, bool>, is_direct: &dyn Fn(&Line, (
         if runs.is_empty() {
             continue;
         }
-        out.push(VPath { color: k, darken: colors[&k], kind: Style::Fill { even_odd: true }, runs });
+        out.push(VPath { color: k, highlight: false, darken: colors[&k], kind: Style::Fill { even_odd: true }, runs });
     }
     out
 }
@@ -616,8 +620,9 @@ impl PdfXf {
 }
 
 /// doExportDocument for PDF (section 1): the whole file's bytes. `keep_password` is the
-/// dialog's "Keep password protection" (FPDF_SaveAsCopy flags 2, else 3). Not done: the
-/// AnnotatePdfs branch (off by default), inserted images, the progress and abort.
+/// dialog's "Keep password protection" (FPDF_SaveAsCopy flags 2, else 3). The settings key
+/// `Experimental/AnnotatePdfs` (off unless set by hand) turns highlights into highlight
+/// annotations and, on PDF pages, wraps each path in a stamp annotation (1.3).
 /// APPROX: the PDF-based target drops every page and re-imports the kept ones in order where
 /// the app deletes only unwanted pages and re-imports out-of-order ones (same pages, same
 /// Info dictionary; the page objects are copies).
@@ -628,6 +633,8 @@ pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_pa
     anyhow::ensure!(!list.is_empty(), "no pages specified..");
     let b = crate::pdf::pdfium()?.bindings();
     let pw = doc.password.as_deref();
+    // Exporter +0x2a1, from Experimental/AnnotatePdfs (PlatformApp FUN_1400a14f0).
+    let annotate = crate::store::load_settings().annotate_pdfs.unwrap_or(false);
     // SAFETY: every document and page handle is closed on all paths below; the source bytes
     // outlive both documents loaded from them.
     unsafe {
@@ -749,10 +756,13 @@ pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_pa
                             b.FPDFPage_SetCropBox(pg, nl as f32, nb as f32, nr as f32, nt as f32);
                         }
                     }
+                    // +0x2a2: AnnotatePdfs on a PDF page (pageType 0).
+                    let stamp = annotate && src.is_some();
                     for vp in vectorize(sc) {
                         match &vp.kind {
                             Style::Image { pic, m } => add_image(b, target, pg, pic, m, &xf),
-                            _ => add_path(b, pg, &vp, &xf),
+                            _ if annotate && vp.highlight => add_highlight(b, pg, &vp, &xf),
+                            _ => add_path(b, pg, &vp, &xf, stamp),
                         }
                     }
                 }
@@ -877,11 +887,67 @@ unsafe fn add_template(
     }
 }
 
-unsafe fn add_path(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, pg: pdfium_render::prelude::FPDF_PAGE, p: &VPath, xf: &PdfXf) {
-    // SAFETY: pg is a loaded page; the object is handed to it by InsertObject.
+/// FUN_14059e640: a new annotation of `subtype` whose rect is the page's media box.
+unsafe fn media_box_annot(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, pg: pdfium_render::prelude::FPDF_PAGE, subtype: i32) -> pdfium_render::prelude::FPDF_ANNOTATION {
+    // SAFETY: pg is a loaded page.
     unsafe {
+        let annot = b.FPDFPage_CreateAnnot(pg, subtype);
+        if !annot.is_null() {
+            let (mut l, mut bt, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            b.FPDFPage_GetMediaBox(pg, &mut l, &mut bt, &mut r, &mut t);
+            let rect = pdfium_render::prelude::FS_RECTF { left: l, top: t, right: r, bottom: bt };
+            b.FPDFAnnot_SetRect(annot, &rect);
+        }
+        annot
+    }
+}
+
+/// The highlight slots with AnnotatePdfs on (FUN_14059d930, FUN_14059c930, FUN_14059f690): one
+/// highlight annotation (subtype 9) per colour, coloured with the style's colour, and each
+/// merged rectangle's corners appended as quad points (top-left, top-right, bottom-left,
+/// bottom-right through the page transform). On any page type. The SetColor arguments were
+/// read in the decompile only.
+unsafe fn add_highlight(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, pg: pdfium_render::prelude::FPDF_PAGE, p: &VPath, xf: &PdfXf) {
+    // SAFETY: pg is a loaded page; the annotation is closed before returning.
+    unsafe {
+        let annot = media_box_annot(b, pg, 9);
+        if annot.is_null() {
+            return;
+        }
+        let (r, g, bl, a) = ((p.color >> 16) & 0xff, (p.color >> 8) & 0xff, p.color & 0xff, p.color >> 24);
+        b.FPDFAnnot_SetColor(annot, 0, r, g, bl, a);
+        for run in &p.runs {
+            // Runs are (l, t), (r, t), (r, b), (l, b).
+            let [(l, t), (rr, _), (_, bt), ..] = run[..] else { continue };
+            let (tl, tr, bl2, br) = (xf.map(l, t), xf.map(rr, t), xf.map(l, bt), xf.map(rr, bt));
+            let q = pdfium_render::prelude::FS_QUADPOINTSF {
+                x1: tl.0 as f32,
+                y1: tl.1 as f32,
+                x2: tr.0 as f32,
+                y2: tr.1 as f32,
+                x3: bl2.0 as f32,
+                y3: bl2.1 as f32,
+                x4: br.0 as f32,
+                y4: br.1 as f32,
+            };
+            b.FPDFAnnot_AppendAttachmentPoints(annot, &q);
+        }
+        b.FPDFPage_CloseAnnot(annot);
+    }
+}
+
+/// beginPath FUN_14059d9f0 .. endPath FUN_14059f6d0. With `stamp` (+0x2a2) the path goes into a
+/// new stamp annotation (subtype 13) over the media box instead of the page content.
+unsafe fn add_path(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, pg: pdfium_render::prelude::FPDF_PAGE, p: &VPath, xf: &PdfXf, stamp: bool) {
+    // SAFETY: pg is a loaded page; the object is handed to it by InsertObject or to the
+    // annotation by AppendObject, and the annotation is closed.
+    unsafe {
+        let annot = if stamp { media_box_annot(b, pg, 13) } else { std::ptr::null_mut() };
         let obj = b.FPDFPageObj_CreateNewPath(0.0, 0.0);
         if obj.is_null() {
+            if !annot.is_null() {
+                b.FPDFPage_CloseAnnot(annot);
+            }
             return;
         }
         if p.darken {
@@ -913,7 +979,12 @@ unsafe fn add_path(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, pg: pd
                 }
             }
         }
-        b.FPDFPage_InsertObject(pg, obj);
+        if annot.is_null() {
+            b.FPDFPage_InsertObject(pg, obj);
+        } else {
+            b.FPDFAnnot_AppendObject(annot, obj);
+            b.FPDFPage_CloseAnnot(annot);
+        }
     }
 }
 
@@ -1157,6 +1228,68 @@ mod tests {
         // A selection keeps only the chosen pages.
         let out = pdf_document(&Doc::open(&dir, pd), false, Some(&[1]), false, &mut |_| true).unwrap();
         assert_eq!(inspect(&out).len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Each page's annotation subtypes and object count.
+    fn annots(bytes: &[u8]) -> Vec<(Vec<i32>, i32)> {
+        let b = crate::pdf::pdfium().unwrap().bindings();
+        unsafe {
+            let d = { let _g = crate::pdf::load_lock(); b.FPDF_LoadMemDocument(bytes, None) };
+            assert!(!d.is_null());
+            let v = (0..b.FPDF_GetPageCount(d))
+                .map(|i| {
+                    let p = b.FPDF_LoadPage(d, i);
+                    let t = (0..b.FPDFPage_GetAnnotCount(p))
+                        .map(|k| {
+                            let a = b.FPDFPage_GetAnnot(p, k);
+                            let s = b.FPDFAnnot_GetSubtype(a);
+                            b.FPDFPage_CloseAnnot(a);
+                            s
+                        })
+                        .collect();
+                    let n = b.FPDFPage_CountObjects(p);
+                    b.FPDF_ClosePage(p);
+                    (t, n)
+                })
+                .collect();
+            b.FPDF_CloseDocument(d);
+            v
+        }
+    }
+
+    /// Experimental/AnnotatePdfs: text highlights become one highlight annotation (9) per
+    /// colour on any page, and on a PDF page each ink path a stamp annotation (13) instead of
+    /// page content; a note page keeps its ink as content. Off, there are no annotations.
+    #[test]
+    fn annotate_pdfs_writes_highlights_and_ink_as_annotations() {
+        crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        let dir = std::env::temp_dir().join(format!("rmclient-annotate-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let pd = "33333333-3333-4333-8333-333333333333";
+        std::fs::create_dir_all(dir.join(pd)).unwrap();
+        std::fs::write(dir.join(format!("{pd}.pdf")), crate::pdf::tests::square_pdf()).unwrap();
+        std::fs::write(dir.join(format!("{pd}.content")), r#"{"fileType":"pdf","formatVersion":2,"cPages":{"pages":[{"id":"h","idx":{"timestamp":"1:2","value":"ba"},"redir":{"timestamp":"1:2","value":0}},{"id":"q","idx":{"timestamp":"1:2","value":"bb"},"redir":{"timestamp":"1:2","value":0}},{"id":"n","idx":{"timestamp":"1:2","value":"bc"},"redir":{"timestamp":"1:2","value":-1}}]}}"#).unwrap();
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/");
+        std::fs::copy(format!("{data}Wikipedia_highlighted_p1.rm"), dir.join(pd).join("h.rm")).unwrap();
+        std::fs::copy(format!("{data}Lines_v2.rm"), dir.join(pd).join("q.rm")).unwrap();
+        std::fs::copy(format!("{data}Lines_v2.rm"), dir.join(pd).join("n.rm")).unwrap();
+        let doc = Doc::open(&dir, pd);
+        let highlights = vectorize(doc.page(0).0.scene.as_ref().unwrap()).iter().filter(|p| p.highlight).count();
+        assert!(highlights > 0);
+        let ink = vectorize(doc.page(1).0.scene.as_ref().unwrap()).len();
+        let off = annots(&pdf_document(&doc, false, None, false, &mut |_| true).unwrap());
+        assert!(off.iter().all(|(t, _)| t.is_empty()), "{off:?}");
+        let mut s = crate::store::load_settings();
+        s.annotate_pdfs = Some(true);
+        crate::store::save_settings(&s).unwrap();
+        let on = annots(&pdf_document(&doc, false, None, false, &mut |_| true).unwrap());
+        s.annotate_pdfs = None;
+        crate::store::save_settings(&s).unwrap();
+        assert_eq!(on[0].0.iter().filter(|&&t| t == 9).count(), highlights, "{on:?}");
+        assert_eq!(on[1].0, vec![13; ink], "one stamp per path");
+        assert_eq!(on[1].1, 1, "only the PDF's square stays page content");
+        assert!(on[2].0.is_empty() && on[2].1 == off[2].1, "a note page keeps its ink as content");
         std::fs::remove_dir_all(&dir).ok();
     }
 

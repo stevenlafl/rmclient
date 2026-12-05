@@ -119,6 +119,11 @@ pub struct Settings {
     /// as `Onboarding/ClientEdit` (OnboardingState.qml; ui/onboarding.rs). Unset reads false.
     #[serde(rename = "Onboarding/ClientEdit", default, skip_serializing_if = "Option::is_none")]
     pub onboarding_client_edit: Option<bool>,
+    /// `Experimental/AnnotatePdfs` (PlatformApp FUN_1400a14f0 at 0x1400a179e, to the PDF
+    /// exporter +0x2a1): PDF export writes highlights and, on PDF pages, ink as annotations.
+    /// Unset (the default, an empty QVariant) is false; no UI sets it.
+    #[serde(rename = "Experimental/AnnotatePdfs", default, skip_serializing_if = "Option::is_none")]
+    pub annotate_pdfs: Option<bool>,
 }
 
 /// HandwritingLanguageModel::defaultCode (FUN_140399b80).
@@ -172,6 +177,7 @@ impl Default for Settings {
             hwc_language: None,
             whats_new_version_read: None,
             onboarding_client_edit: None,
+            annotate_pdfs: None,
         }
     }
 }
