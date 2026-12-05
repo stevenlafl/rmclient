@@ -89,6 +89,27 @@ pub struct Editor {
     /// The inline pictures loaded for the text's objects, by table key (FUN_140a3de80 gives
     /// each object its image format at load), so the layout sizes them (images.md 4).
     pub pictures: std::collections::HashMap<[u8; 16], std::sync::Arc<tiny_skia::Pixmap>>,
+    /// SceneCheckboxManager (scene +0x378), made with the root text (FUN_1408a61f0) and kept
+    /// up to date by the text's signals (docs/traces/text-mode.md B.4.6).
+    pub checkboxes: crate::checkbox::Manager,
+    /// The action stack's +0x48: set while stack::undo or stack::redo runs a step, when the
+    /// checkbox manager updates its records but pushes nothing and collects nothing.
+    in_stack: bool,
+    /// What the checkbox manager pushed while the current edit ran, in order (each already
+    /// applied): its pushes land on the stack under the action whose redo caused them.
+    nested: Vec<Upkeep>,
+}
+
+/// One push of the checkbox manager's own (B.4.6).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Upkeep {
+    /// A batch pushed at once from a signal handler (FUN_140986040, FUN_140985760,
+    /// FUN_140987eb0): stack::push.
+    Push(Action),
+    /// The pending map's batch at the stack's changed() (FUN_140982f50): stack::push (None
+    /// when its init found nothing to change and the push was rejected), then
+    /// FUN_1408f3920(stack, 2), which folds the top two entries either way.
+    Fold(Option<Action>),
 }
 
 /// The page around the root text.
@@ -165,7 +186,9 @@ impl Editor {
                 f.entries.clear();
             }
         }
-        Editor { nodes, formats, buckets, clock, base: Some(base), page: None, remap: Default::default(), edited: false, cursor_hint: None, pictures: Default::default() }
+        let mut ed = Editor { nodes, formats, buckets, clock, base: Some(base), page: None, remap: Default::default(), edited: false, cursor_hint: None, pictures: Default::default(), checkboxes: crate::checkbox::Manager::build(&[]), in_stack: false, nested: Vec::new() };
+        ed.checkboxes = crate::checkbox::Manager::build(&ed.paragraphs());
+        ed
     }
 
     /// The RootText the writer (FUN_14091ff90) emits: the nodes in list order, the format map
@@ -356,7 +379,21 @@ impl Editor {
         let loads = stats.unwrap_or(0);
         let mut ed = match &rt {
             Some(rt) => Editor::from_root(rt, &uuid, clock),
-            None => Editor { nodes: Vec::new(), formats: Vec::new(), buckets: 8, clock, base: None, page: None, remap: Default::default(), edited: false, cursor_hint: None, pictures: Default::default() },
+            None => Editor {
+                nodes: Vec::new(),
+                formats: Vec::new(),
+                buckets: 8,
+                clock,
+                base: None,
+                page: None,
+                remap: Default::default(),
+                edited: false,
+                cursor_hint: None,
+                pictures: Default::default(),
+                checkboxes: crate::checkbox::Manager::build(&[]),
+                in_stack: false,
+                nested: Vec::new(),
+            },
         };
         // Our UUID joins the table at its new index (getOrAdd) when the file lacks it.
         let mut file = file;
@@ -821,6 +858,9 @@ impl Editor {
 
     /// FUN_140a442c0 for one change: one tick always; FUN_140ab0910 writes the entry unless
     /// it is already set, or the new style is the default and the key reads as plain (code 0).
+    /// When the style changes, FUN_140ab0910 calls the text's paragraph callback (+0x2b8, the
+    /// change's position, param_6 = 1 from FUN_140a442c0), which reformats the block and emits
+    /// the paragraph-style signal the checkbox manager takes (on_styled).
     fn set_style(&mut self, key: Id, new: ParagraphStyle) -> (ParagraphStyle, Id) {
         let ts = self.tick();
         let cur = self.style_of(key);
@@ -831,6 +871,9 @@ impl Editor {
                 Some(f) => *f = e,
                 None => crate::content::msvc_insert(&mut self.formats, &mut self.buckets, e, key_hash),
             }
+        }
+        if cur != new {
+            self.on_styled(key, new);
         }
         (cur, ts)
     }
@@ -891,6 +934,7 @@ impl Editor {
         }
         let mode = self.page.as_ref().map_or(1, |p| p.mode);
         self.base = Some(empty_root(width_for_mode(mode)));
+        self.checkboxes = crate::checkbox::Manager::build(&[]);
         self.set_style(NONE, ParagraphStyle::TITLE);
         true
     }
@@ -914,8 +958,10 @@ impl Editor {
         }
         let (at, off) = self.insert_spot(pos, want);
         let (first, last) = self.take(units.len() as u64);
+        let count = units.len();
         let node = Node { id: first, left: NONE, right: NONE, len: units.len() as u64, deleted: false, code: 0, units, orig: None, tag: 0x0c };
         self.link(at, off, node);
+        self.on_inserted(pos, count);
         let ins = Action::Insert { pos, first, last, text: s.clone() };
         let n = s.encode_utf16().count();
         let d = self.doc();
@@ -1133,6 +1179,8 @@ impl Editor {
             i += 1;
         }
         self.edited = true;
+        // removeText calls the removed callback once, after the whole range (FUN_140ab8970).
+        self.on_removed(a, (b - a) - left);
         Some(Action::Remove { pos: a, pieces, formats, dir: None, back: None })
     }
 
@@ -1796,11 +1844,8 @@ impl Editor {
         let mut at = pos.min(self.len());
         if over > 0 {
             let before = self.len();
-            match self.insert(at, &"\n".repeat(over), (false, false)) {
-                Some(Action::Group(v)) => acts.extend(v),
-                Some(x) => acts.push(x),
-                None => {}
-            }
+            let r = self.insert(at, &"\n".repeat(over), (false, false));
+            self.stage(&mut acts, r);
             at += self.len() - before;
         }
         let paras: Vec<ClipPara> = paras
@@ -1829,11 +1874,8 @@ impl Editor {
         let mut at = pos.min(self.len());
         let push = |ed: &mut Editor, at: &mut usize, s: &str, fmt: (bool, bool), acts: &mut Vec<Action>| {
             let before = ed.len();
-            match ed.insert(*at, s, fmt) {
-                Some(Action::Group(v)) => acts.extend(v),
-                Some(x) => acts.push(x),
-                None => {}
-            }
+            let r = ed.insert(*at, s, fmt);
+            ed.stage(acts, r);
             *at += ed.len() - before;
         };
         let mut newline = false;
@@ -1849,7 +1891,8 @@ impl Editor {
                 push(self, &mut at, "\n", f, &mut acts);
             }
             if keep && self.paragraph_style_at(at) != p.style {
-                acts.extend(self.set_paragraph_style(at, at, p.style));
+                let r = self.set_paragraph_style(at, at, p.style);
+                self.stage(&mut acts, r);
             }
             for (t, code) in &p.frags {
                 let fmt = if keep { (code & CODE_BOLD != 0, code & CODE_ITALIC != 0) } else { cur };
@@ -1988,7 +2031,13 @@ impl Editor {
             if take < self.nodes[i].len {
                 self.split(i, take as usize);
             }
+            let live = self.nodes[i].live();
+            let at: usize = self.nodes[..i].iter().map(Node::live).sum();
             self.tombstone(i);
+            // Inferred: an ID delete reaches the text item as one removal per node.
+            if live > 0 {
+                self.on_removed(at, live);
+            }
             k += take;
         }
     }
@@ -2030,14 +2079,35 @@ impl Editor {
                 orig: if whole { orig.clone() } else { None },
                 tag: 0x0c,
             };
+            let live = node.live();
+            let id = node.id;
             self.link(at, 0, node);
+            // A marker has no character, so no signal.
+            if live > 0 {
+                let p = self.pos_of(id);
+                self.on_inserted(p, live);
+            }
             k += take;
         }
         self.edited = true;
     }
 
-    /// The action's undo (stack::undo calls it on the top entry).
+    /// The action's undo (stack::undo calls it on the top entry), with the stack's +0x48 set.
     pub fn undo(&mut self, a: &mut Action) {
+        self.in_stack = true;
+        self.undo_step(a);
+        self.in_stack = false;
+    }
+
+    /// The action's redo after an undo (its first redo is the edit that made it), with the
+    /// stack's +0x48 set.
+    pub fn redo(&mut self, a: &mut Action) {
+        self.in_stack = true;
+        self.redo_step(a);
+        self.in_stack = false;
+    }
+
+    fn undo_step(&mut self, a: &mut Action) {
         match a {
             // FUN_140a4aed0: the inserted IDs, through the remap, deleted.
             Action::Insert { first, last, .. } => {
@@ -2087,7 +2157,7 @@ impl Editor {
             Action::Format { added, removed, .. } => self.swap_markers(added, removed),
             Action::Group(v) => {
                 for x in v.iter_mut().rev() {
-                    self.undo(x);
+                    self.undo_step(x);
                 }
             }
             // FUN_140a4adf0: the object's ID through the remap (FUN_140abc2b0), deleted
@@ -2100,8 +2170,7 @@ impl Editor {
         }
     }
 
-    /// The action's redo after an undo (its first redo is the edit that made it).
-    pub fn redo(&mut self, a: &mut Action) {
+    fn redo_step(&mut self, a: &mut Action) {
         match a {
             // FUN_140a46f50, later redo: a new range for the text, each remapped piece of the
             // old range re-inserted after its old IDs, old -> new recorded.
@@ -2144,7 +2213,7 @@ impl Editor {
             Action::Format { added, removed, .. } => self.swap_markers(added, removed),
             Action::Group(v) => {
                 for x in v.iter_mut() {
-                    self.redo(x);
+                    self.redo_step(x);
                 }
             }
             // FUN_140a46990, later run: tick A, the old ID through the remap re-inserted under
@@ -2173,6 +2242,8 @@ impl Editor {
         let id = self.tick();
         let node = Node { id, left: NONE, right: NONE, len: 1, deleted: false, code: -1, units: vec![OBJECT], orig: Some(object_value(key)), tag: 0x0c };
         self.link(at, off, node);
+        // Inferred: the object reaches the text item as one inserted character.
+        self.on_inserted(pos, 1);
         log::debug!("Adding inline image {key} at idx {pos}");
         self.cursor_hint = Some(pos + 1);
         Some(Action::InlineImage { pos, id, key: key.to_owned() })
@@ -2216,7 +2287,122 @@ impl Editor {
     /// Every paragraph's start position and style, in text order (FUN_1409327f0(text, 0) and
     /// FUN_14093a330 per block, as the checkbox manager's FUN_140986bc0 walks them).
     pub fn paragraphs(&self) -> Vec<(usize, ParagraphStyle)> {
-        self.paragraph_starts(0, self.len()).into_iter().map(|p| (p, self.paragraph_style_at(p))).collect()
+        let mut out = vec![(0, self.style_of(NONE))];
+        let mut acc = 0;
+        for n in &self.nodes {
+            if n.deleted || Self::is_marker(n) {
+                continue;
+            }
+            if n.code == 0 {
+                for (k, &u) in n.units.iter().enumerate() {
+                    if u == u16::from(b'\n') {
+                        out.push((acc + k + 1, self.style_of(Id { author: n.id.author, counter: n.id.counter + k as u64 })));
+                    }
+                }
+            }
+            acc += n.units.len();
+        }
+        out
+    }
+
+    /// The text item's inserted signal (FUN_1408b45f0 from FUN_1409395b0, after the
+    /// QTextDocument took the text) to FUN_140987250 -> FUN_140989280(pos, +len). When the text
+    /// holds a newline and does not end the document, FUN_1409395b0 then also emits a
+    /// paragraph style for the block holding the text's end (the default style); no record can
+    /// sit there (the records after `pos` moved past it), so the handler does nothing with it
+    /// and it is not sent.
+    fn on_inserted(&mut self, pos: usize, len: usize) {
+        if self.checkboxes.recs.is_empty() {
+            return;
+        }
+        let paras = self.paragraphs();
+        let ch = self.checkboxes.shifted(pos as i32, len as i32, &paras);
+        self.manager_push(ch);
+    }
+
+    /// The removed signal (FUN_1408b4650 from FUN_140939af0) to FUN_1409872c0 ->
+    /// FUN_140989280(pos, -len). Before it, a removal that took a newline reformats the merged
+    /// block with the style its key has (FUN_140938e40); that block keeps its record and style,
+    /// so the handler leaves the records as they are and that signal is not sent.
+    fn on_removed(&mut self, pos: usize, len: usize) {
+        if self.checkboxes.recs.is_empty() {
+            return;
+        }
+        let paras = self.paragraphs();
+        let ch = self.checkboxes.shifted(pos as i32, -(len as i32), &paras);
+        self.manager_push(ch);
+    }
+
+    /// The paragraph-style signal (FUN_1408b0e30 from FUN_140932a10) to FUN_140987360 ->
+    /// FUN_140982d40, at the start of the block FUN_140938e40 finds for the key's position + 1
+    /// (FUN_140aad070; 0 for the first paragraph's key).
+    fn on_styled(&mut self, key: Id, style: ParagraphStyle) {
+        let pos = if key == NONE {
+            0
+        } else {
+            let units = self.units();
+            let p = (self.pos_of(key) + 1).min(units.len());
+            units[..p].iter().rposition(|&u| u == u16::from(b'\n')).map_or(0, |i| i + 1)
+        };
+        let paras = self.paragraphs();
+        let collect = !self.in_stack;
+        let ch = self.checkboxes.styled(pos as i32, style, &paras, collect);
+        self.manager_push(ch);
+    }
+
+    /// A batch the manager pushes at once (FUN_140986040 and the same code in FUN_140985760 and
+    /// FUN_140987eb0): only when the map has entries and the stack's +0x48 is clear. Its push
+    /// runs its redo now; a push the stack took emits changed(), when FUN_140982f50 flushes
+    /// the pending map.
+    fn manager_push(&mut self, ch: crate::checkbox::ChangeList) {
+        if ch.is_empty() || self.in_stack {
+            return;
+        }
+        let changes: Vec<(usize, ParagraphStyle)> = ch.into_iter().map(|(i, s)| (i.max(0) as usize, s)).collect();
+        if let Some(b) = self.batch_paragraph_action(&changes) {
+            self.nested.push(Upkeep::Push(b));
+            if let Some(f) = self.flush_pending() {
+                self.nested.push(f);
+            }
+        }
+    }
+
+    /// FUN_140982f50 on the stack's changed(): the pending map taken (a fresh one in its place)
+    /// and, with the stack's +0x48 clear, its batch pushed and the top two entries folded. None
+    /// when the map is empty.
+    pub fn flush_pending(&mut self) -> Option<Upkeep> {
+        let ch = self.checkboxes.take_pending()?;
+        if self.in_stack {
+            return None;
+        }
+        let changes: Vec<(usize, ParagraphStyle)> = ch.into_iter().map(|(i, s)| (i.max(0) as usize, s)).collect();
+        Some(Upkeep::Fold(self.batch_paragraph_action(&changes)))
+    }
+
+    /// What the checkbox manager pushed while the last edit ran, in order.
+    pub fn take_nested(&mut self) -> Vec<Upkeep> {
+        std::mem::take(&mut self.nested)
+    }
+
+    /// One edit's pushes flattened into a group that the caller folds into one entry (the
+    /// stack's mark and fold, or a macro): the manager's pushes made while it ran, the edit's
+    /// own actions, then the pending batch flushed at the push's changed(). Inside one entry the
+    /// manager's own folds change nothing about undo and redo, so they are left out.
+    pub fn stage(&mut self, acts: &mut Vec<Action>, a: Option<Action>) {
+        let Some(a) = a else { return };
+        for u in self.take_nested() {
+            match u {
+                Upkeep::Push(b) | Upkeep::Fold(Some(b)) => acts.push(b),
+                Upkeep::Fold(None) => {}
+            }
+        }
+        match a {
+            Action::Group(v) => acts.extend(v),
+            x => acts.push(x),
+        }
+        if let Some(Upkeep::Fold(Some(b))) = self.flush_pending() {
+            acts.push(b);
+        }
     }
 
     /// SceneTextBatchParagraphFormatAction (constructor FUN_140a415d0, init FUN_140a45540, redo
@@ -2243,12 +2429,11 @@ impl Editor {
     }
 
     /// toggleCheckboxByIndex(index) on the scene thread (FUN_140988a80): the checkbox manager's
-    /// records rebuilt from the text, the record at `index` (a paragraph start) toggled and
-    /// propagated (crate::checkbox), and the changes as one batch paragraph action, pushed as
-    /// one undo step. None for an index no checkbox starts at.
+    /// record at `index` (a paragraph start) toggled and propagated (crate::checkbox), and the
+    /// changes as one batch paragraph action, pushed as one undo step. None for an index no
+    /// checkbox starts at.
     pub fn toggle_checkbox(&mut self, index: i32) -> Option<Action> {
-        let records = crate::checkbox::records(&self.paragraphs());
-        let changes = crate::checkbox::toggle(&records, index);
+        let changes = self.checkboxes.toggle(index);
         let changes: Vec<(usize, ParagraphStyle)> = changes.into_iter().map(|(i, s)| (i as usize, s)).collect();
         self.batch_paragraph_action(&changes)
     }

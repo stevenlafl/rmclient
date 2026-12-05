@@ -32,6 +32,7 @@ pub mod sceneedit;
 pub mod undo;
 pub mod sync;
 pub mod text;
+pub mod textcursor;
 pub mod textedit;
 pub mod thumbs;
 pub mod toc;
