@@ -1545,6 +1545,7 @@ impl File {
 }
 
 pub mod merge;
+pub mod store;
 
 #[cfg(test)]
 mod tests;

@@ -2423,7 +2423,8 @@ impl App {
         let file = dir.join(id).join(format!("{page}.rm"));
         if !d.doc.pending.contains_key(&page) && !file.is_file() {
             let paper = paper.unwrap_or(crate::pageedit::DEFAULT_PAPER);
-            d.doc.pending.insert(page, crate::pageedit::blank_page_layout(&author, "Layer 1", paper, 1));
+            // The held scene (loads 0); the store writes it with loads 1 (lines::store).
+            d.doc.pending.insert(page, crate::pageedit::blank_scene_layout(&author, "Layer 1", paper, 1));
         } else if paper.is_some_and(|p| p != crate::pageedit::DEFAULT_PAPER) {
             // Not built: FUN_1408aa520 on a scene that already has content.
             log::warn!("setTemplateForPage: stamping paper size {paper:?} on a loaded page is not built");

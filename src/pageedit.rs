@@ -170,7 +170,7 @@ fn page_paper(lib: &Library, id: &str, index: usize, held: &Held) -> Option<(u32
 /// addPageWithTemplateAndPageSize with template Blank and an explicit paper size, as
 /// createNewAction and the handwriting conversion call it (doAddPage, page-edits.md 3.1).
 pub fn add_sized(lib: &Library, id: &str, pos: usize, paper: (u32, u32), held: &Held) -> Result<Added> {
-    add_page(lib, id, pos, held, &|author, mode| Ok(blank_page_layout(author, LAYER_1, paper, mode)))
+    add_page(lib, id, pos, held, &|author, mode| Ok(blank_scene_layout(author, LAYER_1, paper, mode)))
 }
 
 /// The handwriting conversion's add (DocumentView.qml hwcFullPage): the Blank page at `pos`,
@@ -249,7 +249,17 @@ pub fn store_lines(lib: &Library, id: &str, pages: &[(String, Vec<u8>)]) -> Resu
     let folder = d.folder(lib);
     std::fs::create_dir_all(&folder)?;
     let mut size = 0;
-    for (page, bytes) in pages {
+    for (page, held) in pages {
+        // storePage (FUN_1405a95e0) through writeSceneFileV6: the app's writer, which may refuse
+        // the page ("Failed to store lines {}"); its file is then left as it was.
+        let bytes = match crate::lines::store::store_bytes(held) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("Failed to store lines {page}: {e:#}");
+                continue;
+            }
+        };
+        let bytes = &bytes;
         crate::sync::write_atomic(&folder.join(format!("{}.rm", safe(page)?)), bytes)?;
         log::debug!("   page stored with size {}", bytes.len());
         size += bytes.len() as u64;
@@ -870,8 +880,21 @@ pub fn blank_page_sized(author: &[u8; 16], label: &str, paper: (u32, u32)) -> Ve
     blank_page_layout(author, label, paper, WORKER_MODE)
 }
 
-/// The blank page with preferredLayout = `mode` (doAddPage's FUN_1408aab00).
+/// The blank page with preferredLayout = `mode` (doAddPage's FUN_1408aab00), as storePage writes
+/// it: lines::store::write of blank_scene_layout (test a_new_scene_is_stored_as_the_traced_page).
 pub fn blank_page_layout(author: &[u8; 16], label: &str, paper: (u32, u32), mode: i32) -> Vec<u8> {
+    page_bytes(author, label, paper, mode, 1)
+}
+
+/// The same page as the scene holds it before its first store: PageStats loads 0 (the Scene
+/// constructor's counters, page-edits-open.md C), which the writer stores as 1. Pages held in
+/// memory (pageedit::Added, the document view's pending scenes) are in this form, and
+/// store_lines writes them through lines::store.
+pub fn blank_scene_layout(author: &[u8; 16], label: &str, paper: (u32, u32), mode: i32) -> Vec<u8> {
+    page_bytes(author, label, paper, mode, 0)
+}
+
+fn page_bytes(author: &[u8; 16], label: &str, paper: (u32, u32), mode: i32, loads: u32) -> Vec<u8> {
     fn h(s: &str) -> Vec<u8> {
         hex::decode(s.replace(' ', "")).expect("hex")
     }
@@ -886,7 +909,10 @@ pub fn blank_page_layout(author: &[u8; 16], label: &str, paper: (u32, u32), mode
     uuids.extend(h("0100"));
     block(&mut out, 0x09, 1, 1, &uuids);
     block(&mut out, 0x00, 1, 1, &h("1f0101 2100 3100"));
-    block(&mut out, 0x0a, 0, 1, &h("14 01000000 24 00000000 34 00000000 44 00000000 54 00000000"));
+    let mut stats = h("14");
+    stats.extend(loads.to_le_bytes());
+    stats.extend(h("24 00000000 34 00000000 44 00000000 54 00000000"));
+    block(&mut out, 0x0a, 0, 1, &stats);
     let sized = paper != DEFAULT_PAPER;
     let (w, hgt) = (paper.0 as f64, paper.1 as f64);
     let mut size = w.to_le_bytes().to_vec();
@@ -1031,6 +1057,20 @@ mod tests {
         // Our own reader takes it, with the author at index 1 and the layer label.
         let f = crate::lines::File::read(&b).unwrap();
         assert_eq!(f.write(), b);
+    }
+
+    /// storePage of a new scene: the app's writer turns the held blank scene (loads 0) into the
+    /// page page-edits-open.md C traces, byte for byte, for every size and layout mode.
+    #[test]
+    fn a_new_scene_is_stored_as_the_traced_page() {
+        let a = [0x11u8; 16];
+        for (paper, mode) in [(DEFAULT_PAPER, 1), (DEFAULT_PAPER, 0), (DEFAULT_PAPER, 2), ((954, 1696), 1)] {
+            let held = blank_scene_layout(&a, "Layer 1", paper, mode);
+            let stored = crate::lines::store::store_bytes(&held).unwrap();
+            assert_eq!(stored, blank_page_layout(&a, "Layer 1", paper, mode), "{paper:?} {mode}");
+            // ui flush_stores sends the held length with the page's lock; the store keeps it.
+            assert_eq!(stored.len(), held.len());
+        }
     }
 
     #[test]
@@ -1216,7 +1256,7 @@ mod tests {
         assert_eq!((a.current, a.bytes), (2, wide));
         // After A, whose file has no root text, the worker's mode 1 holds.
         let a = add(&lib, "D", 1, 0, &Held::new()).unwrap();
-        assert_eq!((a.current, a.bytes), (1, blank_page(&author, "Layer 1")));
+        assert_eq!((a.current, a.bytes), (1, blank_scene_layout(&author, "Layer 1", DEFAULT_PAPER, 1)));
     }
 
     #[test]
@@ -1226,10 +1266,10 @@ mod tests {
         // C is a 954 x 1696 page; adding with C as the reference stamps that size.
         std::fs::write(t.0.join("D").join("C.rm"), blank_page_sized(&author, "Layer 1", (954, 1696))).unwrap();
         let a = add(&lib, "D", 3, 2, &Held::new()).unwrap();
-        assert_eq!((a.current, a.bytes), (3, blank_page_sized(&author, "Layer 1", (954, 1696))));
+        assert_eq!((a.current, a.bytes), (3, blank_scene_layout(&author, "Layer 1", (954, 1696), 1)));
         // A reference page that does not load gives no size.
         let a = add(&lib, "D", 0, 0, &Held::new()).unwrap();
-        assert_eq!((a.current, a.bytes), (0, blank_page(&author, "Layer 1")));
+        assert_eq!((a.current, a.bytes), (0, blank_scene_layout(&author, "Layer 1", DEFAULT_PAPER, 1)));
     }
 
     /// The document view's Add page passes no reference page and, for a view opened from
@@ -1242,7 +1282,7 @@ mod tests {
         std::fs::write(t.0.join("D").join("B.rm"), blank_page_sized(&author, "Layer 1", (954, 1696))).unwrap();
         set_template(&lib, "D", 1, "Lines").unwrap();
         let a = add_sized(&lib, "D", 2, DEFAULT_PAPER, &Held::new()).unwrap();
-        assert_eq!((a.current, a.bytes), (2, blank_page(&author, "Layer 1")));
+        assert_eq!((a.current, a.bytes), (2, blank_scene_layout(&author, "Layer 1", DEFAULT_PAPER, 1)));
         assert_eq!(template_for_page(&lib, "D", 1), "Lines");
         assert_eq!(template_for_page(&lib, "D", 2), "Blank");
     }
@@ -1277,7 +1317,7 @@ mod tests {
         assert_eq!(l[1], a.page);
         // The add writes no scene: its store and upload list the page without a file.
         assert!(!t.0.join("D").join(format!("{}.rm", a.page)).exists());
-        assert_eq!(a.bytes, blank_page(&author, "Layer 1"));
+        assert_eq!(a.bytes, blank_scene_layout(&author, "Layer 1", DEFAULT_PAPER, 1));
         // .pagedata stays (page-edits.md 1.2).
         assert!(t.0.join("D.pagedata").exists());
         let m: Value = serde_json::from_slice(&std::fs::read(t.0.join("D.metadata")).unwrap()).unwrap();
@@ -1296,7 +1336,7 @@ mod tests {
         assert!(!t.0.join("D").join(format!("{}.rm", first.page)).exists());
         held.insert(first.page.clone(), first.bytes);
         let second = add(&lib, "D", 4, 3, &held).unwrap();
-        assert_eq!(second.bytes, blank_page_sized(&author, "Layer 1", (954, 1696)));
+        assert_eq!(second.bytes, blank_scene_layout(&author, "Layer 1", (954, 1696), 1));
         let conv = add_converted(&lib, "D", 5, DEFAULT_PAPER, &hello(), &Held::new()).unwrap();
         let wide = crate::hwc::apply::converted_page(&author, "Layer 1", DEFAULT_PAPER, 1, &hello()).unwrap();
         assert_eq!(conv.bytes, wide, "after a held page with no root text, mode 1");
@@ -1304,9 +1344,9 @@ mod tests {
         let w2 = crate::hwc::apply::converted_page(&author, "Layer 1", DEFAULT_PAPER, 2, &hello()).unwrap();
         held.insert(conv.page.clone(), w2);
         let after = add(&lib, "D", 6, 0, &held).unwrap();
-        assert_eq!(after.bytes, blank_page_layout(&author, "Layer 1", DEFAULT_PAPER, 2));
+        assert_eq!(after.bytes, blank_scene_layout(&author, "Layer 1", DEFAULT_PAPER, 2));
         let cold = add(&lib, "D", 7, 0, &Held::new()).unwrap();
-        assert_eq!(cold.bytes, blank_page(&author, "Layer 1"), "the same add reading only the disk");
+        assert_eq!(cold.bytes, blank_scene_layout(&author, "Layer 1", DEFAULT_PAPER, 1), "the same add reading only the disk");
     }
 
     /// The store set's flush: the scene goes to disk, then pageStored's lastModified and the
@@ -1320,8 +1360,10 @@ mod tests {
         assert!(content(&t.0)["cPages"]["pages"].as_array().unwrap().iter().all(|p| p.get("modifed").is_none()));
         std::thread::sleep(std::time::Duration::from_millis(2));
         let n = store_lines(&lib, "D", &[(a.page.clone(), a.bytes.clone())]).unwrap();
-        assert_eq!(n, a.bytes.len() as u64);
-        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", a.page))).unwrap(), a.bytes);
+        // The store writes the held scene through the app's writer (lines::store).
+        let stored = crate::lines::store::store_bytes(&a.bytes).unwrap();
+        assert_eq!(n, stored.len() as u64);
+        assert_eq!(std::fs::read(t.0.join("D").join(format!("{}.rm", a.page))).unwrap(), stored);
         let c = content(&t.0);
         let p = c["cPages"]["pages"].as_array().unwrap().iter().find(|p| p["id"] == a.page.as_str()).unwrap().clone();
         let m: Value = serde_json::from_slice(&std::fs::read(t.0.join("D.metadata")).unwrap()).unwrap();

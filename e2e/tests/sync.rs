@@ -1880,7 +1880,8 @@ async fn an_added_page_syncs_and_its_page_file_follows_the_store() {
     assert!(o.files_uploaded >= 1 && o.hash_mismatches.is_empty(), "{o:?}");
     let o = b.run(&user).await.unwrap();
     assert!(o.conflicts.is_empty(), "{o:?}");
-    assert_eq!(read(&b.library, &rm), added.bytes);
+    // Stored through the app's writer: the held scene with one more load (lines::store).
+    assert_eq!(read(&b.library, &rm), rmclient::lines::store::store_bytes(&added.bytes).unwrap());
     assert_eq!(live(&b.library), ["p1".to_string(), new.clone()]);
 
     // The page file went up only after the store, before that run's entry schema.
