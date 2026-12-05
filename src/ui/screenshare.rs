@@ -38,15 +38,26 @@ pub fn paint_picture(pic: &Picture, ui: &egui::Ui, win: Rect) {
     p.text(win.center(), Align2::CENTER_CENTER, CONNECTING, FontId::proportional(15.0), pal().dark);
     let (Some(tex), true) = (&pic.tex, pic.active) else { return };
     let [fw, fh] = tex.resolution().map(|v| v as f32);
+    let shown = shown_width(fw, fh);
     let dpr = ui.ctx().pixels_per_point().clamp(1.0, 2.0);
-    let size = item_size(win.size(), Vec2::new(fw, fh), pic.rotation, dpr);
+    let size = item_size(win.size(), Vec2::new(shown, fh), pic.rotation, dpr);
     let rect = Rect::from_center_size(win.center(), size);
     let angle = (-pic.rotation as f32).to_radians();
-    egui::Image::new((tex.id(), size)).rotate(angle, Vec2::splat(0.5)).paint_at(ui, rect);
+    let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(shown / fw, 1.0));
+    egui::Image::new((tex.id(), size)).uv(uv).rotate(angle, Vec2::splat(0.5)).paint_at(ui, rect);
     if let Some(c) = pic.cursor {
         let at = win.center() + cursor_offset(c, size, fh, pic.rotation);
         p.circle_filled(at, CURSOR_SIZE / dpr / 2.0, CURSOR);
     }
+}
+
+/// The framebuffer columns the tablet paints. UX-FIX(ScreenShare.qml updateSize): the app
+/// shows all of the framebuffer, and the Paper Pro Move's is 960 x 1696 for a 954 x 1696 panel,
+/// so its 6 unpainted columns show as a white strip on the right; we leave them out because
+/// they are never part of the tablet's screen (../tablet docs/screenshare-server.md 4: the
+/// chiappa device trees give display-width 954; the strip was seen live 2026-12-04).
+fn shown_width(fw: f32, fh: f32) -> f32 {
+    if (fw, fh) == (960.0, 1696.0) { 954.0 } else { fw }
 }
 
 /// ScreenShare.qml updateSize: the largest framebuffer-shaped box that fits the window once
@@ -107,6 +118,13 @@ mod tests {
     use super::*;
 
     const FB: Vec2 = Vec2::new(960.0, 1696.0);
+
+    #[test]
+    fn the_moves_padding_columns_are_left_out() {
+        assert_eq!(shown_width(960.0, 1696.0), 954.0);
+        assert_eq!(shown_width(1404.0, 1872.0), 1404.0, "other tablets show whole");
+        assert_eq!(shown_width(1620.0, 2160.0), 1620.0);
+    }
 
     #[test]
     fn portrait_fits_by_height() {
