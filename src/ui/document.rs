@@ -90,6 +90,10 @@ pub struct DocumentView {
     centred: bool,
     loaded: Option<(usize, scene::Page)>,
     load_error: Option<String>,
+    /// The Page::StatusCode a refused store left on each page (storeLinesForPageUnprotected
+    /// FUN_140570230): its scene stays held, PageErrorOverlay shows over it, and the store set
+    /// passes it by ("page {} not ready after update") until the page is loaded again.
+    pub page_status: std::collections::HashMap<String, crate::lines::store::PageStatus>,
     pub user_id: String,
     /// The PDF refused this view's password (or none): the shell locks the document.
     pub invalid_password: bool,
@@ -202,6 +206,7 @@ impl DocumentView {
             centred: false,
             loaded: None,
             load_error: None,
+            page_status: Default::default(),
             user_id: String::new(),
             invalid_password: false,
             tex: None,
@@ -359,6 +364,13 @@ impl DocumentView {
         if let Some(e) = self.editor.take() {
             self.stash.insert(e.page, (e.bytes, e.scene));
         }
+        // The new page's SceneView asks loadLinesForPage for it; loadLinesForPageUnprotected
+        // (FUN_140563d10) reloads a page whose status is neither Ready nor LoadError or
+        // VersionError into the scene it holds (FUN_140573830 keeps it), and initPage
+        // (FUN_140562980) sets Ready. Inferred: that the page change is what asks for the load.
+        if let Some((pid, _)) = self.doc.pages.get(n) {
+            self.page_status.remove(pid);
+        }
         self.current = n;
         self.label_until = now + PAGE_LABEL_MS;
         self.centred = false;
@@ -468,29 +480,32 @@ impl DocumentView {
             self.selection_frame(ui, &resp, &mut out, can_edit);
         }
         if let Some(e) = self.load_error.clone() {
-            self.error_overlay(ui, view, &e);
+            self.error_overlay(ui, view, ("Unable to view page", "Try restarting your application or contact support if the problem persists"), &e);
+        } else if let Some(st) = self.doc.pages.get(self.current).and_then(|(id, _)| self.page_status.get(id)) {
+            // PageErrorOverlay.qml findTitleText / findContentText; the status carries no
+            // details (an empty QString).
+            let text = match st {
+                crate::lines::store::PageStatus::TooLargeError => ("Stroke limit reached", "Please start a new page or erase something to make further changes"),
+                crate::lines::store::PageStatus::StorageError => ("Unable to save page", "Try restarting your application or contact support if the problem persists"),
+            };
+            self.error_overlay(ui, view, text, "");
         }
         self.page_label(ui, view, now);
         self.bits_overlay(ui, view, rect, now);
         out
     }
 
-    /// PageErrorOverlay.qml (document.md 4.2) for Page::StatusCode LoadError, the one status
-    /// rmclient produces: a .rm the reader refuses or a PDF page that fails to load. No
-    /// background fill. The diagnostics column is anchored bottom with NaN margins, so Qt
+    /// PageErrorOverlay.qml (document.md 4.2) with its title and text for the page's status:
+    /// LoadError (a .rm the reader refuses or a PDF page that fails to load), or the
+    /// TooLargeError and StorageError a refused store leaves. No background fill. The diagnostics column is anchored bottom with NaN margins, so Qt
     /// ignores the y and leaves it at the top of the overlay, over the title
     /// (docs/traces/qt-runtime.md row 5). Copied; moving it is a UX-FIX candidate for Steven
     /// (docs/app/document.md 12).
-    fn error_overlay(&self, ui: &egui::Ui, view: Rect, details: &str) {
+    fn error_overlay(&self, ui: &egui::Ui, view: Rect, (title, text): (&str, &str), details: &str) {
         let p = ui.painter();
         let w = view.width() - 2.0 * 18.0;
-        let title = p.layout("Unable to view page".into(), FontId::proportional(18.0), pal().ink, w);
-        let text = p.layout(
-            "Try restarting your application or contact support if the problem persists".into(),
-            FontId::proportional(15.0),
-            pal().ink,
-            w,
-        );
+        let title = p.layout(title.into(), FontId::proportional(18.0), pal().ink, w);
+        let text = p.layout(text.into(), FontId::proportional(15.0), pal().ink, w);
         let total = title.size().y + text.size().y;
         let mut y = view.center().y - total / 2.0;
         for g in [title, text] {

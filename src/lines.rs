@@ -638,6 +638,18 @@ pub struct Point {
 pub const MAX_POINTS: usize = 30000;
 
 impl Points {
+    /// The point count (the points vector's size, FUN_140b3e780).
+    pub fn len(&self) -> usize {
+        match self {
+            Points::V1(p) => p.len(),
+            Points::V2(p) => p.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Points as the app holds them: version 1 converted to version 2 on read (FUN_140a20dd0:
     /// speed and width times 4, direction times 255 / 2π, pressure times 255, each `roundf`
     /// then `(int)` then narrowed, so out of range values wrap rather than clamp).
@@ -1645,6 +1657,15 @@ impl ImageValue {
         });
         w
     }
+}
+
+/// An image value's field 1, the LWW key: its change ID and the 16 key bytes.
+pub fn image_key(bytes: &[u8]) -> Result<(Id, [u8; 16])> {
+    let mut r = Rd::new(bytes, 0, bytes.len(), Default::default());
+    let mut lww = r.sub(1)?.context("image value has no key")?;
+    let ts = Id::read(&mut lww, 1)?.unwrap_or_default();
+    let mut k = lww.sub(2)?.context("image key has no value")?;
+    Ok((ts, k.take(16)?.try_into()?))
 }
 
 /// An image value's IDs (reader FUN_1409a1b20): field 1's change ID (+0x58), field 2 (+0xd0)

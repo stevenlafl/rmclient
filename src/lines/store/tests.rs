@@ -422,6 +422,159 @@ fn left_out_fields_take_the_app_defaults() {
     assert_eq!((g.start, g.length, g.color, g.argb), (Some(u32::MAX), Some(u32::MAX), Some(0), Some(0xff000000)));
     assert_eq!(g.text.map(|t| t.v.bytes), Some(vec![]));
     assert_eq!(value(&out, 18), Some(ItemValue::Group(Group { node_id: Some(Id::default()) })));
-    // A fixed point: storing it again changes only the loads.
+    // Read again, the constructed line is a ClearPage (tool 9) line, which the reader deletes
+    // (node_items); from then on storing changes only the loads.
+    let again = write(&File::read(&out).unwrap()).unwrap();
+    let f16 = File::read(&again).unwrap();
+    let (b, i) = f16.items().find(|(_, i)| i.id.map(|x| x.counter) == Some(16)).unwrap();
+    assert_eq!((b.tag, b.version, i.deleted_length, i.value.is_none()), (tag::LINE_ITEM, 2, Some(1), true));
+    assert_eq!(write(&File::read(&again).unwrap()).unwrap(), with_loads(&again, 3));
+}
+
+/// A line item of layer 0:11 with `n` points of tool `tool`, ID 1:`id` after 1:`left`.
+fn line_block(id: u64, left: u64, tool: u32, n: usize, deleted: u32) -> Block {
+    let p = Point { x: 1.0, y: 2.0, speed: 3, width: 4, direction: 5, pressure: 6 };
+    let line = Line {
+        tool: Some(tool),
+        color: Some(0),
+        thickness_scale: Some(1.0),
+        starting_length: Some(0.0),
+        points: Some(Sub { v: Points::V2(vec![p; n]), extra: vec![] }),
+        last_change_id: Some(Id { author: 1, counter: id }),
+        move_id: None,
+        argb: None,
+        source_id: None,
+    };
+    let item = Item {
+        parent: Some(Id { author: 0, counter: 11 }),
+        id: Some(Id { author: 1, counter: id }),
+        left: Some(Id { author: if left == 0 { 0 } else { 1 }, counter: left }),
+        right: Some(Id::default()),
+        deleted_length: Some(deleted),
+        value: (deleted == 0).then(|| Sub { v: ItemValue::Line(line), extra: vec![] }),
+        extra: vec![],
+    };
+    Block { tag: tag::LINE_ITEM, version: 2, min_version: 2, extra_header: vec![], body: BlockBody::Item(item) }
+}
+
+fn blank() -> File {
+    File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404, 1872), 1)).unwrap()
+}
+
+/// writeSceneFileV6's point limit (FUN_1405b9d80): the live lines' points summed over the
+/// nodes; at the limit the page is refused before anything is written, below it the page is
+/// stored. Deleted lines, and lines of a tool the reader deletes (tool 8 here), do not count.
+/// At the app's own limit (0x724924) the message is the app's.
+#[test]
+fn too_many_points_refuse_the_page() {
+    let mut f = blank();
+    f.blocks.push(line_block(20, 0, 2, 4, 0));
+    f.blocks.push(line_block(21, 20, 2, 5, 0));
+    assert_eq!(write_limits(&f, BUFFER, ROOT_MAX, 9), Err(Refused::TooManyPoints(9)));
+    assert!(write_limits(&f, BUFFER, ROOT_MAX, 10).is_ok());
+    // A deleted line and a tool 8 (EraseSection) line add nothing.
+    f.blocks.push(line_block(22, 21, 2, 0, 1));
+    f.blocks.push(line_block(23, 22, 8, 7, 0));
+    assert!(write_limits(&f, BUFFER, ROOT_MAX, 10).is_ok());
+    assert_eq!(Refused::TooManyPoints(9).status(), PageStatus::TooLargeError);
+    assert_eq!(Refused::RootOverflow(1).status(), PageStatus::StorageError);
+    assert_eq!(Refused::TooManyPoints(0x724924).to_string(), "Too many points in total for: 7489828 >= 7489828");
+}
+
+/// Lines of tools 8 to 11 and 22 are deleted as the reader integrates them (FUN_1408cab80 ->
+/// FUN_1408c5630 -> FUN_1408ce450) and go out as deleted items of their block's type, joined
+/// with a deleted run after them (the line's item takes it in) or before them (taken into it,
+/// FUN_1408c3e60). Byte for byte: 1:20 live; 1:21 tool 9 then 1:22 deleted (joined into 1:21,
+/// length 2); 1:23 live; a tombstone 1:24 then 1:25 tool 22 (joined into 1:24, length 2, tag
+/// 0x08); 1:26 tool 10 after 1:20, which lands between live items, so nothing joins.
+#[test]
+fn tool_lines_are_stored_deleted_and_joined() {
+    let mut f = blank();
+    f.blocks.push(line_block(20, 0, 2, 1, 0));
+    f.blocks.push(line_block(21, 20, 9, 1, 0));
+    f.blocks.push(line_block(22, 21, 2, 0, 1));
+    f.blocks.push(line_block(23, 22, 2, 1, 0));
+    let mut t = line_block(24, 23, 2, 0, 1);
+    t.tag = tag::TOMBSTONE_ITEM;
+    (t.version, t.min_version) = (1, 1);
+    f.blocks.push(t);
+    f.blocks.push(line_block(25, 24, 22, 1, 0));
+    f.blocks.push(line_block(26, 20, 10, 1, 0));
+    let out = write(&f).unwrap();
+    let items: Vec<(u8, u8, String)> = blocks(&out).into_iter().filter(|b| matches!(b.0, 0x05 | 0x08)).map(|b| (b.0, b.1, hex::encode(&b.3))).collect();
+    let live = |id: u8, left: u8| {
+        let mut w = Wr::default();
+        write_item(&mut w, &match line_block(u64::from(id), u64::from(left), 2, 1, 0).body {
+            BlockBody::Item(i) => i,
+            _ => unreachable!(),
+        }, 3);
+        hex::encode(&w.v)
+    };
+    assert_eq!(
+        items,
+        [
+            (0x05, 2, live(20, 0)),
+            // 1:21, deleted, length 2, no value: parent 0:11, id 1:21, left 1:20, right 0:0.
+            (0x05, 2, "1f000b2f01153f01144f00005402000000".to_string()),
+            (0x05, 2, live(23, 22)),
+            (0x08, 1, "1f000b2f01183f01174f00005402000000".to_string()),
+            (0x05, 2, "1f000b2f011a3f01144f00005401000000".to_string()),
+        ]
+    );
+    // Stored again, nothing changes but the loads.
     assert_eq!(write(&File::read(&out).unwrap()).unwrap(), with_loads(&out, 2));
+}
+
+/// An image whose geometry the reader refuses (three vertices here) goes out as the item the
+/// app kept: field 1 as read, field 2 0:0, four vertices at (0, 0) with the fixed u, v, the
+/// fixed indices, no field 5 and no kept bytes (images.md 1.2). A good image keeps its bytes.
+#[test]
+fn an_image_with_failed_geometry_is_stored_as_the_app_holds_it() {
+    let key = [9u8; 16];
+    let ts = Id { author: 1, counter: 30 };
+    let good = crate::images::placed(key, (100.0, 100.0), 40.0, 20.0, 0.0);
+    let mut bad = good.clone();
+    bad.verts.pop();
+    let mut raw = bad.write_moved(ts, Id { author: 1, counter: 31 }, Some(Id { author: 1, counter: 7 }));
+    raw.extend([0x6c, 0, 0, 0, 0]);
+    let item = |bytes: Vec<u8>| Item {
+        parent: Some(Id { author: 0, counter: 11 }),
+        id: Some(Id { author: 1, counter: 32 }),
+        left: Some(Id::default()),
+        right: Some(Id::default()),
+        deleted_length: Some(0),
+        value: Some(Sub { v: ItemValue::Raw { kind: 7, bytes }, extra: vec![] }),
+        extra: vec![],
+    };
+    let value_of = |out: &[u8]| match File::read(out).unwrap().items().find(|(b, _)| b.tag == tag::IMAGE_ITEM).unwrap().1.value.clone().unwrap().v {
+        ItemValue::Raw { bytes, .. } => bytes,
+        _ => unreachable!(),
+    };
+    let mut f = blank();
+    f.blocks.push(Block { tag: tag::IMAGE_ITEM, version: 2, min_version: 2, extra_header: vec![], body: BlockBody::Item(item(raw)) });
+    let got = value_of(&write(&f).unwrap());
+    let mut want = Wr::default();
+    want.sub(1, |w| {
+        ts.write(w, 1);
+        w.sub(2, |w| w.bytes(&key));
+    });
+    Id::default().write(&mut want, 2);
+    want.sub(3, |w| {
+        w.varint(16);
+        for uv in [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+            [0.0, 0.0, uv[0], uv[1]].iter().for_each(|x| w.f32(*x));
+        }
+    });
+    want.sub(4, |w| {
+        w.varint(6);
+        [0u32, 1, 2, 2, 3, 0].iter().for_each(|x| w.u32(*x));
+    });
+    assert_eq!(hex::encode(&got), hex::encode(&want.v));
+    // Read back, it passes every check with a zero transform; a good image keeps its bytes.
+    let v = ImageValue::read(&got).unwrap();
+    assert!(crate::images::geometry(&v).is_ok());
+    let fine = good.write(ts, Id { author: 1, counter: 31 });
+    let mut f = blank();
+    f.blocks.push(Block { tag: tag::IMAGE_ITEM, version: 2, min_version: 2, extra_header: vec![], body: BlockBody::Item(item(fine.clone())) });
+    assert_eq!(value_of(&write(&f).unwrap()), fine);
 }

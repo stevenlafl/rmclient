@@ -2306,6 +2306,89 @@ async fn a_version_5_page_edited_on_a_desktop_syncs_as_version_6() {
     std::fs::remove_dir_all(&tmp).ok();
 }
 
+/// A tablet page holding a ClearPage (tool 9) line, edited on a desktop: the reader deletes
+/// such a line as it integrates it (crdt-sequence.md 1), so the store writes it as a deleted
+/// line item (tag 0x05, no value) that has taken in the deleted run after it, and a second
+/// desktop gets that page. The pen line before it stays live.
+#[tokio::test]
+async fn a_tool_line_from_the_tablet_is_stored_deleted_and_joined() {
+    use rmclient::lines::{Block, BlockBody, File, Id, Item, ItemValue, Line, Point, Points, Sub, tag};
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-TOOL", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-tool", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("toolline-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (mut a, mut b) = (syncer("a"), syncer("b"));
+    let tablet = [3u8; 16];
+    let author = [7u8; 16];
+    let doc = "66666666-6666-4666-8666-666666666666";
+    let id = |c| Id { author: 1, counter: c };
+    let line = |c: u64, left: u64, tool: u32, deleted: u32| {
+        let l = Line {
+            tool: Some(tool),
+            color: Some(0),
+            thickness_scale: Some(1.0),
+            starting_length: Some(0.0),
+            points: Some(Sub { v: Points::V2(vec![Point { x: 1.0, y: 2.0, speed: 3, width: 4, direction: 5, pressure: 6 }; 2]), extra: vec![] }),
+            last_change_id: Some(id(c)),
+            move_id: None,
+            argb: None,
+            source_id: None,
+        };
+        let item = Item {
+            parent: Some(Id { author: 0, counter: 11 }),
+            id: Some(id(c)),
+            left: Some(if left == 0 { Id::default() } else { id(left) }),
+            right: Some(Id::default()),
+            deleted_length: Some(deleted),
+            value: (deleted == 0).then(|| Sub { v: ItemValue::Line(l), extra: vec![] }),
+            extra: vec![],
+        };
+        Block { tag: tag::LINE_ITEM, version: 2, min_version: 2, extra_header: vec![], body: BlockBody::Item(item) }
+    };
+    let mut f = File::read(&rmclient::pageedit::blank_scene_layout(&tablet, "Layer 1", rmclient::pageedit::DEFAULT_PAPER, 1)).unwrap();
+    f.blocks.push(line(20, 0, 2, 0));
+    f.blocks.push(line(21, 20, 9, 0));
+    f.blocks.push(line(22, 21, 2, 1));
+    let page = f.write();
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), br#"{"fileType":"notebook","formatVersion":1,"pageCount":1,"pages":["p1"]}"#.to_vec()),
+            (format!("{doc}.metadata"), meta("Tool line", "DocumentType", "")),
+            (format!("{doc}/p1.rm"), page.clone()),
+        ],
+    );
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    let rm = format!("{doc}/p1.rm");
+    assert_eq!(read(&a.library, &rm), page);
+
+    let mut held = rmclient::layers::Page::open(&page, &author, false).unwrap();
+    assert!(held.add_layer());
+    let bytes = held.bytes();
+    let dir = a.library.clone();
+    let lib = rmclient::pageedit::Library { dir: &dir, author };
+    let stored = rmclient::pageedit::store_lines(&lib, doc, &[("p1".into(), bytes.clone())]).unwrap();
+    assert!(stored.refused.is_empty());
+    let o = a.run(&user).await.unwrap();
+    assert!(o.files_uploaded >= 1 && o.hash_mismatches.is_empty() && o.conflicts.is_empty(), "{o:?}");
+    let o = b.run(&user).await.unwrap();
+    assert!(o.conflicts.is_empty(), "{o:?}");
+
+    let got = read(&b.library, &rm);
+    assert_eq!(got, rmclient::lines::store::store_bytes(&bytes).unwrap());
+    let f = File::read(&got).unwrap();
+    let items: Vec<(u8, Option<Id>, Option<u32>, bool)> = f.items().filter(|(_, i)| i.parent == Some(Id { author: 0, counter: 11 })).map(|(bl, i)| (bl.tag, i.id, i.deleted_length, i.value.is_some())).collect();
+    assert_eq!(items, [(tag::LINE_ITEM, Some(id(20)), Some(0), true), (tag::LINE_ITEM, Some(id(21)), Some(2), false)]);
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
 /// The layers foldout's edits on a page the tablet wrote (Normal_A_stroke_2_layers_v3.3.2, two
 /// layers): a new layer, renamed, the bottom one hidden, the new one moved down, then the
 /// second one merged into the first. The held scene is stored and synced; a second desktop

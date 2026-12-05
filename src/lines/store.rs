@@ -18,12 +18,20 @@ use super::*;
 pub const BUFFER: usize = 0x100000;
 /// Its fourth: the most RootText may take before the whole write fails.
 pub const ROOT_MAX: usize = 0x6400000;
+/// writeSceneFileV6's limit on the points of a page's live lines, summed over every node: at
+/// this many the page is refused before anything is written (FUN_1405b9d80, `0x724923 <`).
+pub const POINTS_MAX: u64 = crate::lines_legacy::MAX_PAGE_POINTS;
 
-/// Why writeSceneFileV6 returned 2 (failed): storePage then logs "Failed to store lines" and the
-/// page's file is left as it was (FUN_1405a9080 writes a temporary file and renames it over the
-/// page only on success).
+/// Why writeSceneFileV6 failed: storePage then logs "Failed to store lines" and the page's file
+/// is left as it was (FUN_1405a9080 writes a temporary file and renames it over the page only on
+/// success). It returns 1 for too many points and 2 for the rest; storePage (FUN_1405a95e0)
+/// turns 1 into 2 and 2 into 1, and storeLinesForPageUnprotected (FUN_140570230) gives the page
+/// the status `(result == 2) + 5` (`status`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Refused {
+    /// "Too many points in total for: {} >= {}": the live lines' points reached POINTS_MAX
+    /// (the running sum when they did).
+    TooManyPoints(u64),
     /// "Failed to write root document in {} bytes (maximum allowed {} bytes)".
     RootTooLarge(usize),
     /// "Failed to write root document in {} bytes": the serialiser was in error state 2 after
@@ -37,6 +45,7 @@ pub enum Refused {
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Refused::TooManyPoints(n) => write!(f, "Too many points in total for: {n} >= {POINTS_MAX}"),
             Refused::RootTooLarge(n) => write!(f, "Failed to write root document in {n} bytes (maximum allowed {ROOT_MAX} bytes)"),
             Refused::RootOverflow(n) => write!(f, "Failed to write root document in {n} bytes"),
             Refused::UnknownItem(k) => write!(f, "Attempt to write an item of unknown type ({k})"),
@@ -45,6 +54,25 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+impl Refused {
+    /// The Page::StatusCode storeLinesForPageUnprotected gives the page: TooLargeError for too
+    /// many points, StorageError for any other refusal.
+    pub fn status(&self) -> PageStatus {
+        match self {
+            Refused::TooManyPoints(_) => PageStatus::TooLargeError,
+            _ => PageStatus::StorageError,
+        }
+    }
+}
+
+/// The Page::StatusCode values a refused store sets (document-open.md 5, moc enum
+/// Page::StatusCode). The page's scene stays held, and PageErrorOverlay.qml shows over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageStatus {
+    StorageError = 5,
+    TooLargeError = 6,
+}
 
 /// writeSceneFileV6 with the app's limits.
 pub fn write(f: &File) -> std::result::Result<Vec<u8>, Refused> {
@@ -59,16 +87,11 @@ pub fn store_bytes(held: &[u8]) -> Result<Vec<u8>> {
 
 /// The writer with its two size arguments, for tests.
 pub fn write_with(f: &File, buffer: usize, root_max: usize) -> std::result::Result<Vec<u8>, Refused> {
-    let mut out = b"reMarkable .lines file, version=6          ".to_vec();
-    let mut w = Wr { cap: Some(buffer), ..Wr::default() };
-    // Each block: the header FUN_140a78ca0(tag, version, minVersion, extra 0, position), then
-    // the buffer up to its position; the position goes back to 0, the error state stays.
-    let emit = |out: &mut Vec<u8>, w: &mut Wr, tag: u8, version: u8, min: u8| {
-        out.extend((w.v.len() as u32).to_le_bytes());
-        out.extend([0, min, version, tag]);
-        out.append(&mut w.v);
-    };
+    write_limits(f, buffer, root_max, POINTS_MAX)
+}
 
+/// The writer with its size arguments and the point limit, for tests.
+pub fn write_limits(f: &File, buffer: usize, root_max: usize, points_max: u64) -> std::result::Result<Vec<u8>, Refused> {
     // Uuid2Index (lines 175-190): the scene's author table, count then one sub-block each.
     let authors: Vec<([u8; 16], u16)> = match f.blocks.iter().find_map(|b| match &b.body {
         BlockBody::Authors(a) => Some(a),
@@ -77,6 +100,48 @@ pub fn write_with(f: &File, buffer: usize, root_max: usize) -> std::result::Resu
         Some(a) => a.entries.iter().map(|e| (e.uuid, e.index)).collect(),
         // "File missing uuidmap": the scene holds the twenty built-in authors (FUN_140a96db0).
         None => crate::content::DEFAULT_AUTHORS.iter().enumerate().map(|(i, s)| (*uuid::Uuid::parse_str(s).expect("uuid").as_bytes(), i as u16 + 1)).collect(),
+    };
+    let uuid_of = |a: u16| authors.iter().find(|x| x.1 == a).map_or([0; 16], |x| x.0);
+    // FUN_140a98550: counter first, then the author's UUID (QUuid order, inferred to be the
+    // bytes in string order).
+    let key = |i: Option<Id>| {
+        let i = i.unwrap_or_default();
+        (i.counter, uuid_of(i.author))
+    };
+    let root = Id { author: 0, counter: 1 };
+    let mut nodes: Vec<(&Block, &TreeNode)> = f
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.body {
+            BlockBody::TreeNode(n) => Some((b, n)),
+            _ => None,
+        })
+        .collect();
+    nodes.sort_by_key(|(_, n)| (n.id != Some(root), key(n.id)));
+    let items = node_items(f, &nodes, &uuid_of, &key);
+
+    // FUN_1405b9d80 before the header: node by node, the live items of kind 3 (FUN_1408c7e50
+    // with type 3), their points summed (FUN_140b3e780, the count held in memory, so the lines
+    // node_items deleted do not count); at points_max the page is refused, nothing written.
+    let mut total = 0u64;
+    for it in &items {
+        if let (0, Some(Sub { v: ItemValue::Line(l), .. })) = (it.item.deleted_length.unwrap_or(0), &it.item.value) {
+            total += l.points.as_ref().map_or(0, |p| p.v.len()) as u64;
+            if total >= points_max {
+                log::warn!("Too many points in total for: {total} >= {points_max}");
+                return Err(Refused::TooManyPoints(total));
+            }
+        }
+    }
+
+    let mut out = b"reMarkable .lines file, version=6          ".to_vec();
+    let mut w = Wr { cap: Some(buffer), ..Wr::default() };
+    // Each block: the header FUN_140a78ca0(tag, version, minVersion, extra 0, position), then
+    // the buffer up to its position; the position goes back to 0, the error state stays.
+    let emit = |out: &mut Vec<u8>, w: &mut Wr, tag: u8, version: u8, min: u8| {
+        out.extend((w.v.len() as u32).to_le_bytes());
+        out.extend([0, min, version, tag]);
+        out.append(&mut w.v);
     };
     w.varint(authors.len() as u64);
     for (u, i) in &authors {
@@ -88,13 +153,6 @@ pub fn write_with(f: &File, buffer: usize, root_max: usize) -> std::result::Resu
         });
     }
     emit(&mut out, &mut w, tag::UUID2INDEX, 1, 1);
-    let uuid_of = |a: u16| authors.iter().find(|x| x.1 == a).map_or([0; 16], |x| x.0);
-    // FUN_140a98550: counter first, then the author's UUID (QUuid order, inferred to be the
-    // bytes in string order).
-    let key = |i: Option<Id>| {
-        let i = i.unwrap_or_default();
-        (i.counter, uuid_of(i.author))
-    };
 
     // Conversion, FUN_1409fb350: fields 1 to 3 always, then the kept bytes. A field the file
     // left out keeps the scene's start value, ID 0:0, not on device, migrated 1: the value the
@@ -210,16 +268,6 @@ pub fn write_with(f: &File, buffer: usize, root_max: usize) -> std::result::Resu
 
     // Every node, sorted with the root 0:1 first (FUN_1408e5520), FUN_1409fb4f0; version as
     // read (+0x248) else 2, minVersion as read but at least 1.
-    let root = Id { author: 0, counter: 1 };
-    let mut nodes: Vec<(&Block, &TreeNode)> = f
-        .blocks
-        .iter()
-        .filter_map(|b| match &b.body {
-            BlockBody::TreeNode(n) => Some((b, n)),
-            _ => None,
-        })
-        .collect();
-    nodes.sort_by_key(|(_, n)| (n.id != Some(root), key(n.id)));
     for (b, n) in &nodes {
         write_node(&mut w, n);
         let v = if b.version != 0 { b.version } else { 2 };
@@ -227,16 +275,10 @@ pub fn write_with(f: &File, buffer: usize, root_max: usize) -> std::result::Resu
     }
 
     // Node by node, the items of its sequence sorted by item ID (FUN_1409de430 at 0x140a0a7ef),
-    // tombstones among them. Items whose parent is no node are not in any sequence.
-    let mut items: Vec<(&Block, &Item)> = f.items().collect();
-    items.sort_by_key(|(_, i)| key(i.id));
-    for (_, i) in &items {
-        if !nodes.iter().any(|(_, n)| n.id == i.parent) {
-            log::warn!("store: item {} has no parent node {:?}, left out", i.id.unwrap_or_default(), i.parent);
-        }
-    }
-    for (_, n) in &nodes {
-        for (b, i) in items.iter().filter(|(_, i)| i.parent == n.id) {
+    // tombstones among them (node_items).
+    {
+        for NodeItem { tag: btag, version: bversion, min_version: bmin, item: i } in &items {
+            let (btag, bversion, bmin) = (*btag, *bversion, *bmin);
             // The kind: the reader makes the item object from the block's tag before reading
             // the envelope (FUN_140a00280 in FUN_140a02fb0's case 3, 4, 5, 8, 0xf, observed), so
             // an item without a value (a deleted one) keeps its block's type: a deleted line
@@ -252,7 +294,7 @@ pub fn write_with(f: &File, buffer: usize, root_max: usize) -> std::result::Resu
                     ItemValue::Line(_) => 3,
                     ItemValue::Raw { kind, .. } => *kind,
                 },
-                None => match b.tag {
+                None => match btag {
                     tag::GLYPH_ITEM => 1,
                     tag::GROUP_ITEM => 2,
                     tag::LINE_ITEM => 3,
@@ -273,10 +315,10 @@ pub fn write_with(f: &File, buffer: usize, root_max: usize) -> std::result::Resu
                         _ => (2, 2),
                     };
                     let tag = [0, tag::GLYPH_ITEM, tag::GROUP_ITEM, tag::LINE_ITEM, 0, 0, 0, tag::IMAGE_ITEM][kind as usize];
-                    match b.version {
+                    match bversion {
                         0 => (tag, dv, dm),
-                        1 if kind == 3 => (tag, 2, b.min_version),
-                        v => (tag, v, b.min_version),
+                        1 if kind == 3 => (tag, 2, bmin),
+                        v => (tag, v, bmin),
                     }
                 }
                 // FUN_140a0a861's default: nothing written for this item.
@@ -301,6 +343,78 @@ pub fn write_with(f: &File, buffer: usize, root_max: usize) -> std::result::Resu
         }
     }
     Ok(out)
+}
+
+/// An item as the writer takes it from a node's sequence, with the header of the block it was
+/// read from (the reader's object kind, version and minVersion).
+struct NodeItem {
+    tag: u8,
+    version: u8,
+    min_version: u8,
+    item: Item,
+}
+
+/// Each node's items in writer order: node by node as `nodes` gives them, each node's sorted by
+/// item ID (`key`, FUN_140a98550). Items whose parent is no node are not in any sequence and are
+/// left out.
+///
+/// A node holding a live line of tool 8, 9, 10, 11 or 22 (EraseSection, ClearPage, ZoomTool,
+/// SelectionTool, MaskedEraser) is rebuilt as the reader leaves it: FUN_1408cab80 integrates each
+/// item in block order and deletes such a line right after its own integrate (FUN_1408c5630 ->
+/// FUN_1408ce450), joining it with a deleted run after it and then before it when FUN_1408c3e60
+/// allows (crate::crdt::integrate_scene). Such a line goes out as a deleted item of its block's
+/// type: FUN_1408ce450 sets only the deleted length (no store to the value slot, disassembly
+/// 0x1408ce450-0x1408cec50; inferred that the change callback at list +0x58 it calls does not
+/// drop the value either), and the writer takes the kind from the value object (0x140a0a8xx), as
+/// the tablets' deleted lines in the rmscene fixtures go out as tag 0x05 without a value. The
+/// other nodes are written from their blocks as they are (a scene rmclient holds is already in
+/// its list form, sceneedit.rs).
+fn node_items(f: &File, nodes: &[(&Block, &TreeNode)], uuid: &dyn Fn(u16) -> [u8; 16], key: &dyn Fn(Option<Id>) -> (u64, [u8; 16])) -> Vec<NodeItem> {
+    let tool_line = |i: &Item| {
+        i.deleted_length.unwrap_or(0) == 0 && matches!(i.value.as_ref().map(|v| &v.v), Some(ItemValue::Line(Line { tool: Some(8..=11 | 22), .. })))
+    };
+    for (_, i) in f.items() {
+        if !nodes.iter().any(|(_, n)| n.id == i.parent) {
+            log::warn!("store: item {} has no parent node {:?}, left out", i.id.unwrap_or_default(), i.parent);
+        }
+    }
+    let mut out = Vec::new();
+    for (_, n) in nodes {
+        let read: Vec<(&Block, &Item)> = f.items().filter(|(_, i)| i.parent == n.id).collect();
+        let mut node: Vec<NodeItem> = if read.iter().any(|(_, i)| tool_line(i)) {
+            let entries: Vec<crate::crdt::Entry> = read
+                .iter()
+                .map(|(_, i)| {
+                    let del = u64::from(i.deleted_length.unwrap_or(0));
+                    crate::crdt::Entry { id: i.id.unwrap_or_default(), left: i.left.unwrap_or_default(), right: i.right.unwrap_or_default(), len: del.max(1), deleted: del > 0 }
+                })
+                .collect();
+            let kill: Vec<bool> = read.iter().map(|(_, i)| tool_line(i)).collect();
+            crate::crdt::integrate_scene(&entries, &kill, uuid)
+                .into_iter()
+                .map(|(s, deleted)| {
+                    let (b, i) = read[s.entry];
+                    let id0 = i.id.unwrap_or_default();
+                    let id = Id { author: id0.author, counter: id0.counter + s.off };
+                    // The second half of a split run: its left is the split point (FUN_1408d0930).
+                    let left = if s.off > 0 { Some(Id { author: id0.author, counter: id.counter - 1 }) } else { i.left };
+                    let item = Item {
+                        id: Some(id),
+                        left,
+                        deleted_length: if deleted { Some(s.len as u32) } else { i.deleted_length },
+                        value: if deleted { None } else { i.value.clone() },
+                        ..i.clone()
+                    };
+                    NodeItem { tag: b.tag, version: b.version, min_version: b.min_version, item }
+                })
+                .collect()
+        } else {
+            read.iter().map(|(b, i)| NodeItem { tag: b.tag, version: b.version, min_version: b.min_version, item: (*i).clone() }).collect()
+        };
+        node.sort_by_key(|x| key(x.item.id));
+        out.extend(node);
+    }
+    out
 }
 
 fn lww_id(w: &mut Wr, idx: u8, l: Option<&Lww<Id>>, default: Id) {
@@ -544,9 +658,31 @@ fn write_value(w: &mut Wr, v: &ItemValue) {
         }
         ItemValue::Raw { kind, bytes } => {
             w.u8(*kind);
-            w.bytes(bytes);
+            match (*kind == 7).then(|| failed_image(bytes)).flatten() {
+                Some(b) => w.bytes(&b),
+                None => w.bytes(bytes),
+            }
         }
     }
+}
+
+/// An image value whose geometry the reader refused, as the writer emits the item it kept
+/// (images.md 1.2, Geometry failure): FUN_1409a1b20 read field 1 into the object FUN_1409fde70
+/// built (empty rect, identity transform, +0xd0 = 0), then a failed vertex parse
+/// (FUN_1409a94b0) or geometry (FUN_1409a77e0) set the parser's error state and skipped field 5
+/// and the kept bytes (FUN_140717e20 runs on the success path only). FUN_1409a52d0 then writes
+/// field 1, field 2 = 0:0, the empty rect's four corners at (0, 0) with the fixed u, v
+/// (FUN_1409a9720), the indices 0, 1, 2, 2, 3, 0, and no field 5 (zero). None when the value
+/// reads and its geometry holds, or when field 1 itself does not read (left as read). Inferred:
+/// a value missing field 3 or 4 fails the same way (an empty list gives "Expected 4 points and
+/// 2 triangles").
+fn failed_image(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (ts, key) = image_key(bytes).ok()?;
+    if ImageValue::read(bytes).ok().is_some_and(|v| crate::images::geometry(&v).is_ok()) {
+        return None;
+    }
+    let verts = vec![[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]];
+    Some(ImageValue { key, verts, indices: vec![0, 1, 2, 2, 3, 0] }.write(ts, Id::default()))
 }
 
 #[cfg(test)]
