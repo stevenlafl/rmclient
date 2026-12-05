@@ -8,6 +8,7 @@ pub mod hwc;
 pub mod images;
 pub mod ink;
 pub mod library;
+pub mod links;
 pub mod openwith;
 pub mod export;
 pub mod pdf;

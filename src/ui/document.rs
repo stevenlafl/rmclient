@@ -34,6 +34,8 @@ pub enum Out {
     AddPage,
     /// A context menu item: its action's triggered() (viewbits.rs).
     Action(super::actions::A),
+    /// SceneLinkHandler.onOpenUrl: PlatformHelpers.openUrl(url) (viewbits.rs).
+    OpenUrl(String),
 }
 
 pub struct DocumentView {

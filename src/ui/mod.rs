@@ -2010,6 +2010,10 @@ impl App {
                     self.run(&ui.ctx().clone(), a);
                     return self.hwc_bar_ui(ui, now);
                 }
+                document::Out::OpenUrl(u) => {
+                    self.open_url(&u);
+                    return self.hwc_bar_ui(ui, now);
+                }
                 document::Out::Overview => {
                     // openPageOverview(): hwcFullPage.cancel().
                     doc.overview = Some(overview::PageOverview::open(doc.current));
