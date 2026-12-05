@@ -1039,6 +1039,11 @@ async fn a_stale_resource_marker_rolls_the_entry_back() {
     let reports: Vec<serde_json::Value> = reqwest::Client::new().get(base.join("/bench/v1/sync/reports").unwrap()).send().await.unwrap().json().await.unwrap();
     let text = serde_json::to_string(&reports).unwrap();
     assert!(text.contains("Document has stale resources and will be rolled back"), "{text}");
+    // The server did not change the entry, so the saved root rehashed from the saved records is
+    // the server's, and the next run can reuse the saved tree.
+    let root: Value = reqwest::Client::new().get(base.join("/sync/v4/root").unwrap()).bearer_auth(w.token.as_str()).send().await.unwrap().json().await.unwrap();
+    let tree: Value = serde_json::from_slice(&std::fs::read(&a.tree_file).unwrap()).unwrap();
+    assert_eq!(tree["root"], root["hash"]);
 
     std::fs::remove_file(a.library.join(format!("{doc}/old.staleresources"))).unwrap();
     let o = a.run(&user).await.unwrap();
@@ -1075,6 +1080,79 @@ async fn a_failure_file_keeps_the_entry_unlocked() {
     let o = a.run(&user).await.unwrap();
     assert_eq!((o.files_uploaded, o.entries_uploaded), (1, 1), "{o:?}");
     std::fs::remove_dir_all(&tmp).ok();
+}
+
+/// A rolled-back entry the tablet changed since the last run (FUN_1402ba7b0, FUN_140284790):
+/// the root lists the server's new hash, the saved tree keeps the previous record and the saved
+/// root is rehashed from it, so the run after the lock goes reads the server's record and
+/// downloads the change. `failure` picks the lock (`.failure`) or the stale marker; `other_edit`
+/// whether another entry's local edit makes the run upload a root.
+async fn rollback_keeps_the_servers_change(tag: &str, failure: bool, other_edit: bool) {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, &format!("SERIAL-{tag}"), "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, &format!("desk-{tag}"), "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("rollback-{tag}-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (doc, other) = ("57575757-5757-4575-8575-575757575757", "58585858-5858-4585-8585-585858585858");
+    let files = |name: &str| vec![(format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()), (format!("{doc}.metadata"), meta(name, "DocumentType", ""))];
+    let entry_hash = |f: &[(String, Vec<u8>)]| sha(&f.iter().flat_map(|(_, b)| hex::decode(sha(b)).unwrap()).collect::<Vec<u8>>());
+    let (old, new) = (entry_hash(&files("Notes")), entry_hash(&files("Renamed")));
+    let mut docs = BTreeMap::new();
+    docs.insert(doc.to_owned(), files("Notes"));
+    docs.insert(other.to_owned(), vec![(format!("{other}.metadata"), meta("Other", "DocumentType", ""))]);
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+
+    // The tablet renames doc; locally doc is locked out of this run.
+    docs.insert(doc.to_owned(), files("Renamed"));
+    let tablet_root = w.publish(&docs).await;
+    let marker = if failure { format!("{doc}.failure") } else { format!("{doc}/old.staleresources") };
+    std::fs::create_dir_all(a.library.join(doc)).unwrap();
+    std::fs::write(a.library.join(&marker), b"").unwrap();
+    if other_edit {
+        std::fs::write(a.library.join(format!("{other}.metadata")), meta("Other edited", "DocumentType", "")).unwrap();
+    }
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.files_fetched, 0, "{tag}: doc is rolled back, nothing fetched: {o:?}");
+    assert_eq!((o.files_uploaded, o.entries_uploaded), if other_edit { (1, 1) } else { (0, 0) }, "{tag}: {o:?}");
+    let c = reqwest::Client::new();
+    let root: Value = c.get(base.join("/sync/v4/root").unwrap()).bearer_auth(w.token.as_str()).send().await.unwrap().json().await.unwrap();
+    let root = root["hash"].as_str().unwrap().to_owned();
+    if other_edit {
+        assert_ne!(root, tablet_root, "{tag}: a root went up");
+    } else {
+        assert_eq!(root, tablet_root, "{tag}: nothing to send, the tablet's root stays");
+    }
+    let listing = c.get(base.join(&format!("/sync/v3/files/{root}")).unwrap()).bearer_auth(w.token.as_str()).send().await.unwrap().text().await.unwrap();
+    assert!(listing.lines().any(|l| l.starts_with(&format!("{new}:")) && l.contains(doc)), "{tag}: the root keeps the server's change: {listing}");
+    assert!(!listing.contains(&old), "{tag}: {listing}");
+    let tree: Value = serde_json::from_slice(&std::fs::read(&a.tree_file).unwrap()).unwrap();
+    assert_eq!(tree["entries"][doc]["hash"], old.as_str(), "{tag}: the saved tree keeps the previous record");
+    assert_ne!(tree["root"], root.as_str(), "{tag}: the saved root is the hash of the saved records");
+    assert_eq!(read(&a.library, &format!("{doc}.metadata")), meta("Notes", "DocumentType", ""));
+
+    // The lock goes: the next run reads doc's schema and downloads the rename.
+    std::fs::remove_file(a.library.join(&marker)).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_fetched, o.files_uploaded, o.entries_uploaded), (1, 0, 0), "{tag}: {o:?}");
+    assert_eq!(read(&a.library, &format!("{doc}.metadata")), meta("Renamed", "DocumentType", ""));
+    let after: Value = c.get(base.join("/sync/v4/root").unwrap()).bearer_auth(w.token.as_str()).send().await.unwrap().json().await.unwrap();
+    assert_eq!(after["hash"], root.as_str(), "{tag}: nothing left to send");
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
+#[tokio::test]
+async fn a_locked_entry_keeps_the_servers_change_in_an_uploaded_root() {
+    rollback_keeps_the_servers_change("RU", true, true).await;
+}
+
+#[tokio::test]
+async fn a_stale_entry_keeps_the_servers_change_with_no_root_upload() {
+    rollback_keeps_the_servers_change("RN", false, false).await;
 }
 
 /// onEntrySchemaMissing (docs/app/sync-reports.md, SchemaMissing): a 404 on an

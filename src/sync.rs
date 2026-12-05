@@ -772,6 +772,25 @@ impl Tree {
         ensure!(!self.user.is_empty(), "Refusing to create .tree without user id");
         write_atomic(path, &serde_json::to_vec_pretty(self)?)
     }
+
+    /// SavePreviousTree's tail after a run that rolled an entry back (FUN_140284790): the
+    /// root's final becomes the hash of its children's finals as saved (parentNodeHash
+    /// FUN_140297cf0, hash type 3, at the root's own version; stored at
+    /// 0x14028489f-0x1402848e3), not the root that went up or the server's. A rolled-back
+    /// record the server has moved past then makes the next run's root comparison
+    /// (FUN_140247b00, server +0x40 against previous +0xc0) fail, so the index is read again
+    /// and the entry's schema fetched. Children with no hash are skipped, as parentNodeHash
+    /// does ("Node {}: hash type={:s} is empty. Skipping").
+    fn rehash_root(&mut self, hints: u32) {
+        let v = self.root_version;
+        let lines: Vec<Child> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| !e.hash.is_empty())
+            .map(|(id, e)| Child { hash: e.hash.clone(), hints: if v >= 4 { e.hints } else { 0x8000_0000 }, name: id.clone(), subfiles: e.files.len() as u64, size: e.size() })
+            .collect();
+        self.root = Some(node(v, ".", hints, lines).1);
+    }
 }
 
 /// ResolveTree's per-file resolution (resolve-tree-helper.cpp FUN_1402b9dc0; sync.md,
@@ -1412,6 +1431,20 @@ fn rollback_record(p: Option<&Entry>, s: Option<&Entry>) -> Entry {
     Entry { inactive: false, ..inactive_record(p, s) }
 }
 
+/// A Rollback entry (0x100) through the resolver and SavePreviousTree: FUN_1402ba7b0 sets final
+/// := server on the entry and its files and resolves none of them, so the root lists the
+/// server's record (none when the server has no entry); FUN_140284ba0 puts the previous hashes
+/// back for the saved tree, which records `rec` whether or not a root goes up.
+fn roll_back(id: &str, s: Option<&Entry>, rec: Option<Entry>, final_entries: &mut Vec<(String, Entry)>, tree_entries: &mut Vec<(String, Entry)>, kept_entries: &mut Vec<(String, Entry)>) {
+    if let Some(e) = s {
+        final_entries.push((id.to_owned(), e.clone()));
+    }
+    if let Some(r) = rec {
+        tree_entries.push((id.to_owned(), r.clone()));
+        kept_entries.push((id.to_owned(), r));
+    }
+}
+
 /// SchemaVersion as magic_enum names it in "{}::{}" (FUN_1401b5050, names table 0x14100a520).
 fn schema_version_name(v: u32) -> &'static str {
     if v >= 4 { "SchemaVersion::hashOfSchemaV4" } else { "SchemaVersion::hashOfHashesV3" }
@@ -1585,9 +1618,13 @@ impl Syncer {
         };
         out.generation = generation;
         out.root = Some(root.clone());
-        // A record markSchemaViolatingEntries rolled back (ForceSchemaUpload) is the previous
-        // one, not what the root lists, so the index is read again as checkSchemaDownloadNeeded
-        // compares each line with the previous record.
+        // BuildServerTree's root step (FUN_140245c50): the index is read when any entry carries
+        // ForceSync or ForceSchemaUpload (0x8080, FUN_140245c40), else only when the server root
+        // differs from the saved one (FUN_140247b00: its size check is constant false, 0x140247b29,
+        // and the saved version is at least 3). Otherwise the saved tree is the server's
+        // (FUN_14024aa60). A rolled-back record matches the server's only when the saved root
+        // does: after a rollback the saved root is rehashed from the saved records
+        // (Tree::rehash_root). rmclient also reads the index when a record has no hash.
         if prev.root.as_deref() == Some(&root) && prev.entries.values().all(|e| !e.hash.is_empty() && !e.force_schema) {
             let entries = prev.entries.iter().map(|(id, e)| (id.clone(), Entry { force_schema: false, ..e.clone() })).collect();
             return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries, has_missing, deleted_immutable_action: dia, forced: BTreeSet::new(), force_schema: BTreeSet::new() });
@@ -1892,6 +1929,9 @@ impl Syncer {
         // Entries whose final hash differs from the server's with no schema upload this run:
         // markSchemaViolatingEntries rolls them back when the root goes up.
         let mut violations: Vec<Violation> = Vec::new();
+        // Any entry marked Rollback this run: SavePreviousTree then rehashes the saved root
+        // (Tree::rehash_root).
+        let mut rolled_back = false;
         // progressCounts.scheduled (FUN_140273f80): the entries this run changes on either
         // side, counted before the transfers. The app counts entries with a file marked for
         // upload or download, or whose final hash differs from the server's; rmclient counts
@@ -1961,24 +2001,17 @@ impl Syncer {
             let p = if server.forced.contains(id) { None } else { prev.entries.get(id) };
             // beginEntry (local-tree-builder.cpp FUN_1402d0490): an entry whose folder holds a
             // `*.staleresources` file (FUN_140840700, regular files only) is not locked, reports
-            // syncinfo:StaleResourceMarker and is marked Rollback (0x100). The resolver's
-            // rollback (FUN_1402ba7b0) copies the server hashes (+0x40) into final and the saved
-            // tree keeps the previous record; rmclient puts the previous record in the root too
-            // (open, ISSUES.md Sync: the saved-tree shortcut in server_tree relies on it). The app reports it while building the local tree, before any resolution
-            // report; rmclient reports it here, in entry order. It is the first test of
-            // beginEntry (0x1402d05d7, before the lock and the tombstone deletion), so a stale
-            // document keeps its resource tombstones. Whether the app tests inactivity before
-            // or after it was not traced.
+            // syncinfo:StaleResourceMarker and is marked Rollback (0x100), so the root lists the
+            // server's record and the saved tree the previous one (roll_back). The app reports it
+            // while building the local tree, before any resolution report; rmclient reports it
+            // here, in entry order. It is the first test of beginEntry (0x1402d05d7, before the
+            // lock and the tombstone deletion), so a stale document keeps its resource
+            // tombstones. Whether the app tests inactivity before or after it was not traced.
             if has_stale_resources(&self.library, id) {
                 log::info!("uuid {id} has stale resources - skip locking");
                 self.reports.log(crate::sync_report::Kind::Info(crate::sync_report::info::STALE_RESOURCE_MARKER), id, "Document has stale resources and will be rolled back".to_string());
-                if let Some(e) = p {
-                    final_entries.push((id.clone(), e.clone()));
-                    tree_entries.push((id.clone(), Entry { force_schema: false, ..e.clone() }));
-                }
-                if let Some(e) = s {
-                    kept_entries.push((id.clone(), e.clone()));
-                }
+                roll_back(id, s, (p.is_some() || s.is_some()).then(|| rollback_record(p, s)), &mut final_entries, &mut tree_entries, &mut kept_entries);
+                rolled_back = true;
                 if changed.remove(id) {
                     self.progress.finish(1, self.t.session.throttled());
                 }
@@ -1994,13 +2027,8 @@ impl Syncer {
             // `<id>.lock` QLockFile, the lock count) has no counterpart.
             if self.library.join(format!("{id}.failure")).exists() && self.library.join(format!("{id}.metadata")).exists() {
                 log::warn!("document {id} has failure, not locking");
-                if let Some(e) = p {
-                    final_entries.push((id.clone(), e.clone()));
-                    tree_entries.push((id.clone(), Entry { force_schema: false, ..e.clone() }));
-                }
-                if let Some(e) = s {
-                    kept_entries.push((id.clone(), e.clone()));
-                }
+                roll_back(id, s, (p.is_some() || s.is_some()).then(|| rollback_record(p, s)), &mut final_entries, &mut tree_entries, &mut kept_entries);
+                rolled_back = true;
                 if changed.remove(id) {
                     self.progress.finish(1, self.t.session.throttled());
                 }
@@ -2059,11 +2087,8 @@ impl Syncer {
             // nothing is transferred, and the saved tree keeps the previous record.
             if flag == ProtocolFlag::Limited && p.is_some_and(|e| e.inactive) && !any_missing {
                 log::info!(" - entry {id} is inactive, rolled back");
-                if let Some(e) = s {
-                    final_entries.push((id.clone(), e.clone()));
-                }
-                tree_entries.push((id.clone(), inactive_record(p, s)));
-                kept_entries.push((id.clone(), inactive_record(p, s)));
+                roll_back(id, s, Some(inactive_record(p, s)), &mut final_entries, &mut tree_entries, &mut kept_entries);
+                rolled_back = true;
                 if changed.remove(id) {
                     self.progress.finish(1, self.t.session.throttled());
                 }
@@ -2087,23 +2112,19 @@ impl Syncer {
                         // 1 FailEntry: " - failing entry since file {} is missing", error
                         // "Missing file:{}" for the entry; that the rest of the run goes on and
                         // the entry is left as the server has it is inferred. 2 Rollback: the
-                        // entry is marked 0x100 and the resolver restores its previous hashes
-                        // (FUN_1402ba7b0), so the run keeps its previous record.
-                        let keep = if dia == 1 {
+                        // entry is marked 0x100, so the root lists the server's record and the
+                        // saved tree the previous one (roll_back).
+                        if dia == 1 {
                             log::info!(" - failing entry since file {f} is missing");
-                            s
+                            if let Some(e) = s {
+                                final_entries.push((id.clone(), e.clone()));
+                                tree_entries.push((id.clone(), e.clone()));
+                                kept_entries.push((id.clone(), e.clone()));
+                            }
                         } else {
                             log::info!(" - rollback entry due to missing file:{f}");
-                            p
-                        };
-                        if let Some(e) = keep {
-                            final_entries.push((id.clone(), e.clone()));
-                            // The rollback (2) unmarks ForceSchemaUpload (FUN_1402ba7b0); `s`
-                            // (1) never carries it.
-                            tree_entries.push((id.clone(), Entry { force_schema: false, ..e.clone() }));
-                        }
-                        if let Some(e) = s {
-                            kept_entries.push((id.clone(), e.clone()));
+                            roll_back(id, s, (p.is_some() || s.is_some()).then(|| rollback_record(p, s)), &mut final_entries, &mut tree_entries, &mut kept_entries);
+                            rolled_back = true;
                         }
                         if changed.remove(id) {
                             self.progress.finish(1, self.t.session.throttled());
@@ -2237,11 +2258,8 @@ impl Syncer {
             // goes on with no report.
             if prefetched.values().any(|r| r.as_ref().is_err_and(is_inactive_error)) {
                 log::info!(" - entry {id} answered 402, rolled back and marked inactive");
-                if let Some(e) = s {
-                    final_entries.push((id.clone(), e.clone()));
-                }
-                tree_entries.push((id.clone(), inactive_record(p, s)));
-                kept_entries.push((id.clone(), inactive_record(p, s)));
+                roll_back(id, s, Some(inactive_record(p, s)), &mut final_entries, &mut tree_entries, &mut kept_entries);
+                rolled_back = true;
                 if changed.remove(id) {
                     self.progress.finish(1, self.t.session.throttled());
                 }
@@ -2648,6 +2666,7 @@ impl Syncer {
                 }
                 // 402 on an upload: those entries are rolled back to the server's hash in the
                 // root and keep their previous record, marked INACTIVE.
+                rolled_back |= !inactive_now.is_empty();
                 for id in &inactive_now {
                     log::info!(" - entry {id} answered 402, rolled back and marked inactive");
                     let (sv, pv) = (server.entries.get(id), prev.entries.get(id));
@@ -2669,7 +2688,7 @@ impl Syncer {
                     next.order = tree_entries.iter().map(|(id, _)| id.clone()).collect();
                     next.entries = tree_entries.into_iter().collect();
                     next.cache = cache;
-                    return self.finish_run(next, flag, out, batch_start);
+                    return self.finish_run(next, flag, out, batch_start, rolled_back.then_some(server.root_hints));
                 }
                 let root_version = client_version.max(server.root_version);
                 let root_line = |c: &Child| Child { hints: if root_version >= 4 { c.hints } else { 0x8000_0000 }, ..c.clone() };
@@ -2686,6 +2705,7 @@ impl Syncer {
                 // hash does not cover its listing is a client bug, and the requests stay ones the
                 // app sends (Steven 2026-12-04).
                 if !violations.is_empty() {
+                    rolled_back = true;
                     self.mark_schema_violating_entries(&violations, &mut final_entries, &mut tree_entries, &mut out);
                     let lines = root_lines_of(&final_entries);
                     (text, root_hash) = node(root_version, ".", server.root_hints, lines.iter().map(root_line).collect());
@@ -2716,14 +2736,15 @@ impl Syncer {
             }
         }
         next.cache = cache;
-        self.finish_run(next, flag, out, batch_start)
+        self.finish_run(next, flag, out, batch_start, rolled_back.then_some(server.root_hints))
     }
 
-    /// SavePreviousTree and Finished: clear INACTIVE outside Limited mode, save the tree, and
-    /// list the entries left inactive (FinishedAction's list for the library). The paths the
-    /// run removed go to onPathsDeleted here (pathsDeleted, emitted as the run finishes,
-    /// FUN_1401ce620).
-    fn finish_run(&mut self, mut next: Tree, flag: ProtocolFlag, mut out: Outcome, batch_start: i64) -> Result<Outcome> {
+    /// SavePreviousTree and Finished: clear INACTIVE outside Limited mode, rehash the saved root
+    /// when the run rolled an entry back (`rehash`, the root index's hints; Tree::rehash_root),
+    /// save the tree, and list the entries left inactive (FinishedAction's list for the
+    /// library). The paths the run removed go to onPathsDeleted here (pathsDeleted, emitted as
+    /// the run finishes, FUN_1401ce620).
+    fn finish_run(&mut self, mut next: Tree, flag: ProtocolFlag, mut out: Outcome, batch_start: i64, rehash: Option<u32>) -> Result<Outcome> {
         for (id, removed) in &out.deleted {
             if let Some(cover) = crate::thumbs::paths_deleted(&self.library, id, removed) {
                 redraw_cover(&self.library, id, cover);
@@ -2735,6 +2756,9 @@ impl Syncer {
             }
         }
         out.inactive = next.entries.iter().filter(|(_, e)| e.inactive).map(|(id, _)| id.clone()).collect();
+        if let Some(hints) = rehash {
+            next.rehash_root(hints);
+        }
         next.last_sync = batch_start;
         if let Err(e) = next.save(&self.tree_file) {
             // saveTree FUN_140284250: UnableToSaveTree with the error ("Failed to move to final
