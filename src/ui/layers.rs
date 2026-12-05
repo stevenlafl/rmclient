@@ -1,0 +1,524 @@
+//! LayersFoldout.qml (qml/client/desktop/document/): the document header's "Layers and
+//! templates" foldout. It shows the scene's layers top first (the repeater is turned by 180
+//! degrees), then the Text, Template and Background rows and "New layer"; every row turns
+//! into one SceneController slot (docs/traces/layers.md). The shell applies the ops to the
+//! page through crate::layers.
+
+use super::palette::pal;
+use crate::layers::{Layer, MAX_LAYERS};
+use eframe::egui::{self, Align2, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+
+pub const WIDTH: f32 = 340.0;
+const ROW_H: f32 = 48.0;
+const ICON: f32 = 36.0;
+/// QQuickItem's press-and-hold threshold (QStyleHints::mousePressAndHoldInterval, 800 ms).
+const HOLD: f64 = 0.8;
+/// Strings.defaultTemplateName (Strings.qml:13).
+pub const DEFAULT_TEMPLATE: &str = "Blank";
+/// Values.contentMargin (inferred 8: not traced here).
+const CONTENT_MARGIN: f32 = 8.0;
+
+/// What the foldout shows: the SceneLayersModel rows and the foldout's input properties,
+/// as DocumentView.qml binds them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct State {
+    pub layers: Vec<Layer>,
+    pub current: usize,
+    pub background_visible: bool,
+    pub root_document_visible: bool,
+    /// rootDocumentAvailable: the page's root text has characters (rootDocumentLength > 0).
+    pub root_document_available: bool,
+    pub note_page: bool,
+    pub note_book: bool,
+    /// hasTemplate: notePage && noteBook && templateForPage(currentPage) !== "Blank".
+    pub has_template: bool,
+}
+
+/// A slot call on the SceneController.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op {
+    AddLayer,
+    SetCurrentLayer(usize),
+    SetLayerVisible(usize, bool),
+    MoveLayer(usize, i64),
+    MergeLayerDown(usize),
+    DeleteLayer(usize),
+    SetLayerName(usize, String),
+    SetBackgroundVisible(bool),
+    SetRootDocumentVisible(bool),
+}
+
+#[derive(Default)]
+pub struct Foldout {
+    /// The row whose name is pressed, and when the press began (onTextPressAndHold).
+    press: Option<(usize, f64)>,
+    /// The inline rename: the layer and the text being edited, and whether it has had focus.
+    rename: Option<(usize, String, bool)>,
+    /// The layer selected on the last frame (onSelectedChanged hides the rename field).
+    selected: Option<usize>,
+    /// The state last read from the page, and what it was read from.
+    cache: Option<(Key, State)>,
+}
+
+/// An op, or Close: a press outside the foldout closes it (ArkControls.Foldout, a popup).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Out {
+    Op(Op),
+    Close,
+}
+
+impl Foldout {
+    /// The foldout's height for `s`.
+    pub fn height(s: &State) -> f32 {
+        let rows = s.layers.len() + s.root_document_available as usize + s.has_template as usize + (!s.note_page && !s.note_book) as usize + 1;
+        rows as f32 * ROW_H
+    }
+
+    /// Where the foldout sits under the layers button (DocumentView.qml layersFoldout x/y):
+    /// centred on the button, moved left when it would pass the header's right edge.
+    pub fn place(button: Rect, header_right: f32) -> Pos2 {
+        let x = button.center().x - WIDTH / 2.0;
+        Pos2::new(x.min(header_right - WIDTH - 2.0 * CONTENT_MARGIN), button.max.y)
+    }
+
+    /// Draws the foldout with its top left corner at `pos` and returns what happened.
+    pub fn ui(&mut self, ui: &mut egui::Ui, pos: Pos2, s: &State, now: f64) -> Vec<Out> {
+        let mut out = Vec::new();
+        let rect = Rect::from_min_size(pos, Vec2::new(WIDTH, Self::height(s)));
+        let p = ui.painter().clone();
+        p.rect_filled(rect.expand(1.0), 4.0, pal().divider);
+        p.rect_filled(rect, 4.0, pal().surface);
+        // Blocks clicks through to the page under it.
+        ui.interact(rect, ui.scope_id().with("layers-bg"), Sense::click_and_drag());
+        if self.selected != Some(s.current) {
+            self.rename = None;
+            self.selected = Some(s.current);
+        }
+        let count = s.layers.len();
+        let mut y = rect.min.y;
+        for i in (0..count).rev() {
+            let row = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(WIDTH, ROW_H));
+            y += ROW_H;
+            self.layer_row(ui, row, s, i, now, &mut out);
+        }
+        let mut simple = |ui: &mut egui::Ui, label: &str, visible: bool, toggle: Op, name_op: Option<Op>, template: bool| {
+            let row = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(WIDTH, ROW_H));
+            y += ROW_H;
+            if eye(ui, row, label, visible) {
+                out.push(Out::Op(toggle.clone()));
+            }
+            let name = Rect::from_min_max(Pos2::new(row.min.x + ICON + 16.0, row.min.y), Pos2::new(row.max.x - if template { ICON + 8.0 } else { 0.0 }, row.max.y));
+            let r = ui.interact(name, ui.scope_id().with(("layers-name", label)), Sense::click());
+            ui.painter().text(name.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(15.0), pal().ink);
+            if r.clicked()
+                && let Some(op) = &name_op
+            {
+                out.push(Out::Op(op.clone()));
+            }
+            if template {
+                // The template action button: chooseTemplateSelected, which no handler in the
+                // desktop QML connects (docs/traces/layers.md 4), so it does nothing.
+                let b = Rect::from_center_size(Pos2::new(row.max.x - 8.0 - ICON / 2.0, row.center().y), Vec2::splat(ICON));
+                ui.interact(b, ui.scope_id().with("layers-template"), Sense::click());
+                ui.painter().text(b.center(), Align2::CENTER_CENTER, "\u{25a4}", FontId::proportional(18.0), pal().ink);
+            }
+        };
+        if s.root_document_available {
+            let t = Op::SetRootDocumentVisible(!s.root_document_visible);
+            simple(ui, "Text", s.root_document_visible, t.clone(), Some(t), false);
+        }
+        if s.has_template {
+            simple(ui, "Template", s.background_visible, Op::SetBackgroundVisible(!s.background_visible), None, true);
+        }
+        if !s.note_page && !s.note_book {
+            let t = Op::SetBackgroundVisible(!s.background_visible);
+            simple(ui, "Background", s.background_visible, t.clone(), Some(t), false);
+        }
+        // newLayerRow, with its top divider.
+        let row = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(WIDTH, ROW_H));
+        ui.painter().line_segment([row.left_top(), row.right_top()], Stroke::new(1.0, pal().divider));
+        let limit = count >= MAX_LAYERS;
+        let (glyph, label) = if limit { ("\u{24d8}", "Limit of 5 layers reached") } else { ("\u{2295}", "New layer") };
+        let r = ui.interact(row, ui.scope_id().with("layers-new"), Sense::click());
+        if r.hovered() && !limit {
+            ui.painter().rect_filled(row, 0.0, pal().item_hover);
+        }
+        ui.painter().text(Pos2::new(row.min.x + 8.0 + ICON / 2.0, row.center().y), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), pal().ink);
+        ui.painter().text(Pos2::new(row.min.x + ICON + 16.0, row.center().y), Align2::LEFT_CENTER, label, FontId::proportional(15.0), pal().ink);
+        if r.clicked() && !limit {
+            out.push(Out::Op(Op::AddLayer));
+        }
+        let outside = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)));
+        if outside {
+            out.push(Out::Close);
+        }
+        if self.press.is_some() || self.rename.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        out
+    }
+
+    fn layer_row(&mut self, ui: &mut egui::Ui, row: Rect, s: &State, i: usize, now: f64, out: &mut Vec<Out>) {
+        let l = &s.layers[i];
+        let count = s.layers.len();
+        let selected = s.current == i;
+        if selected {
+            ui.painter().rect_filled(row, 0.0, pal().item_selected);
+        }
+        // onPressed anywhere on the row: setCurrentLayer.
+        let whole = ui.interact(row, ui.scope_id().with(("layers-row", i)), Sense::click());
+        if eye(ui, row, &format!("layer {i}"), l.visible) {
+            out.push(Out::Op(Op::SetLayerVisible(i, !l.visible)));
+        }
+        // SceneLayersModel roles 0x105 to 0x108 (FUN_14045bdb0).
+        let up = i + 1 < count;
+        let down = i > 0;
+        let merge = i > 0;
+        let trash = count > 1;
+        let actions: [(&str, &str, bool, bool, Op); 4] = [
+            ("up", "\u{2191}", count == 1, !up, Op::MoveLayer(i, i as i64 + 1)),
+            ("down", "\u{2193}", count == 1, !down, Op::MoveLayer(i, i as i64 - 1)),
+            ("merge", "\u{2a06}", !merge, !merge, Op::MergeLayerDown(i)),
+            ("delete", "\u{1f5d1}", !trash, !trash, Op::DeleteLayer(i)),
+        ];
+        let n = if trash { actions.len() } else { 0 };
+        let mut x = row.max.x - 8.0 - n as f32 * ICON;
+        let name = Rect::from_min_max(Pos2::new(row.min.x + ICON + 16.0, row.min.y), Pos2::new(x - 4.0, row.max.y));
+        for (key, glyph, hidden, disabled, op) in actions.into_iter().take(n) {
+            let b = Rect::from_min_size(Pos2::new(x, row.center().y - ICON / 2.0), Vec2::splat(ICON));
+            x += ICON;
+            if hidden {
+                continue;
+            }
+            let r = ui.interact(b, ui.scope_id().with(("layers-act", i, key)), if disabled { Sense::hover() } else { Sense::click() }).on_hover_text(key);
+            if r.hovered() && !disabled {
+                ui.painter().rect_filled(b, 4.0, pal().item_hover);
+            }
+            let c = if disabled { pal().divider } else { pal().ink };
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(18.0), c);
+            if r.clicked() {
+                out.push(Out::Op(op));
+            }
+        }
+        if let Some((idx, text, focused)) = self.rename.as_mut().filter(|r| r.0 == i) {
+            let _ = idx;
+            let id = ui.scope_id().with(("layers-rename", i));
+            let edit = ui.put(name, egui::TextEdit::singleline(text).id(id).font(FontId::proportional(15.0)));
+            if !*focused {
+                edit.request_focus();
+                if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                    let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+                    st.cursor.set_char_range(Some(all));
+                    st.store(ui.ctx(), id);
+                }
+                *focused = true;
+            } else if edit.lost_focus() {
+                // onAccepted on Enter; any other focus loss just hides the field.
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    out.push(Out::Op(Op::SetLayerName(i, text.clone())));
+                }
+                self.rename = None;
+            }
+            return;
+        }
+        let r = ui.interact(name, ui.scope_id().with(("layers-name", i)), Sense::click_and_drag());
+        ui.painter().text(name.left_center(), Align2::LEFT_CENTER, &l.name, FontId::proportional(15.0), pal().ink);
+        if r.is_pointer_button_down_on() {
+            let (_, t0) = *self.press.get_or_insert((i, now));
+            if now - t0 >= HOLD {
+                // onTextPressAndHold: the field shows the name, all selected.
+                self.press = None;
+                self.rename = Some((i, l.name.clone(), false));
+                return;
+            }
+        } else if self.press.is_some_and(|(p, _)| p == i) {
+            self.press = None;
+        }
+        // onPressed and onTextClicked call setCurrentLayer, also on the current layer, where
+        // it still ticks (FUN_1408aa470). APPROX: once per click here; a press on the name
+        // fires both handlers in the app (inferred, LayerComponent not traced).
+        if r.clicked() || whole.clicked() {
+            out.push(Out::Op(Op::SetCurrentLayer(i)));
+        }
+    }
+}
+
+/// The row's visibility icon (LayerComponent visibleIcon: eye or eye_closed); true when clicked.
+fn eye(ui: &mut egui::Ui, row: Rect, key: &str, visible: bool) -> bool {
+    let b = Rect::from_center_size(Pos2::new(row.min.x + 8.0 + ICON / 2.0, row.center().y), Vec2::splat(ICON));
+    let r = ui.interact(b, ui.scope_id().with(("layers-eye", key)), Sense::click());
+    if r.hovered() {
+        ui.painter().rect_filled(b, 4.0, pal().item_hover);
+    }
+    let c = if visible { pal().ink } else { pal().divider };
+    ui.painter().text(b.center(), Align2::CENTER_CENTER, if visible { "\u{25c9}" } else { "\u{25cc}" }, FontId::proportional(20.0), c);
+    r.clicked()
+}
+
+/// What the foldout state was computed from: the page id, the held bytes' length and the page
+/// file's modification time, so the page is parsed again only when one of them changes.
+type Key = (String, Option<usize>, Option<std::time::SystemTime>);
+
+impl super::App {
+    /// The current page's scene as the controller holds it: the held scene when there is one,
+    /// else the page file (counted as a load), else a new scene (FUN_1408a6080 gives an empty
+    /// scene "Layer 1"; APPROX: at the default paper size, as template_task does). A legacy page
+    /// file is not built here: the app migrates it on load (lines_legacy::scene_file).
+    fn layer_page(&self) -> Option<crate::layers::Page> {
+        let d = self.document.as_ref()?;
+        let pid = &d.doc.pages.get(d.current)?.0;
+        let open = |b: &[u8], loaded| match crate::layers::Page::open(b, &self.author, loaded, false) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                log::warn!("layers: page {pid} does not read: {e:#}");
+                None
+            }
+        };
+        if let Some(b) = d.doc.pending.get(pid) {
+            return open(b, false);
+        }
+        match std::fs::read(d.doc.dir.join(&d.id).join(format!("{pid}.rm"))) {
+            Ok(b) if crate::lines_legacy::legacy_version(&b).is_some() => {
+                log::info!("layers: legacy page {pid}: editing its layers is not built");
+                None
+            }
+            Ok(b) => open(&b, true),
+            Err(_) => open(&crate::pageedit::blank_page_layout(&self.author, "Layer 1", crate::pageedit::DEFAULT_PAPER, 1), false),
+        }
+    }
+
+    fn layer_key(&self) -> Option<Key> {
+        let d = self.document.as_ref()?;
+        let pid = d.doc.pages.get(d.current)?.0.clone();
+        let held = d.doc.pending.get(&pid).map(|b| b.len());
+        let mtime = std::fs::metadata(d.doc.dir.join(&d.id).join(format!("{pid}.rm"))).and_then(|m| m.modified()).ok();
+        Some((pid, held, mtime))
+    }
+
+    fn layer_state(&self, p: &crate::layers::Page) -> Option<State> {
+        let d = self.document.as_ref()?;
+        let note_page = d.note_page();
+        let note_book = !d.doc.is_pdf && !d.doc.is_epub;
+        Some(State {
+            layers: p.layers(),
+            current: p.current(),
+            background_visible: crate::layers::background_visible(&p.file),
+            root_document_visible: crate::layers::root_document_visible(&p.file),
+            root_document_available: crate::layers::root_document_length(&p.file) > 0,
+            note_page,
+            note_book,
+            has_template: note_page && note_book && d.doc.templates.get(d.current).is_none_or(|t| t != DEFAULT_TEMPLATE),
+        })
+    }
+
+    /// The foldout over the document view while it is visible.
+    pub(super) fn layers_foldout(&mut self, ui: &mut egui::Ui, now: f64) {
+        let Some(d) = self.document.as_mut() else { return };
+        if d.layers.is_none() {
+            return;
+        }
+        // layersButton.onVisibleChanged: a hidden button hides the foldout.
+        let Some(button) = d.layers_button else {
+            d.layers = None;
+            return;
+        };
+        let key = self.layer_key();
+        let cached = self.document.as_ref().and_then(|d| d.layers.as_ref()).and_then(|f| f.cache.clone()).filter(|(k, _)| Some(k) == key.as_ref());
+        let state = match cached {
+            Some((_, s)) => s,
+            None => {
+                let Some(s) = self.layer_page().and_then(|p| self.layer_state(&p)) else {
+                    if let Some(d) = self.document.as_mut() {
+                        d.layers = None;
+                    }
+                    return;
+                };
+                if let (Some(k), Some(f)) = (key, self.document.as_mut().and_then(|d| d.layers.as_mut())) {
+                    f.cache = Some((k, s.clone()));
+                }
+                s
+            }
+        };
+        let pos = Foldout::place(button, ui.max_rect().right());
+        let Some(f) = self.document.as_mut().and_then(|d| d.layers.as_mut()) else { return };
+        let outs = f.ui(ui, pos, &state, now);
+        for o in outs {
+            match o {
+                // A press on the button itself is its click, which toggles the foldout.
+                Out::Close => {
+                    let on_button = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| button.contains(p));
+                    if !on_button && let Some(d) = self.document.as_mut() {
+                        d.layers = None;
+                    }
+                }
+                Out::Op(op) => self.layer_op(op, now),
+            }
+        }
+    }
+
+    /// One SceneController slot on the current page: the action runs on the page's scene, which
+    /// stays held and joins the store set (changed() -> onModifiedPageId, FUN_140565180), as
+    /// for every scene edit. An action whose initialize refuses changes nothing.
+    pub(super) fn layer_op(&mut self, op: Op, now: f64) {
+        log::debug!("layers: {op:?}");
+        let Some(mut page) = self.layer_page() else { return };
+        let ok = match &op {
+            Op::AddLayer => page.add_layer(),
+            Op::SetCurrentLayer(i) => page.set_current(*i),
+            Op::SetLayerVisible(i, v) => page.set_visible(*i, *v),
+            Op::MoveLayer(i, to) => page.move_layer(*i, *to),
+            Op::MergeLayerDown(i) => page.merge_down(*i),
+            Op::DeleteLayer(i) => page.delete_layer(*i),
+            Op::SetLayerName(i, n) => page.set_name(*i, n),
+            Op::SetBackgroundVisible(v) => page.set_background_visible(*v),
+            Op::SetRootDocumentVisible(v) => page.set_root_document_visible(*v),
+        };
+        if !ok {
+            return;
+        }
+        let bytes = page.bytes();
+        let Some(d) = self.document.as_mut() else { return };
+        let Some(pid) = d.doc.pages.get(d.current).map(|p| p.0.clone()) else { return };
+        d.doc.pending.insert(pid, bytes);
+        d.page_edited();
+        if let Some(f) = d.layers.as_mut() {
+            f.cache = None;
+        }
+        let cur = d.current;
+        self.defer_page(cur, now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lines::Id;
+
+    fn state(n: usize) -> State {
+        State {
+            layers: (0..n).map(|i| Layer { node: Id { author: 1, counter: 10 + i as u64 }, name: format!("Layer {}", i + 1), visible: true }).collect(),
+            current: n - 1,
+            background_visible: true,
+            root_document_visible: true,
+            root_document_available: false,
+            note_page: true,
+            note_book: true,
+            has_template: true,
+        }
+    }
+
+    /// One frame of the foldout at (0, 0) with `events`; returns its outputs and the texts drawn.
+    fn frame(f: &mut Foldout, s: &State, t: f64, events: Vec<egui::Event>) -> (Vec<Out>, Vec<(String, Rect)>) {
+        let ctx = egui::Context::default();
+        frame_in(&ctx, f, s, t, events)
+    }
+
+    fn frame_in(ctx: &egui::Context, f: &mut Foldout, s: &State, t: f64, events: Vec<egui::Event>) -> (Vec<Out>, Vec<(String, Rect)>) {
+        let input = egui::RawInput { time: Some(t), events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 800.0))), ..Default::default() };
+        let mut outs = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| outs = f.ui(ui, Pos2::ZERO, s, t));
+        out.textures_delta.clear();
+        let texts = out
+            .shapes
+            .into_iter()
+            .filter_map(|c| match c.shape {
+                egui::epaint::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                _ => None,
+            })
+            .collect();
+        (outs, texts)
+    }
+
+    fn click(ctx: &egui::Context, f: &mut Foldout, s: &State, t: f64, at: Pos2) -> Vec<Out> {
+        let b = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut v = frame_in(ctx, f, s, t, vec![egui::Event::PointerMoved(at)]).0;
+        v.extend(frame_in(ctx, f, s, t + 0.01, vec![b(true)]).0);
+        v.extend(frame_in(ctx, f, s, t + 0.02, vec![b(false)]).0);
+        v
+    }
+
+    fn at(texts: &[(String, Rect)], label: &str) -> Pos2 {
+        texts.iter().find(|t| t.0 == label).unwrap_or_else(|| panic!("{label}: {texts:?}")).1.center()
+    }
+
+    #[test]
+    fn rows_show_layers_top_first_then_template_then_new_layer() {
+        let (_, texts) = frame(&mut Foldout::default(), &state(2), 1.0, vec![]);
+        let order: Vec<&str> = texts.iter().map(|t| t.0.as_str()).filter(|t| t.chars().any(char::is_alphabetic)).collect();
+        assert_eq!(order, ["Layer 2", "Layer 1", "Template", "New layer"]);
+        // A PDF page: no template row, the Background row instead.
+        let mut s = state(1);
+        s.note_page = false;
+        s.note_book = false;
+        s.has_template = false;
+        s.root_document_available = true;
+        let (_, texts) = frame(&mut Foldout::default(), &s, 1.0, vec![]);
+        let order: Vec<&str> = texts.iter().map(|t| t.0.as_str()).filter(|t| t.chars().any(char::is_alphabetic)).collect();
+        assert_eq!(order, ["Layer 1", "Text", "Background", "New layer"]);
+    }
+
+    #[test]
+    fn a_single_layer_has_no_actions_and_five_reach_the_limit() {
+        let (_, texts) = frame(&mut Foldout::default(), &state(1), 1.0, vec![]);
+        assert!(!texts.iter().any(|t| t.0 == "\u{1f5d1}"), "no trash with one layer");
+        let ctx = egui::Context::default();
+        let mut f = Foldout::default();
+        let s = state(5);
+        let (_, texts) = frame_in(&ctx, &mut f, &s, 1.0, vec![]);
+        let p = at(&texts, "Limit of 5 layers reached");
+        assert!(click(&ctx, &mut f, &s, 2.0, p).is_empty());
+        let s = state(4);
+        let (_, texts) = frame_in(&ctx, &mut f, &s, 3.0, vec![]);
+        let p = at(&texts, "New layer");
+        assert_eq!(click(&ctx, &mut f, &s, 4.0, p), [Out::Op(Op::AddLayer)]);
+    }
+
+    #[test]
+    fn clicks_map_to_the_controller_slots() {
+        let ctx = egui::Context::default();
+        let mut f = Foldout::default();
+        let s = state(3);
+        let (_, texts) = frame_in(&ctx, &mut f, &s, 1.0, vec![]);
+        assert_eq!(click(&ctx, &mut f, &s, 2.0, at(&texts, "Layer 1")), [Out::Op(Op::SetCurrentLayer(0))]);
+        // The template name emits chooseTemplateSelected, which nothing handles.
+        assert!(click(&ctx, &mut f, &s, 3.0, at(&texts, "Template")).is_empty());
+        // Row "Layer 2" (index 1): its trash and merge buttons.
+        let y = at(&texts, "Layer 2").y;
+        let trash = texts.iter().find(|t| t.0 == "\u{1f5d1}" && (t.1.center().y - y).abs() < 1.0).unwrap().1.center();
+        assert_eq!(click(&ctx, &mut f, &s, 4.0, trash), [Out::Op(Op::DeleteLayer(1))]);
+        let merge = texts.iter().find(|t| t.0 == "\u{2a06}" && (t.1.center().y - y).abs() < 1.0).unwrap().1.center();
+        assert_eq!(click(&ctx, &mut f, &s, 5.0, merge), [Out::Op(Op::MergeLayerDown(1))]);
+        let up = texts.iter().find(|t| t.0 == "\u{2191}" && (t.1.center().y - y).abs() < 1.0).unwrap().1.center();
+        assert_eq!(click(&ctx, &mut f, &s, 6.0, up), [Out::Op(Op::MoveLayer(1, 2))]);
+        // The template eye toggles the background.
+        let ty = at(&texts, "Template").y;
+        let eye = texts.iter().find(|t| t.0 == "\u{25c9}" && (t.1.center().y - ty).abs() < 1.0).unwrap().1.center();
+        assert_eq!(click(&ctx, &mut f, &s, 7.0, eye), [Out::Op(Op::SetBackgroundVisible(false))]);
+        // A press outside closes it.
+        let outs = click(&ctx, &mut f, &s, 8.0, Pos2::new(700.0, 700.0));
+        assert_eq!(outs.first(), Some(&Out::Close));
+    }
+
+    #[test]
+    fn press_and_hold_on_a_name_renames_on_enter() {
+        let ctx = egui::Context::default();
+        let mut f = Foldout::default();
+        let s = state(2);
+        let (_, texts) = frame_in(&ctx, &mut f, &s, 1.0, vec![]);
+        let p = at(&texts, "Layer 2");
+        let b = |pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame_in(&ctx, &mut f, &s, 1.1, vec![egui::Event::PointerMoved(p)]);
+        frame_in(&ctx, &mut f, &s, 1.2, vec![b(true)]);
+        frame_in(&ctx, &mut f, &s, 1.5, vec![]);
+        frame_in(&ctx, &mut f, &s, 2.1, vec![]);
+        assert!(f.rename.is_some(), "held 900 ms");
+        frame_in(&ctx, &mut f, &s, 2.2, vec![b(false)]);
+        frame_in(&ctx, &mut f, &s, 2.3, vec![]);
+        let key = |k, pressed| egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        // The name is all selected, so typing replaces it.
+        frame_in(&ctx, &mut f, &s, 2.4, vec![egui::Event::Text("Ink".into())]);
+        let (outs, _) = frame_in(&ctx, &mut f, &s, 2.5, vec![key(egui::Key::Enter, true)]);
+        assert_eq!(outs, [Out::Op(Op::SetLayerName(1, "Ink".into()))]);
+        assert!(f.rename.is_none());
+    }
+}

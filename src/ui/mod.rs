@@ -10,6 +10,7 @@ pub mod actions;
 mod covers;
 mod document;
 mod hwc;
+mod layers;
 mod library;
 mod login;
 mod menu;
@@ -1272,7 +1273,12 @@ impl App {
             screen_share_on,
             search_view_visible: self.library.search_visible,
             document_visible: self.document.is_some(),
-            doc: self.document.as_ref().map(|d| actions::DocCtx { scale_factor: d.scale_factor, note_page: d.note_page() }),
+            doc: self.document.as_ref().map(|d| actions::DocCtx {
+                scale_factor: d.scale_factor,
+                note_page: d.note_page(),
+                background_visible: d.background_visible_loaded(),
+                has_template: d.doc.templates.get(d.current).is_none_or(|t| t != layers::DEFAULT_TEMPLATE),
+            }),
             // Every main-window dialog, sheet and popup rmclient draws (Screen Share's live view
             // is its own window and leaves the main window's focus alone).
             modal: self.dialog.is_some() || wizard_visible || self.settings.open() || self.recovery.visible || self.accept_dialog || self.disconnect_dialog,
@@ -1520,8 +1526,15 @@ impl App {
             | A::NumberedList
             | A::Checkbox
             | A::Bold
-            | A::Italic
-            | A::HideTemplate => {}
+            | A::Italic => {}
+            // hideTemplateAction (DocumentViewport.qml:626-632): setBackgroundVisible(!backgroundVisible).
+            A::HideTemplate => {
+                if let Some(d) = self.document.as_ref().filter(|d| d.overview.is_none()) {
+                    let v = !d.background_visible_loaded();
+                    let now = self.now();
+                    self.layer_op(layers::Op::SetBackgroundVisible(v), now);
+                }
+            }
             other => log::info!("{other:?}: not built yet"),
         }
     }
@@ -2003,7 +2016,9 @@ impl App {
                 }
                 document::Out::NotBuilt(what) => log::info!("document view: {what} is not built yet"),
                 document::Out::Overview => {
-                    // openPageOverview(): hwcFullPage.cancel().
+                    // openPageOverview(): hwcFullPage.cancel(); the button also hides
+                    // layersFoldout.
+                    doc.layers = None;
                     doc.overview = Some(overview::PageOverview::open(doc.current));
                     self.hwc_cancel();
                     return;
@@ -2017,8 +2032,15 @@ impl App {
                     self.run(&ui.ctx().clone(), A::CreateNew);
                     return self.hwc_bar_ui(ui, now);
                 }
+                document::Out::Layers => {
+                    doc.layers = match doc.layers {
+                        Some(_) => None,
+                        None => Some(Default::default()),
+                    };
+                }
             }
         }
+        self.layers_foldout(ui, now);
         self.hwc_bar_ui(ui, now);
     }
 

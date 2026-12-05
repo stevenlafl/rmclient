@@ -25,6 +25,10 @@ pub enum Filter {
 pub struct DocCtx {
     pub scale_factor: f64,
     pub note_page: bool,
+    /// sceneController.backgroundVisible.
+    pub background_visible: bool,
+    /// templateForPage(currentPage) !== Strings.defaultTemplateName.
+    pub has_template: bool,
 }
 
 /// What the action conditions read. Field names follow ActionManager.qml.
@@ -364,6 +368,11 @@ fn props_default(a: A, c: &Ctx) -> Props {
         EmptyTrash => p("Empty", true, c.is_trash() && c.entry_count > 0),
         // The instance binding wins over the handler's (main.md 4.3).
         SelectAll => p("Select all", true, !c.search_view_visible),
+        // DocumentViewport.handleAction (DocumentViewport.qml:626-632).
+        HideTemplate if c.doc.is_some() => {
+            let d = c.doc.unwrap();
+            p(if d.background_visible { "Hide template" } else { "Show template" }, d.note_page, d.has_template)
+        }
         HideTemplate => p("", false, true),
     }
 }
@@ -479,7 +488,7 @@ mod tests {
     #[test]
     fn page_overview_handles_its_actions() {
         use super::*;
-        let doc = Some(DocCtx { scale_factor: 1.0, note_page: true });
+        let doc = Some(DocCtx { scale_factor: 1.0, note_page: true, ..Default::default() });
         let overview = super::super::overview::Enabled { on: true, add: true, ..Default::default() };
         let mut c = Ctx { active: true, logged_in: true, can_edit_documents: true, document_visible: true, page_overview: true, doc, overview, ..Ctx::default() };
         for a in [A::Export, A::SelectAll, A::ZoomIn, A::ZoomOut, A::ZoomReset, A::CreateNew] {
@@ -564,7 +573,7 @@ mod tests {
     fn the_document_view_turns_create_new_into_add_page() {
         let mut c = library();
         c.document_visible = true;
-        c.doc = Some(DocCtx { scale_factor: 1.0, note_page: true });
+        c.doc = Some(DocCtx { scale_factor: 1.0, note_page: true, ..Default::default() });
         let a = props(A::CreateNew, &c);
         assert_eq!(a.text, "Add page");
         assert!(a.visible && !a.enabled, "off without clientEdit");

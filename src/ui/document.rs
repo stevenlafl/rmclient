@@ -29,6 +29,8 @@ pub enum Out {
     Convert,
     /// newPageButton: actions.createNewAction.trigger() (DocumentView.qml:725-735).
     AddPage,
+    /// layersButton: layersFoldout.visible = !layersFoldout.visible (DocumentView.qml:673).
+    Layers,
 }
 
 pub struct DocumentView {
@@ -70,6 +72,10 @@ pub struct DocumentView {
     viewport: Rect,
     /// The PageOverview sheet while it is visible.
     pub overview: Option<super::overview::PageOverview>,
+    /// LayersFoldout while it is visible, and the layers button's rect on the last frame (None
+    /// when the button is hidden).
+    pub layers: Option<super::layers::Foldout>,
+    pub layers_button: Option<Rect>,
 }
 
 impl DocumentView {
@@ -110,6 +116,8 @@ impl DocumentView {
             bottom_bar: 0.0,
             viewport: Rect::NOTHING,
             overview: None,
+            layers: None,
+            layers_button: None,
         };
         // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
         // then not a page and setLastOpenedPage clamps on close.
@@ -176,6 +184,18 @@ impl DocumentView {
                 false
             }
         }
+    }
+
+    /// The current page's scene changed in memory: draw it again from `doc.pending`.
+    pub(super) fn page_edited(&mut self) {
+        self.loaded = None;
+        self.tex = None;
+    }
+
+    /// The SceneController's backgroundVisible as the loaded scene holds it (true before the
+    /// page loads).
+    pub fn background_visible_loaded(&self) -> bool {
+        self.loaded.as_ref().filter(|(i, _)| *i == self.current).is_none_or(|(_, p)| p.background_visible())
     }
 
     /// isNotepage: no source page behind the current page.
@@ -350,6 +370,7 @@ impl DocumentView {
             ("Text", "T", can_edit && note),
         ];
         let mut x = r.max.x - 8.0;
+        self.layers_button = None;
         for (tip, glyph, visible) in buttons {
             if !visible {
                 continue;
@@ -357,7 +378,12 @@ impl DocumentView {
             let b = Rect::from_min_size(Pos2::new(x - 40.0, r.min.y + 4.0), Vec2::new(40.0, 40.0));
             x -= 44.0;
             let resp = ui.interact(b, ui.scope_id().with(("doc-btn", tip)), Sense::click()).on_hover_text(tip);
-            if resp.hovered() {
+            if tip == "Layers and templates" {
+                self.layers_button = Some(b);
+            }
+            // state "selected" while the foldout is visible.
+            let open = tip == "Layers and templates" && self.layers.is_some();
+            if resp.hovered() || open {
                 ui.painter().rect_filled(b, 4.0, pal().toolbar_gray);
             }
             ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), pal().ink);
@@ -366,6 +392,7 @@ impl DocumentView {
                     "Page overview" => Out::Overview,
                     "Convert to text" => Out::Convert,
                     "Add page" => Out::AddPage,
+                    "Layers and templates" => Out::Layers,
                     _ => Out::NotBuilt(tip),
                 });
             }
