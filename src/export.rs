@@ -893,7 +893,104 @@ unsafe fn add_template(
                     let g = [m[0] * w, m[1] * w, m[2] * h, m[3] * h, 0.5 * (m[0] * w + m[2] * h) + m[4], 0.5 * (m[1] * w + m[3] * h) + m[5]];
                     add_image(b, doc, pg, img, &g, xf);
                 }
+                Prim::Svg { svg, m, target } => {
+                    // QSvgRenderer::render into the QPdfWriter painter: paths as PDF paths.
+                    let t = tiny_skia::Transform::from_row(m[0] as f32, m[1] as f32, m[2] as f32, m[3] as f32, m[4] as f32, m[5] as f32);
+                    match svg.shapes(t, *target) {
+                        Some(shapes) => add_svg_shapes(b, pg, &shapes, xf),
+                        None => {
+                            // APPROX: what QPdfWriter would write as shadings, images, or its own
+                            // rasterized layers (gradients, images, opacity, masks, filters) goes
+                            // in as one picture at one pixel per scene unit.
+                            let (pw, ph) = (target.2.ceil().max(1.0) as u32, target.3.ceil().max(1.0) as u32);
+                            let Some(mut pic) = tiny_skia::Pixmap::new(pw, ph) else { continue };
+                            svg.render(&mut pic.as_mut(), tiny_skia::Transform::from_translate(-target.0 as f32, -target.1 as f32), Some(*target));
+                            // The picture's pixels onto the target rect, then the painter.
+                            let (kx, ky) = (target.2 / f64::from(pw), target.3 / f64::from(ph));
+                            let mi = [m[0] * kx, m[1] * kx, m[2] * ky, m[3] * ky, m[0] * target.0 + m[2] * target.1 + m[4], m[1] * target.0 + m[3] * target.1 + m[5]];
+                            let (w, h) = (f64::from(pw), f64::from(ph));
+                            let g = [mi[0] * w, mi[1] * w, mi[2] * h, mi[3] * h, 0.5 * (mi[0] * w + mi[2] * h) + mi[4], 0.5 * (mi[1] * w + mi[3] * h) + mi[5]];
+                            add_image(b, doc, pg, &pic, &g, xf);
+                        }
+                    }
+                }
             }
+        }
+    }
+}
+
+/// An SVG template's plain shapes (crate::qsvg::Svg::shapes, scene coordinates) as PDF path
+/// objects: fills with their rule, strokes with their width, caps, joins and dashes in points.
+unsafe fn add_svg_shapes(b: &dyn pdfium_render::prelude::PdfiumLibraryBindings, pg: pdfium_render::prelude::FPDF_PAGE, shapes: &[crate::qsvg::Shape], xf: &PdfXf) {
+    use crate::qsvg::Shape;
+    let k = PdfXf::K;
+    // SAFETY: pg is a loaded page; every object made here is handed to it.
+    unsafe {
+        let trace = |obj, path: &tiny_skia::Path| {
+            let mut last = (0.0f32, 0.0f32);
+            for seg in path.segments() {
+                match seg {
+                    tiny_skia::PathSegment::MoveTo(p) => {
+                        let (u, v) = xf.map(f64::from(p.x), f64::from(p.y));
+                        b.FPDFPath_MoveTo(obj, u as f32, v as f32);
+                        last = (p.x, p.y);
+                    }
+                    tiny_skia::PathSegment::LineTo(p) => {
+                        let (u, v) = xf.map(f64::from(p.x), f64::from(p.y));
+                        b.FPDFPath_LineTo(obj, u as f32, v as f32);
+                        last = (p.x, p.y);
+                    }
+                    tiny_skia::PathSegment::QuadTo(c, p) => {
+                        // The quadratic as the cubic with the same curve.
+                        let c1 = (last.0 + 2.0 / 3.0 * (c.x - last.0), last.1 + 2.0 / 3.0 * (c.y - last.1));
+                        let c2 = (p.x + 2.0 / 3.0 * (c.x - p.x), p.y + 2.0 / 3.0 * (c.y - p.y));
+                        let (a, bb, e) = (xf.map(f64::from(c1.0), f64::from(c1.1)), xf.map(f64::from(c2.0), f64::from(c2.1)), xf.map(f64::from(p.x), f64::from(p.y)));
+                        b.FPDFPath_BezierTo(obj, a.0 as f32, a.1 as f32, bb.0 as f32, bb.1 as f32, e.0 as f32, e.1 as f32);
+                        last = (p.x, p.y);
+                    }
+                    tiny_skia::PathSegment::CubicTo(c1, c2, p) => {
+                        let (a, bb, e) = (xf.map(f64::from(c1.x), f64::from(c1.y)), xf.map(f64::from(c2.x), f64::from(c2.y)), xf.map(f64::from(p.x), f64::from(p.y)));
+                        b.FPDFPath_BezierTo(obj, a.0 as f32, a.1 as f32, bb.0 as f32, bb.1 as f32, e.0 as f32, e.1 as f32);
+                        last = (p.x, p.y);
+                    }
+                    tiny_skia::PathSegment::Close => {
+                        b.FPDFPath_Close(obj);
+                    }
+                }
+            }
+        };
+        for sh in shapes {
+            let obj = b.FPDFPageObj_CreateNewPath(0.0, 0.0);
+            if obj.is_null() {
+                continue;
+            }
+            match sh {
+                Shape::Fill { path, rgba, even_odd } => {
+                    b.FPDFPageObj_SetFillColor(obj, u32::from(rgba[0]), u32::from(rgba[1]), u32::from(rgba[2]), u32::from(rgba[3]));
+                    // FPDF_FILLMODE_ALTERNATE 1, FPDF_FILLMODE_WINDING 2.
+                    b.FPDFPath_SetDrawMode(obj, if *even_odd { 1 } else { 2 }, 0);
+                    trace(obj, path);
+                }
+                Shape::Stroke { path, rgba, stroke } => {
+                    b.FPDFPageObj_SetStrokeColor(obj, u32::from(rgba[0]), u32::from(rgba[1]), u32::from(rgba[2]), u32::from(rgba[3]));
+                    b.FPDFPath_SetDrawMode(obj, 0, 1);
+                    b.FPDFPageObj_SetStrokeWidth(obj, (f64::from(stroke.width) * k) as f32);
+                    let cap = match stroke.line_cap {
+                        tiny_skia::LineCap::Butt => 0,
+                        tiny_skia::LineCap::Round => 1,
+                        tiny_skia::LineCap::Square => 2,
+                    };
+                    let join = match stroke.line_join {
+                        tiny_skia::LineJoin::Round => 1,
+                        tiny_skia::LineJoin::Bevel => 2,
+                        _ => 0,
+                    };
+                    b.FPDFPageObj_SetLineCap(obj, cap);
+                    b.FPDFPageObj_SetLineJoin(obj, join);
+                    trace(obj, path);
+                }
+            }
+            b.FPDFPage_InsertObject(pg, obj);
         }
     }
 }

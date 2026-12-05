@@ -4,7 +4,8 @@
 //! (template_lib.rs: the app's templates.json, imported zips, TemplateType documents); its
 //! `.template` JSON is parsed once per paper size into an item tree (groups that tile, paths,
 //! texts) with every expression evaluated at parse time, and drawn under the ink. The hexagon
-//! and calligraphy names are drawn in code, an imported template's PNG as a picture. The
+//! and calligraphy names are drawn in code, an imported template's SVG through crate::qsvg (or
+//! its PNG as a picture when it has no SVG). The
 //! template files and fonts are the app's own and are read at run time from the extracted
 //! resources (text.rs resources_dir), never committed.
 
@@ -69,6 +70,9 @@ pub enum Template {
     Calligraphy(u8),
     /// Kinds 3 (P_PngNonContinuous) and 11 (LS_PngNonContinuous): the picture drawn once.
     Png { img: Arc<tiny_skia::Pixmap>, landscape: bool },
+    /// Kind 2, types 8 (P_SvgNonContinuous) and 9 (LS_SvgNonContinuous): the SVG drawn once.
+    /// None for an SVG file QSvgRenderer does not take, which draws nothing.
+    Svg { svg: Option<Arc<crate::qsvg::Svg>>, landscape: bool },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -571,12 +575,17 @@ pub fn for_page(name: &str, paper: (f64, f64)) -> Option<Arc<Template>> {
             if let Some(t) = coded {
                 return Some(Arc::new(t));
             }
-            // Kinds 2 and 3: the SVG when QSvgRenderer takes it, else the PNG as a QImage.
+            // FUN_140a0e5b0: an existing SVG file makes the type 8 or 9 (kind 2), whether or not
+            // QSvgRenderer::load(fileName) takes it; FUN_140a0bf80 loads the PNG only when the
+            // renderer is not valid, but kind 2 draws the renderer alone (FUN_140a0d990), so an
+            // invalid SVG draws nothing. Without an SVG, the PNG (kind 3).
             let Some(Source::Files { png, svg, .. }) = r.as_ref().map(|r| &r.source) else { return None };
-            if svg.is_some() {
-                // APPROX(FUN_140a0d990): no SVG renderer in rmclient yet; the PNG every
-                // imported template carries is drawn in its place.
-                log::debug!("template {name}: SVG not drawn, using its PNG");
+            if let Some(svg) = svg {
+                let s = crate::qsvg::load_file(svg).map(Arc::new);
+                if s.is_none() {
+                    log::warn!("template {name}: {} is not an SVG QSvgRenderer takes; nothing is drawn", svg.display());
+                }
+                return Some(Arc::new(Template::Svg { svg: s, landscape }));
             }
             let png = png.as_ref()?;
             match decode_png(png) {
@@ -629,6 +638,9 @@ pub enum Prim {
     /// A picture, unscaled, through `m` (tiny-skia's from_row order: sx, ky, kx, sy, tx, ty)
     /// into scene coordinates; no smooth pixmap transform, so nearest sampling.
     Image { img: Arc<tiny_skia::Pixmap>, m: [f64; 6] },
+    /// QSvgRenderer::render(painter, target) with the painter at `m` (from_row order) into
+    /// scene coordinates.
+    Svg { svg: Arc<crate::qsvg::Svg>, m: [f64; 6], target: (f64, f64, f64, f64) },
 }
 
 fn moved(segs: &[Seg], dx: f64, dy: f64) -> Vec<Seg> {
@@ -668,6 +680,30 @@ impl Template {
                         [1.0, 0.0, 0.0, 1.0, -f64::from(img.width() as i32 / 2), 0.0]
                     };
                     out.push(Prim::Image { img: img.clone(), m });
+                }
+            }
+            Template::Svg { svg, landscape } => {
+                // FUN_140a0d990, kind 2 (non-continuous): once, when the clip's top is within
+                // the portrait paper (its width for type 9). One viewBox unit is one scene unit:
+                // the target is the integer viewBox() size.
+                let limit = if *landscape { paper.0 } else { paper.1 };
+                if let Some(svg) = svg
+                    && clip.1 <= limit
+                {
+                    let (_, _, w, h) = svg.view_box();
+                    let (m, target) = if *landscape {
+                        // rotate(90), translate(0, -(vbH / 2)) (integer division), then
+                        // QRect(0, 0, vbW, vbH).
+                        ([0.0, 1.0, -1.0, 0.0, f64::from(h / 2), 0.0], (0.0, 0.0, f64::from(w), f64::from(h)))
+                    } else {
+                        // QRect((int)(vbW * -0.5), 0, vbW, vbH) (-0.5 at 0x140d6d2b8).
+                        ([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], (f64::from((f64::from(w) * -0.5) as i32), 0.0, f64::from(w), f64::from(h)))
+                    };
+                    // APPROX: an empty target makes mapSourceToTarget use the device (tile) rect;
+                    // such an SVG (a viewBox under half a unit) is not drawn here.
+                    if w > 0 && h > 0 {
+                        out.push(Prim::Svg { svg: svg.clone(), m, target });
+                    }
                 }
             }
         }
@@ -956,6 +992,10 @@ pub fn raster(tile: &mut Canvas, xf: Xform, prims: &[Prim]) {
                     let p = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Nearest, ..Default::default() };
                     pm.draw_pixmap(0, 0, img.as_ref().as_ref(), &p, t, None);
                 }
+                Prim::Svg { svg, m, target } => {
+                    let t = tr.pre_concat(Transform::from_row(m[0] as f32, m[1] as f32, m[2] as f32, m[3] as f32, m[4] as f32, m[5] as f32));
+                    svg.render(&mut pm, t, Some(*target));
+                }
             }
         }
     }
@@ -1084,5 +1124,29 @@ mod tests {
         l.draw(&mut tile, Xform { m11: 1.0, m22: 1.0, dx: -930.0, dy: 0.0 }, paper);
         // Scene x 933..936 (tile 3..6), y 0..5.
         assert_eq!((at(&tile, 3, 0), at(&tile, 5, 4), at(&tile, 2, 0), at(&tile, 6, 0), at(&tile, 3, 5)), (0xffff0000, 0xffff0000, 0xffffffff, 0xffffffff, 0xffffffff));
+    }
+    /// Kind 2 (FUN_140a0d990): the SVG once onto QRect((int)(vbW * -0.5), 0, vbW, vbH) for
+    /// portrait, rotated a quarter turn and moved up vbH / 2 for landscape, only on tiles whose
+    /// top is on the paper; an SVG QSvgRenderer refuses draws nothing.
+    #[test]
+    fn svg_templates_draw_once_where_the_app_puts_them() {
+        let svg = Arc::new(crate::qsvg::load(br##"<svg viewBox="0 0 2.5 1.5" width="500" height="300"><rect width="2.5" height="1.5" fill="#f00"/></svg>"##).unwrap());
+        assert_eq!(svg.view_box(), (0, 0, 3, 2), "QRectF(0, 0, 2.5, 1.5).toRect()");
+        let paper = (1404.0, 1872.0);
+        let p = Template::Svg { svg: Some(svg.clone()), landscape: false };
+        assert_eq!(p.prims((-10.0, 0.0, 20.0, 20.0), paper), vec![Prim::Svg { svg: svg.clone(), m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], target: (-1.0, 0.0, 3.0, 2.0) }]);
+        assert!(p.prims((0.0, 1873.0, 20.0, 20.0), paper).is_empty(), "below the paper");
+        let l = Template::Svg { svg: Some(svg.clone()), landscape: true };
+        assert_eq!(l.prims((0.0, 1404.0, 20.0, 20.0), paper), vec![Prim::Svg { svg: svg.clone(), m: [0.0, 1.0, -1.0, 0.0, 1.0, 0.0], target: (0.0, 0.0, 3.0, 2.0) }]);
+        assert!(Template::Svg { svg: None, landscape: false }.prims((0.0, 0.0, 20.0, 20.0), paper).is_empty());
+        // Rasterised: portrait fills scene x -1..2, y 0..2 (the viewBox stretched onto it).
+        let mut tile = Canvas::new(8, 8, 0xffffffff);
+        p.draw(&mut tile, Xform { m11: 1.0, m22: 1.0, dx: 4.0, dy: 0.0 }, paper);
+        let at = |t: &Canvas, x: usize, y: usize| t.px[y * t.w + x];
+        assert_eq!((at(&tile, 3, 0), at(&tile, 5, 1), at(&tile, 2, 0), at(&tile, 6, 0), at(&tile, 3, 2)), (0xffff0000, 0xffff0000, 0xffffffff, 0xffffffff, 0xffffffff));
+        // Landscape: (x, y) -> (1 - y, x), so scene x -1..1, y 0..3.
+        let mut tile = Canvas::new(8, 8, 0xffffffff);
+        l.draw(&mut tile, Xform { m11: 1.0, m22: 1.0, dx: 4.0, dy: 0.0 }, paper);
+        assert_eq!((at(&tile, 3, 0), at(&tile, 4, 2), at(&tile, 2, 0), at(&tile, 5, 0), at(&tile, 3, 3)), (0xffff0000, 0xffff0000, 0xffffffff, 0xffffffff, 0xffffffff));
     }
 }
