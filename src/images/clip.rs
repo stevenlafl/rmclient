@@ -15,6 +15,12 @@ pub struct Offer {
     pub image: Option<Picture>,
     /// The urls, local files only.
     pub files: Vec<PathBuf>,
+    /// QMimeData::formats, for FUN_140606a80's scan; each one's bytes are read only when the
+    /// scan reaches it.
+    pub formats: Vec<String>,
+    /// The bytes of each format, in tests (the system clipboard otherwise).
+    #[cfg(test)]
+    pub data: Vec<(String, Vec<u8>)>,
 }
 
 /// What a paste on a page does with it.
@@ -30,8 +36,8 @@ pub enum Content {
 impl Offer {
     /// The clipboard as arboard reads it. APPROX: arboard gives the image as RGBA, so whether
     /// Qt's QImage would carry an alpha channel (which picks PNG or JPEG for the stored file)
-    /// is taken from whether any pixel is not opaque; and the app's scan of every image/* and
-    /// other format (FUN_140606a80) is not made, arboard reading only its own image formats.
+    /// is taken from whether any pixel is not opaque. The format list for the every-format
+    /// scan comes from wl-paste or xclip (system_formats).
     pub fn read() -> Offer {
         // Unit tests never read the desktop's clipboard; they set this thread's offer.
         #[cfg(test)]
@@ -62,11 +68,20 @@ impl Offer {
                 Picture { w, h, rgba, alpha }
             })
         });
-        Offer { text, html, image, files }
+        Offer { text, html, image, files, formats: system_formats() }
+    }
+
+    /// One format's bytes (QMimeData::data).
+    fn format_data(&self, f: &str) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        return self.data.iter().find(|(k, _)| k == f).map(|(_, v)| v.clone());
+        #[cfg(not(test))]
+        system_data(f)
     }
 
     /// Clipboard.hasText in system mode with image pasting on (FUN_140606400): HTML, text, an
-    /// image or urls. FUN_140606610's further test was not traced.
+    /// image or urls. Its last test, FUN_140606610 (text and HTML, the text an http(s) link and
+    /// the HTML holding `<img`), needs text, so it adds nothing.
     pub fn has_text(&self) -> bool {
         self.text.is_some() || self.html.is_some() || self.image.is_some() || !self.files.is_empty()
     }
@@ -79,12 +94,14 @@ impl Offer {
         self.text.hash(&mut h);
         self.html.hash(&mut h);
         self.files.hash(&mut h);
+        self.formats.hash(&mut h);
         self.image.as_ref().map(|p| (p.w, p.h, &p.rgba)).hash(&mut h);
         h.finish()
     }
 
     /// FUN_140607f30 with image pasting on (desktop): the picture from the first local file
-    /// url that loads (QImage(path), no EXIF rotation), else QClipboard::image(), else an HTML
+    /// url that loads (QImage(path), no EXIF rotation), else QClipboard::image(), else the
+    /// every-format scan (FUN_140606a80, scan), else an HTML
     /// `<img src="data:image/...;base64,...">`. The picture wins over the text when it came
     /// from a file or the HTML, when there are urls, when there is an image and HTML but no
     /// text, or when the text is an http(s) link and the HTML holds an `<img`. A picture is
@@ -105,19 +122,23 @@ impl Offer {
         if image.is_none() {
             image = self.image.clone();
         }
+        if image.is_none() {
+            image = scan(&self.formats, |f| self.format_data(f));
+        }
         if image.is_none()
             && let Some(p) = self.html.as_deref().and_then(html_image)
         {
             image = Some(p);
             from_html = true;
         }
+        // FUN_140606610: startsWith case-sensitive, the `<img` indexOf case-insensitive.
         let link = self.text.as_deref().map(str::trim).is_some_and(|t| t.starts_with("http://") || t.starts_with("https://"));
         let prefer = image.is_some()
             && (from_file
                 || from_html
                 || !self.files.is_empty()
                 || (self.image.is_some() && has_html && !has_text)
-                || (has_text && has_html && link && self.html.as_deref().is_some_and(|h| h.contains("<img"))));
+                || (has_text && has_html && link && self.html.as_deref().is_some_and(|h| h.to_ascii_lowercase().contains("<img"))));
         let text = if prefer { String::new() } else { self.text.clone().or_else(|| self.html.clone()).unwrap_or_default() };
         match image {
             Some(p) if text.is_empty() => Content::Image(p),
@@ -159,6 +180,81 @@ impl Offer {
         c.text = self.text.clone().unwrap_or_default();
         c
     }
+}
+
+/// FUN_140606a80: the first format starting "image/" (case-sensitive) whose bytes are not
+/// empty and decode (QImage::loadFromData, the format guessed from the bytes); else the first
+/// format that neither starts with "text/" (case-sensitive) nor contains "html" (case ignored)
+/// and decodes. Formats are tried in the clipboard's order.
+pub fn scan(formats: &[String], mut data: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Picture> {
+    let mut try_one = |f: &str| data(f).filter(|b| !b.is_empty()).and_then(|b| Picture::decode(&b, false).ok());
+    formats
+        .iter()
+        .filter(|f| f.starts_with("image/"))
+        .find_map(|f| try_one(f))
+        .or_else(|| formats.iter().filter(|f| !f.starts_with("text/") && !f.to_lowercase().contains("html")).find_map(|f| try_one(f)))
+}
+
+/// The clipboard's formats. APPROX(FUN_140606a80): Qt's QMimeData lists the platform's
+/// formats through its own converters (Windows clipboard formats in the app); here wl-paste
+/// --list-types on Wayland or xclip's TARGETS on X11, with X11's own targets dropped and its
+/// text targets named text/plain as Qt's xcb plugin does. Empty when neither tool runs.
+#[cfg(not(test))]
+fn system_formats() -> Vec<String> {
+    let out = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        run_tool("wl-paste", &["--list-types"])
+    } else {
+        run_tool("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"])
+    };
+    let mut v: Vec<String> = Vec::new();
+    for l in String::from_utf8_lossy(&out.unwrap_or_default()).lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let f = match l {
+            "TARGETS" | "MULTIPLE" | "TIMESTAMP" | "SAVE_TARGETS" => continue,
+            "UTF8_STRING" | "STRING" | "TEXT" | "COMPOUND_TEXT" => "text/plain",
+            _ => l,
+        };
+        if !v.iter().any(|x| x == f) {
+            v.push(f.to_string());
+        }
+    }
+    v
+}
+
+/// One format's bytes from wl-paste or xclip.
+#[cfg(not(test))]
+fn system_data(f: &str) -> Option<Vec<u8>> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        run_tool("wl-paste", &["--no-newline", "--type", f])
+    } else {
+        run_tool("xclip", &["-selection", "clipboard", "-t", f, "-o"])
+    }
+}
+
+/// Runs a clipboard tool and gives its output, or None when it fails or takes over 2 s (a
+/// clipboard owner that never answers).
+#[cfg(not(test))]
+fn run_tool(cmd: &str, args: &[&str]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(cmd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let ok = out.read_to_end(&mut b).is_ok();
+        let _ = tx.send(ok.then_some(b));
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(2)).ok().flatten();
+    if got.is_none() {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    got.filter(|_| status.success())
 }
 
 /// The picture of the first `<img[^>]*src\s*=\s*["']data:image/[^;"']+;base64,([^"']+)["']`
@@ -208,6 +304,39 @@ mod tests {
         let o = Offer { text: Some("t".into()), html: Some(html), ..Default::default() };
         assert!(matches!(o.content(), Content::Image(_)));
         assert!(html_image("<img src='https://x'>").is_none());
+    }
+
+    #[test]
+    fn the_scan_takes_the_first_image_format_that_decodes_then_any_non_text_one() {
+        let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let d = |v: Vec<(&str, Vec<u8>)>| v.into_iter().map(|(k, b)| (k.to_string(), b)).collect::<Vec<_>>();
+        // image/* first, in order, skipping empty and undecodable bytes.
+        let o = Offer {
+            formats: f(&["application/x-thing", "image/bmp", "image/x-broken", "image/png"]),
+            data: d(vec![("application/x-thing", png()), ("image/bmp", vec![]), ("image/x-broken", b"nope".to_vec()), ("image/png", png())]),
+            ..Default::default()
+        };
+        assert!(matches!(o.content(), Content::Image(p) if p.w == 2));
+        // No image/* decodes: the first format that is not text/ and has no "html" in it.
+        let o = Offer {
+            formats: f(&["text/x-png", "application/xHTML", "Image/png", "application/octet-stream"]),
+            data: d(vec![("text/x-png", png()), ("application/xHTML", png()), ("Image/png", b"x".to_vec()), ("application/octet-stream", png())]),
+            ..Default::default()
+        };
+        assert!(matches!(o.content(), Content::Image(_)));
+        let o = Offer { formats: f(&["text/x-png", "application/xHTML"]), data: d(vec![("text/x-png", png()), ("application/xHTML", png())]), ..Default::default() };
+        assert_eq!(o.content(), Content::Empty);
+        // QClipboard::image() comes before the scan.
+        let pic = Picture { w: 1, h: 1, rgba: vec![0, 0, 0, 255], alpha: false };
+        let o = Offer { image: Some(pic.clone()), formats: f(&["image/png"]), data: d(vec![("image/png", png())]), ..Default::default() };
+        assert_eq!(o.content(), Content::Image(pic));
+    }
+
+    #[test]
+    fn the_img_test_ignores_case() {
+        let pic = Picture { w: 1, h: 1, rgba: vec![0, 0, 0, 255], alpha: false };
+        let o = Offer { image: Some(pic.clone()), text: Some("https://x/y.png".into()), html: Some("<IMG src=\"https://x/y.png\">".into()), ..Default::default() };
+        assert_eq!(o.content(), Content::Image(pic));
     }
 
     #[test]
