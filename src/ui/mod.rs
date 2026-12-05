@@ -1744,7 +1744,12 @@ impl App {
                     } else if d.note_page() && c.can_edit_documents {
                         match offer.content() {
                             crate::images::clip::Content::Image(pic) => {
-                                d.paste_picture(&pic, pointer);
+                                // pasteClipboardData: in text mode the picture goes into the text.
+                                if d.text.active {
+                                    d.paste_inline_picture(&pic);
+                                } else {
+                                    d.paste_picture(&pic, pointer);
+                                }
                             }
                             crate::images::clip::Content::Text(_) => log::info!("pasting clipboard text into the page is not built"),
                             crate::images::clip::Content::Empty => {}

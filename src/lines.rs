@@ -1686,6 +1686,13 @@ pub fn image_ids(bytes: &[u8]) -> Result<(Id, Id, Option<Id>)> {
 /// Inferred: the new entry goes last; the app keeps the table in a hash map, whose write order
 /// was not traced.
 pub fn images_table_add(body: Option<&[u8]>, key: [u8; 16], name: &str, ts: Id) -> Result<Vec<u8>> {
+    images_table_add_entry(body, key, name, ts, None)
+}
+
+/// images_table_add with the entry's field 2 when `rect_ts` is given: the rect LWW as
+/// FUN_1409fa190 writes an absent rect, its timestamp then a sub-block holding the optional's
+/// flag 0 (`2c .. 1f <ts> 2c 02000000 1100`).
+pub fn images_table_add_entry(body: Option<&[u8]>, key: [u8; 16], name: &str, ts: Id, rect_ts: Option<Id>) -> Result<Vec<u8>> {
     let (mut entries, mut inner_rest, mut outer_rest) = (Vec::new(), Vec::new(), Vec::new());
     if let Some(body) = body {
         let mut r = Rd::new(body, 0, body.len(), Default::default());
@@ -1712,7 +1719,45 @@ pub fn images_table_add(body: Option<&[u8]>, key: [u8; 16], name: &str, ts: Id) 
                 ts.write(w, 1);
                 w.sub(2, |w| Str { encoding: 1, bytes: name.as_bytes().to_vec() }.write_body(w));
             });
+            if let Some(c) = rect_ts {
+                w.sub(2, |w| {
+                    c.write(w, 1);
+                    w.sub(2, |w| 0u8.write(w, 1));
+                });
+            }
         });
+        w.bytes(&inner_rest);
+    });
+    w.bytes(&outer_rest);
+    Ok(w.v)
+}
+
+/// The table body with only the entries whose key `keep` accepts, each kept entry's bytes and
+/// the trailing bytes as read (pruneImageTable's erase, FUN_140a30390).
+pub fn images_table_retain(body: &[u8], keep: &dyn Fn(&[u8; 16]) -> bool) -> Result<Vec<u8>> {
+    let mut r = Rd::new(body, 0, body.len(), Default::default());
+    let Some(mut t) = r.sub(1)? else { return Ok(body.to_vec()) };
+    let n = t.varint()?;
+    let mut entries = Vec::new();
+    for _ in 0..n {
+        let start = t.p;
+        let mut e = t.sub(0)?.context("image table entry")?;
+        let key: [u8; 16] = e.take(16)?.try_into()?;
+        if keep(&key) {
+            entries.push(body[start..t.p].to_vec());
+        }
+    }
+    if entries.len() as u64 == n {
+        return Ok(body.to_vec());
+    }
+    let inner_rest = t.rest();
+    let outer_rest = r.rest();
+    let mut w = Wr::default();
+    w.sub(1, |w| {
+        w.varint(entries.len() as u64);
+        for e in &entries {
+            w.bytes(e);
+        }
         w.bytes(&inner_rest);
     });
     w.bytes(&outer_rest);

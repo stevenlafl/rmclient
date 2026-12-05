@@ -11,7 +11,8 @@ use crate::lines::{self, Id};
 use harfrust::{Buffer, Direction, Font, ShapeOptions, ShaperFont, shape};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use tiny_skia::Pixmap;
 
 /// QTextDocument's default documentMargin; the app never sets it.
 const MARGIN: f64 = 4.0;
@@ -345,6 +346,42 @@ pub struct Doc {
     pub text_pos: (f64, f64),
     pub width: f64,
     pub text_width: f64,
+    /// Each live inline object's unit index and its SceneImagesTable key, as stored (the
+    /// format -1 item's string through QUuid, `inline_key`).
+    keys: HashMap<usize, [u8; 16]>,
+    /// The pictures of the objects that loaded (FUN_140a3de80 added a resource and applied the
+    /// image format); any other object is a zero-size inline object (images.md 4).
+    pics: HashMap<usize, Arc<Pixmap>>,
+}
+
+/// The table key a format -1 item's string names: QUuid(QAnyStringView) (Qt 6.10
+/// uuidFromString, _q_uuidFromHex) reads at most 38 characters, an optional `{`, then
+/// 8-4-4-4-12 hex digits with dashes and ignores the rest; anything else is the null UUID. The
+/// table holds the key in stored order, the canonical bytes reversed (lines-format.md, byte
+/// order), so the result is reversed to match it.
+pub fn inline_key(s: &str) -> [u8; 16] {
+    // QChar::toLatin1: anything above 0xff becomes 0, which no test below passes.
+    let b: Vec<u8> = s.encode_utf16().take(38).map(|u| if u > 0xff { 0 } else { u as u8 }).collect();
+    let mut at = usize::from(b.first() == Some(&b'{'));
+    let mut out = Vec::with_capacity(16);
+    for (i, n) in [4, 2, 2, 2, 6].into_iter().enumerate() {
+        if i > 0 {
+            if b.get(at) != Some(&b'-') {
+                return [0; 16];
+            }
+            at += 1;
+        }
+        for _ in 0..n {
+            let digit = |k: usize| b.get(k).and_then(|&c| (c as char).to_digit(16));
+            let (Some(hi), Some(lo)) = (digit(at), digit(at + 1)) else { return [0; 16] };
+            out.push((hi * 16 + lo) as u8);
+            at += 2;
+        }
+    }
+    let mut k = [0u8; 16];
+    k.copy_from_slice(&out);
+    k.reverse();
+    k
 }
 
 struct LineL {
@@ -370,6 +407,8 @@ struct BlockL {
     lines: Vec<LineL>,
     /// The numbered list item's userState (FUN_140943ca0), else -1.
     number: i32,
+    /// The block font's ascent (the strike-out sits a third of it above the baseline).
+    font_ascent: f64,
 }
 
 /// The root text laid out as QTextDocumentLayout does (anchors.md 5, root-text.md 3).
@@ -528,6 +567,7 @@ impl Doc {
         let mut fmt = Vec::new();
         let mut ids = Vec::new();
         let mut pos = HashMap::new();
+        let mut obj_keys = HashMap::new();
         // FormatState (b, i, a) as nesting counts: codes 1/2 bold +/-, 3/4 italic +/-, 5/6
         // link (no visible effect in this build), FUN_140a9b2a0.
         let (mut bold, mut italic) = (0i32, 0i32);
@@ -558,6 +598,9 @@ impl Doc {
                     pos.insert(id, units.len());
                 } else if let Some(&u) = text.get(k as usize) {
                     pos.insert(id, units.len());
+                    if c == -1 {
+                        obj_keys.insert(units.len(), inline_key(&it.value.as_ref().map(|v| v.text.text()).unwrap_or_default()));
+                    }
                     units.push(u);
                     fmt.push((bold > 0, italic > 0));
                     ids.push(id);
@@ -596,7 +639,33 @@ impl Doc {
         // Width 0: the scene's layout decides (`with_layout`); Narrow's 936 until it is set.
         let text_width = if width > 0.0 { width } else { 936.0 };
         let text_pos = rt.pos.as_ref().map(|p| (p.v[0], p.v[1])).unwrap_or((0.0, 0.0));
-        Doc { units, fmt, pos, blocks, text_pos, width, text_width }
+        Doc { units, fmt, pos, blocks, text_pos, width, text_width, keys: obj_keys, pics: HashMap::new() }
+    }
+
+    /// The pictures behind the inline objects, as the load replay's image callback
+    /// (FUN_140aac180 +0xb8 -> FUN_140938d10 -> FUN_140a3de80) fetches them: the table entry
+    /// for the key ("Image description not found" without one), then the shared loader. An
+    /// object whose picture does not come back stays a zero-size object.
+    pub fn with_pictures(mut self, get: &dyn Fn(&[u8; 16]) -> Option<Arc<Pixmap>>) -> Doc {
+        self.pics = self.keys.iter().filter_map(|(&i, k)| get(k).map(|p| (i, p))).collect();
+        self
+    }
+
+    /// The table keys of the live inline objects, in text order.
+    pub fn image_keys(&self) -> Vec<[u8; 16]> {
+        let mut v: Vec<(&usize, &[u8; 16])> = self.keys.iter().collect();
+        v.sort();
+        v.into_iter().map(|(_, k)| *k).collect()
+    }
+
+    /// An inline object's size (Qt 6.10 qtextimagehandler.cpp getSize): ImageWidth is the
+    /// document's textWidth (FUN_140a3de80, updateFixedSizeImages FUN_140a3e170), no height or
+    /// maximum width is set, so width = qRound(textWidth), height = qRound(width * picture
+    /// height / picture width). No DPI factor: the layout has no paint device (images.md 4).
+    fn object_size(&self, i: usize) -> Option<(f64, f64)> {
+        let p = self.pics.get(&i)?;
+        let w = self.text_width.round();
+        Some((w, (w * f64::from(p.height()) / f64::from(p.width())).round()))
     }
 
     /// FUN_140972cf0: 0xfffffffffffe is -1, 0xffffffffffff the length, else the ID's index.
@@ -678,29 +747,47 @@ impl Doc {
                 let v = PaintFont::get(file)?.face.advances(&text[a..e], st.px);
                 adv[a..e].copy_from_slice(&v);
             }
-            // An inline object has no handler here, so no width (inline images not built).
+            // An inline object is as wide as its image (QTextDocumentLayout::resizeInlineObject
+            // sets the width). One with no image format has no handler, so resizeInlineObject
+            // returns before setting anything and the QScriptItem keeps its constructor's -1
+            // width, ascent, descent and leading (QFixed(-1) is -1 px; qtextengine_p.h).
             for (k, &u) in text.iter().enumerate() {
                 if u == OBJECT {
-                    adv[k] = 0.0;
+                    adv[k] = self.object_size(start + k).map_or(-1.0, |s| s.0);
                 }
             }
             let indent = 48.0 * f64::from(st.indent);
             let base = &PaintFont::get(face_file(&st, false, false))?.face;
-            let raw = (base.height(st.px) + base.leading(st.px)).ceil();
-            let lh = match st.line {
-                LineHeight::Distance(d) => raw + d,
-                LineHeight::Single => raw,
-            };
-            let ascent = base.ascent(st.px);
+            let (fa, fd, fl) = (base.ascent(st.px), base.height(st.px) - base.ascent(st.px), base.leading(st.px));
             let lines = wrap_lines(text, &adv, wrap - indent)
                 .into_iter()
                 .map(|(ls, le)| {
-                    let l = LineL { ls, le, x: MARGIN + indent, top: y, ascent, h: lh, step: raw };
+                    // QTextLine::layout_helper merges each item into the line as QScriptLine
+                    // operator+= does: ascent and descent take the max, and leading + ascent
+                    // takes the max of every item's leading + ascent, all starting from 0. Text
+                    // items bring the font's metrics; an image object (AlignNormal) ascent =
+                    // its height, descent 0, and the leading -1 it was constructed with; an
+                    // object with no handler -1 for all three. An empty line is the font's
+                    // default height (setDefaultHeight).
+                    let has_text = le == ls || (ls..le).any(|k| text[k] != OBJECT);
+                    let (mut a, mut d, mut la) = if has_text { (fa, fd, fa + fl) } else { (0.0f64, 0.0f64, 0.0f64) };
+                    for k in (ls..le).filter(|&k| text[k] == OBJECT) {
+                        let (oa, od) = self.object_size(start + k).map_or((-1.0, -1.0), |s| (s.1, 0.0));
+                        a = a.max(oa);
+                        d = d.max(od);
+                        la = la.max(oa - 1.0);
+                    }
+                    let raw = if (ls..le).any(|k| text[k] == OBJECT) { (d + la).ceil() } else { (base.height(st.px) + base.leading(st.px)).ceil() };
+                    let lh = match st.line {
+                        LineHeight::Distance(dist) => raw + dist,
+                        LineHeight::Single => raw,
+                    };
+                    let line = LineL { ls, le, x: MARGIN + indent, top: y, ascent: a, h: lh, step: raw };
                     y += lh;
-                    l
+                    line
                 })
                 .collect();
-            blocks.push(BlockL { start, st, adv, runs, lines, number: -1 });
+            blocks.push(BlockL { start, st, adv, runs, lines, number: -1, font_ascent: fa });
         }
         // FUN_140943ca0: a numbered item continues the nearest earlier numbered item at its
         // level, skipping deeper ones; anything else restarts at 1. 1000 or more becomes 1.
@@ -896,6 +983,26 @@ impl Doc {
         Some((x0 + MARGIN, y0 + f.top, self.text_width - 2.0 * MARGIN, l.top + l.h - f.top))
     }
 
+    /// The inline pictures as the layout draws them (QTextLine::draw hands each object
+    /// QTextImageHandler::drawObject, which stretches the whole picture over the object rect):
+    /// x after the line's advances before it, the bottom on the baseline (ascent = height,
+    /// descent 0), the object's size, in scene units. Only objects whose picture loaded.
+    pub fn images(&self, lay: &Layout) -> Vec<(Arc<Pixmap>, (f64, f64, f64, f64))> {
+        let (x0, y0) = self.origin();
+        let mut out = Vec::new();
+        for bl in &lay.blocks {
+            for l in &bl.lines {
+                for k in l.ls..l.le {
+                    let i = bl.start + k;
+                    let (Some(p), Some((w, h))) = (self.pics.get(&i), self.object_size(i)) else { continue };
+                    let x = x0 + l.x + bl.adv[l.ls..k].iter().sum::<f64>();
+                    out.push((p.clone(), (x, y0 + l.top + l.ascent - h, w, h)));
+                }
+            }
+        }
+        out
+    }
+
     /// The text as FUN_14093bb80 paints it, in scene units: black glyph runs (Qt's layout
     /// draw), the strike-out of checked checkbox items, then the list markers the app paints
     /// itself (root-text.md 1.2, 3.3). APPROX: the strike-out is 2 px thick (Qt's ad hoc
@@ -931,7 +1038,7 @@ impl Doc {
                     let w: f64 = bl.adv[l.ls..le].iter().sum();
                     if w > 0.0 {
                         let (xa, xb) = ((x0 + l.x).floor(), (x0 + l.x + w).floor());
-                        let yc = base - l.ascent / 3.0;
+                        let yc = base - bl.font_ascent / 3.0;
                         out.push(Prim::Fill { segs: vec![Seg::M(xa, yc - 1.0), Seg::L(xb, yc - 1.0), Seg::L(xb, yc + 1.0), Seg::L(xa, yc + 1.0), Seg::Z], color: BLACK, aa: true });
                     }
                 }
@@ -1387,7 +1494,7 @@ mod tests {
         let text: String = paras.iter().map(|_| "x").collect::<Vec<_>>().join("\n");
         let units: Vec<u16> = text.encode_utf16().collect();
         let blocks = paras.iter().enumerate().map(|(i, p)| (i * 2, *p)).collect();
-        let doc = Doc { fmt: vec![(false, false); units.len()], units, pos: HashMap::new(), blocks, text_pos: (-468.0, 234.0), width: 936.0, text_width: 936.0 };
+        let doc = Doc { fmt: vec![(false, false); units.len()], units, pos: HashMap::new(), blocks, text_pos: (-468.0, 234.0), width: 936.0, text_width: 936.0, keys: HashMap::new(), pics: HashMap::new() };
         let lay = doc.layout().unwrap();
         assert_eq!(lay.blocks.iter().map(|b| b.number).collect::<Vec<_>>(), [1, 2, 1, 2, 3, -1, 1]);
         let labels: Vec<String> = doc
@@ -1451,6 +1558,99 @@ mod tests {
         }
         let lines: usize = lay.blocks.iter().map(|b| b.lines.len()).sum();
         assert_eq!(d.selection_rects(&lay, 0, n).len(), lines);
+    }
+
+    /// QUuid(QAnyStringView): braces optional, case ignored, anything after the 36th digit
+    /// position ignored, anything malformed the null UUID; the key comes back in stored order.
+    #[test]
+    fn inline_keys_parse_as_quuid() {
+        let k: [u8; 16] = std::array::from_fn(|i| i as u8 * 17);
+        let b = crate::images::braced(&k);
+        assert_eq!(inline_key(&b), k);
+        assert_eq!(inline_key(&b[1..37]), k, "no braces");
+        assert_eq!(inline_key(&b.to_uppercase()), k);
+        assert_eq!(inline_key(&format!("{b}trailing")), k);
+        assert_eq!(inline_key("nonsense"), [0; 16]);
+        assert_eq!(inline_key(&b.replace('-', "")), [0; 16], "dashes are required");
+        assert_eq!(inline_key(&b[..30]), [0; 16], "too short");
+        // The canonical text is the stored bytes reversed.
+        assert!(b.starts_with("{ffeeddcc-"), "{b}");
+    }
+
+    /// A doc of "ab\n", one object keyed `K`, "\ncd" (IDs 16 to 23: the first newline 18,
+    /// the object 19), with `pic` behind K and the given paragraph formats.
+    fn inline_doc(pic: Option<(u32, u32)>, formats: &[(Id, u8, u8, u32)]) -> Doc {
+        const K: [u8; 16] = [9; 16];
+        let key = crate::images::braced(&K);
+        let d = doc(&[("ab\n", 0, 0), (&key, 0xffff_ffff, 0), ("\ncd", 0, 0)], formats);
+        let p = pic.map(|(w, h)| Arc::new(Pixmap::new(w, h).unwrap()));
+        d.with_pictures(&|k| (*k == K).then(|| p.clone()).flatten())
+    }
+
+    /// images.md 4 with Qt's getSize and layout_helper: the object is qRound(textWidth) wide
+    /// and qRound(width * h / w) tall, sits on the baseline, its line has no text metrics
+    /// (ascent h, descent 0, leading -1, so h - 1 tall), and everything below moves down. A
+    /// missing picture is an object of width -1 and a line of height 0. Needs the app's fonts.
+    #[test]
+    fn inline_pictures_lay_out_as_objects() {
+        if fonts().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        let h_plain = PaintFont::get("reMarkableSans-Regular.ttf").unwrap().face.height(32.0);
+        let d = inline_doc(Some((100, 50)), &[]);
+        let lay = d.layout().unwrap();
+        let b = &lay.blocks[1];
+        assert_eq!(b.adv, [936.0]);
+        assert_eq!(b.lines.len(), 1);
+        let l = &b.lines[0];
+        assert_eq!((l.ascent, l.step), (468.0, 467.0));
+        assert!((l.h - (467.0 + 0.2 * h_plain)).abs() < 1e-9, "{}", l.h);
+        let imgs = d.images(&lay);
+        assert_eq!(imgs.len(), 1);
+        let (x0, y0) = d.origin();
+        let r = imgs[0].1;
+        assert_eq!((r.0, r.2, r.3), (x0 + MARGIN, 936.0, 468.0));
+        assert!((r.1 - (y0 + l.top)).abs() < 1e-9, "{r:?}");
+        assert_eq!(lay.blocks[2].lines[0].top, l.top + l.h + 24.0);
+        // The object is one cursor position: before it at the line start, after it at its
+        // right edge.
+        assert_eq!(d.cursor_at(&lay, 3).0, x0 + MARGIN);
+        assert_eq!(d.cursor_at(&lay, 4).0, x0 + MARGIN + 936.0);
+        // The same text without the picture: a zero-size object.
+        let none = inline_doc(None, &[]);
+        let nl = none.layout().unwrap();
+        assert_eq!(nl.blocks[1].adv, [-1.0]);
+        assert_eq!(nl.blocks[1].lines[0].step, 0.0);
+        assert!(none.images(&nl).is_empty());
+        // Ink anchored to "c" sits lower by the picture's line.
+        let (c_with, c_without) = (d.char_pos(&lay, 5).1, none.char_pos(&nl, 5).1);
+        assert!((c_with - c_without - 467.0).abs() < 1e-9, "{c_with} {c_without}");
+        // Code 12 (ImageBlock) gives the line 20 px of distance.
+        let blk = inline_doc(Some((100, 50)), &[(id(18), 12, 0, 0)]);
+        let bl = blk.layout().unwrap();
+        assert_eq!(bl.blocks[1].lines[0].h, 487.0);
+    }
+
+    /// An object that does not fit after text on its line breaks before it (the object is a
+    /// break opportunity and alone it may overflow), and text after it breaks after it.
+    #[test]
+    fn an_inline_picture_takes_its_own_line() {
+        if fonts().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        const K: [u8; 16] = [3; 16];
+        let key = crate::images::braced(&K);
+        let p = Arc::new(Pixmap::new(10, 10).unwrap());
+        let d = doc(&[("ab", 0, 0), (&key, 0xffff_ffff, 0), ("cd", 0, 0)], &[]).with_pictures(&|k| (*k == K).then(|| p.clone()));
+        let lay = d.layout().unwrap();
+        let ranges: Vec<(usize, usize)> = lay.blocks[0].lines.iter().map(|l| (l.ls, l.le)).collect();
+        assert_eq!(ranges, [(0, 2), (2, 3), (3, 5)]);
+        // The text line after the picture keeps the font's metrics; the picture's line is
+        // 936 - 1 tall.
+        assert_eq!(lay.blocks[0].lines[1].step, 935.0);
+        assert!(lay.blocks[0].lines[2].ascent < 40.0);
     }
 
     #[test]

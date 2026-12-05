@@ -44,6 +44,20 @@ pub struct RootText {
     /// The checkbox manager's links (scene +0x378, crate::checkbox::links), which
     /// Scene::linkAt falls back to after the document's own links.
     pub checkboxes: Vec<crate::links::SceneLink>,
+    /// The inline pictures that loaded and their rects (x, y, w, h) in scene units
+    /// (images.md 4). Drawn before `prims`: Qt's layout draws them with the glyphs, and the
+    /// list markers come after the layout.
+    pub images: Vec<(std::sync::Arc<tiny_skia::Pixmap>, (f64, f64, f64, f64))>,
+}
+
+impl RootText {
+    /// The text onto `tile`: the inline pictures, then the glyphs and markers.
+    pub fn draw(&self, tile: &mut Canvas, xf: Xform) {
+        for (p, r) in &self.images {
+            crate::images::draw_inline(tile, xf, *r, p);
+        }
+        crate::template::raster(tile, xf, &self.prims);
+    }
 }
 
 /// A tree node's anchor: ID, type, and origin_x when its LWW has a timestamp.
@@ -91,6 +105,13 @@ fn tombstone_tool_lines(mut items: Vec<Item>) -> Vec<Item> {
 
 impl Scene {
     pub fn from_file(f: &File) -> Scene {
+        Scene::from_file_at(f, None)
+    }
+
+    /// from_file with the folder the page's pictures are read from (images::resource_dir), so
+    /// the root text's inline pictures load before the text is laid out, as the load replay's
+    /// image callback loads them (images.md 4).
+    pub fn from_file_at(f: &File, dir: Option<std::path::PathBuf>) -> Scene {
         let mut visible = HashMap::new();
         let mut background_visible = true;
         let mut root_document_visible = true;
@@ -177,12 +198,14 @@ impl Scene {
         let children = by_parent.into_iter().map(|(p, items)| (p, tombstone_tool_lines(crate::crdt::order(items, &uuid)))).collect();
         let mut offsets = HashMap::new();
         let mut text = None;
+        let mut images = crate::images::Store::new(images);
+        images.dir = dir;
         if let Some(rt) = root_text
-            && let Some(doc) = Some(crate::text::Doc::from_root(rt, &uuid).with_layout(crate::text::scene_layout(f)))
+            && let Some(doc) = Some(crate::text::Doc::from_root(rt, &uuid).with_layout(crate::text::scene_layout(f)).with_pictures(&|k| images.inline(k)))
             && let Some(lay) = doc.layout()
         {
             if !doc.is_empty() {
-                text = Some(RootText { prims: doc.prims(&lay), bounds: doc.bounds(&lay), checkboxes: crate::checkbox::links(&doc, &lay) });
+                text = Some(RootText { prims: doc.prims(&lay), bounds: doc.bounds(&lay), checkboxes: crate::checkbox::links(&doc, &lay), images: doc.images(&lay) });
             }
             // A failed integrate leaves the anchor manager disconnected: every anchored group
             // stays at (0, 0) for this load.
@@ -200,7 +223,7 @@ impl Scene {
             }
         }
         let parents = crate::layers::parents(f);
-        Scene { visible, children, background_visible, root_document_visible, parents, paper_size, offsets, text, images: crate::images::Store::new(images) }
+        Scene { visible, children, background_visible, root_document_visible, parents, paper_size, offsets, text, images }
     }
 
     /// The note page's paper rect in scene units: QRectF(-pw/2, 0, pw, ph).
@@ -512,9 +535,7 @@ impl Doc {
                     // loadLines' missing file still reads highlights (lines_legacy::highlights_only).
                     Err(_) => {
                         let f = crate::lines_legacy::highlights_only(&crate::lines_legacy::Extras::read(&self.dir, &self.id, pid)).ok()??;
-                        let mut s = Scene::from_file(&f);
-                        s.images.dir = Some(crate::images::resource_dir(&self.dir, &self.id, pid));
-                        return Some(s);
+                        return Some(Scene::from_file_at(&f, Some(crate::images::resource_dir(&self.dir, &self.id, pid))));
                     }
                 },
             };
@@ -527,11 +548,7 @@ impl Doc {
                 None => crate::lines::File::read(&bytes),
             };
             match read {
-                Ok(f) => {
-                    let mut s = Scene::from_file(&f);
-                    s.images.dir = Some(crate::images::resource_dir(&self.dir, &self.id, pid));
-                    Some(s)
-                }
+                Ok(f) => Some(Scene::from_file_at(&f, Some(crate::images::resource_dir(&self.dir, &self.id, pid)))),
                 Err(e) => {
                     err = Some(format!("{e:#}"));
                     None
@@ -604,7 +621,7 @@ impl Page {
             if s.root_document_visible
                 && let Some(t) = &s.text
             {
-                crate::template::raster(tile, xf, &t.prims);
+                t.draw(tile, xf);
             }
             s.draw_tree(tile, xf);
         }

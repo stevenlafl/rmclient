@@ -1239,6 +1239,7 @@ impl DocumentView {
             match crate::sceneedit::PageScene::load_held(&bytes, &self.author, held) {
                 Ok(mut scene) => {
                     scene.clock = scene.clock.max(floor);
+                    scene.load_inline_pictures(crate::images::resource_dir(&self.doc.dir, &self.id, &pid));
                     self.editor = Some(Editor { page: pid, bytes, scene, stack: crate::undo::Stack::new() });
                 }
                 Err(e) => {
@@ -1523,8 +1524,7 @@ impl DocumentView {
             t.rect = r;
         }
         let Ok(f) = copy.file() else { return };
-        let mut sc = scene::Scene::from_file(&f);
-        sc.images.dir = Some(crate::images::resource_dir(&self.doc.dir, &self.id, &pid));
+        let sc = scene::Scene::from_file_at(&f, Some(crate::images::resource_dir(&self.doc.dir, &self.id, &pid)));
         if self.page().is_some()
             && let Some((_, p)) = self.loaded.as_mut()
         {
@@ -1659,6 +1659,48 @@ impl DocumentView {
         self.stored();
         self.open_selection(sel, true);
         true
+    }
+
+    /// pasteClipboardData in text mode (DocumentViewport.qml 1078, enterTextModeAndPaste ->
+    /// pasteClipboardContent -> pasteText FUN_140952250, _global.c:1600032-1600090) with a
+    /// picture on the clipboard: the picture stored as the page's resource (FUN_140a4e6f0,
+    /// FUN_140a28ba0; "pasteText: image save failed" and nothing else), then between the
+    /// stack's mark and fold (FUN_140a4f2f0, FUN_140a4f300) FUN_14094d710 removes a selection
+    /// (its start is the place; with none, the cursor plus the pending blank lines at text
+    /// +0x520, which rmclient does not build, so the cursor) and SceneInlineImageInsertAction
+    /// (FUN_14092fa60) is pushed (FUN_1408f3c70): one undo step. The object goes in as one -1
+    /// item with no newline or ImageBlock format around it; FUN_140950570, which would add
+    /// them, has no caller in this build. False when nothing went in.
+    pub fn paste_inline_picture(&mut self, pic: &crate::images::place::Picture) -> bool {
+        if !self.text.active || !self.text_editor() {
+            return false;
+        }
+        let (a, b) = (self.text.cursor.min(self.text.anchor), self.text.cursor.max(self.text.anchor));
+        let (library, doc) = (self.doc.dir.clone(), self.id.clone());
+        let Some(e) = self.editor() else { return false };
+        let p = match crate::images::place::persist(&library, &doc, &e.page, pic) {
+            Ok(p) => p,
+            Err(err) => {
+                log::warn!("pasteText: image save failed: {err:#}");
+                self.text_editor();
+                return false;
+            }
+        };
+        let m = e.stack.mark();
+        if a != b
+            && let Some(r) = e.scene.with_text(|t| t.remove(a, b)).flatten()
+        {
+            e.stack.push(Box::new(crate::sceneedit::TextEdit::new(r)), &mut e.scene);
+        }
+        let ins = e.scene.insert_inline_image(a, &p);
+        let ok = ins.is_some();
+        if let Some(act) = ins {
+            e.stack.push(Box::new(act), &mut e.scene);
+        }
+        e.stack.fold(m);
+        self.stored();
+        self.text_editor();
+        ok
     }
 
     /// floatingImagePastePosition (DocumentViewport.qml): the pointer when it is over the page,

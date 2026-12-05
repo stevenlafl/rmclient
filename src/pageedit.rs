@@ -1376,6 +1376,9 @@ mod tests {
         let mut f = crate::lines::File::read(&a.bytes).unwrap();
         let table = crate::lines::images_table_add(None, [3; 16], used, crate::lines::Id { author: 1, counter: 99 }).unwrap();
         f.blocks.push(crate::lines::Block { tag: crate::lines::tag::SCENE_IMAGES_TABLE, version: 3, min_version: 3, extra_header: vec![], body: crate::lines::BlockBody::Raw(table) });
+        // The picture is referenced by an inline object in the root text (pruneImageTable
+        // keeps what an item or the text references; images.md 4).
+        crate::images::add_root_text(&mut f, &[("a", 0), (&crate::images::braced(&[3; 16]), -1)], &[]);
         store_lines(&lib, "D", &[(a.page.clone(), f.write())]).unwrap();
         assert!(!t.0.join("D").join(format!("{}.staleresources", a.page)).exists());
         assert!(res.join(used).exists() && !res.join(format!("{used}.deleted")).exists());
