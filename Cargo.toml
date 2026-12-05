@@ -8,7 +8,6 @@ publish = false
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-datachannel = { version = "0.16", features = ["vendored-libdatachannel", "log"] }
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 log = "0.4"
 env_logger = "0.11"
@@ -29,7 +28,7 @@ png = "0.18"
 # The app's pdfium (scripts/fetch-pdfium.sh), loaded at runtime; bindings for its chromium/6996.
 pdfium-render = { version = "0.9.6", default-features = false, features = ["pdfium_6996", "thread_safe"] }
 md-5 = "0.11"
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rfd = { version = "0.15", default-features = false, features = ["tokio"] }
 roxmltree = "0.21.2"
 # The EPUB stylesheet rewrites (src/epub/css.rs); ASCII classes, as QRegularExpression has them.
 regex = "1.13"
@@ -45,7 +44,7 @@ kurbo = "0.13"
 # Already in the tree through egui-winit: the system clipboard, for text/html from the
 # selection conversion (docs/traces/handwriting-selection.md 2), which egui cannot set, and
 # for pasting pictures onto a page: images, HTML and file lists (docs/traces/images.md 5).
-arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 # Already in the tree through eframe; jpeg for pictures on pages (docs/traces/images.md 2).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "pnm"] }
 ab_glyph = "0.2"
@@ -61,6 +60,34 @@ pcre2 = "0.2"
 resvg = { version = "0.46.0", default-features = false, features = ["text", "raster-images"] }
 # The Qt 6.10.3 port for EPUB pages (LGPL-3.0-only, its own crate: docs/epub-port.md section 5).
 qtext = { path = "qtext" }
+
+# rm_recover lists USB devices through libusb, as rm_recover.exe does (rusb): the usb path it
+# hands to `uuu -m` is libusb's bus and port numbers, which is what uuu (also libusb) matches on
+# every OS. Only enumeration; no device is opened. libusb is built in, so nothing is needed at
+# run time.
+rusb = { version = "0.9.4", features = ["vendored"] }
+
+# datachannel builds libdatachannel itself. Linux and Windows link OpenSSL 3 dynamically, as
+# the app does on Windows (it ships libssl-3-x64.dll and libcrypto-3-x64.dll beside
+# datachannel.dll): the system's on Linux, on Windows scripts/fetch-openssl-windows.sh's,
+# shipped beside rmclient.exe. A macOS build links its own static OpenSSL (openssl-src), since
+# the system has none to link.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+datachannel = { version = "0.16", features = ["vendored-libdatachannel", "log"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+datachannel = { version = "0.16", features = ["vendored", "log"] }
+
+# The file dialogs go through the XDG desktop portal on Linux (native dialogs elsewhere), and
+# the clipboard speaks Wayland's data-control protocol there.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
+
+# Windows: free disk space (GetDiskFreeSpaceExW) and the console of a GUI-subsystem build.
+# Already in the tree through tokio, mio and eframe.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [dev-dependencies]
 # A paused clock for timer tests (tokio::test(start_paused)).
