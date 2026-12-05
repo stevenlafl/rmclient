@@ -242,9 +242,9 @@ pub fn write_with(f: &File, buffer: usize, root_max: usize) -> std::result::Resu
             // an item without a value (a deleted one) keeps its block's type: a deleted line
             // read from tag 0x05 goes back out as 0x05 at its version, as the 3.15 tablet wrote
             // it (fixture More_color_highlight_shader_v3.15.4.2.rm), and only a tombstone read
-            // from tag 0x08 is written as one. The value's kind when there is a value.
-            // Not modelled: a live item with no value, which the app writes with its class's
-            // default value (inferred); rmclient writes no field 6 for it.
+            // from tag 0x08 is written as one. The value's kind when there is a value. A live
+            // item with no value keeps the object the factory made, so it goes out with its
+            // class's constructor values (write_item).
             let kind = match &i.value {
                 Some(v) => match &v.v {
                     ItemValue::Glyph(_) => 1,
@@ -282,7 +282,7 @@ pub fn write_with(f: &File, buffer: usize, root_max: usize) -> std::result::Resu
                 // FUN_140a0a861's default: nothing written for this item.
                 _ => continue,
             };
-            write_item(&mut w, i);
+            write_item(&mut w, i, kind);
             emit(&mut out, &mut w, tag, v, mn);
         }
     }
@@ -407,37 +407,74 @@ fn write_root_text(w: &mut Wr, rt: &RootText) {
     w.bytes(&rt.extra);
 }
 
-/// The item envelope FUN_1409f9a90 after field 1: fields 2 to 5 always, the value only when the
+/// The item envelope FUN_1409f9a90 after field 1: fields 2 to 5 always, the value whenever the
 /// item is live (and left out when it writes nothing), then the kept bytes.
-fn write_item(w: &mut Wr, i: &Item) {
+///
+/// The reader makes the value object from the block's tag before it reads the envelope
+/// (FUN_140a00280), and the writer puts field 6 whenever the deleted length is 0 and that object
+/// exists (it always does), through FUN_140a67180. So a live item whose block had no field 6
+/// goes out with its class's constructor values (`kind` from the block's tag): a glyph
+/// (FUN_1408af7b0) start and length 0xffffffff, colour 0, empty text and rects, ARGB 0xff000000;
+/// a group (kind 2) node 0:0; a line (FUN_1409fdf20) tool 9, colour 0, thickness 1.0, starting
+/// length 0, no points, last change 0:0 (ARGB 0xff000000 goes out only for colour 9). Not
+/// worked out: the image item's constructor (FUN_1409fde70); rmclient writes no field 6 for it.
+fn write_item(w: &mut Wr, i: &Item, kind: u8) {
     i.parent.unwrap_or_default().write(w, 1);
     i.id.unwrap_or_default().write(w, 2);
     i.left.unwrap_or_default().write(w, 3);
     i.right.unwrap_or_default().write(w, 4);
     let deleted = i.deleted_length.unwrap_or(0);
     deleted.write(w, 5);
-    if deleted == 0
-        && let Some(v) = &i.value
-    {
-        w.sub(6, |w| {
-            write_value(w, &v.v);
-            w.bytes(&v.extra);
-        });
+    if deleted == 0 {
+        match &i.value {
+            Some(v) => w.sub(6, |w| {
+                write_value(w, &v.v);
+                w.bytes(&v.extra);
+            }),
+            None => {
+                if let Some(v) = constructed(kind) {
+                    w.sub(6, |w| write_value(w, &v));
+                }
+            }
+        }
     }
     w.bytes(&i.extra);
+}
+
+/// The value object FUN_140a00280 makes for an item of `kind`, as its constructor leaves it
+/// (write_item).
+fn constructed(kind: u8) -> Option<ItemValue> {
+    match kind {
+        1 => Some(ItemValue::Glyph(Glyph { start: Some(u32::MAX), length: Some(u32::MAX), color: Some(0), text: None, rects: None, start_anchor: None, end_anchor: None, end_inclusive: None, argb: Some(0xff000000) })),
+        2 => Some(ItemValue::Group(Group { node_id: Some(Id::default()) })),
+        3 => Some(ItemValue::Line(Line {
+            tool: Some(9),
+            color: Some(0),
+            thickness_scale: Some(1.0),
+            starting_length: Some(0.0),
+            points: None,
+            last_change_id: Some(Id::default()),
+            move_id: None,
+            argb: Some(0xff000000),
+            source_id: None,
+        })),
+        _ => None,
+    }
 }
 
 fn write_value(w: &mut Wr, v: &ItemValue) {
     match v {
         // FUN_140a1c4c0: start and length only when unanchored, then color, text, rects, the
-        // anchors when anchored, ARGB. Inferred defaults: an empty string and rect list, ARGB
-        // 0xff000000.
+        // anchors when anchored, ARGB. A field the file left out keeps the constructor's value,
+        // since the reader (FUN_140a19800) reads straight into the object FUN_1408af7b0 built:
+        // start and length 0xffffffff (+0x58), colour 0, an empty string and rect list, ARGB
+        // 0xff000000 (+0x64).
         ItemValue::Glyph(g) => {
             w.u8(1);
             let anchored = g.start_anchor.is_some_and(|a| a.counter & 0xffff_ffff_ffff != 0);
             if !anchored {
-                g.start.unwrap_or(0).write(w, 2);
-                g.length.unwrap_or(0).write(w, 3);
+                g.start.unwrap_or(u32::MAX).write(w, 2);
+                g.length.unwrap_or(u32::MAX).write(w, 3);
             }
             g.color.unwrap_or(0).write(w, 4);
             let text = g.text.as_ref().map_or(Str { encoding: 1, bytes: vec![] }, |t| t.v.clone());
@@ -467,8 +504,9 @@ fn write_value(w: &mut Wr, v: &ItemValue) {
         }
         // Line, FUN_140a24bf0: fields 1 to 4 always; points as version 2, at most 30000, one
         // memcpy after a putFixed length; field 6 always; 7 and 9 when their counter is set; 8
-        // only for colour 9 (ArgbCode). Inferred defaults for fields a file left out: tool 0,
-        // colour 0, thickness 1.0, starting length 0.
+        // only for colour 9 (ArgbCode). A field the file left out takes the line reader's
+        // (FUN_140a20dd0) start value, its locals set at 0x140a20e4c-0x140a20e89: tool 0, colour
+        // 0, thickness 1.0, starting length 0, last change 0:1, ARGB 0.
         ItemValue::Line(l) => {
             w.u8(3);
             l.tool.unwrap_or(0).write(w, 1);
@@ -491,12 +529,12 @@ fn write_value(w: &mut Wr, v: &ItemValue) {
                 w.byte(x);
             }
             w.bytes(&b);
-            l.last_change_id.unwrap_or_default().write(w, 6);
+            l.last_change_id.unwrap_or(Id { author: 0, counter: 1 }).write(w, 6);
             if let Some(m) = l.move_id.filter(|m| m.counter & 0xffff_ffff_ffff != 0) {
                 m.write(w, 7);
             }
             if color == 9 {
-                l.argb.unwrap_or(0xff000000).write(w, 8);
+                l.argb.unwrap_or(0).write(w, 8);
             }
             if let Some(s) = l.source_id.filter(|s| s.counter & 0xffff_ffff_ffff != 0) {
                 s.write(w, 9);

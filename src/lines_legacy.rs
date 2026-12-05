@@ -156,8 +156,13 @@ pub fn notebook_size(landscape: bool) -> (f64, f64) {
 /// Horizontal size a rotation by 90, taking one more ID, M; each line takes it through
 /// FUN_140b3d4d0 (points mapped, thickness and width times sqrt|det|, direction kept) and M as
 /// its last change ID (docs/traces/formats.md row 10). Built for drawing; the bytes the app
-/// would write differ in block order, the authors table and SceneInfo.
+/// would write differ in block order, the authors table and SceneInfo (migrated_scene).
 pub fn scene_file(page: &Page, size: (f64, f64), extra: &Extras) -> Result<crate::lines::File> {
+    migrate(page, size, extra).map(|(f, _)| f)
+}
+
+/// scene_file and the clock it leaves: M's counter, the last ID the migration took.
+fn migrate(page: &Page, size: (f64, f64), extra: &Extras) -> Result<(crate::lines::File, u64)> {
     use crate::lines::{Block, BlockBody, Group, Id, Item, ItemValue, Line as L, MoveParent, Sub, TreeMove, TreeNode};
     let horizontal = size.0 > size.1;
     let (rw, rh) = if horizontal { (1872.0, 1404.0) } else { (1404.0, 1872.0) };
@@ -264,7 +269,7 @@ pub fn scene_file(page: &Page, size: (f64, f64), extra: &Extras) -> Result<crate
             l.last_change_id = Some(m);
         }
     }
-    Ok(f)
+    Ok((f, m.counter))
 }
 
 /// What loadPage reads next to a legacy page before the migration (FUN_1405a7d40): the layer
@@ -761,25 +766,75 @@ impl Pen {
 }
 
 /// The scene a page holds once a legacy `.rm` is loaded and initPage has run, in the held form
-/// pageedit::store_lines writes through lines::store: scene_file's migration, then setAuthor
-/// (FUN_1408a54e0 -> FUN_140a260a0, called by initPage FUN_140562980 with the legacy flag 0
-/// after migratePage, formats.md row 4): `author` takes index 1 of the author table and the
-/// Conversion block becomes migration ID 1:1, `on_device`, migrated 1. The scene reset
-/// (FUN_1408a5060) inside the legacy reader runs after loadLinesForPageUnprotected stamps
-/// preferredLayout, so SceneInfo keeps the Scene constructor's registers (preferredLayout -1 at
-/// 0:0); the store writer fills them in.
+/// pageedit::store_lines writes through lines::store, and the clock it stands at (the next ID
+/// the scene hands out is one above it). scene_file's migration, then setAuthor (FUN_1408a54e0
+/// -> FUN_140a260a0, called by initPage FUN_140562980 with the legacy flag 0 after migratePage,
+/// formats.md row 4): `author` takes index 1 of the author table, the tree's author becomes 1
+/// (FUN_1408e5490), and the Conversion block becomes migration ID 1:1, `on_device`, migrated 1.
+/// The scene reset (FUN_1408a5060) inside the legacy reader runs after
+/// loadLinesForPageUnprotected stamps preferredLayout, so SceneInfo keeps the Scene
+/// constructor's registers (preferredLayout -1 at 0:0); the store writer fills them in.
+/// migrateFromOrientation (FUN_1408a8490) takes one tick and walks the tree with a lambda whose
+/// call operator (FUN_1408a3720, vtable 0x140d65490 slot 2) passes the transform and M to each
+/// node's items (vtable +0x58); it writes no paper register, and initPage's paper and layout follow-ups (FUN_1408aa7f0, FUN_1408aac00,
+/// FUN_140570ed0) act only with a backing document page, so the paper stays the constructor's
+/// 1404 x 1872, unstamped (observed).
+///
+/// `pdf_page`: the page sits on a page of a `pdf` document (the worker's file type, literal at
+/// 0x140d52ed0; an EPUB drawn from its `<id>.pdf` does not count). The reset leaves
+/// extendedContentRect null, so initPage stamps it (FUN_1408aa740, one tick at author 1) with
+/// FUN_140555cf0 over the page rect (-W/2, 0, W, H) of `size` and the scene's content bounds
+/// (extended_content_rect).
 ///
 /// When it reaches disk: neither migratePage nor loadLinesForPageUnprotected adds the page to
 /// the store set ("cleared dirty flag for page {}-{} during load", G:935990-936030), so the
 /// version 6 file is written by the page's first store after an edit, and an unedited legacy
 /// page stays legacy on disk (observed: no store request on the load path; the store set is
-/// filled only by deferPage, document-open.md 4). Inferred: migrateFromOrientation leaves the
-/// paper size register alone (not traced).
-pub fn migrated_scene(page: &Page, size: (f64, f64), extra: &Extras, author: &[u8; 16], on_device: bool) -> Result<crate::lines::File> {
-    let mut f = scene_file(page, size, extra)?;
+/// filled only by deferPage, document-open.md 4).
+pub fn migrated_scene(page: &Page, size: (f64, f64), extra: &Extras, author: &[u8; 16], on_device: bool, pdf_page: bool) -> Result<(crate::lines::File, u64)> {
+    use crate::lines::{Block, BlockBody, Id, Lww, SceneInfo, Sub};
+    let (mut f, mut clock) = migrate(page, size, extra)?;
     set_author(&mut f, author, on_device, true);
-    f.blocks.retain(|b| !matches!(b.body, crate::lines::BlockBody::SceneInfo(_)));
-    Ok(f)
+    f.blocks.retain(|b| !matches!(b.body, BlockBody::SceneInfo(_)));
+    if pdf_page {
+        let content = crate::export::content_bounds(&crate::scene::Scene::from_file(&f));
+        clock += 1;
+        let rect = Lww { timestamp: Some(Id { author: 1, counter: clock }), value: Some(Sub { v: extended_content_rect(size, content), extra: vec![] }), extra: vec![] };
+        let info = SceneInfo { current_layer: None, background_visible: None, root_document_visible: None, paper_size: None, extended_content_rect: Some(rect), paper_size_f: None, lww_paper_size_f: None, preferred_layout: None, extra: vec![] };
+        f.blocks.push(Block { tag: crate::lines::tag::SCENE_INFO, version: 1, min_version: 0, extra_header: Vec::new(), body: BlockBody::SceneInfo(info) });
+    }
+    Ok((f, clock))
+}
+
+/// FUN_140555cf0, initPage's extendedContentRect for a PDF page, as (x, y, w, h): the page rect
+/// R = (-W/2, 0, W, H) of `size`, D = max(R.h, R.w, 1404), R grown sideways by
+/// (D - R.w) / 2 + 468 and up and down by (D - R.h) / 2 + 468; then, when the content bounds
+/// `content` (scene +0x2c0 after FUN_1408ab350, as left, top, right, bottom) stick out sideways,
+/// both sides grow by the larger overhang capped at R.w, and the top and bottom each by their
+/// own overhang capped at R.h; floored and ceiled. An empty US Letter page gives
+/// (-1717, -468, 3434, 3433). The content bounds are export::content_bounds (its line padding
+/// is inferred there).
+pub fn extended_content_rect(size: (f64, f64), content: Option<(f64, f64, f64, f64)>) -> [f64; 4] {
+    let (w, h) = size;
+    let d = h.max(w).max(1404.0);
+    let mx = (d - w) * 0.5 + 468.0;
+    let my = (d - h) * 0.5 + 468.0;
+    let (mut l, mut r, mut t, mut b) = (-w / 2.0 - mx, w / 2.0 + mx, -my, h + my);
+    // A scene with no items has a null rect, (0, 0, 0, 0), which never sticks out.
+    let (cl, ct, cr, cb) = content.unwrap_or((0.0, 0.0, 0.0, 0.0));
+    if !(l <= cl && cr <= r) {
+        let grow = (cr - r).max(l - cl).min(w);
+        l -= grow;
+        r += grow;
+    }
+    if ct < t {
+        t -= (t - ct).min(h);
+    }
+    if b < cb {
+        b += (cb - b).min(h);
+    }
+    let (x, y) = (l.floor(), t.floor());
+    [x, y, r.ceil() - x, b.ceil() - y]
 }
 
 /// setAuthor's writes on a fresh scene: our author at index 1 and Conversion 1:1, `on_device`,
@@ -896,8 +951,8 @@ pub enum NotebookConversion {
 /// lines dir, deleting so we can convert again"), `<id>.tmp` is renamed to `<id>` ("Moved
 /// converted lines to correct path"), then the three legacy files are removed. Not built: the
 /// `.lock` file convertLines takes on the source (100 tries), which guards against the app's
-/// own threads. The `.content` is not touched here; which page IDs such an old document's
-/// PageMap gives the index-named files was not traced.
+/// own threads. The `.content` is not touched here: the next load gives the index-named files
+/// page IDs (move_indexed_lines).
 pub fn convert_notebook(dir: &std::path::Path, id: &str) -> NotebookConversion {
     let meta_path = dir.join(format!("{id}.metadata"));
     let mut meta: serde_json::Map<String, serde_json::Value> = std::fs::read(&meta_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -926,6 +981,114 @@ pub fn convert_notebook(dir: &std::path::Path, id: &str) -> NotebookConversion {
         log::warn!("{e:#}");
     }
     NotebookConversion::Failed
+}
+
+/// moveIndexedLinesToUuid (FUN_140662460, document.cpp), the step of Document::loadAuxiliaryData
+/// (FUN_1406611a0) after the legacy notebook step, which gives the index-named pages a
+/// conversion left page IDs. Called when `<id>.lines` did not exist before that step (the
+/// check runs first, so the load that converts moves nothing and the next load does). Returns
+/// whether it ran.
+///
+/// Observed: the indexes are the `<id>/` page files whose name before `.rm` is all digits,
+/// read base 10 (FUN_140660cf0); it runs only when the document has no PageMap
+/// (FUN_14065fdb0) and there is at least one. Per index i, `<id>/<i>.rm` moves (FileSystem
+/// rename, slot 0x48) to `<id>/<p>.rm`, where p is the content's i-th page ID when there is one
+/// and `<id>/<p>.rm` does not exist, else a new QUuid without braces (FUN_14084b930); a failed
+/// move logs "Failed to move page from {} oto {}" and skips the index. Then the thumbnail
+/// `<id>.thumbnails/<i>.png`, the page metadata `<id>/<i>-metadata.json` and the highlights
+/// `<id>.highlights/<i>.json` are replaced onto p's names (slot 0x50, MoveFileExW), each failure
+/// logged ("Failed to move page thumbnail from {} to {}", and so on: a missing file logs too).
+/// The new IDs, by ascending index, then join the page list: when the list is shorter than the
+/// index it is first grown to it with new IDs (FUN_14087aea0), then the ID is appended
+/// (FUN_14087a730). The page count becomes the list's length (the larger of it and the old
+/// count for a PDF or EPUB), setPageCount (FUN_140668240) grows the list to it, and
+/// storeContentMetadataFile (FUN_140668cc0) writes `.content`.
+///
+/// rmclient covers the format 1 `.content` (its `pages`, which setContentMetadata FUN_1406669f0
+/// grows to `pageCount` with new IDs when it is not empty), and writes `pages` and `pageCount`
+/// into it, keeping the other keys (APPROX: fillContentFromDocument writes the document's full
+/// key set). Not built: a format 2 `.content` with an empty `cPages`.
+pub fn move_indexed_lines(dir: &std::path::Path, id: &str) -> Result<bool> {
+    use serde_json::Value;
+    let cp = dir.join(format!("{id}.content"));
+    let mut content: serde_json::Map<String, Value> = match serde_json::from_slice(&std::fs::read(&cp)?)? {
+        Value::Object(m) => m,
+        _ => bail!("{id}.content is not an object"),
+    };
+    let format = content.get("formatVersion").and_then(Value::as_i64).unwrap_or(1);
+    let page_map = content.get("cPages").and_then(|c| c.get("pages")).and_then(Value::as_array).is_some_and(|p| !p.is_empty());
+    if format != 1 || page_map {
+        return Ok(false);
+    }
+    let folder = dir.join(id);
+    let mut indexes: Vec<u32> = std::fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|f| {
+            let n = f.file_name().into_string().ok()?;
+            let stem = n.strip_suffix(".rm")?;
+            (!stem.is_empty() && stem.bytes().all(|c| c.is_ascii_digit())).then(|| stem.parse::<i32>().ok()).flatten().and_then(|i| u32::try_from(i).ok())
+        })
+        .collect();
+    if indexes.is_empty() {
+        return Ok(false);
+    }
+    indexes.sort_unstable();
+    let new_id = || uuid::Uuid::new_v4().to_string();
+    let mut pages: Vec<String> = content.get("pages").and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_str().unwrap_or_default().to_owned()).collect()).unwrap_or_default();
+    let page_count = content.get("pageCount").and_then(Value::as_i64).unwrap_or(0);
+    if page_count >= 1 && !pages.is_empty() {
+        while (pages.len() as i64) < page_count {
+            pages.push(new_id());
+        }
+    }
+    let mut added = std::collections::BTreeMap::new();
+    let mut moved = 0;
+    for i in indexes {
+        let from = folder.join(format!("{i}.rm"));
+        // An empty ID's path is empty (pageLinesPath FUN_140841920), so it counts as free and
+        // the move to it fails.
+        let reuse = pages.get(i as usize).filter(|p| p.is_empty() || !folder.join(format!("{p}.rm")).exists()).cloned();
+        let p = reuse.clone().unwrap_or_else(new_id);
+        let to = if p.is_empty() { std::path::PathBuf::new() } else { folder.join(format!("{p}.rm")) };
+        if let Err(e) = if p.is_empty() { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) } else { std::fs::rename(&from, &to) } {
+            log::warn!("Failed to move page from {} oto {}: {e}", from.display(), to.display());
+            continue;
+        }
+        moved += 1;
+        for (what, from, to) in [
+            ("thumbnail", dir.join(format!("{id}.thumbnails/{i}.png")), dir.join(format!("{id}.thumbnails/{p}.png"))),
+            ("metadata", folder.join(format!("{i}-metadata.json")), folder.join(format!("{p}-metadata.json"))),
+            ("highlight", dir.join(format!("{id}.highlights/{i}.json")), dir.join(format!("{id}.highlights/{p}.json"))),
+        ] {
+            // MoveFileExW(REPLACE_EXISTING | COPY_ALLOWED) fails on a missing source or a
+            // directory target (FUN_1403c3550).
+            if !from.is_file() || to.is_dir() || std::fs::rename(&from, &to).is_err() {
+                log::warn!("Failed to move page {what} from {} to {}", from.display(), to.display());
+            }
+        }
+        if reuse.is_none() {
+            added.insert(i as usize, p);
+        }
+    }
+    for (i, p) in added {
+        while pages.len() < i {
+            pages.push(new_id());
+        }
+        pages.push(p);
+    }
+    let file_type = content.get("fileType").and_then(Value::as_str).unwrap_or_default();
+    let count = if matches!(file_type, "pdf" | "epub") { (pages.len() as i64).max(page_count) } else { pages.len() as i64 };
+    while (pages.len() as i64) < count {
+        pages.push(new_id());
+    }
+    content.insert("pages".into(), Value::Array(pages.into_iter().map(Value::String).collect()));
+    content.insert("pageCount".into(), count.into());
+    crate::library::edit::write_json(&cp, &content)?;
+    log::info!("Finishing moving index lines {moved} in {id}");
+    Ok(true)
 }
 
 fn convert_lines(dir: &std::path::Path, id: &str, ext: &str) -> Result<()> {
@@ -959,6 +1122,27 @@ fn convert_lines(dir: &std::path::Path, id: &str, ext: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A version 5 page of one layer holding `lines` ballpoint lines of two points each, for tests.
+#[cfg(test)]
+pub(crate) fn sample_v5(lines: usize) -> Vec<u8> {
+    let mut b = format!("reMarkable .lines file, version={:<11}", 5).into_bytes();
+    b.extend(1i32.to_le_bytes());
+    b.extend((lines as i32).to_le_bytes());
+    for n in 0..lines {
+        b.extend(2i32.to_le_bytes());
+        b.extend(0i32.to_le_bytes());
+        b.extend(2.0f64.to_le_bytes());
+        b.extend(0.0f32.to_le_bytes());
+        b.extend(2i32.to_le_bytes());
+        for i in 0..2 {
+            for f in [700.0 + i as f32, 100.0 + n as f32 * 10.0, 1.0, 0.0, 3.0, 0.5] {
+                b.extend(f.to_le_bytes());
+            }
+        }
+    }
+    b
 }
 
 #[cfg(test)]
@@ -1302,6 +1486,112 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// FUN_140555cf0 on a US Letter page: empty, (-1717, -468, 3434, 3433) as lines-format.md
+    /// has it; ink past the left edge grows both sides by the overhang, ink below the bottom
+    /// only the bottom, each capped at the page's size.
+    #[test]
+    fn the_extended_content_rect_follows_the_page_and_its_ink() {
+        let letter = (612.0 * crate::pdf::SCENE_PER_POINT, 792.0 * crate::pdf::SCENE_PER_POINT);
+        assert_eq!(extended_content_rect(letter, None), [-1717.0, -468.0, 3434.0, 3433.0]);
+        assert_eq!(extended_content_rect(letter, Some((0.0, 0.0, 10.0, 10.0))), [-1717.0, -468.0, 3434.0, 3433.0]);
+        // 100 past the left: both sides grow by 100.
+        let (l, r) = (-1716.5 - 100.0, 0.0);
+        assert_eq!(extended_content_rect(letter, Some((l, 0.0, r, 10.0))), [-1817.0, -468.0, 3634.0, 3433.0]);
+        // Far below: the bottom grows by at most the page height.
+        let h = letter.1;
+        let [_, y, _, hh] = extended_content_rect(letter, Some((0.0, 0.0, 1.0, 1e6)));
+        assert_eq!((y, hh), (-468.0, (h + 468.0 + h).ceil() + 468.0));
+    }
+
+    /// A legacy page on a PDF page: initPage stamps extendedContentRect at our author with the
+    /// tick after M, so the clock stands one higher; the rect holds the migrated ink.
+    #[test]
+    fn a_migrated_pdf_page_stamps_its_extended_content_rect() {
+        let mut b = header(5);
+        b.extend(1i32.to_le_bytes());
+        b.extend(1i32.to_le_bytes());
+        line(&mut b, 5, 2, 2);
+        let page = read(&b).unwrap();
+        let size = (612.0 * crate::pdf::SCENE_PER_POINT, 792.0 * crate::pdf::SCENE_PER_POINT);
+        let (f, clock) = migrated_scene(&page, size, &Extras::default(), &[0x44; 16], false, true).unwrap();
+        assert_eq!(clock, 16);
+        let rect = f.blocks.iter().find_map(|b| match &b.body {
+            crate::lines::BlockBody::SceneInfo(s) => s.extended_content_rect.clone(),
+            _ => None,
+        });
+        let rect = rect.expect("stamped");
+        assert_eq!(rect.timestamp, Some(crate::lines::Id { author: 1, counter: 16 }));
+        assert_eq!(rect.value.unwrap().v, [-1717.0, -468.0, 3434.0, 3433.0]);
+        // Stored, the register goes out with its stamp; everything else is the constructor's.
+        let out = crate::lines::store::write(&f).unwrap();
+        let g = crate::lines::File::read(&out).unwrap();
+        let info = g.blocks.iter().find_map(|b| match &b.body {
+            crate::lines::BlockBody::SceneInfo(s) => Some(s.clone()),
+            _ => None,
+        });
+        let info = info.unwrap();
+        assert_eq!(info.extended_content_rect.and_then(|r| r.timestamp), Some(crate::lines::Id { author: 1, counter: 16 }));
+        assert_eq!(info.preferred_layout.and_then(|p| p.timestamp), Some(crate::lines::Id::default()));
+        // A notebook page takes no stamp.
+        let (f, clock) = migrated_scene(&page, notebook_size(false), &Extras::default(), &[0x44; 16], false, false).unwrap();
+        assert_eq!(clock, 15);
+        assert!(!f.blocks.iter().any(|b| matches!(b.body, crate::lines::BlockBody::SceneInfo(_))));
+    }
+
+    /// moveIndexedLinesToUuid after a conversion: the load that converts leaves `<n>.rm`
+    /// (library::load_entry_writes skips the step while `.lines` was there); the next one moves
+    /// each page to an ID, reusing the content's ID at that index when its file is free, moves
+    /// the page's thumbnail, metadata and highlights with it, and stores `pages` and
+    /// `pageCount`.
+    #[test]
+    fn index_named_pages_move_to_page_ids() {
+        let d = scratch("move");
+        std::fs::write(d.join("D.metadata"), br#"{"type": "DocumentType", "visibleName": "N"}"#).unwrap();
+        std::fs::write(d.join("D.content"), br#"{"fileType": "notebook", "formatVersion": 1, "pageCount": 0, "orientation": "portrait"}"#).unwrap();
+        std::fs::write(d.join("D.lines"), two_page_notebook()).unwrap();
+        crate::library::load_entry_writes(&d);
+        assert!(d.join("D/0.rm").is_file() && d.join("D/1.rm").is_file(), "the converting load moves nothing");
+        std::fs::create_dir_all(d.join("D.thumbnails")).unwrap();
+        std::fs::write(d.join("D.thumbnails/1.png"), b"png").unwrap();
+        std::fs::write(d.join("D/0-metadata.json"), br#"{"layers": [{"name": "Layer 1"}]}"#).unwrap();
+        let p1 = std::fs::read(d.join("D/1.rm")).unwrap();
+        crate::library::load_entry_writes(&d);
+        let c: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("D.content")).unwrap()).unwrap();
+        let pages: Vec<String> = c["pages"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_owned()).collect();
+        assert_eq!((pages.len(), c["pageCount"].as_i64(), c["orientation"].as_str()), (2, Some(2), Some("portrait")));
+        for p in &pages {
+            assert!(uuid::Uuid::parse_str(p).is_ok() && p.len() == 36 && *p == p.to_lowercase(), "{p}");
+        }
+        assert!(!d.join("D/0.rm").exists() && !d.join("D/1.rm").exists());
+        assert_eq!(std::fs::read(d.join(format!("D/{}.rm", pages[1]))).unwrap(), p1, "page order kept");
+        assert!(d.join(format!("D.thumbnails/{}.png", pages[1])).is_file() && d.join(format!("D/{}-metadata.json", pages[0])).is_file());
+        // Loading again finds no index-named pages.
+        let before = std::fs::read(d.join("D.content")).unwrap();
+        crate::library::load_entry_writes(&d);
+        assert_eq!(std::fs::read(d.join("D.content")).unwrap(), before);
+
+        // The content's ID at an index is reused when its file is free; a taken one is not.
+        std::fs::write(d.join("E.metadata"), br#"{"type": "DocumentType", "visibleName": "E"}"#).unwrap();
+        std::fs::write(d.join("E.content"), br#"{"fileType": "notebook", "formatVersion": 1, "pageCount": 2, "pages": ["a", "b"]}"#).unwrap();
+        std::fs::create_dir_all(d.join("E")).unwrap();
+        for n in ["0.rm", "1.rm", "b.rm"] {
+            std::fs::write(d.join("E").join(n), n).unwrap();
+        }
+        assert!(move_indexed_lines(&d, "E").unwrap());
+        let c: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("E.content")).unwrap()).unwrap();
+        let pages: Vec<&str> = c["pages"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+        assert_eq!((pages.len(), &pages[..2]), (3, &["a", "b"][..]));
+        assert_eq!(std::fs::read(d.join("E/a.rm")).unwrap(), b"0.rm");
+        assert_eq!(std::fs::read(d.join(format!("E/{}.rm", pages[2]))).unwrap(), b"1.rm");
+        assert_eq!(c["pageCount"], 3);
+        // A format 2 document with a PageMap is left alone.
+        std::fs::write(d.join("E.content"), br#"{"formatVersion": 2, "cPages": {"pages": [{"id": "a"}]}}"#).unwrap();
+        std::fs::write(d.join("E/2.rm"), b"x").unwrap();
+        assert!(!move_indexed_lines(&d, "E").unwrap());
+        assert!(d.join("E/2.rm").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// A legacy page's scene after initPage, stored: our author at index 1, Conversion 1:1 not on
     /// device, migrated; the Scene constructor's SceneInfo (preferredLayout -1 at 0:0); lines at
     /// version 2, 2 with the migration's M as last change ID; loads 1.
@@ -1313,7 +1603,8 @@ mod tests {
         line(&mut b, 5, 2, 2);
         let page = read(&b).unwrap();
         let author = [0x44; 16];
-        let f = migrated_scene(&page, notebook_size(false), &Extras::default(), &author, false).unwrap();
+        let (f, clock) = migrated_scene(&page, notebook_size(false), &Extras::default(), &author, false, false).unwrap();
+        assert_eq!(clock, 15, "M, the migration's tick");
         let out = crate::lines::store::write(&f).unwrap();
         let hx = hex::encode(&out);
         let head = format!("{}{}{}", "1900000000010109 01 0c13000000 10", hex::encode(author), "0100 0700000000010100 1f0101 2100 3101 190000000000010a 1401000000".replace(' ', ""));

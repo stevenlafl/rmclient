@@ -140,7 +140,7 @@ pub struct DocumentView {
     /// Pages stored since the document opened. The app keeps a page's scene in memory across
     /// its stores and the writer adds one load without storing it back, so the file holds the
     /// scene's loads plus one; rmclient drops a stored page from memory, so reading that file
-    /// back takes the one off (scene_from_disk).
+    /// back takes the one off (disk_scene).
     stored_this_open: std::collections::HashSet<String>,
 }
 
@@ -282,6 +282,26 @@ impl DocumentView {
         let Ok(file) = std::fs::read(self.doc.dir.join(&self.id).join(format!("{page}.rm"))) else { return false };
         if self.file_base.get(page) == Some(&file_hash(&file)) {
             return false;
+        }
+        if crate::lines_legacy::legacy_version(&file).is_some() {
+            // A legacy file goes through the legacy reader, whose scene reset (FUN_1408a5060)
+            // drops what the scene held, then migratePage and setAuthor
+            // (clearDirtyAndUpdateIfNeeded, G:927396-927397).
+            let i = self.doc.pages.iter().position(|p| p.0 == page).unwrap_or(usize::MAX);
+            return match self.doc.held_legacy(i, &file, &self.author) {
+                Ok((b, _)) => {
+                    log::info!("clearDirtyAndUpdateIfNeeded - Dirty doc: {} page: {page}: reloaded lines with success", self.id);
+                    self.doc.pending.insert(page.to_string(), b);
+                    self.file_base.insert(page.to_string(), file_hash(&file));
+                    self.loaded = None;
+                    self.tex = None;
+                    true
+                }
+                Err(e) => {
+                    log::warn!(" - error when reloading {page}: {e:#}");
+                    false
+                }
+            };
         }
         match crate::lines::merge::read_into(held, &file) {
             Ok(merged) => {
@@ -806,11 +826,22 @@ impl DocumentView {
             return false;
         }
         let Some(pid) = self.doc.pages.get(self.current).map(|p| p.0.clone()) else { return false };
-        let (bytes, held) = match self.doc.pending.get(&pid) {
-            Some(b) => (Some(b.clone()), true),
-            None => (self.scene_from_disk(&pid).ok(), false),
+        let (bytes, held, floor) = match self.doc.pending.get(&pid) {
+            Some(b) => (Some(b.clone()), true, 0),
+            None => match self.disk_scene(&pid) {
+                // A migrated legacy page is a scene the worker holds, not a file read.
+                Ok((b, floor)) => (Some(b), floor > 0, floor),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false, 0),
+                Err(e) => {
+                    log::warn!("text mode: page {pid} cannot be edited: {e:#}");
+                    return false;
+                }
+            },
         };
         self.text.attach(&pid, bytes.as_deref(), held, &self.author);
+        if let Some(ed) = self.text.ed.as_mut() {
+            ed.clock.counter = ed.clock.counter.max(floor);
+        }
         self.text.ed.is_some()
     }
 
@@ -824,6 +855,7 @@ impl DocumentView {
         };
         let Some(pid) = self.text.page.clone() else { return };
         if let Some(b) = self.text.page_bytes() {
+            self.legacy_base(&pid);
             self.doc.pending.insert(pid, b);
             self.loaded = None;
             self.tex = None;
@@ -1009,29 +1041,40 @@ impl DocumentView {
 impl DocumentView {
     /// The current page's bytes as the worker would load them: held in memory, else the file,
     /// else a new page's blank scene (APPROX: loadLines on a missing file builds the scene the
-    /// app's initPage makes; rmclient takes its blank page with one layer).
-    fn page_bytes(&self, pid: &str) -> Vec<u8> {
+    /// app's initPage makes; rmclient takes its blank page with one layer), with the clock floor
+    /// of disk_scene. None when the file is there but does not load.
+    fn page_bytes(&self, pid: &str) -> Option<(Vec<u8>, u64)> {
         if let Some(b) = self.doc.pending.get(pid) {
-            return b.clone();
+            return Some((b.clone(), 0));
         }
-        self.scene_from_disk(pid)
-            .unwrap_or_else(|_| crate::pageedit::blank_page_sized(&self.author, "Layer 1", crate::pageedit::DEFAULT_PAPER))
+        match self.disk_scene(pid) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((crate::pageedit::blank_page_sized(&self.author, "Layer 1", crate::pageedit::DEFAULT_PAPER), 0)),
+            Err(e) => {
+                log::warn!("page {pid} cannot be edited: {e:#}");
+                None
+            }
+        }
     }
 
     /// The current page's editable scene, loaded (or loaded again when another writer replaced
     /// the page, which drops its history) on first use.
     fn editor(&mut self) -> Option<&mut Editor> {
         let pid = self.doc.pages.get(self.current)?.0.clone();
-        let bytes = self.page_bytes(&pid);
+        let Some((bytes, floor)) = self.page_bytes(&pid) else {
+            self.editor = None;
+            return None;
+        };
         if self.editor.as_ref().is_none_or(|e| e.page != pid || e.bytes != bytes) {
             if let Ok(file) = std::fs::read(self.doc.dir.join(&self.id).join(format!("{pid}.rm"))) {
                 self.file_base.insert(pid.clone(), file_hash(&file));
             }
             match crate::sceneedit::PageScene::load(&bytes, &self.author) {
-                Ok(scene) => self.editor = Some(Editor { page: pid, bytes, scene, stack: crate::undo::Stack::new() }),
+                Ok(mut scene) => {
+                    scene.clock = scene.clock.max(floor);
+                    self.editor = Some(Editor { page: pid, bytes, scene, stack: crate::undo::Stack::new() });
+                }
                 Err(e) => {
-                    // A legacy page is edited after its migration, which rmclient does not
-                    // write back (lines_legacy).
                     log::warn!("page {pid} cannot be edited: {e:#}");
                     self.editor = None;
                 }
@@ -1054,11 +1097,35 @@ impl DocumentView {
         }
     }
 
+    /// A held page migrated from a legacy file keeps that file as its base, so the dirty check
+    /// (read_file_into_held) reads it again only when another file replaces it.
+    pub fn legacy_base(&mut self, page: &str) {
+        if self.doc.pending.contains_key(page) || self.file_base.contains_key(page) {
+            return;
+        }
+        if let Ok(b) = std::fs::read(self.doc.dir.join(&self.id).join(format!("{page}.rm")))
+            && crate::lines_legacy::legacy_version(&b).is_some()
+        {
+            self.file_base.insert(page.to_string(), file_hash(&b));
+        }
+    }
+
     /// A page file read as the scene the app would hold for it: the file itself, or, for a
-    /// page this open stored, the file with the writer's added load taken off.
-    pub fn scene_from_disk(&self, page: &str) -> std::io::Result<Vec<u8>> {
+    /// page this open stored, the file with the writer's added load taken off, or, for a legacy
+    /// version 3 to 5 file, the scene its migration and initPage leave (scene::Doc::held_legacy),
+    /// which an edit stores as version 6. With it, a floor for the clock of the editor that
+    /// opens it: a migrated legacy page's clock stands at the migration's last tick (M, or
+    /// initPage's extendedContentRect stamp on a PDF page), which its bytes need not hold (the
+    /// lines carry M only as their last change ID, and an empty page not at all), so the next
+    /// ID is one above it, as the app's; 0 for any other page. Once an edit holds the page, its
+    /// bytes carry a higher ID.
+    pub fn disk_scene(&self, page: &str) -> std::io::Result<(Vec<u8>, u64)> {
         let b = std::fs::read(self.doc.dir.join(&self.id).join(format!("{page}.rm")))?;
-        Ok(if self.stored_this_open.contains(page) { scene_of_stored(&b) } else { b })
+        if crate::lines_legacy::legacy_version(&b).is_some() {
+            let i = self.doc.pages.iter().position(|p| p.0 == page).unwrap_or(usize::MAX);
+            return self.doc.held_legacy(i, &b, &self.author).map_err(std::io::Error::other);
+        }
+        Ok((if self.stored_this_open.contains(page) { scene_of_stored(&b) } else { b }, 0))
     }
 
     /// The stack's changed(): the edited scene is held for the store set and drawn again.

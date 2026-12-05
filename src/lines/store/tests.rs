@@ -370,3 +370,58 @@ fn tombstones_and_valueless_items() {
     i.value = Some(Sub { v: ItemValue::Raw { kind: 4, bytes: vec![] }, extra: vec![] });
     assert_eq!(write(&f), Err(Refused::UnknownItem(4)));
 }
+
+/// The item values the writer emits for what a block left out (store.rs write_value and
+/// write_item): the line reader's start values for a line value missing fields 6 and 8, the
+/// glyph constructor's start and length, and for a live item with no field 6 at all its class's
+/// constructor values (FUN_1409fdf20 for a line, FUN_1408af7b0 for a glyph, node 0:0 for a
+/// group).
+#[test]
+fn left_out_fields_take_the_app_defaults() {
+    let value = |out: &[u8], id: u64| {
+        File::read(out).unwrap().items().find_map(|(_, i)| (i.id.map(|x| x.counter) == Some(id)).then(|| i.value.clone().map(|v| v.v))).unwrap()
+    };
+    let mut f = glyph_page(1);
+    let BlockBody::Item(i) = &mut f.blocks.last_mut().unwrap().body else { unreachable!() };
+    let Some(Sub { v: ItemValue::Glyph(g), .. }) = &mut i.value else { unreachable!() };
+    (g.start, g.length) = (None, None);
+    let Some(ItemValue::Glyph(g)) = value(&write(&f).unwrap(), 14) else { panic!() };
+    assert_eq!((g.start, g.length), (Some(u32::MAX), Some(u32::MAX)));
+
+    let line = Line {
+        tool: Some(17),
+        color: Some(9),
+        thickness_scale: Some(2.0),
+        starting_length: Some(0.0),
+        points: None,
+        last_change_id: None,
+        move_id: None,
+        argb: None,
+        source_id: None,
+    };
+    let item = |id: u64, value: Option<ItemValue>| Item {
+        parent: Some(Id { author: 0, counter: 11 }),
+        id: Some(Id { author: 1, counter: id }),
+        left: Some(Id::default()),
+        right: Some(Id::default()),
+        deleted_length: Some(0),
+        value: value.map(|v| Sub { v, extra: vec![] }),
+        extra: vec![],
+    };
+    let mut f = glyph_page(1);
+    f.blocks.push(Block { tag: tag::LINE_ITEM, version: 2, min_version: 2, extra_header: vec![], body: BlockBody::Item(item(15, Some(ItemValue::Line(line)))) });
+    for (id, t) in [(16, tag::LINE_ITEM), (17, tag::GLYPH_ITEM), (18, tag::GROUP_ITEM)] {
+        f.blocks.push(Block { tag: t, version: 0, min_version: 0, extra_header: vec![], body: BlockBody::Item(item(id, None)) });
+    }
+    let out = write(&f).unwrap();
+    let Some(ItemValue::Line(l)) = value(&out, 15) else { panic!() };
+    assert_eq!((l.last_change_id, l.argb), (Some(Id { author: 0, counter: 1 }), Some(0)));
+    let Some(ItemValue::Line(l)) = value(&out, 16) else { panic!() };
+    assert_eq!((l.tool, l.color, l.thickness_scale, l.starting_length, l.last_change_id, l.argb), (Some(9), Some(0), Some(1.0), Some(0.0), Some(Id::default()), None));
+    let Some(ItemValue::Glyph(g)) = value(&out, 17) else { panic!() };
+    assert_eq!((g.start, g.length, g.color, g.argb), (Some(u32::MAX), Some(u32::MAX), Some(0), Some(0xff000000)));
+    assert_eq!(g.text.map(|t| t.v.bytes), Some(vec![]));
+    assert_eq!(value(&out, 18), Some(ItemValue::Group(Group { node_id: Some(Id::default()) })));
+    // A fixed point: storing it again changes only the loads.
+    assert_eq!(write(&File::read(&out).unwrap()).unwrap(), with_loads(&out, 2));
+}

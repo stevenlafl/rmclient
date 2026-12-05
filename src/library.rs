@@ -493,6 +493,9 @@ pub fn fresh_content() -> Vec<u8> {
 ///   create it"). A `.content` that parses always loads (setContentMetadata returns true), so
 ///   it is never rewritten. Since `.content` syncs, the new file goes up on the next sync;
 ///   a PDF or EPUB whose `.content` was lost becomes a notebook with no pages, as in the app.
+/// - loadAuxiliaryData FUN_1406611a0: the legacy notebook conversion (convert_notebook), then,
+///   when no `<id>.lines` was there before it, moveIndexedLinesToUuid (move_indexed_lines),
+///   which renames index-named pages and stores `.content`.
 /// - setDownloadErrorOnConflict FUN_140683d90: when the entry has no failure and has a
 ///   conflict copy, `<id>.failure` is written, if missing, with tr("Entry has unresolved
 ///   conflict") in Latin-1. Both tests read the cache when it knows the id, else the disk:
@@ -545,9 +548,15 @@ pub fn load_entry_writes(dir: &Path) {
             }
             // loadAuxiliaryData's legacy notebook step (formats.md row 10): a `<id>.lines`
             // becomes `<id>/<n>.rm` pages, or `convertLegacyFailed` is set; a failure now or
-            // before is setLoadError(1) (FUN_140667ed0).
+            // before is setLoadError(1) (FUN_140667ed0). Whether `<id>.lines` was there is read
+            // first; when it was not, moveIndexedLinesToUuid gives index-named pages IDs, so a
+            // conversion's pages get theirs at the next load.
+            let had_lines = dir.join(format!("{id}.lines")).exists();
             if crate::lines_legacy::convert_notebook(dir, &id) == crate::lines_legacy::NotebookConversion::Failed {
                 crate::docload::set_load_error(dir, &id, Some(crate::docload::LoadErrorType::LegacyLinesConversionFailed));
+            }
+            if !had_lines && let Err(e) = crate::lines_legacy::move_indexed_lines(dir, &id) {
+                log::warn!("{id}: {e:#}");
             }
         }
         let failure = dir.join(format!("{id}.failure"));
