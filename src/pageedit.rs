@@ -121,6 +121,45 @@ impl Open {
     }
 }
 
+/// recoverUnmappedPages (FUN_140665210, docs/traces/page-edits.md 1.1), the step of
+/// Document::loadAuxiliaryData after moveIndexedLinesToUuid, with the FUN_14065e890 call after
+/// it, for a format 2 document. The names are the document folder's files ending in `.rm`, case
+/// sensitive: the library cache's page list (buildCache FUN_14069b7e0) or, without one,
+/// FUN_140666440's listing (FileSystem slot 0xb0, flags 1: QDir Files | NoDotAndDotDot, then
+/// QString::endsWith(".rm", Qt::CaseSensitive)). APPROX(0x1403c06b0): QDir NoSort gives NTFS's
+/// order there, taken here as sorted by name. When something changed it
+/// logs "Recovered unmapped UUID page files in {}" and stores as requestStoreChangesAndUpload
+/// does (Entry signal 25), without a new lastModified. APPROX(0x140665210): a format 1
+/// document's v1 list is not grown (its PageMap is built only when a worker is made).
+pub fn recover_unmapped_pages(lib: &Library, id: &str) -> Result<bool> {
+    safe(id)?;
+    let content = std::fs::read(lib.dir.join(format!("{id}.content"))).unwrap_or_default();
+    let v: Value = serde_json::from_slice(&content).unwrap_or_default();
+    if v.get("formatVersion").and_then(Value::as_i64) != Some(2) {
+        return Ok(false);
+    }
+    let mut names: Vec<String> = std::fs::read_dir(lib.dir.join(id))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|f| f.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".rm"))
+        .collect();
+    if names.is_empty() {
+        return Ok(false);
+    }
+    names.sort();
+    let mut o = Open::new(lib, id)?;
+    let doc = Doc { author: lib.author, last_opened_page: o.meta_page() };
+    if !o.edit.recover_unmapped(&names, &doc) {
+        return Ok(false);
+    }
+    log::warn!("Recovered unmapped UUID page files in {id}");
+    o.save(lib, false)?;
+    Ok(true)
+}
+
 /// LibraryController.setLastOpenedPage (FUN_1404e21d0 -> Document::setLastOpenedPage
 /// FUN_140667db0, docs/traces/document-open.md 4): on formatVersion 2 content the cPages
 /// `lastOpened` register takes the page's id, its timestamp our author with the register's own
@@ -871,6 +910,13 @@ fn copy_tree(s: &Path, t: &Path) -> Result<()> {
 /// another document: never redir. Returns the target's new current page and the source ids
 /// copied.
 pub fn copy(lib: &Library, src: &str, indexes: &[usize], dst: &str, position: usize, current: usize) -> Result<(usize, Vec<String>)> {
+    // UX-FIX(FUN_140490bb0, docs/traces/page-edits.md 3.4): the app asks QStorageInfo about the
+    // target's documentFilePrefix `<root>/<id>` (FUN_140681750), the target's page folder; on
+    // Windows a path that does not exist gives an invalid QStorageInfo (qstorageinfo_win.cpp
+    // canonicalPath), read as no space, so a copy into a document that has no page folder yet
+    // (a fresh PDF or EPUB import) is refused as "Running low on disk space". rmclient asks
+    // about the library folder, the same volume, so the copy goes ahead; the files written are
+    // those the app writes for a target that has the folder.
     if !enough_space(lib.dir) {
         bail!("Running low on disk space, not copying..");
     }
@@ -1256,6 +1302,26 @@ mod tests {
         std::fs::write(t.0.join(coll).join(format!("{a}.staleresources")), b"").unwrap();
         cleanup_stale_resources(&t.0, &crate::library::load(&t.0));
         assert!(t.0.join(d).join(a).join(u2).exists(), "D was never reached");
+    }
+
+    #[test]
+    fn only_rm_files_are_recovered_and_the_content_is_stored() {
+        let t = tempdir::Dir::new();
+        let (a, n, m) = ("aaaaaaaa-0000-4000-8000-000000000001", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4e");
+        let c = json!({"fileType": "notebook", "formatVersion": 2, "cPages": {"pages": [{"id": a, "idx": {"timestamp": "1:2", "value": "ba"}}]}});
+        std::fs::write(t.0.join("D.content"), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(t.0.join("D.metadata"), br#"{"visibleName":"d","type":"DocumentType","lastModified":"1"}"#).unwrap();
+        std::fs::create_dir_all(t.0.join("D")).unwrap();
+        for f in [format!("{a}.rm"), format!("{n}.rm"), format!("{m}-metadata.json"), format!("{m}.rm.tmp"), format!("{m}.RM")] {
+            std::fs::write(t.0.join("D").join(f), b"").unwrap();
+        }
+        let lib = Library { dir: &t.0, author: uuid_v5(&X500, b"client") };
+        assert!(recover_unmapped_pages(&lib, "D").unwrap());
+        let c: Value = serde_json::from_slice(&std::fs::read(t.0.join("D.content")).unwrap()).unwrap();
+        let ids: Vec<&str> = c["cPages"]["pages"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, [a, n]);
+        assert_eq!(c["pageCount"], 2);
+        assert!(!recover_unmapped_pages(&lib, "D").unwrap(), "nothing left to recover");
     }
 
     fn library() -> (tempdir::Dir, [u8; 16]) {

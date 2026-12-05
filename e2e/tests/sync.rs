@@ -2181,7 +2181,7 @@ async fn a_legacy_notebook_is_converted_on_load_and_synced() {
     a.run(&user).await.unwrap();
     let lib = a.library.clone();
     assert!(lib.join(format!("{doc}.lines")).is_file());
-    rmclient::library::load_entry_writes(&lib);
+    rmclient::library::load_entry_writes(&lib, [0; 16]);
     assert!(!lib.join(format!("{doc}.lines")).exists());
     let p0 = read(&lib, &format!("{doc}/0.rm"));
     let p1 = read(&lib, &format!("{doc}/1.rm"));
@@ -2208,7 +2208,7 @@ async fn a_legacy_notebook_is_converted_on_load_and_synced() {
     assert_eq!(read(&b.library, &format!("{doc}/1.rm")), p1);
     assert!(!b.library.join(format!("{doc}.lines")).exists());
     // The next load moves the pages to page IDs, in order, and `.content` lists them.
-    rmclient::library::load_entry_writes(&lib);
+    rmclient::library::load_entry_writes(&lib, [0; 16]);
     let c: Value = serde_json::from_slice(&read(&lib, &format!("{doc}.content"))).unwrap();
     let pages: Vec<String> = c["pages"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_owned()).collect();
     assert_eq!((pages.len(), c["pageCount"].as_i64()), (2, Some(2)));
@@ -2224,7 +2224,7 @@ async fn a_legacy_notebook_is_converted_on_load_and_synced() {
     assert_eq!(c["pages"], Value::from(pages.clone()));
     // Loading again does nothing more.
     let before = read(&lib, &format!("{doc}.content"));
-    rmclient::library::load_entry_writes(&lib);
+    rmclient::library::load_entry_writes(&lib, [0; 16]);
     assert_eq!(read(&lib, &format!("{doc}.content")), before);
     std::fs::remove_dir_all(&tmp).ok();
 }

@@ -268,7 +268,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Resul
             ui::use_windows_wheel(&cc.egui_ctx);
             ctx_tx.send(cc.egui_ctx.clone()).ok();
             ctx2_tx.send(cc.egui_ctx.clone()).ok();
-            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library")).with_sync_kick(ui_kick).with_writable(writable).with_client_id(&client_id).with_open_with(data.clone()).with_translations(translations).with_whats_new(rmclient::i18n::resources().as_deref())))
+            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_client_id(&client_id).with_library(data.join("library")).with_sync_kick(ui_kick).with_writable(writable).with_open_with(data.clone()).with_translations(translations).with_whats_new(rmclient::i18n::resources().as_deref())))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;

@@ -1549,13 +1549,13 @@ mod tests {
         std::fs::write(d.join("D.metadata"), br#"{"type": "DocumentType", "visibleName": "N"}"#).unwrap();
         std::fs::write(d.join("D.content"), br#"{"fileType": "notebook", "formatVersion": 1, "pageCount": 0, "orientation": "portrait"}"#).unwrap();
         std::fs::write(d.join("D.lines"), two_page_notebook()).unwrap();
-        crate::library::load_entry_writes(&d);
+        crate::library::load_entry_writes(&d, [0; 16]);
         assert!(d.join("D/0.rm").is_file() && d.join("D/1.rm").is_file(), "the converting load moves nothing");
         std::fs::create_dir_all(d.join("D.thumbnails")).unwrap();
         std::fs::write(d.join("D.thumbnails/1.png"), b"png").unwrap();
         std::fs::write(d.join("D/0-metadata.json"), br#"{"layers": [{"name": "Layer 1"}]}"#).unwrap();
         let p1 = std::fs::read(d.join("D/1.rm")).unwrap();
-        crate::library::load_entry_writes(&d);
+        crate::library::load_entry_writes(&d, [0; 16]);
         let c: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("D.content")).unwrap()).unwrap();
         let pages: Vec<String> = c["pages"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_owned()).collect();
         assert_eq!((pages.len(), c["pageCount"].as_i64(), c["orientation"].as_str()), (2, Some(2), Some("portrait")));
@@ -1567,7 +1567,7 @@ mod tests {
         assert!(d.join(format!("D.thumbnails/{}.png", pages[1])).is_file() && d.join(format!("D/{}-metadata.json", pages[0])).is_file());
         // Loading again finds no index-named pages.
         let before = std::fs::read(d.join("D.content")).unwrap();
-        crate::library::load_entry_writes(&d);
+        crate::library::load_entry_writes(&d, [0; 16]);
         assert_eq!(std::fs::read(d.join("D.content")).unwrap(), before);
 
         // The content's ID at an index is reused when its file is free; a taken one is not.

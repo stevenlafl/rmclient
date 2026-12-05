@@ -10,6 +10,40 @@ const OURS: u16 = 1;
 
 /// FUN_140a99620 / FUN_140a98c30's successor: add one to the last letter that is not `z` and set
 /// the letters after it to `fill`, or append `fill` when every letter is `z`.
+/// QUuid(QStringView) over QString::left(size - 3), as recoverUnmappedPages reads a file
+/// name (FUN_140665210; quuid.cpp uuidFromString and _q_uuidFromHex, Qt 6.10): the first 38
+/// characters, an optional `{`, then 8-4-4-4-12 hex digits, anything after ignored; the null
+/// UUID does not count. Given back as toString(WithoutBraces), lower case.
+pub fn qt_uuid_prefix(name: &str) -> Option<String> {
+    let u: Vec<u16> = name.encode_utf16().collect();
+    let cut = if u.len() >= 3 { &u[..u.len() - 3] } else { &u[..] };
+    let mut s: Vec<u8> = cut.iter().take(38).map(|c| u8::try_from(*c).unwrap_or(0)).collect();
+    if s.first() == Some(&b'{') {
+        s.remove(0);
+    }
+    let groups = [8, 4, 4, 4, 12];
+    let mut out = String::new();
+    let mut i = 0;
+    for (g, n) in groups.iter().enumerate() {
+        if g > 0 {
+            if s.get(i) != Some(&b'-') {
+                return None;
+            }
+            out.push('-');
+            i += 1;
+        }
+        for _ in 0..*n {
+            let c = *s.get(i)?;
+            if !c.is_ascii_hexdigit() {
+                return None;
+            }
+            out.push(c.to_ascii_lowercase() as char);
+            i += 1;
+        }
+    }
+    (out.bytes().any(|c| c != b'0' && c != b'-')).then_some(out)
+}
+
 fn succ(s: &str, fill: u8) -> String {
     let mut b = s.as_bytes().to_vec();
     match b.iter().rposition(|c| *c != b'z') {
@@ -286,6 +320,12 @@ impl Edit {
 
     /// insertPage FUN_140871e60 with mode 0, through crdt::List insert FUN_140871970.
     pub fn insert(&mut self, pos: usize, id: &str, template: &str, redir: i64) {
+        self.insert_mode(pos, id, template, redir, 0);
+    }
+
+    /// insertPage with its mode: 1 (addPage from FUN_14065e890's append branch) skips
+    /// FUN_1408715d0's counter bump, any other mode applies it.
+    fn insert_mode(&mut self, pos: usize, id: &str, template: &str, redir: i64, mode: u32) {
         let live = self.live();
         let pos = pos.min(live.len());
         let prev = pos.checked_sub(1).map(|p| live[p].as_str());
@@ -320,6 +360,7 @@ impl Edit {
         for r in [page.idx.ts.counter != 0, page.redir.ts.counter != 0, page.template.ts.counter != 0]
             .into_iter()
             .zip(0..)
+            .filter(|_| mode != 1)
         {
             if r.0 {
                 match r.1 {
@@ -331,6 +372,51 @@ impl Edit {
         }
         self.pm.pages.insert(id.to_string(), page);
         self.dirty = true;
+    }
+
+    /// recoverUnmappedPages (FUN_140665210, page-edits.md 1.1) over the names of the document
+    /// folder's `.rm` files, then the FUN_14065e890 call loadAuxiliaryData makes after it on a format 2
+    /// document. A name counts when QUuid reads a non-null UUID at the start of all but its last
+    /// three characters (qt_uuid_prefix). A page the PageMap holds as deleted is un-deleted
+    /// (FUN_140570d80: the deleted register's counter plus one); for a notebook, an ID that is
+    /// neither in the PageMap nor already taken joins the v1 list. That list then goes into the
+    /// PageMap: appended with addPage mode 1 (no template, no redirection) when the PageMap holds
+    /// any page, deleted ones included (FUN_14065fdb0), else through the rebuild. Returns whether
+    /// anything changed (the caller then stores, requestStoreChangesAndUpload).
+    pub fn recover_unmapped(&mut self, names: &[String], doc: &Doc) -> bool {
+        let notebook = !matches!(self.c.get("fileType").and_then(Value::as_str), Some("pdf" | "epub"));
+        let mut changed = false;
+        let mut v1: Vec<String> = Vec::new();
+        for n in names {
+            let Some(u) = qt_uuid_prefix(n) else { continue };
+            if self.pm.pages.get(&u).is_some_and(|p| p.deleted.value) {
+                let ts = self.ts(self.pm.pages[&u].deleted.ts);
+                self.pm.pages.get_mut(&u).unwrap().deleted = Reg { ts, value: false };
+                log::warn!("Found deleted unmapped page file: {n} recovered: true");
+                changed = true;
+            } else if notebook && !v1.contains(&u) && !self.pm.pages.contains_key(&u) {
+                log::warn!("Found unmapped page file {n}");
+                v1.push(u);
+                changed = true;
+            }
+        }
+        if !v1.is_empty() {
+            if self.pm.pages.is_empty() {
+                // The rebuild: a new PageMap under the document author, initializePages.
+                self.pm = PageMap::new();
+                self.pm.authors.insert(doc.author, OURS);
+                self.pm.authors.last = OURS;
+                self.c.insert("pages".into(), Value::Array(v1.into_iter().map(Value::String).collect()));
+                self.rebuild(Templates::List(&[]), doc.last_opened_page);
+            } else {
+                for u in &v1 {
+                    let n = self.pm.live().len();
+                    self.insert_mode(n, u, "", -1, 1);
+                }
+            }
+        }
+        self.dirty |= changed;
+        changed
     }
 
     /// doDeletePages' PageMap part (FUN_1408704d0 -> FUN_140876ca0): indexes descending, out of
@@ -662,5 +748,52 @@ mod tests {
         let names: Vec<(&str, &str)> =
             v["pageTags"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["pageId"].as_str().unwrap())).collect();
         assert_eq!(names, [("y", "B"), ("y", "N")]);
+    }
+
+    #[test]
+    fn the_uuid_prefix_reads_as_qt_does() {
+        let u = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        assert_eq!(qt_uuid_prefix(&format!("{u}.rm")).as_deref(), Some(u));
+        assert_eq!(qt_uuid_prefix(&format!("{{{}}}.rm", u.to_uppercase())).as_deref(), Some(u));
+        // Only the start counts: what follows the UUID before `.rm` is ignored.
+        assert_eq!(qt_uuid_prefix(&format!("{u}-copy.rm")).as_deref(), Some(u));
+        assert_eq!(qt_uuid_prefix("12.rm"), None);
+        assert_eq!(qt_uuid_prefix(&format!("{}.rm", &u[..35])), None);
+        assert_eq!(qt_uuid_prefix("00000000-0000-0000-0000-000000000000.rm"), None);
+        assert_eq!(qt_uuid_prefix(&format!("x{u}.rm")), None);
+    }
+
+    #[test]
+    fn unmapped_page_files_join_a_notebook_and_undelete_a_page() {
+        let n = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        let c = br#"{"formatVersion":2,"cPages":{"pages":[
+            {"id":"aaaaaaaa-0000-4000-8000-000000000001","idx":{"timestamp":"1:2","value":"ba"}},
+            {"id":"aaaaaaaa-0000-4000-8000-000000000002","idx":{"timestamp":"1:2","value":"bb"},
+             "deleted":{"timestamp":"1:3","value":1}}],
+            "uuids":[{"first":"11111111-2222-5333-8444-555555555555","second":1}]}}"#;
+        let mut e = Edit::open(c, "", &doc()).unwrap();
+        let names: Vec<String> = [
+            "aaaaaaaa-0000-4000-8000-000000000001.rm",
+            "aaaaaaaa-0000-4000-8000-000000000002.rm",
+            &format!("{n}.rm"),
+            &format!("{n}.rm"),
+        ]
+        .map(String::from)
+        .to_vec();
+        assert!(e.recover_unmapped(&names, &doc()));
+        assert_eq!(e.live(), ["aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002", n]);
+        let cp = cpages(&e);
+        assert_eq!(cp["pages"][1]["deleted"], serde_json::json!({"timestamp": "1:4", "value": 0}));
+        // addPage mode 1: no bump, no template, no redirection.
+        assert_eq!(cp["pages"][2], serde_json::json!({"id": n, "idx": {"timestamp": "1:1", "value": "bc"}}));
+        assert!(!e.recover_unmapped(&names, &doc()));
+    }
+
+    #[test]
+    fn a_pdf_takes_no_unmapped_page() {
+        let c = br#"{"formatVersion":2,"fileType":"pdf","cPages":{"pages":[
+            {"id":"aaaaaaaa-0000-4000-8000-000000000001","idx":{"timestamp":"1:2","value":"ba"}}]}}"#;
+        let mut e = Edit::open(c, "", &doc()).unwrap();
+        assert!(!e.recover_unmapped(&["0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d.rm".to_string()], &doc()));
     }
 }

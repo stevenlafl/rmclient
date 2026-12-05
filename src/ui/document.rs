@@ -303,15 +303,34 @@ impl DocumentView {
     /// page, whose clearDirtyAndUpdateIfNeeded FUN_140556a00 reads the page file into the
     /// page's scene). That read keeps what the scene holds (lines::merge), so a page the view
     /// holds unstored keeps its held content with the downloaded file's read into it, and stays
-    /// held for the next store. Inferred: that the current page keeps its index
-    /// (docs/traces/document-open.md 6).
-    pub fn sync_updated(&mut self, pages: &[String]) {
+    /// held for the next store. The view then follows the page list as DocumentViewport.qml
+    /// 330-339 does on Document::pageMapChanged (emitted by the pageMapMerged handler
+    /// FUN_14065aff0, docs/traces/document-open.md 6): it stays on the current page's ID, else
+    /// goes to the document's lastOpenedPage (library::current_page); setCurrentPage ignores an index outside the pages
+    /// (677-681), so the index then stays, kept inside the list.
+    pub fn sync_updated(&mut self, pages: &[String], now: f64) {
         self.end_item_selection();
         for p in pages {
             self.read_file_into_held(p);
         }
         let pdf = self.doc.pdf.clone();
+        let id = self.doc.pages.get(self.current).map(|p| p.0.clone());
         self.reload(self.current);
+        let target = match id.and_then(|id| self.doc.pages.iter().position(|(q, _)| *q == id)) {
+            Some(i) => Some(i),
+            None => {
+                // Document::lastOpenedPage (FUN_140660ca0): the cPages lastOpened register's
+                // live page, else `.metadata` lastOpenedPage, clamped at 0.
+                let read = |ext: &str| -> serde_json::Value {
+                    std::fs::read(self.doc.dir.join(format!("{}.{ext}", self.id))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+                };
+                let meta = crate::library::metadata_last_opened_page(read("metadata").get("lastOpenedPage"));
+                usize::try_from(crate::library::current_page(&read("content"), meta)).ok()
+            }
+        };
+        if let Some(n) = target {
+            self.go_to_page(n, now);
+        }
         if self.doc.is_pdf || self.doc.is_epub {
             self.doc.pdf = pdf;
         }
@@ -946,6 +965,7 @@ impl DocumentView {
         if fresh {
             self.text.cursor = 0;
             self.text.anchor = 0;
+            self.text.focused = false;
         }
         self.text.sync();
         self.text.ed.is_some()
@@ -2000,7 +2020,18 @@ impl DocumentView {
     /// editingText (the formatting menu's visibility) stays as it was; the cursor still
     /// scrolls into view (onTextCursorPositionChanged).
     pub fn text_action(&mut self, k: textmode::Key, now: f64, out: &mut Vec<Out>) {
-        if !self.text.active || !self.text_editor() {
+        if !self.text.active {
+            // selectText (FUN_140447900 -> FUN_140434a60 -> FUN_1409541f0) does not look at
+            // cursorActive: outside text mode SelectAll selects the whole root text when the
+            // controller's cursor item is the root text (FUN_14094b190), a selection Copy and
+            // Cut then act on. The other triggers need text mode.
+            if matches!(k, textmode::Key::SelectAll) && self.text_editor() && self.text.focused {
+                let e = self.text.key(k, now);
+                self.text_edited(e, now, out);
+            }
+            return;
+        }
+        if !self.text_editor() {
             return;
         }
         let editing = self.text.editing;
@@ -2028,12 +2059,12 @@ impl DocumentView {
 
     /// sceneController.hasTextSelection.
     pub fn text_selection(&self) -> bool {
-        self.text.active && self.text.has_selection()
+        (self.text.active || self.text.focused) && self.text.has_selection()
     }
 
     /// copySelectedText: the text mode selection's clipboard content.
     pub fn copy_text(&mut self) -> Option<crate::textedit::ClipText> {
-        if !self.text.active || !self.text_editor() {
+        if !(self.text.active || self.text.focused) || !self.text_editor() {
             return None;
         }
         self.text.copy()
@@ -2041,7 +2072,7 @@ impl DocumentView {
 
     /// cutSelectedText: the content, and the selection removed (one undo step).
     pub fn cut_text(&mut self, now: f64, out: &mut Vec<Out>) -> Option<crate::textedit::ClipText> {
-        if !self.text.active || !self.text_editor() {
+        if !(self.text.active || self.text.focused) || !self.text_editor() {
             return None;
         }
         let (c, e) = self.text.cut(now);

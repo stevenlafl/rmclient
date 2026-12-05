@@ -1890,8 +1890,8 @@ impl App {
             }
             // selectAllAction in the document view (DocumentViewport.qml:539-545): its enabled
             // is the instance binding's !searchViewVisible (ActionManager.qml:457), so it is on
-            // outside text mode too. Not traced: what selectText(SelectAll) does to a page
-            // whose cursor is not active; rmclient selects only in text mode.
+            // outside text mode too, where selectText selects the root text once text mode has
+            // focused it on this page (Document::text_action).
             A::SelectAll if c.viewing => self.text_action(ctx, textmode::Key::SelectAll),
             // Formatting actions have no trigger in the library; Numbered list does nothing.
             A::Title
@@ -1920,7 +1920,7 @@ impl App {
         // The load timer's cleanupIntermediateFiles, before requestLoadLibrary.
         crate::pageedit::cleanup_intermediate_files(&dir);
         // loadLibrary's per-entry writes (loadEntryWithCache), then the entries themselves.
-        crate::library::load_entry_writes(&dir);
+        crate::library::load_entry_writes(&dir, self.author);
         self.entries = crate::library::load(&dir);
         crate::template::sync_custom(&dir, &self.entries);
         // Postload sets the library state to ready before the stale cleanup starts.
@@ -1952,10 +1952,11 @@ impl App {
                 // onEntryUpdate on each open document: its updated pages reload in the view,
                 // the main window's and every ChildWindow's.
                 let reload = |app: &mut App| {
+                    let now = app.now();
                     if let Some(doc) = app.document.as_mut()
                         && let Some((_, pages)) = updated.iter().find(|(id, _)| *id == doc.id)
                     {
-                        doc.sync_updated(pages);
+                        doc.sync_updated(pages, now);
                     }
                 };
                 reload(self);
@@ -4676,6 +4677,42 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// DocumentViewport.qml 330-339: after a sync changes the page list the view stays on the
+    /// current page's ID, else goes to lastOpenedPage.
+    #[test]
+    fn a_synced_page_list_keeps_the_view_on_its_page() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d7";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-syncfollow-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let content = |last: &str, pages: serde_json::Value| {
+            let c = serde_json::json!({"fileType": "notebook", "formatVersion": 2, "cPages": {
+                "lastOpened": {"timestamp": "1:1", "value": last}, "pages": pages}});
+            std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        };
+        let page = |id: &str, idx: &str| serde_json::json!({"id": id, "idx": {"timestamp": "1:1", "value": idx}});
+        content("B", serde_json::json!([page("A", "ba"), page("B", "bb"), page("C", "bc")]));
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.open_document(&ctx, D, None);
+        assert_eq!(app.document.as_ref().unwrap().current, 1);
+        // Another device put a page in front: the view stays on B.
+        content("B", serde_json::json!([page("Z", "aa"), page("A", "ba"), page("B", "bb"), page("C", "bc")]));
+        app.event(&ctx, Event::LibraryChanged { updated: vec![(D.into(), vec![])] });
+        assert_eq!(app.document.as_ref().unwrap().current, 2);
+        // B deleted elsewhere: Document::lastOpenedPage, the register's page A (index 1), not
+        // `.metadata`'s 0 or the index B had.
+        let mut b = page("B", "bb");
+        b["deleted"] = serde_json::json!({"timestamp": "1:2", "value": 1});
+        content("A", serde_json::json!([page("Z", "aa"), page("A", "ba"), b, page("C", "bc")]));
+        app.event(&ctx, Event::LibraryChanged { updated: vec![(D.into(), vec![])] });
+        assert_eq!(app.document.as_ref().unwrap().current, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The store timer fires after a sync placed a held page's file and before the library
     /// heard of it: storeLinesForPageUnprotected reads the file into the held scene first, so
     /// the tablet's page is not overwritten by the held one.
@@ -5601,6 +5638,54 @@ mod tests {
         frame(&mut app, vec![key(egui::Key::Z, ctrl)]);
         assert_eq!(text(&app), "Hellox yz", "the commit is one step");
         set_test_offer(None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// selectAllAction outside text mode (text-mode.md E.4): selectText does not look at
+    /// cursorActive, so once text mode has focused the page's root text, Ctrl+A selects all of
+    /// it, Copy takes it, and text mode entered again keeps that selection (focusRootDocument
+    /// does nothing when the cursor's item is already the root text). A page text mode never
+    /// focused gets nothing.
+    #[test]
+    fn select_all_outside_text_mode_selects_a_focused_root_text() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000ea";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-selectall-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let mut o = ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui));
+            o.textures_delta.clear();
+        };
+        let enabled = |app: &App, a: A| actions::props(a, &app.ctx()).enabled;
+        frame(&mut app, vec![]);
+        // Never focused: nothing to select.
+        app.run(&ctx, A::SelectAll);
+        assert!(!enabled(&app, A::Copy));
+        app.enter_text_mode(0.0);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("Hello".into())]);
+        frame(&mut app, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        assert!(!app.document.as_ref().unwrap().text.active);
+        assert!(!enabled(&app, A::Copy), "exitEditMode cleared the selection");
+        assert!(enabled(&app, A::SelectAll));
+        app.run(&ctx, A::SelectAll);
+        assert!(!app.document.as_ref().unwrap().text.active, "still outside text mode");
+        assert!(enabled(&app, A::Copy) && enabled(&app, A::Cut));
+        app.run(&ctx, A::Copy);
+        assert_eq!(app.clipboard_plain.as_deref(), Some("Hello"));
+        app.enter_text_mode(0.0);
+        let t = &app.document.as_ref().unwrap().text;
+        assert!(t.active && (t.anchor, t.cursor) == (0, 5), "the selection is kept");
         std::fs::remove_dir_all(&dir).ok();
     }
 

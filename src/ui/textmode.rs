@@ -63,6 +63,11 @@ pub struct TextMode {
     pub page: Option<String>,
     pub ed: Option<Editor>,
     view: Option<(text::Doc, Option<text::Layout>)>,
+    /// The text controller's cursor item is the page's root text (scene +0x380 controller
+    /// +0x18 == the root text's ID): set by focusRootDocument, kept through exitEditMode
+    /// (clearSelectedText and setCursorVisible(false) leave the item, FUN_14094bce0,
+    /// FUN_140954590), lost with the page.
+    pub focused: bool,
     /// The cursor position and the selection anchor (textCursorIndex, textCursorAnchorIndex).
     pub cursor: usize,
     pub anchor: usize,
@@ -161,23 +166,24 @@ impl TextMode {
     /// FUN_1409311c0): the cursor at FUN_14093a750(R.left, R.bottom + 2 pitches, mode 1), R
     /// the content rect, and the overscroll as placeholder lines. With ink below the text
     /// that is the end of the text and a line per pitch down to one pitch below the ink; else
-    /// the end. Without the app's fonts the end.
-    /// APPROX(FUN_14042c700): the app leaves the cursor alone when the cursor controller
-    /// already has the root text; rmclient focuses again each time text mode turns on, as it
-    /// did when it put the cursor at the end (what exitEditMode does to the controller's item
-    /// was not traced).
+    /// the end. Without the app's fonts the end. FUN_14042c700: with no point, nothing happens
+    /// when the cursor's item is already the root text, so text mode entered again keeps the
+    /// cursor, its placeholder lines and a selection made outside text mode by selectText.
     pub fn ensure_root(&mut self) -> Edit {
         let Some(ed) = self.ed.as_mut() else { return Edit::None };
         let created = ed.ensure_root();
         self.refresh();
-        let pitch = self.view.as_ref().and_then(|(d, _)| d.line_pitch());
-        let (c, over) = match (self.content_rect(), pitch) {
-            (Some(r), Some(p)) => self.locate((r.0, r.1 + r.3 + 2.0 * p), Overscroll::Allowed),
-            _ => (self.len(), 0),
-        };
-        self.cursor = c;
-        self.anchor = c;
-        self.set_lines(over);
+        if created || !self.focused {
+            let pitch = self.view.as_ref().and_then(|(d, _)| d.line_pitch());
+            let (c, over) = match (self.content_rect(), pitch) {
+                (Some(r), Some(p)) => self.locate((r.0, r.1 + r.3 + 2.0 * p), Overscroll::Allowed),
+                _ => (self.len(), 0),
+            };
+            self.cursor = c;
+            self.anchor = c;
+            self.set_lines(over);
+        }
+        self.focused = true;
         if created { Edit::Held } else { Edit::None }
     }
 
@@ -1288,6 +1294,9 @@ mod tests {
         let p = d.line_pitch().unwrap();
         let ink = (x, y + h + 4.0 * p, 10.0, 10.0);
         t.content = Some(ink);
+        // A page focused afresh (as after a page change); one already focused keeps its cursor
+        // (FUN_14042c700).
+        t.focused = false;
         t.ensure_root();
         let n0 = t.lines();
         assert_eq!(t.cursor, 1);

@@ -741,9 +741,12 @@ impl Doc {
             _ if self.width != 0.0 => {}
             0 => self.text_width = 936.0,
             2 => self.text_width = 1152.0,
-            // APPROX: any other layout leaves textWidth 0 (setTextWidth(0)), whose Qt layout
-            // is not ported; Narrow's 936 stands in.
-            _ => {}
+            // Any other layout leaves textWidth 0 (setTextWidth(0)): Qt keeps wrapping, the
+            // root frame's contents width goes to 0 less the margins and QTextLine::
+            // setLineWidth bounds it at 0 (qtextlayout.cpp:1616), so every line takes one
+            // break unit, a character when no word boundary comes first
+            // (WrapAtWordBoundaryOrAnywhere), as wrap_lines does at width 0.
+            _ => self.text_width = 0.0,
         }
         self
     }
@@ -795,7 +798,7 @@ impl Doc {
             let indent = 48.0 * f64::from(st.indent);
             let base = &PaintFont::get(face_file(&st, false, false))?.face;
             let (fa, fd, fl) = (base.ascent(st.px), base.height(st.px) - base.ascent(st.px), base.leading(st.px));
-            let lines = wrap_lines(text, &adv, wrap - indent)
+            let lines = wrap_lines(text, &adv, (wrap - indent).max(0.0))
                 .into_iter()
                 .map(|(ls, le)| {
                     // QTextLine::layout_helper merges each item into the line as QScriptLine
@@ -1366,7 +1369,7 @@ impl Doc {
                     let tw = f64::from(mf.bounding_width(&t, 32.0));
                     // R.width: the indented line width (the layout's lines are as wide as the
                     // wrap width less the indent).
-                    let rw = self.text_width - 2.0 * MARGIN - 48.0 * f64::from(bl.st.indent);
+                    let rw = (self.text_width - 2.0 * MARGIN - 48.0 * f64::from(bl.st.indent)).max(0.0);
                     let x = rl + rw + (30.0 - (tw - i.trunc() + rw.trunc()));
                     out.push(Prim::Text { text: t, size: 32.0, color: BLACK, x, y: rt + asc, rot: 0.0, file: marker });
                 }
@@ -1662,6 +1665,10 @@ mod tests {
         assert_eq!(tw(None, 2), 1152.0);
         assert_eq!(tw(Some(1000.0), 2), 1000.0, "a set width wins");
         assert_eq!(tw(Some(1000.0), 3), 936.0, "Reflow always takes +0x508");
+        assert_eq!(tw(None, 1), 0.0, "another layout keeps width 0");
+        // At width 0 each line holds one break unit: a character, trailing spaces kept.
+        let t: Vec<u16> = "ab cd".encode_utf16().collect();
+        assert_eq!(wrap_lines(&t, &[10.0; 5], 0.0), vec![(0, 1), (1, 3), (3, 4), (4, 5)]);
         let layout = |mode| scene_layout(&lines::File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404.0, 1872.0), mode)).unwrap());
         assert_eq!(layout(2), 2);
         assert_eq!(layout(0), 0);
