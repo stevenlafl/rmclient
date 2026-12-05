@@ -73,8 +73,8 @@ pub struct Library {
     /// TagsView: the tab (0 All, 1 Pages, 2 Documents), TagFilter's selected tags and whether
     /// it shows every tag.
     tags_tab: usize,
-    tags_selected: Vec<String>,
-    tags_expanded: bool,
+    /// TagsView's TagFilter.
+    tag_filter: super::tagfilter::TagFilter,
     /// pageTagSelection: the selected tagged pages (document id, page).
     pub page_selection: Vec<(String, usize)>,
     /// ContentSearch's field (displayText) and whether it takes focus next frame.
@@ -130,8 +130,7 @@ impl Default for Library {
             sync_state_set: false,
             sync_failed: false,
             tags_tab: 0,
-            tags_selected: Vec::new(),
-            tags_expanded: false,
+            tag_filter: Default::default(),
             page_selection: Vec::new(),
             search_text: String::new(),
             search_focus: false,
@@ -375,8 +374,7 @@ impl Library {
         if filter == Filter::Tags {
             // TagsView.onVisibleChanged: tab All; TagFilter.onVisibleChanged: reset().
             self.tags_tab = 0;
-            self.tags_selected.clear();
-            self.tags_expanded = false;
+            self.tag_filter.reset();
         }
         self.page_selection.clear();
     }
@@ -1128,11 +1126,20 @@ impl Library {
     /// clicks (PageGridItem is `enabled: false`); TagsViewSelectionBehavior is not built:
     /// documents select on click and open on double click.
     fn tags_view(&mut self, ui: &mut egui::Ui, all: &[Entry], out: &mut Vec<Out>) {
-        let folders = lib::tagged(all, fb::TAGS | fb::COLLECTIONS, &self.tags_selected);
-        let docs = lib::tagged(all, fb::TAGS | fb::DOCUMENTS, &self.tags_selected);
+        // Both LibraryNavigators filter by selectedTags, which follows the pills 100 ms after a
+        // click. The pages are TagUtils.filter(taggedPages, _tagMap), run by updateModels, which
+        // runs on the navigator's entryIdsChanged; at that point _tagMap and selectedTags hold
+        // the same tags, so the pages follow selectedTags too.
+        // UX-FIX(TagsView.qml:209-222): updateModels runs only when the documents' ids change
+        // (inferred from the signal's name), so a tag that narrows the pages but not the
+        // documents leaves the pages unfiltered; rmclient filters the pages on every change.
+        // APPROX: the navigators' updateInterval (250 ms) is not waited for.
+        let sel = self.tag_filter.selected.clone();
+        let folders = lib::tagged(all, fb::TAGS | fb::COLLECTIONS, &sel);
+        let docs = lib::tagged(all, fb::TAGS | fb::DOCUMENTS, &sel);
         let mut pages: Vec<lib::TaggedPage> = lib::tagged_pages(all)
             .into_iter()
-            .filter(|p| self.tags_selected.iter().all(|t| p.tags.contains(t)))
+            .filter(|p| sel.iter().all(|t| p.tags.contains(t)))
             .collect();
         pages.sort_by_key(|p| std::cmp::Reverse(p.timestamp));
         ui.add_space(20.0);
@@ -1148,30 +1155,11 @@ impl Library {
             }
         });
         ui.add_space(20.0);
-        // TagFilter: up to 50 pills unless expanded; "View all" / "View less".
+        // TagFilter (ui/tagfilter.rs): 3 rows and 50 tags until "View all".
         let labels = lib::tag_labels(all);
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(24.0);
-            ui.spacing_mut().item_spacing.x = 20.0;
-            let shown = if self.tags_expanded { labels.len() } else { labels.len().min(50) };
-            for t in &labels[..shown] {
-                let on = self.tags_selected.contains(t);
-                if ui.selectable_label(on, RichText::new(t).size(14.0)).clicked() {
-                    if on {
-                        self.tags_selected.retain(|x| x != t);
-                    } else {
-                        self.tags_selected.push(t.clone());
-                    }
-                }
-            }
-            if labels.len() > 50 || self.tags_expanded {
-                let text = if self.tags_expanded { "View less" } else { "View all" };
-                if ui.button(text).clicked() {
-                    self.tags_expanded = !self.tags_expanded;
-                }
-            }
-        });
-        ui.add_space(20.0);
+        let top = ui.cursor().min;
+        let h = self.tag_filter.ui(ui, egui::Pos2::new(top.x + 24.0, top.y), ui.available_width() - 48.0, &labels);
+        ui.add_space(h + 20.0);
         // The tab's model; folders head the All tab only.
         enum Item<'a> {
             Doc(&'a Entry),
@@ -1187,7 +1175,7 @@ impl Library {
         items.sort_by_key(|i| std::cmp::Reverse(i.0));
         let folders: Vec<&Entry> = if self.tags_tab == 0 { folders } else { Vec::new() };
         if items.is_empty() && folders.is_empty() {
-            if !self.tags_selected.is_empty() {
+            if !sel.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(80.0);
                     ui.label(
@@ -1323,8 +1311,7 @@ impl Library {
 
     /// TagsView's tagPopup.onAccepted ends with tagFilter.reset().
     pub fn reset_tag_filter(&mut self) {
-        self.tags_selected.clear();
-        self.tags_expanded = false;
+        self.tag_filter.reset();
     }
 
     /// SyncNotification.onSyncStatusChanged: a start stops the complete message and starts the

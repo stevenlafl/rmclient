@@ -24,6 +24,7 @@ mod screenshare;
 mod searchbar;
 mod selection;
 mod sheets;
+mod tagfilter;
 mod textmode;
 mod checker;
 mod update;
@@ -5264,7 +5265,7 @@ mod tests {
             app.document.as_mut().unwrap().overview.as_mut().unwrap()
         }
         // Select all takes the filtered model only.
-        ov(&mut app).tags_selected = vec!["Work".into()];
+        ov(&mut app).tag_filter.select_tags(&["Work".into()]);
         app.run(&ctx, A::SelectAll);
         assert_eq!(ov(&mut app).selection, [1]);
         // Tag needs canEditDocuments.
@@ -5298,7 +5299,7 @@ mod tests {
         frame(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
         frame(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
         assert!(app.dialog.is_none() && ov(&mut app).selection.is_empty());
-        assert_eq!(ov(&mut app).tags_selected, ["Work"], "the filter stays");
+        assert_eq!(ov(&mut app).tag_filter.selected, ["Work"], "the filter stays");
         let e = app.entries.iter().find(|e| e.id == D).unwrap().clone();
         assert_eq!(crate::library::tags_for_page(&e, 1), ["New", "Work"]);
         assert_eq!(crate::library::tags_for_page(&e, 2), ["Old"]);
@@ -5307,7 +5308,7 @@ mod tests {
         assert_eq!(entry_tags, ["New", "Work"]);
         assert!(std::iter::from_fn(|| krx.try_recv().ok()).any(|r| r.entries.contains(&D.to_string())), "an entry sync");
         // A filter that matches nothing draws the empty state; the grid has no cards.
-        ov(&mut app).tags_selected = vec!["Old".into(), "Work".into()];
+        ov(&mut app).tag_filter.select_tags(&["Old".into(), "Work".into()]);
         frame(&mut app, vec![]);
         let tags = app.overview_tags();
         assert!(ov(&mut app).model(3, &tags).is_empty());
