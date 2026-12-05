@@ -902,11 +902,29 @@ impl<'a> Renderer<'a> {
                     });
                 }
                 let normal = std::env::var_os("SHADING_NORMAL_BLEND").is_some_and(|v| !v.is_empty());
+                // Page tiles, thumbnails and exports take the dithered composites (target +0x71
+                // set, 0x140b2c649 / 0x140b2c6b8): a colour whose channels all equal its alpha
+                // (0x140b2c5cc-0x140b2c5f5) adds, FUN_140b051a0; anything else multiplies,
+                // FUN_140b055e0.
+                let add = [16, 8, 0].iter().all(|&sh| (col >> sh) & 0xff == col >> 24);
+                let grid = self.canvas.grid;
                 for (i, m) in acc {
                     let dst = &mut self.canvas.px[i];
                     let d = *dst;
                     let da = d >> 24;
-                    let mut m = m as u32;
+                    // The mask at the target image's pixel, both composites
+                    // (P[((x + bx) & 255) + P[(y + by) & 255]] | 0xf0, bx, by the 32 x 32
+                    // block's origin in the image).
+                    let (x, y) = ((i % w) as i64 + grid.0, (i / w) as i64 + grid.1);
+                    let mut m = m as u32 & (perm(perm(y) as i64 + (x & 255)) | 0xf0);
+                    if add {
+                        if m == 0 || col >> 24 == 0 {
+                            continue;
+                        }
+                        let ch = |sh: u32| (((d >> sh) & 0xff) + ((col >> sh) & 0xff) * m / 255).min(255);
+                        *dst = (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+                        continue;
+                    }
                     if !normal && da != 0 {
                         let (r, g, b) = ((d >> 16) & 0xff, (d >> 8) & 0xff, d & 0xff);
                         let l = (150 * g + 29 * b + 76 * r) / da;
@@ -1630,9 +1648,58 @@ mod tests {
             p.iter_mut().for_each(|q| (q.width, q.speed) = (40, 200));
         }
         Renderer::new(&mut c, xf).line(&l, 23, 0);
-        let mid = c.px[20 * 80 + 40];
-        assert_eq!(c.px[20 * 80 + 16], mid, "start cap {:x} vs segment {mid:x}", c.px[20 * 80 + 16]);
-        assert_eq!(mid, 0xff000000);
+        // m 255 masked by the dither (FUN_140b055e0), black on white: grey 255 - m.
+        for x in [16usize, 40] {
+            let m = 255 & (dither(x as i64, 20) | 0xf0);
+            assert_eq!(c.px[20 * 80 + x], 0xff000000 | (255 - m) * 0x010101, "x {x}");
+        }
+    }
+
+    /// P[((x & 255) + P[y & 255]], the 512-byte table at 0x140e8e1d0 indexed straight.
+    fn dither(x: i64, y: i64) -> u32 {
+        let p2: Vec<u8> = PERM.iter().chain(PERM.iter()).copied().collect();
+        p2[(x & 255) as usize + p2[(y & 255) as usize] as usize] as u32
+    }
+
+    /// ShadingMarker's dithered composites (FUN_140b055e0 multiply, FUN_140b051a0 add): every
+    /// painted pixel's coverage is masked with the permutation at its target-image pixel, so the
+    /// canvas grid moves the pattern. Black on white multiplies to grey 255 - m; a grey whose
+    /// channels equal its alpha (0x40404040) adds min(255, dst + 0x40 m / 255) to every channel.
+    #[test]
+    fn shader_composites_dither_at_the_target_pixel() {
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        let mut l = line(23, 0, &[(10.0, 10.0), (50.0, 10.0)]);
+        if let Some(Sub { v: Points::V2(p), .. }) = &mut l.points {
+            p.iter_mut().for_each(|q| (q.width, q.speed, q.pressure) = (24, 200, 255));
+        }
+        for grid in [(0, 0), (3, -7), (1021, 300)] {
+            // Colour 9 takes the line's ARGB; 0x40ffffff premultiplies to 0x40404040.
+            for (argb, bg) in [(0xff000000u32, 0xffffffffu32), (0x40ffffff, 0xff808020)] {
+                let mut c = Canvas::new(60, 20, bg);
+                c.grid = grid;
+                l.argb = Some(argb);
+                Renderer::new(&mut c, xf).line(&l, 23, 9);
+                let mut painted = 0;
+                for y in 0..20 {
+                    for x in 0..60 {
+                        let got = c.px[y * 60 + x];
+                        if got == bg {
+                            continue;
+                        }
+                        painted += 1;
+                        let m = 255 & (dither(x as i64 + grid.0, y as i64 + grid.1) | 0xf0);
+                        let want = if argb == 0xff000000 {
+                            0xff000000 | (255 - m) * 0x010101
+                        } else {
+                            let ch = |sh: u32| (((bg >> sh) & 0xff) + 0x40 * m / 255).min(255) << sh;
+                            ch(24) | ch(16) | ch(8) | ch(0)
+                        };
+                        assert_eq!(got, want, "{argb:x} grid {grid:?} at ({x}, {y})");
+                    }
+                }
+                assert!(painted > 100, "{painted}");
+            }
+        }
     }
 
     /// FUN_140b2bdd0: the painters start at the last of the points equal to the first.

@@ -13,15 +13,131 @@
 //! breaking a tie. PageStats follow the reader's rule (taken while the scene's loads is 0, else
 //! one more merge). Not built: two root texts (FUN_140ab1160): the held one stays and the file's
 //! is logged and left out.
+//!
+//! Before any block past the header, the reader compares the scene's Conversion with the file's
+//! (FUN_140a7a4d0 -> FUN_140a26550, `conversion_rule`): the scene may win outright (the file is
+//! not read), or the file may win (the scene's tree and root text dropped first), and the scene
+//! takes the file's Conversion when it is the higher.
 
 use super::*;
 use anyhow::Result;
+
+/// What FUN_140a26550 leaves in the integrator's four flags (+9 to +0xc) for a scene's Conversion
+/// against a file's, and whether the scene takes the file's Conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Integrate {
+    /// +9: the file's RootText is merged (FUN_140a79a20).
+    pub root_text: bool,
+    /// +0xa: the file's tree moves are applied (FUN_140a79a00).
+    pub moves: bool,
+    /// +0xb: the scene's root text is dropped first (FUN_1408a5310), and its undo stack cleared.
+    pub drop_root_text: bool,
+    /// +0xc: the scene's tree is reset first (FUN_1408dfa80), and its undo stack cleared.
+    pub reset_tree: bool,
+    /// The scene's Conversion becomes the file's (the tail of FUN_140a26550).
+    pub adopt: bool,
+}
+
+impl Integrate {
+    /// All four flags clear: FUN_140a7a4d0 returns 0 and the reader reads none of the file's
+    /// blocks after its header.
+    pub fn nothing(&self) -> bool {
+        !(self.root_text || self.moves || self.drop_root_text || self.reset_tree)
+    }
+}
+
+/// FUN_140a26550(ours, flags, theirs), observed (_global.c 1736619-1736700). The migration ID's
+/// 48-bit counter decides, then the "less" of FUN_140a26050(a, b): when the two on-device bytes
+/// differ, a's on-device byte (disassembly 0x140a26054-0x140a26090: `movzx eax, [rcx+0x10]`,
+/// `jne` to the `ret`), else a's author UUID below b's (FUN_140a977d0). A field the block left out
+/// takes lines::store's start value (ID 0:0, not on device, migrated); inferred, since what
+/// the file reader leaves in a MigrationInfo for a missing field was not read.
+pub fn conversion_rule(ours: &Conversion, theirs: &Conversion, uuid: &dyn Fn(u16) -> [u8; 16]) -> Integrate {
+    let id = |c: &Conversion| c.id.unwrap_or_default();
+    let ctr = |c: &Conversion| id(c).counter & 0xffff_ffff_ffff;
+    let device = |c: &Conversion| c.is_device.unwrap_or(0) != 0;
+    let migrated = |c: &Conversion| c.field3.unwrap_or(1) != 0;
+    let less = |a: &Conversion, b: &Conversion| if device(a) != device(b) { device(a) } else { uuid(id(a).author) < uuid(id(b).author) };
+    let (oc, tc) = (ctr(ours), ctr(theirs));
+    let mut r = Integrate { root_text: true, moves: true, drop_root_text: false, reset_tree: false, adopt: false };
+    'rule: {
+        if oc == 0 || id(ours) == id(theirs) {
+            break 'rule;
+        }
+        if tc == 0 {
+            log::warn!("Other migration id empty");
+            break 'rule;
+        }
+        if oc < 2 {
+            let compare = !migrated(ours) && tc > 1;
+            if !compare {
+                if !migrated(ours) && !migrated(theirs) {
+                    break 'rule;
+                }
+                if tc < 2 {
+                    // Both at 1 and either page migrated: theirs "less" lets its moves apply and
+                    // resets our tree.
+                    let l = less(theirs, ours);
+                    (r.moves, r.reset_tree) = (l, l);
+                    break 'rule;
+                }
+            }
+        }
+        if tc < oc || (oc == tc && less(ours, theirs)) {
+            (r.root_text, r.moves) = (false, false);
+        } else {
+            (r.drop_root_text, r.reset_tree) = (true, true);
+        }
+    }
+    r.adopt = tc > oc || (tc == oc && if device(theirs) == device(ours) { uuid(id(theirs).author) < uuid(id(ours).author) } else { device(theirs) });
+    r
+}
 
 /// `ours` with `theirs` read into it, written as one page file.
 pub fn read_into(ours: &[u8], theirs: &[u8]) -> Result<Vec<u8>> {
     let mut a = File::read(ours)?;
     let mut b = File::read(theirs)?;
     let uuids = remap_authors(&mut a, &mut b);
+    // FUN_140a7a4d0, once the reader has the file's Uuid2Index and Conversion (FUN_140a02290).
+    let conv = |f: &File| {
+        f.blocks.iter().find_map(|x| match &x.body {
+            BlockBody::Conversion(c) => Some(c.clone()),
+            _ => None,
+        })
+    };
+    let start = Conversion { id: None, is_device: None, field3: None, extra: vec![] };
+    let theirs_conv = conv(&b);
+    let rule = conversion_rule(&conv(&a).unwrap_or(start.clone()), theirs_conv.as_ref().unwrap_or(&start), &uuids);
+    if rule.nothing() {
+        // The reader logs "Nothing to integrate - abort" and returns its success value (1,
+        // _global.c 1715484-1715488). Its header read (FUN_140a02290) has already put the
+        // file's authors into the scene's table, so they stay.
+        log::info!("Nothing to integrate - abort");
+        return Ok(a.write());
+    }
+    // Scene +0x340 ("untouched since reset") also resets the tree; a held page has pushed an
+    // action, which clears it (selection.md 4), so only +0xc applies here. FUN_1408dfa80 drops
+    // every node with its items, the parent map and the move log, sets the clock to 10 and makes
+    // a fresh root, whose registers at 0:0 any of the file's root node takes over (inferred);
+    // FUN_1408de5a0 then rebuilds move info from what is left. The undo stack clears
+    // (FUN_1408f2ee0); rmclient's view drops a page's history whenever its held bytes change.
+    if rule.reset_tree {
+        a.blocks.retain(|x| !matches!(x.body, BlockBody::TreeNode(_) | BlockBody::TreeMove(_) | BlockBody::Item(_)));
+    }
+    if rule.drop_root_text {
+        a.blocks.retain(|x| !matches!(x.body, BlockBody::RootText(_)));
+    }
+    if rule.adopt
+        && let Some(t) = theirs_conv
+    {
+        match a.blocks.iter_mut().find(|x| matches!(x.body, BlockBody::Conversion(_))) {
+            Some(x) => x.body = BlockBody::Conversion(t),
+            None => {
+                let at = a.blocks.iter().position(|x| matches!(x.body, BlockBody::Authors(_))).map_or(0, |i| i + 1);
+                a.blocks.insert(at, Block { tag: tag::CONVERSION, version: 1, min_version: 1, extra_header: Vec::new(), body: BlockBody::Conversion(t) });
+            }
+        }
+    }
     let later = |x: Option<Id>, y: Option<Id>| match (x, y) {
         (Some(x), Some(y)) => (y.counter, uuids(y.author)) > (x.counter, uuids(x.author)),
         (None, Some(_)) => true,
@@ -49,7 +165,7 @@ pub fn read_into(ours: &[u8], theirs: &[u8]) -> Result<Vec<u8>> {
                 }
             }
             BlockBody::TreeMove(m) => {
-                if !a.blocks.iter().any(|x| matches!(&x.body, BlockBody::TreeMove(o) if o.tree_id == m.tree_id && o.node_id == m.node_id)) {
+                if rule.moves && !a.blocks.iter().any(|x| matches!(&x.body, BlockBody::TreeMove(o) if o.tree_id == m.tree_id && o.node_id == m.node_id)) {
                     new_nodes.push(Block { body: BlockBody::TreeMove(m), ..blk });
                 }
             }
@@ -113,6 +229,7 @@ pub fn read_into(ours: &[u8], theirs: &[u8]) -> Result<Vec<u8>> {
                     _ => {}
                 }
             }
+            BlockBody::RootText(_) if !rule.root_text => {}
             BlockBody::RootText(t) => {
                 if a.blocks.iter().any(|x| matches!(x.body, BlockBody::RootText(_))) {
                     log::warn!("reading a page into a held scene: both hold root text, the file's is not merged");
@@ -131,8 +248,8 @@ pub fn read_into(ours: &[u8], theirs: &[u8]) -> Result<Vec<u8>> {
                 Some(o) => o.fields[1] = Some(o.fields[1].unwrap_or(0).wrapping_add(1)),
                 None => new_nodes.push(Block { body: BlockBody::PageStats(p), ..blk }),
             },
-            // The author table was merged above; the scene keeps its own migration info. A
-            // block this build does not read cannot have its IDs mapped.
+            // The author table was merged above, the migration info taken above. A block this
+            // build does not read cannot have its IDs mapped.
             BlockBody::Authors(_) | BlockBody::Conversion(_) => {}
             BlockBody::Raw(_) => log::warn!("reading a page into a held scene: block tag {:#x} not read, left out", blk.tag),
         }
@@ -414,5 +531,119 @@ mod tests {
         let merged = File::read(&read_into(&held.write(), &run.write()).unwrap()).unwrap();
         let rest = merged.items().find(|(_, i)| i.parent == p && i.id == Some(Id { counter: a.counter + 1, ..a })).expect("the run's tail").1;
         assert_eq!((rest.deleted_length, rest.left), (Some(2), Some(a)));
+    }
+
+    /// FUN_140a26550's branches. Author 1's UUID sorts below author 2's.
+    #[test]
+    fn conversion_rule_follows_the_integrator() {
+        let uuid = |a: u16| [a as u8; 16];
+        let c = |a: u16, n: u64, device: u8, migrated: u8| Conversion { id: Some(Id { author: a, counter: n }), is_device: Some(device), field3: Some(migrated), extra: vec![] };
+        // (root_text, moves, drop_root_text, reset_tree, adopt)
+        let r = |o: Conversion, t: Conversion| {
+            let x = conversion_rule(&o, &t, &uuid);
+            (x.root_text, x.moves, x.drop_root_text, x.reset_tree, x.adopt)
+        };
+        let merge = (true, true, false, false, false);
+        let theirs_win = (true, true, true, true, true);
+        let ours_win = (false, false, false, false, false);
+        // Ours empty: merge and take theirs; equal; theirs empty.
+        assert_eq!(r(c(0, 0, 0, 1), c(2, 1, 0, 0)), (true, true, false, false, true));
+        assert_eq!(r(c(1, 1, 0, 0), c(1, 1, 0, 0)), merge);
+        assert_eq!(r(c(1, 1, 0, 0), c(2, 0, 0, 0)), merge);
+        // Both at 1, neither migrated: a plain merge, the lower UUID's ID kept.
+        assert_eq!(r(c(1, 1, 0, 0), c(2, 1, 0, 0)), merge);
+        assert_eq!(r(c(2, 1, 0, 0), c(1, 1, 0, 0)), (true, true, false, false, true));
+        // Both at 1, one migrated: theirs "less" (lower UUID, or on device when ours is not)
+        // applies its moves and resets our tree; else their moves are left out.
+        assert_eq!(r(c(1, 1, 0, 1), c(2, 1, 0, 0)), (true, false, false, false, false));
+        assert_eq!(r(c(2, 1, 0, 1), c(1, 1, 0, 0)), (true, true, false, true, true));
+        assert_eq!(r(c(1, 1, 0, 0), c(2, 1, 1, 1)), (true, true, false, true, true));
+        assert_eq!(r(c(2, 1, 1, 1), c(1, 1, 0, 0)), (true, false, false, false, false));
+        // A higher counter wins; at equal counters above 1, the "less" one.
+        assert_eq!(r(c(1, 2, 0, 1), c(2, 1, 0, 1)), ours_win);
+        assert_eq!(r(c(1, 1, 0, 0), c(2, 2, 0, 1)), theirs_win);
+        assert_eq!(r(c(1, 2, 0, 1), c(2, 2, 0, 1)), ours_win);
+        assert_eq!(r(c(2, 2, 0, 1), c(1, 2, 0, 1)), theirs_win);
+        assert_eq!(r(c(1, 2, 0, 1), c(2, 2, 1, 1)), theirs_win);
+    }
+
+    /// The file's migration wins: the held page's tree and root text go before the file is read,
+    /// and the held page takes the file's Conversion. The held page's wins outright: the file is
+    /// not read at all.
+    #[test]
+    fn a_winning_migration_resets_the_held_page_or_skips_the_file() {
+        let tablet = fixture("Color_and_tool_v3.14.4.rm");
+        let set = |b: &[u8], id: Id, migrated: u8| {
+            let mut f = File::read(b).unwrap();
+            for x in &mut f.blocks {
+                if let BlockBody::Conversion(c) = &mut x.body {
+                    (c.id, c.is_device, c.field3) = (Some(id), Some(0), Some(migrated));
+                }
+            }
+            f.write()
+        };
+        let me = [7u8; 16];
+        let held = crate::pageedit::blank_scene_layout(&me, "Mine", crate::pageedit::DEFAULT_PAPER, 1);
+        let held = File::read(&read_into(&held, &tablet).unwrap()).unwrap().write();
+        let theirs_n = lines(&File::read(&tablet).unwrap()).len();
+        assert_eq!(lines(&File::read(&held).unwrap()).len(), theirs_n);
+        let tab = File::read(&tablet).unwrap().authors().next().unwrap().index;
+        // Held at 1:2 (our author is 1 in the blank layout); a file at a higher counter wins.
+        let mine = set(&held, Id { author: 1, counter: 2 }, 1);
+        let file = set(&tablet, Id { author: tab, counter: 3 }, 1);
+        let merged = File::read(&read_into(&mine, &file).unwrap()).unwrap();
+        let nodes: Vec<_> = merged.blocks.iter().filter_map(|x| match &x.body {
+            BlockBody::TreeNode(n) => n.label.as_ref().and_then(|l| l.value.as_ref()).map(|v| v.v.text()),
+            _ => None,
+        }).collect();
+        assert!(!nodes.contains(&"Mine".to_string()), "our layer went with the tree: {nodes:?}");
+        assert_eq!(lines(&merged).len(), theirs_n);
+        let conv = merged.blocks.iter().find_map(|x| match &x.body {
+            BlockBody::Conversion(c) => c.id,
+            _ => None,
+        });
+        assert_eq!(conv.map(|i| i.counter), Some(3), "the held page takes the file's Conversion");
+        // A file at a lower counter is not read; its authors still join the table.
+        let file = set(&tablet, Id { author: tab, counter: 1 }, 1);
+        let mine = set(&blank_page(&me), Id { author: 1, counter: 2 }, 1);
+        let got = File::read(&read_into(&mine, &file).unwrap()).unwrap();
+        let tab_uuid = File::read(&tablet).unwrap().authors().next().unwrap().uuid;
+        assert!(got.authors().any(|a| a.uuid == tab_uuid));
+        let strip = |f: &File| f.blocks.iter().filter(|x| !matches!(x.body, BlockBody::Authors(_))).cloned().collect::<Vec<_>>();
+        assert_eq!(strip(&got), strip(&File::read(&mine).unwrap()));
+    }
+
+    /// The held page's root text: dropped when the file wins (+0xb), kept when only its tree is
+    /// reset (both counters 1, ours migrated, theirs on device: less(theirs, ours)).
+    #[test]
+    fn root_text_goes_only_when_the_file_wins() {
+        let set = |b: &[u8], id: Id, device: u8, migrated: u8| {
+            let mut f = File::read(b).unwrap();
+            for x in &mut f.blocks {
+                if let BlockBody::Conversion(c) = &mut x.body {
+                    (c.id, c.is_device, c.field3) = (Some(id), Some(device), Some(migrated));
+                }
+            }
+            f.write()
+        };
+        let has_text = |b: &[u8]| File::read(b).unwrap().blocks.iter().any(|x| matches!(x.body, BlockBody::RootText(_)));
+        let held = fixture("Normal_A_stroke_2_layers_v3.3.2.rm");
+        let file = fixture("Color_and_tool_v3.14.4.rm");
+        assert!(has_text(&held) && !has_text(&file));
+        let a1 = File::read(&held).unwrap().authors().next().unwrap().index;
+        let b1 = File::read(&file).unwrap().authors().next().unwrap().index;
+        let theirs_n = lines(&File::read(&file).unwrap()).len();
+        // The file wins: tree and root text go.
+        let got = read_into(&set(&held, Id { author: a1, counter: 2 }, 0, 1), &set(&file, Id { author: b1, counter: 3 }, 0, 1)).unwrap();
+        assert!(!has_text(&got));
+        assert_eq!(lines(&File::read(&got).unwrap()).len(), theirs_n);
+        // Only the tree resets: the root text stays, the held lines go.
+        let got = read_into(&set(&held, Id { author: a1, counter: 1 }, 0, 1), &set(&file, Id { author: b1, counter: 1 }, 1, 0)).unwrap();
+        assert!(has_text(&got));
+        assert_eq!(lines(&File::read(&got).unwrap()).len(), theirs_n);
+    }
+
+    fn blank_page(me: &[u8; 16]) -> Vec<u8> {
+        crate::pageedit::blank_scene_layout(me, "Mine", crate::pageedit::DEFAULT_PAPER, 1)
     }
 }

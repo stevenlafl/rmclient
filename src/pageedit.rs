@@ -240,8 +240,9 @@ fn add_page(lib: &Library, id: &str, pos: usize, held: &Held, rm: &dyn Fn(&[u8; 
 /// `modifed` to now. That those two reach disk with the store is inferred (the app keeps them
 /// in memory until the entry's next store). Returns each page stored with the bytes the writer
 /// wrote, which differ from the held scene (loads + 1, block order): the lock manager takes
-/// their sizes and the view their hash. A page the writer refused is left out.
-pub fn store_lines(lib: &Library, id: &str, pages: &[(String, Vec<u8>)]) -> Result<Vec<(String, Vec<u8>)>> {
+/// their sizes and the view their hash. A page the writer refused is not written and comes
+/// back in `refused` with the status storeLinesForPageUnprotected gives it.
+pub fn store_lines(lib: &Library, id: &str, pages: &[(String, Vec<u8>)]) -> Result<Stored> {
     // doStoreLinesForPage's "Disk full, not storing" asks the worker settings' storage
     // function (worker +0x530, impl at +0x568), which nothing on desktop sets: the global
     // settings start it empty and no std::function<bool()> exists in the binary, so the store
@@ -251,13 +252,18 @@ pub fn store_lines(lib: &Library, id: &str, pages: &[(String, Vec<u8>)]) -> Resu
     let folder = d.folder(lib);
     std::fs::create_dir_all(&folder)?;
     let mut stored = Vec::new();
+    let mut refused = Vec::new();
     for (page, held) in pages {
         // storePage (FUN_1405a95e0) through writeSceneFileV6: the app's writer, which may refuse
-        // the page ("Failed to store lines {}"); its file is then left as it was.
+        // the page ("Failed to store lines {}"); its file is then left as it was, and
+        // storeLinesForPageUnprotected (FUN_140570230) sets the page's status: TooLargeError for
+        // too many points, StorageError for any other failure.
         let bytes = match crate::lines::store::store_bytes(held) {
             Ok(b) => b,
             Err(e) => {
                 log::warn!("Failed to store lines {page}: {e:#}");
+                let status = e.downcast_ref::<crate::lines::store::Refused>().map_or(crate::lines::store::PageStatus::StorageError, |r| r.status());
+                refused.push((page.clone(), status));
                 continue;
             }
         };
@@ -277,7 +283,15 @@ pub fn store_lines(lib: &Library, id: &str, pages: &[(String, Vec<u8>)]) -> Resu
         stored.push((page.clone(), bytes));
     }
     d.save(lib, false)?;
-    Ok(stored)
+    Ok(Stored { pages: stored, refused })
+}
+
+/// What a flush of the store set did: each page written with the bytes the writer wrote, and
+/// each page the writer refused with the status it now has.
+#[derive(Debug, Default)]
+pub struct Stored {
+    pub pages: Vec<(String, Vec<u8>)>,
+    pub refused: Vec<(String, crate::lines::store::PageStatus)>,
 }
 
 /// templateForPage (QmlDocumentWrapper method 43, FUN_1406694b0): the page's PageMap template
@@ -1441,7 +1455,7 @@ mod tests {
         let m0: Value = serde_json::from_slice(&std::fs::read(t.0.join("D.metadata")).unwrap()).unwrap();
         assert!(content(&t.0)["cPages"]["pages"].as_array().unwrap().iter().all(|p| p.get("modifed").is_none()));
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let n = store_lines(&lib, "D", &[(a.page.clone(), a.bytes.clone())]).unwrap();
+        let n = store_lines(&lib, "D", &[(a.page.clone(), a.bytes.clone())]).unwrap().pages;
         // The store writes the held scene through the app's writer (lines::store).
         let stored = crate::lines::store::store_bytes(&a.bytes).unwrap();
         assert_eq!(n, [(a.page.clone(), stored.clone())]);

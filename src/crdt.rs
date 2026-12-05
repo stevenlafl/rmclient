@@ -187,6 +187,57 @@ pub fn integrate_all(entries: &[Entry], uuid: &dyn Fn(u16) -> [u8; 16]) -> Vec<S
     s.runs.into_iter().map(|r| Seg { entry: r.item, off: r.off, len: r.len }).collect()
 }
 
+/// `integrate_all` for a scene node (FUN_1408cab80): each entry is integrated in the given order,
+/// and one whose `kill` is set (a line of tool 8, 9, 10, 11 or 22) is deleted right after its
+/// own integrate (FUN_1408c5630 -> FUN_1408ce450, crdt-sequence.md 1 step 4), before the next
+/// entry arrives. Each segment comes with whether it is a deleted run.
+pub fn integrate_scene(entries: &[Entry], kill: &[bool], uuid: &dyn Fn(u16) -> [u8; 16]) -> Vec<(Seg, bool)> {
+    let mut s = Seq { runs: Vec::new(), highest: HashMap::new(), uuid };
+    for (i, e) in entries.iter().enumerate() {
+        s.integrate(Run {
+            author: e.id.author,
+            ctr: e.id.counter,
+            len: e.len.max(1),
+            left: e.left,
+            right: e.right,
+            deleted: e.deleted,
+            item: i,
+            off: 0,
+        });
+        if kill.get(i).copied().unwrap_or(false) {
+            s.delete_item(i);
+        }
+    }
+    s.runs.into_iter().map(|r| (Seg { entry: r.item, off: r.off, len: r.len }, r.deleted)).collect()
+}
+
+impl Seq<'_> {
+    /// FUN_1408ce450 on the live run entry `item` made: its deleted length becomes 1 (its own
+    /// length), then it takes in the deleted run after it and is taken into the one before it,
+    /// each when FUN_1408c3e60 allows. Nothing when the integrate dropped the entry ("Cannot
+    /// find" in FUN_1408c5630's lookup).
+    fn delete_item(&mut self, item: usize) {
+        let Some(i) = self.runs.iter().position(|r| r.item == item && r.off == 0 && !r.deleted) else { return };
+        self.runs[i].deleted = true;
+        if i + 1 < self.runs.len() && self.runs[i + 1].deleted && concat(&self.runs[i], &self.runs[i + 1]) {
+            self.runs[i].len += self.runs[i + 1].len;
+            self.runs.remove(i + 1);
+        }
+        if i > 0 && self.runs[i - 1].deleted && concat(&self.runs[i - 1], &self.runs[i]) {
+            self.runs[i - 1].len += self.runs[i].len;
+            self.runs.remove(i);
+        }
+    }
+}
+
+/// FUN_1408c3e60: `b` continues `a` (a's last ID is b's left and b's counter follows on, same
+/// author, same right, both pass the origin test FUN_1408d2f40, the total fits a u32, and the
+/// same deletedness).
+fn concat(a: &Run, b: &Run) -> bool {
+    let valid = |r: &Run| r.ctr != 0 && (none(r.left) || r.left.counter < r.ctr) && (none(r.right) || r.right.counter < r.ctr);
+    a.last() == b.left && a.author == b.author && a.last().counter + 1 == b.ctr && a.right == b.right && valid(a) && valid(b) && a.len + b.len < 1 << 32 && a.deleted == b.deleted
+}
+
 /// FUN_140a98550: counter first, then the authors' raw UUID bytes.
 pub fn less_sort(a: Id, b: Id, uuid: &dyn Fn(u16) -> [u8; 16]) -> bool {
     if a.counter != b.counter {

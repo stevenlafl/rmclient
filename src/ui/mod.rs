@@ -3223,7 +3223,20 @@ impl App {
         for p in d.stores.clone() {
             d.read_file_into_held(&p);
         }
-        let pages: Vec<(String, Vec<u8>)> = std::mem::take(&mut d.stores).into_iter().filter_map(|p| d.doc.pending.get(&p).map(|b| (p, b.clone()))).collect();
+        // storeLinesForPageUnprotected stores only a page whose status is Ready; a page a
+        // refused store left in an error status stays held, unstored ("page {} not ready after
+        // update, status:{}").
+        let pages: Vec<(String, Vec<u8>)> = std::mem::take(&mut d.stores)
+            .into_iter()
+            .filter(|p| match d.page_status.get(p) {
+                Some(st) => {
+                    log::info!("page {p} not ready after update, status:{}", *st as i32);
+                    false
+                }
+                None => true,
+            })
+            .filter_map(|p| d.doc.pending.get(&p).map(|b| (p, b.clone())))
+            .collect();
         if pages.is_empty() || !self.writable {
             return Vec::new();
         }
@@ -3235,13 +3248,14 @@ impl App {
                 return Vec::new();
             }
         };
-        // A page the writer refused stays held, unstored.
-        for (p, b) in &stored {
+        // A page the writer refused stays held, unstored, with the status it was given.
+        for (p, b) in &stored.pages {
             d.page_stored(p, b);
         }
+        d.page_status.extend(stored.refused);
         self.entries = crate::library::load(&dir);
         self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
-        stored.into_iter().map(|(p, b)| (p, b.len() as u64)).collect()
+        stored.pages.into_iter().map(|(p, b)| (p, b.len() as u64)).collect()
     }
 
     /// A store while the document is open: DocumentLockManager.linesStored keeps each page's
@@ -5062,6 +5076,62 @@ mod tests {
         app.document_timers(&ctx, 1000.0);
         let back = Editor::open_page(Some(&std::fs::read(&rm).unwrap()), false, &app.author).unwrap();
         assert_eq!(back.paragraphs(), [(0, cb(0, 0)), (5, cb(1, 0))]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A store the writer refuses (here an item of unknown type, "Attempt to write an item of
+    /// unknown type") leaves the page file as it was and the page held with StorageError
+    /// (storeLinesForPageUnprotected FUN_140570230); later flushes pass the page by until it is
+    /// loaded again (a page change), when the store is tried once more.
+    #[test]
+    fn a_refused_store_keeps_the_page_held_with_its_status() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e9";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-refused-store-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 2, "pages": ["A", "B"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut f = crate::lines::File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404, 1872), 1)).unwrap();
+        let item = crate::lines::Item {
+            parent: Some(crate::lines::Id { author: 0, counter: 11 }),
+            id: Some(crate::lines::Id { author: 1, counter: 14 }),
+            left: Some(Default::default()),
+            right: Some(Default::default()),
+            deleted_length: Some(0),
+            value: Some(crate::lines::Sub { v: crate::lines::ItemValue::Raw { kind: 4, bytes: vec![] }, extra: vec![] }),
+            extra: vec![],
+        };
+        f.blocks.push(crate::lines::Block { tag: crate::lines::tag::LINE_ITEM, version: 2, min_version: 2, extra_header: vec![], body: crate::lines::BlockBody::Item(item) });
+        let rm = dir.join(D).join("A.rm");
+        let before = f.write();
+        std::fs::write(&rm, &before).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        app.enter_text_mode(0.0);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("Hi".into())]);
+        app.document_timers(&ctx, 1000.0);
+        assert_eq!(std::fs::read(&rm).unwrap(), before, "the refused page keeps its file");
+        let d = app.document.as_ref().unwrap();
+        assert_eq!(d.page_status.get("A"), Some(&crate::lines::store::PageStatus::StorageError));
+        assert!(d.doc.pending.contains_key("A"), "and stays held");
+        frame(&mut app, vec![egui::Event::Text("!".into())]);
+        app.document_timers(&ctx, 2000.0);
+        assert_eq!(app.document.as_ref().unwrap().page_status.get("A"), Some(&crate::lines::store::PageStatus::StorageError));
+        // Going to the page again loads it: Ready.
+        let d = app.document.as_mut().unwrap();
+        d.go_to_page(1, 3.0);
+        d.go_to_page(0, 4.0);
+        assert!(d.page_status.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
