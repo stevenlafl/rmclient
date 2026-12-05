@@ -33,11 +33,23 @@ use eframe::egui::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::engine::{Cmd, Event, SharedFb};
+use crate::i18n::tr;
 use crate::rfb::rgb565_to_rgb32;
 use actions::{A, Ctx};
 use screenshare::{Picture, focus_button, sheet, viewer_id};
 
 pub(crate) use palette::pal;
+
+/// logoutBlocker (LogoutConfirmDialog.qml:30-52): Colors.light over window.contentItem (the
+/// menu bar stays), `Please wait...` centred at confirmDialogFontSize (29 x 0.5) in gray1. It
+/// takes every click while up.
+fn logout_cover(ui: &mut egui::Ui) {
+    let r = ui.max_rect();
+    ui.interact(r, ui.scope_id().with("logout-cover"), egui::Sense::click_and_drag());
+    ui.painter().rect_filled(r, 0.0, pal().light);
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, tr("LogoutConfirmDialog", "Please wait..."), egui::FontId::proportional(14.5), pal().dark);
+}
+
 /// NotificationManager.show: default timeout 4000 ms.
 const TOAST_SECS: f64 = 4.0;
 
@@ -291,6 +303,10 @@ impl ExportJob {
 pub struct App {
     /// The time of the current pass (egui's input time), for the worker's timers.
     clock: f64,
+    /// LogoutConfirmDialog's runTimer (150 ms after accept): when it fires.
+    logout_at: Option<f64>,
+    /// logoutBlocker: the "Please wait..." cover, up from accept to the next loggedInChanged.
+    logout_cover: bool,
     cmds: UnboundedSender<Cmd>,
     events: Receiver<Event>,
     requests: Option<UnboundedSender<Request>>,
@@ -494,6 +510,8 @@ impl App {
             author: crate::pageedit::uuid_v5(&crate::pageedit::X500, b""),
             sync_kick: None,
             clock: 0.0,
+            logout_at: None,
+            logout_cover: false,
             writable: true,
             translation_dirs: Vec::new(),
             whats_new: Default::default(),
@@ -1194,6 +1212,10 @@ impl App {
     }
 
     fn auth_event(&mut self, ctx: &egui::Context, e: AuthEvent) {
+        // logoutBlocker hides on Authentication.loggedInChanged (LogoutConfirmDialog.qml:39-41).
+        if matches!(e, AuthEvent::LoggedOut | AuthEvent::LoginFinished { .. }) {
+            self.logout_cover = false;
+        }
         match e {
             AuthEvent::LoginFinished { result, message, error } => match error {
                 // loggedIn: the wizard hides unless the account has no tablet.
@@ -1400,6 +1422,11 @@ impl App {
             A::SignOut => {
                 // LoginWizard clears its code field when the action triggers.
                 self.wizard.code.clear();
+                // signOutAction (ActionManager.qml:340-349): an open document view hides first,
+                // as its own Close does, before the confirmation shows.
+                if self.document.is_some() {
+                    self.hide_document(ctx);
+                }
                 self.dialog = Some(Dialog::LogoutConfirm);
             }
             A::OpenSupportPage => self.open_url("https://support.remarkable.com"),
@@ -1770,7 +1797,9 @@ impl App {
             None => {}
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(pal().light)).show(ui, |ui| {
-            if self.accept_dialog {
+            if self.logout_cover {
+                logout_cover(ui);
+            } else if self.accept_dialog {
                 self.accept_sheet(ui);
             } else if self.disconnect_dialog {
                 self.disconnect_sheet(ui);
@@ -2015,30 +2044,7 @@ impl App {
         for o in outs {
             match o {
                 document::Out::Close => {
-                    // onClosed: hwcFullPage.cancel().
-                    self.hwc_cancel();
-                    let Some(doc) = self.document.as_mut() else { return };
-                    // onDeactivated: viewport.close(), LibraryController.setLastOpenedPage(id,
-                    // currentPage); onClosed clears the library selection.
-                    let (id, page) = (doc.id.clone(), doc.current);
-                    let author = self.author;
-                    self.local_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, &id, page));
-                    // clearDocumentAndWorker stops the upload timer and queues a
-                    // DocumentLockManagerTask, which locks the entry and marks it
-                    // store-on-unlock; its execute completes the deferred work (the stores,
-                    // which request nothing while +0x51 is set, and the thumbnails; a page only
-                    // viewed gets none), and its unlock runs storeChangesAndUpload: one upload
-                    // request per close (document-open.md 4).
-                    let deferred = self.take_deferred();
-                    self.flush_stores();
-                    self.document = None;
-                    if self.writable {
-                        self.request_upload(&id);
-                    }
-                    for i in deferred {
-                        self.library.covers.get_mut().refresh(ui.ctx(), &id, i, None);
-                    }
-                    self.library.selection.clear();
+                    self.hide_document(ui.ctx());
                     return;
                 }
                 document::Out::NotBuilt(what) => log::info!("document view: {what} is not built yet"),
@@ -2394,6 +2400,66 @@ impl App {
         {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((t - now).max(0.0)));
         }
+    }
+
+    /// documentView.hide(): the view's Close, and signOutAction before its confirmation.
+    fn hide_document(&mut self, ctx: &egui::Context) {
+        // onClosed: hwcFullPage.cancel().
+        self.hwc_cancel();
+        let Some(doc) = self.document.as_mut() else { return };
+        // onDeactivated: viewport.close(), LibraryController.setLastOpenedPage(id,
+        // currentPage); onClosed clears the library selection.
+        let (id, page) = (doc.id.clone(), doc.current);
+        let author = self.author;
+        self.local_edit("setLastOpenedPage", |dir| crate::pageedit::set_last_opened_page(&crate::pageedit::Library { dir, author }, &id, page));
+        // clearDocumentAndWorker stops the upload timer and queues a
+        // DocumentLockManagerTask, which locks the entry and marks it
+        // store-on-unlock; its execute completes the deferred work (the stores,
+        // which request nothing while +0x51 is set, and the thumbnails; a page only
+        // viewed gets none), and its unlock runs storeChangesAndUpload: one upload
+        // request per close (document-open.md 4).
+        let deferred = self.take_deferred();
+        self.flush_stores();
+        self.document = None;
+        if self.writable {
+            self.request_upload(&id);
+        }
+        for i in deferred {
+            self.library.covers.get_mut().refresh(ctx, &id, i, None);
+        }
+        self.library.selection.clear();
+    }
+
+    /// LogoutConfirmDialog's runTimer: 150 ms after accept, the wizard goes to its intro page
+    /// and PlatformApp.logout() runs.
+    fn logout_timer(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(t) = self.logout_at else { return };
+        if now < t {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(t - now));
+            return;
+        }
+        self.logout_at = None;
+        // loginWizard.state = login, then intro.
+        self.wizard.page = login::Page::Intro;
+        self.platform_logout();
+    }
+
+    /// PlatformApp::logout (FUN_14003ca70), the steps the UI owns, then the rest in auth.rs.
+    /// Step 1 (DotFiles FUN_1404ca160, docs/traces/sync-cloud.md row 12): each open
+    /// document's worker has its export and EPUB layout cancel tokens tripped and
+    /// DocumentWorker::completeJobs (FUN_140557370) finishes its pending writes, so they land
+    /// before step 5 deletes the library. That has to happen here, before the request goes: by
+    /// LoggedOut, auth.rs has already cleared the library and a later store would write the old
+    /// user's pages back into it. Steps 2 to 6 run in auth.rs logout.
+    fn platform_logout(&mut self) {
+        for j in &self.exports {
+            j.cancel.store(true, Ordering::SeqCst);
+        }
+        if self.document.is_some() {
+            self.flush_stores();
+            self.flush_deferred_now();
+        }
+        self.request(Request::Logout);
     }
 
     /// The open view goes without its Close (another document opened over it, the app
@@ -2872,10 +2938,19 @@ impl App {
         let Some(d) = self.dialog else { return };
         let close = match d {
             Dialog::LogoutConfirm => {
-                let line = format!("Logging out {} will remove all documents from this app.", self.email);
-                match sheets::confirm(ui, "Log out?", &line, "Log out") {
+                // The text is rich text with the email in bold; drawn plain here.
+                let line = tr("LogoutConfirmDialog", "Logging out <b>%1</b> will remove all documents from this app.").replace("%1", &self.email).replace("<b>", "").replace("</b>", "");
+                match sheets::confirm(ui, &tr("LogoutConfirmDialog", "Log out?"), &line, &tr("LogoutConfirmDialog", "Log out")) {
                     Some(true) => {
-                        self.request(Request::Logout);
+                        // onAccepted: show logoutBlocker, then runTimer (150 ms). Without an
+                        // auth handler (tests) there is no loggedInChanged to hide the cover.
+                        if self.requests.is_some() {
+                            self.logout_cover = true;
+                            self.logout_at = Some(ui.input(|i| i.time) + 0.15);
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+                        } else {
+                            log::warn!("no handler for logout yet");
+                        }
                         true
                     }
                     Some(false) => true,
@@ -3179,6 +3254,7 @@ impl eframe::App for App {
         let now = ctx.input(|i| i.time);
         self.clock = now;
         self.document_timers(ctx, now);
+        self.logout_timer(ctx, now);
         if let Some(wait) = self.inactivity.tick(&self.entries, now, crate::sync_report::now_ms()) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.max(1.0)));
         }
@@ -4641,6 +4717,76 @@ mod tests {
         let texts = frame(&mut a, 3.0, vec![]);
         assert!(texts.iter().any(|t| t.0 == "Update 7.5") && !texts.iter().any(|t| t.0 == "Get started"), "{texts:?}");
         std::fs::remove_dir_all(&res).ok();
+    }
+
+    /// Logout with an open document: Log out hides the view first (its stores land and its
+    /// upload is asked, as Close does); accepting shows the cover and sends nothing for
+    /// 150 ms; then step 1 completes the open document's pending stores before the logout
+    /// request goes; LoggedOut drops the cover.
+    #[test]
+    fn logout_hides_the_document_and_completes_its_writes_first() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e1";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = std::sync::mpsc::channel();
+        let (ktx, mut krx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-logout-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_sync_kick(Arc::new(Mutex::new(Some(ktx)))).with_auth(req_tx, auth_rx);
+        app.email = "a@b.c".into();
+        let rm = |p: &str| dir.join(D).join(format!("{p}.rm"));
+        let add = |app: &mut App| {
+            app.document.as_mut().unwrap().overview = Some(overview::PageOverview::open(0));
+            app.page_add(&ctx);
+            app.document.as_ref().unwrap().doc.pages.last().unwrap().0.clone()
+        };
+        app.open_document(&ctx, D, None);
+        let p1 = add(&mut app);
+        while krx.try_recv().is_ok() {}
+        assert!(!rm(&p1).exists(), "held, not stored yet");
+        app.run(&ctx, A::SignOut);
+        assert!(app.document.is_none() && rm(&p1).exists(), "signOutAction hid the view, which stored the page");
+        assert_eq!(krx.try_recv().map(|r| r.entries).ok(), Some(vec![D.to_string()]), "the hide's upload request");
+        assert_eq!(app.dialog, Some(Dialog::LogoutConfirm));
+        // A document open when the logout runs (not through signOutAction).
+        app.open_document(&ctx, D, None);
+        let p2 = add(&mut app);
+        assert!(!rm(&p2).exists());
+        let frame = |app: &mut App, time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput { time: Some(time), events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 900.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.dialogs(ui));
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|c| match c.shape {
+                egui::epaint::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let texts = frame(&mut app, 5.0, vec![]);
+        assert!(texts.iter().any(|t| t.0 == "Logging out a@b.c will remove all documents from this app."), "{texts:?}");
+        let at = texts.iter().find(|t| t.0 == "Log out").unwrap_or_else(|| panic!("{texts:?}")).1.center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut app, 5.01, vec![egui::Event::PointerMoved(at), button(true)]);
+        frame(&mut app, 5.02, vec![button(false)]);
+        assert!(app.dialog.is_none() && app.logout_cover, "accepted: the cover is up");
+        app.wizard.page = login::Page::MissingDevice;
+        app.logout_timer(&ctx, 5.1);
+        assert!(req_rx.try_recv().is_err(), "nothing before 150 ms");
+        assert!(!rm(&p2).exists());
+        app.logout_timer(&ctx, 5.2);
+        assert!(matches!(req_rx.try_recv(), Ok(Request::Logout)), "PlatformApp.logout after 150 ms");
+        assert!(rm(&p2).exists(), "step 1 stored the open document's page before the request");
+        assert!(app.document.as_ref().unwrap().doc.pending.is_empty() && app.document.as_ref().unwrap().stores.is_empty());
+        assert_eq!(app.wizard.page, login::Page::Intro);
+        assert!(app.logout_cover, "up until loggedInChanged");
+        app.auth_event(&ctx, AuthEvent::LoggedOut);
+        assert!(!app.logout_cover);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// RecoveryPopup ignores Escape, so the Recovery page under it must stay.
