@@ -7349,6 +7349,9 @@ mod tests {
     /// CursorBlinkManager.start() shows it at once.
     #[test]
     fn text_mode_off_and_on_keeps_the_cursor() {
+        // Typed text is laid out only with the app's fonts (scripts/extract.sh), and the cursor
+        // moves only through a layout.
+        let Some(_) = crate::text::resources_dir() else { return };
         const D: &str = "6f0d6a6e-0000-4000-8000-0000000000f2";
         let (mut app, dir) = one_page_doc("cursor-reentry", D, None);
         let ctx = egui::Context::default();
