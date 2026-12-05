@@ -588,4 +588,60 @@ mod tests {
         assert!(!L::background_visible(&held));
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// Through the window: the header's layers button opens the foldout, "New layer" adds a
+    /// layer to the held page, a second click on the button closes it.
+    #[test]
+    fn the_header_button_opens_the_foldout_and_new_layer_adds_one() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-00000000a7e2";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-layers-ui-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{D}.pagedata")), "Blank\n").unwrap();
+        let mut app = super::super::App::new(tx, rx, crate::engine::SharedFb::default(), true).with_library(dir.clone());
+        app.open_document(&ctx, D, None);
+        app.client_edit = true;
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let t = std::cell::Cell::new(1.0);
+        let frame = |app: &mut super::super::App, events: Vec<egui::Event>| {
+            t.set(t.get() + 0.05);
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(t.get()), screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui));
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .filter_map(|c| match c.shape {
+                    egui::epaint::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let press = |at: Pos2, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let click = |app: &mut super::super::App, at: Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(at)]);
+            frame(app, vec![press(at, true)]);
+            frame(app, vec![press(at, false)]);
+            frame(app, vec![])
+        };
+        frame(&mut app, vec![]);
+        let button = app.document.as_ref().unwrap().layers_button.expect("the layers button is drawn").center();
+        let texts = click(&mut app, button);
+        assert!(app.document.as_ref().unwrap().layers.is_some(), "open");
+        // A Blank page: no Template row.
+        assert!(texts.iter().any(|t| t.0 == "Layer 1") && !texts.iter().any(|t| t.0 == "Template"), "{texts:?}");
+        let new = texts.iter().find(|t| t.0 == "New layer").expect("New layer row").1.center();
+        click(&mut app, new);
+        let d = app.document.as_ref().unwrap();
+        assert!(d.layers.is_some(), "still open");
+        let held = crate::lines::File::read(&d.doc.pending["A"]).unwrap();
+        assert_eq!(crate::layers::layers(&held).iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Layer 1", "Layer 2"]);
+        click(&mut app, button);
+        assert!(app.document.as_ref().unwrap().layers.is_none(), "the button toggles it closed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

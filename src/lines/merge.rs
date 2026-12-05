@@ -73,7 +73,7 @@ pub fn read_into(ours: &[u8], theirs: &[u8]) -> Result<Vec<u8>> {
             BlockBody::Item(i) => {
                 let span = |x: &Item| x.id.map(|id| (id.author, id.counter, id.counter + u64::from(x.deleted_length.unwrap_or(0).max(1))));
                 let deleted = i.deleted_length.unwrap_or(0) > 0;
-                let mut seen = false;
+                let mut covered = Vec::new();
                 if let Some((au, s, e)) = span(&i) {
                     for x in &mut a.blocks {
                         let BlockBody::Item(o) = &mut x.body else { continue };
@@ -81,15 +81,35 @@ pub fn read_into(ours: &[u8], theirs: &[u8]) -> Result<Vec<u8>> {
                         if o.parent != i.parent || oa != au || os >= e || s >= oe {
                             continue;
                         }
-                        seen = true;
+                        covered.push((os.max(s), oe.min(e)));
                         if deleted && o.deleted_length.unwrap_or(0) == 0 {
                             o.deleted_length = Some(1);
                             o.value = None;
                         }
                     }
                 }
-                if !seen {
-                    new_items.push(Block { body: BlockBody::Item(i), ..blk });
+                match (covered.is_empty(), span(&i)) {
+                    (true, _) | (_, None) => new_items.push(Block { body: BlockBody::Item(i), ..blk }),
+                    // The IDs of the file's deleted run the scene has not seen are added as
+                    // deleted runs of their own, each after the ID before it, so later items
+                    // keep their origins.
+                    (false, Some((au, s, e))) if deleted => {
+                        covered.sort_unstable();
+                        let mut at = s;
+                        let mut gaps = Vec::new();
+                        for (cs, ce) in covered.into_iter().chain([(e, e)]) {
+                            if cs > at {
+                                gaps.push((at, cs));
+                            }
+                            at = at.max(ce);
+                        }
+                        for (gs, ge) in gaps {
+                            let left = if gs == s { i.left } else { Some(Id { author: au, counter: gs - 1 }) };
+                            let part = Item { id: Some(Id { author: au, counter: gs }), left, deleted_length: Some((ge - gs) as u32), value: None, ..i.clone() };
+                            new_items.push(Block { tag: tag::TOMBSTONE_ITEM, version: 1, min_version: 1, extra_header: Vec::new(), body: BlockBody::Item(part) });
+                        }
+                    }
+                    _ => {}
                 }
             }
             BlockBody::RootText(t) => {
@@ -330,5 +350,32 @@ mod tests {
         assert_eq!(lines(&merged).len(), ids.len() - 2);
         let merged = File::read(&read_into(&run.write(), &tablet).unwrap()).unwrap();
         assert!(gone(&merged), "the held run keeps both strokes deleted");
+    }
+
+    /// A deleted run in the file of which the scene holds only the first ID: the rest of the
+    /// run is added as a deleted run, so an item placed after it keeps its left origin.
+    #[test]
+    fn the_unseen_part_of_a_deleted_run_is_added() {
+        let tablet = fixture("Color_and_tool_v3.14.4.rm");
+        let t = File::read(&tablet).unwrap();
+        let (p, a) = lines(&t).into_iter().map(|(p, i)| (p, i.unwrap())).next().unwrap();
+        let after = |b: &Block| matches!(&b.body, BlockBody::Item(i) if i.parent == p && i.id.is_some_and(|x| x.author == a.author && x.counter > a.counter && x.counter < a.counter + 3));
+        let mut run = t.clone();
+        run.blocks.retain(|b| !after(b));
+        for b in &mut run.blocks {
+            if let BlockBody::Item(i) = &mut b.body
+                && i.parent == p
+                && i.id == Some(a)
+            {
+                i.value = None;
+                i.deleted_length = Some(3);
+            }
+        }
+        // The held copy has the stroke at `a` but not the two IDs after it.
+        let mut held = t.clone();
+        held.blocks.retain(|b| !after(b));
+        let merged = File::read(&read_into(&held.write(), &run.write()).unwrap()).unwrap();
+        let rest = merged.items().find(|(_, i)| i.parent == p && i.id == Some(Id { counter: a.counter + 1, ..a })).expect("the run's tail").1;
+        assert_eq!((rest.deleted_length, rest.left), (Some(2), Some(a)));
     }
 }

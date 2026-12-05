@@ -1,7 +1,7 @@
 //! The document view: DocumentView.qml and DocumentViewport.qml (docs/app/main.md 10.1, 10.2),
-//! drawing pages with crate::scene. This slice shows pages and moves between them; text mode,
-//! the selection tool, layers, search, conversion, the page overview and ChildWindows are not
-//! built (ISSUES.md, Document view).
+//! drawing pages with crate::scene. This slice shows pages and moves between them, and opens
+//! the layers foldout (ui/layers.rs); text mode, the selection tool, search and ChildWindows
+//! are not built (ISSUES.md, Document view).
 
 use crate::ink::{Canvas, Xform};
 use crate::scene;
@@ -76,8 +76,9 @@ pub struct DocumentView {
     /// when the button is hidden).
     pub layers: Option<super::layers::Foldout>,
     pub layers_button: Option<Rect>,
-    /// Pages the foldout has read from their file since the document opened: the worker reads
-    /// a page once and keeps its scene, so PageStats loads goes up once per open.
+    /// Pages the foldout has read from their file since the document opened. Inferred: the
+    /// worker reads a page once and keeps its scene while the document is open, so PageStats
+    /// loads goes up once per open.
     pub layers_loaded: std::collections::HashSet<String>,
 }
 
@@ -168,10 +169,11 @@ impl DocumentView {
     }
 
     /// clearDirtyAndUpdateIfNeeded for a held page: when a page file exists on disk, it is read
-    /// into the held scene (lines::merge::read_into). A held page is one rmclient made and has
-    /// not stored yet, so a file under its id came from a sync, which is what the app's dirty
-    /// mark (setPageDirty, or the `<id>.dirty` token sync writes) records. Returns whether the
-    /// held page changed.
+    /// into the held scene (lines::merge::read_into). A held page is one rmclient made or edited
+    /// (an added or converted page, or a layers edit, which starts from the page file) and has
+    /// not stored yet, so the file holds either what the held scene already has or what a sync
+    /// brought, which is what the app's dirty mark (setPageDirty, or the `<id>.dirty` token sync
+    /// writes) records. Returns whether the held page changed.
     pub fn read_file_into_held(&mut self, page: &str) -> bool {
         let Some(held) = self.doc.pending.get(page) else { return false };
         let Ok(file) = std::fs::read(self.doc.dir.join(&self.id).join(format!("{page}.rm"))) else { return false };
