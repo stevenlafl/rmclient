@@ -26,8 +26,8 @@ pub struct Entry {
     pub custom: Option<String>,
     /// The document's `new` flag (+0xa8).
     pub new: bool,
-    /// +0xa9: FUN_14069f3a0, the document's parent compared with a constant; taken as
-    /// "trash" (inferred, the constant DAT_1412581e8 is a static QString not chased).
+    /// +0xa9: FUN_14069f3a0, the entry's parent (FUN_140683710: the metadata `parent`, or a
+    /// fixed value for an orphan) equal to DAT_1412581e8, the static "trash" (FUN_140028590).
     pub hidden: bool,
 }
 
@@ -48,8 +48,8 @@ pub struct Resolved {
 
 #[derive(Debug, Clone)]
 struct CustomDoc {
-    /// FUN_1406819c0 of the document, used by the sort for two new custom templates; taken as
-    /// lastModified (inferred from library.md's getter table).
+    /// FUN_1406819c0 of the document, used by the sort for two new custom templates: the
+    /// metadata's createdTime (MetadataFile +0x20, FUN_14084ced0).
     stamp: i64,
 }
 
@@ -241,14 +241,18 @@ impl Library {
         if std::fs::create_dir_all(&self.custom_root).is_err() {
             log::warn!("Failed to create templates zipped load directory at {}", self.custom_root.display());
         }
-        // Filesystem slot 0xb0 with flag 1: its filter is not traced; regular files, sorted by
-        // name (inferred).
+        // FileSystem slot 0xb0 (FUN_1403c06b0) with flag 1: QDir(path).entryInfoList({},
+        // Files | NoDotAndDotDot, NoSort), names only. Qt's Files takes symlinks to files too
+        // (NoSymLinks is not set) and, without Hidden, leaves out hidden files (on Unix, a name
+        // starting with "."); without System, a broken symlink is left out. NoSort is the
+        // directory's own order, so sorting by name stands in for NTFS's (APPROX).
         let mut names: Vec<String> = std::fs::read_dir(&self.custom_root)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+            .filter(|f| std::fs::metadata(f.path()).is_ok_and(|m| m.is_file()))
             .map(|f| f.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with('.'))
             .collect();
         names.sort();
         if names.is_empty() {
@@ -405,7 +409,7 @@ impl Library {
             if self.customs.contains_key(id) {
                 self.update_custom(id, new, hidden);
             } else {
-                self.add_custom(dir, id, e.last_modified, new, hidden);
+                self.add_custom(dir, id, e.created, new, hidden);
             }
         }
     }
@@ -814,6 +818,38 @@ mod tests {
         // Gone from the library: removed.
         l.sync_custom(&lib, &[a]);
         assert!(l.resolve("bbbb:p").is_none() && l.resolve("aaaa:p").is_some());
+    }
+
+    /// Two new custom templates: the later createdTime goes first (FUN_1406819c0 is
+    /// MetadataFile +0x20), whatever their lastModified says.
+    #[test]
+    fn new_custom_templates_sort_by_created_time() {
+        let d = scratch("created");
+        let lib = d.join("library");
+        std::fs::create_dir_all(&lib).unwrap();
+        let mut l = Library::built_in(Some(qrc(&d)));
+        let doc = |id: &str, created: &str, modified: &str| {
+            std::fs::write(lib.join(format!("{id}.metadata")), format!(r#"{{"type":"TemplateType","visibleName":"t","parent":"","createdTime":"{created}","lastModified":"{modified}","new":true}}"#)).unwrap();
+            std::fs::write(lib.join(format!("{id}.template")), TPL).unwrap();
+            crate::library::parse_metadata(id, &std::fs::read(lib.join(format!("{id}.metadata"))).unwrap()).unwrap()
+        };
+        let a = doc("aaaa", "100", "900");
+        let b = doc("bbbb", "200", "800");
+        l.sync_custom(&lib, &[a, b]);
+        let names: Vec<&str> = l.entries.iter().map(|e| e.filename.as_str()).collect();
+        assert_eq!(&names[..3], ["Blank", "bbbb:p", "aaaa:p"]);
+    }
+
+    /// The zipped template listing (FileSystem slot 0xb0, flag 1) skips hidden files.
+    #[test]
+    fn hidden_zips_are_not_listed() {
+        let d = scratch("hiddenzip");
+        let (custom, import) = (d.join("t/custom"), d.join("t/import"));
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(custom.join(".a.zip"), template_zip(r#"{"name":"A","iconCode":"z","categories":["X"]}"#, false)).unwrap();
+        let l = Library::new(Some(qrc(&d)), custom, import.clone());
+        assert_eq!(l.entries.len(), 4);
+        assert!(!import.join("templates.json").exists());
     }
 
     #[test]

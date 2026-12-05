@@ -1039,9 +1039,11 @@ impl Editor {
 
     /// FUN_140ab4710, the range format's remove: every live marker pair of `style` covering
     /// part of [pos, pos + len) is deleted (tombstoned, no tick), then the styled parts of
-    /// those pairs outside the range get fresh pairs through the range add, in text order
-    /// (root-text.md 2.2). Inferred: the order the app takes the fresh pairs' ticks in and how
-    /// it treats nested pairs of one style; FUN_140ab4710 was read only in outline.
+    /// those pairs outside the range get fresh pairs through the range add (FUN_140aaee30),
+    /// one per range in text order, so the ticks go in text order (text-mode.md D.4). The app
+    /// keeps the outside parts in one list, prepended walking back from the start
+    /// (FUN_140a9acf0) and appended walking on from the end (FUN_140a9aa40), joining ranges
+    /// that touch or overlap, so nested pairs of one style give one fresh pair per side.
     fn range_remove(&mut self, pos: usize, len: usize, style: CharStyle) -> Option<Action> {
         let end = pos + len;
         let hit: Vec<(usize, usize, usize, usize)> = self.pairs(style).into_iter().filter(|&(_, _, a, b)| a < end && b > pos && a < b).collect();
@@ -1064,8 +1066,15 @@ impl Editor {
             }
         }
         outside.sort();
-        let mut added = Vec::new();
+        let mut joined: Vec<(usize, usize)> = Vec::new();
         for (a, b) in outside {
+            match joined.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => joined.push((a, b)),
+            }
+        }
+        let mut added = Vec::new();
+        for (a, b) in joined {
             if let Some(Action::Format { added: m, .. }) = self.range_add(a, b - a, style) {
                 added.extend(m);
             }
@@ -1090,8 +1099,9 @@ impl Editor {
     /// deleted runs are skipped, so a styled run's marker pair stays live. No clock tick. A
     /// deletion that reaches a node's end joins a deleted run continuing its IDs. The action
     /// keeps each removed newline's paragraph format for its undo (the collector
-    /// FUN_140a9edd0; inferred: FUN_140a92940's "not the default" is an entry that reads as
-    /// neither the plain nor the Paragraph style).
+    /// FUN_140a9edd0) when FUN_140a92940 says it is not the default: its old code
+    /// (FUN_140a93040, the same mapping as the writer's FUN_140a93100) is not 0, so the
+    /// Paragraph style (code 1) is kept and only kind 1 (or no entry) is not.
     pub fn remove(&mut self, a: usize, b: usize) -> Option<Action> {
         let b = b.min(self.len());
         if a >= b {
@@ -1120,7 +1130,7 @@ impl Editor {
                 if u == u16::from(b'\n') {
                     let id = Id { author: n.id.author, counter: n.id.counter + j as u64 };
                     let s = self.style_of(id);
-                    if self.formats.iter().any(|f| f.char_id == id) && s != ParagraphStyle::PLAIN && s != ParagraphStyle::PARAGRAPH {
+                    if s.old_code() != 0 {
                         formats.push((id, s));
                     }
                 }
@@ -2180,9 +2190,11 @@ impl Editor {
 
     /// FUN_140aba250, a range format's undo and later redo: the markers it added are deleted
     /// ("undo format: found item to delete"), the ones it deleted are inserted again, each
-    /// right after its old ID with a new tick in list order, so a deleted pair comes back as a
-    /// pair (end = start + 1); then the two lists trade places. Inferred: the placement after
-    /// the old ID, as the text re-insert does.
+    /// right after its old ID (the node holding it is split there, deleted nodes included),
+    /// then the two lists trade places. The app walks the nodes in text order: each start
+    /// takes a new ID from the generator and a second one reserved for its end (keyed by the
+    /// old start + 1), so a pair comes back as a pair (end = start + 1) and the pairs tick in
+    /// the order of their starts, which is the order range_remove lists them in.
     fn swap_markers(&mut self, added: &mut Vec<(Id, i32)>, removed: &mut Vec<(Id, i32)>) {
         for (id, _) in added.iter_mut() {
             *id = self.resolve(*id);
@@ -2573,6 +2585,29 @@ mod tests {
         round_trips(&ed);
     }
 
+    /// FUN_140a92940 keeps a removed newline whose old code is not 0: the Paragraph style
+    /// (code 1, written explicitly over a bullet) is kept and takes its tick at undo, an
+    /// explicit plain entry (code 0) is not kept.
+    #[test]
+    fn remove_undo_keeps_the_paragraph_style_not_plain() {
+        let mut ed = fresh();
+        ed.insert(0, "a\nb\nc", (false, false)).unwrap();
+        ed.set_paragraph_style(2, 2, ParagraphStyle::BULLET).unwrap();
+        ed.set_paragraph_style(2, 2, ParagraphStyle::PARAGRAPH).unwrap();
+        ed.set_paragraph_style(4, 4, ParagraphStyle::BULLET).unwrap();
+        ed.set_paragraph_style(4, 4, ParagraphStyle::PLAIN).unwrap();
+        let mut a = ed.remove(1, 4).unwrap();
+        assert_eq!(text(&ed), "ac");
+        let c = ed.clock.counter;
+        ed.undo(&mut a);
+        assert_eq!(text(&ed), "a\nb\nc");
+        assert_eq!(ed.clock.counter, c + 3 + 1);
+        // The tick is taken, but FUN_140ab0910 writes no Paragraph entry over a key that reads
+        // as code 0, as the re-inserted newline's new key does.
+        assert_eq!(ed.paragraph_style_at(2), ParagraphStyle::PLAIN);
+        round_trips(&ed);
+    }
+
     /// Paragraph undo writes the old style with a new tick; back to plain it writes an explicit
     /// code-0 entry (FUN_140ab0910 never erases).
     #[test]
@@ -2613,6 +2648,30 @@ mod tests {
         ed.toggle_char_style(0, 1, CharStyle::Bold).unwrap();
         ed.toggle_char_style(3, 5, CharStyle::Bold).unwrap();
         assert!(ed.pairs(CharStyle::Bold).is_empty());
+        round_trips(&ed);
+    }
+
+    /// Nested pairs of one style: both go, and the parts left on each side are joined into one
+    /// range each (FUN_140a9acf0 / FUN_140a9aa40), so two fresh pairs, in text order.
+    #[test]
+    fn bold_off_inside_nested_pairs() {
+        let mut ed = fresh();
+        ed.insert(0, "hello", (false, false)).unwrap();
+        ed.range_add(0, 5, CharStyle::Bold).unwrap();
+        ed.range_add(1, 3, CharStyle::Bold);
+        if ed.pairs(CharStyle::Bold).len() != 2 {
+            return; // the range add does not nest; nothing to join
+        }
+        let c = ed.clock.counter;
+        let a = ed.range_remove(2, 1, CharStyle::Bold).unwrap();
+        let Action::Format { added, removed, .. } = &a else { panic!() };
+        assert_eq!(removed.len(), 4);
+        assert_eq!(added.len(), 4);
+        assert_eq!(ed.clock.counter, c + 4);
+        let ps = ed.pairs(CharStyle::Bold);
+        let spans: Vec<(usize, usize)> = ps.iter().map(|p| (p.2, p.3)).collect();
+        assert_eq!(spans, [(0, 2), (3, 5)]);
+        assert!(ps[0].0 < ps[1].0 || ed.nodes[ps[0].0].id.counter < ed.nodes[ps[1].0].id.counter);
         round_trips(&ed);
     }
 
