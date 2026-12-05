@@ -53,7 +53,9 @@ pub struct Decoration {
     pub x: f64,
     pub y: f64,
     pub width: f64,
-    pub underline: bool,
+    /// QTextCharFormat::UnderlineStyle: 0 none, 1 single, 2 dash, 3 dot, 4 dash dot, 5 dash dot
+    /// dot, 6 wave.
+    pub underline: i32,
     pub strike_out: bool,
     pub overline: bool,
     pub color: u32,
@@ -61,14 +63,37 @@ pub struct Decoration {
     pub underline_color: Option<u32>,
 }
 
-/// One line drawTextItemDecoration draws: QLineF((x1, y), (x2, y)) with a solid, flat-capped
-/// pen `width` wide (not cosmetic), in document coordinates.
+/// One line drawTextItemDecoration draws: QLineF((x1, y), (x2, y)) with a flat-capped pen
+/// `width` wide (not cosmetic), in document coordinates. `style` is the pen's Qt::PenStyle: the
+/// underline style for an underline (1 solid, 2 dash, 3 dot, 4 dash dot, 5 dash dot dot), solid
+/// for a strike-out or overline.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DecorationLine {
     pub x1: f64,
     pub x2: f64,
     pub y: f64,
     pub width: f64,
+    pub color: u32,
+    pub style: i32,
+}
+
+/// A wave underline as drawTextItemDecoration draws it at once, not delayed (qpainter.cpp:
+/// 6028-6043): generateWavyPixmap's tile (qpainter.cpp:5949-6000), a path of quadratic
+/// half-waves `half_period` long and `radius` high from y = 0, stroked antialiased with a
+/// square-capped pen of `pen_width`, centred in a transparent `tile_width` x `tile_height`
+/// pixmap; then fillRect of (x, y, width, height) with that pixmap as the brush, its origin at
+/// (0, y). In document coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wave {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub half_period: f64,
+    pub radius: f64,
+    pub tile_width: i32,
+    pub tile_height: i32,
+    pub pen_width: f64,
     pub color: u32,
 }
 
@@ -83,7 +108,7 @@ impl Decoration {
         let (x1, x2) = (self.x.floor(), (self.x + self.width).floor());
         let deco = self.underline_color.unwrap_or(self.color);
         let mut out = [None; 3];
-        if self.underline {
+        if (1..=5).contains(&self.underline) {
             let width = if antialiased { lt.to_real() } else { lt.round().max(Fixed::from_int(1)).to_real() };
             let half = width / 2.0;
             let offset = fe.underline_position().to_real();
@@ -92,16 +117,39 @@ impl Decoration {
             if offset <= descent {
                 adjusted = adjusted.min(descent - half);
             }
-            out[0] = Some(DecorationLine { x1, x2, y: self.y + adjusted, width, color: deco });
+            out[0] = Some(DecorationLine { x1, x2, y: self.y + adjusted, width, color: deco, style: self.underline });
         }
         let ascent = fe.ascent().to_real();
         if self.strike_out {
-            out[1] = Some(DecorationLine { x1, x2, y: self.y - ascent / 3.0, width: lt.to_real(), color: deco });
+            out[1] = Some(DecorationLine { x1, x2, y: self.y - ascent / 3.0, width: lt.to_real(), color: deco, style: 1 });
         }
         if self.overline {
-            out[2] = Some(DecorationLine { x1, x2, y: self.y - ascent, width: lt.to_real(), color: deco });
+            out[2] = Some(DecorationLine { x1, x2, y: self.y - ascent, width: lt.to_real(), color: deco, style: 1 });
         }
         out
+    }
+
+    /// The wave underline for the font engine `fe`, if this run has one: the radius is the
+    /// underline position or the pen width, whichever is larger, at most half of descent - 1, at
+    /// least 1; the tile half a period of 1.618 radii (at least 2), as wide as whole periods
+    /// covering 100 pixels, as high as the radius floored to a half, twice; the pen the line
+    /// thickness, at most 0.8 of that radius. It is drawn one pixel below the baseline, as high
+    /// as the tile or floor(descent - 1), whichever is less.
+    pub fn wave(&self, fe: &crate::font::Engine) -> Option<Wave> {
+        if self.underline != 6 {
+            return None;
+        }
+        let pen = fe.line_thickness().to_real();
+        let max_height = fe.descent().to_real() - 1.0;
+        let max_radius = fe.underline_position().to_real().max(pen).min(max_height / 2.0);
+        let base = max_radius.max(1.0);
+        let half_period = (base * 1.61803399).max(2.0);
+        let tile_width = ((100.0 / (2.0 * half_period)).ceil() * (2.0 * half_period)) as i32;
+        let radius = (base * 2.0).floor() / 2.0;
+        let tile_height = (radius * 2.0) as i32;
+        let height = f64::from(tile_height.min(max_height.floor() as i32));
+        let color = self.underline_color.unwrap_or(self.color);
+        Some(Wave { x: self.x, y: self.y + 1.0, width: self.width.ceil(), height, half_period, radius, tile_width, tile_height, pen_width: pen.min(0.8 * radius), color })
     }
 }
 
@@ -150,7 +198,7 @@ mod tests {
     use super::*;
 
     fn line(x1: f64, x2: f64, y: f64, width: f64) -> DecorationLine {
-        DecorationLine { x1, x2, y, width, color: BLACK }
+        DecorationLine { x1, x2, y, width, color: BLACK, style: 1 }
     }
 
     #[test]
@@ -166,62 +214,68 @@ mod tests {
     }
 
     #[test]
+    fn lighter_follows_qcolor() {
+        // Grey: value x 1.5. Saturated red: the overflow comes off the saturation.
+        assert_eq!(lighter(0xff80_8080), 0xffc0_c0c0);
+        assert_eq!(lighter(0xffff_0000), 0xffff_7f7f);
+        assert_eq!(lighter(0x8020_4060) >> 24, 0x80);
+    }
+
+    #[test]
     fn text_style_reads_colour_and_decorations() {
         use crate::format::{Format, Value};
         let mut f = Format::char();
-        assert_eq!(text_style(0, Some(&f)), Ok((BLACK, false, false, false, None)));
+        assert_eq!(text_style(0, Some(&f)), Ok((BLACK, 0, false, false, None)));
         f.set(prop::FOREGROUND_BRUSH, Value::Brush(0xff0a141e));
         f.set_bool(prop::FONT_UNDERLINE, true);
         f.set_bool(prop::FONT_STRIKE_OUT, true);
-        assert_eq!(text_style(0, Some(&f)), Ok((0xff0a141e, true, true, false, None)));
-        // TextUnderlineStyle wins over FontUnderline; only single is drawn.
+        assert_eq!(text_style(0, Some(&f)), Ok((0xff0a141e, 1, true, false, None)));
+        // TextUnderlineStyle wins over FontUnderline; every style but spell-check is drawn.
         f.set_int(prop::TEXT_UNDERLINE_STYLE, 0);
-        assert_eq!(text_style(0, Some(&f)).unwrap().1, false);
+        assert_eq!(text_style(0, Some(&f)).unwrap().1, 0);
         f.set_int(prop::TEXT_UNDERLINE_STYLE, 6);
+        assert_eq!(text_style(0, Some(&f)).unwrap().1, 6);
+        f.set_int(prop::TEXT_UNDERLINE_STYLE, 7);
         assert!(text_style(0, Some(&f)).is_err());
         f.set_int(prop::TEXT_UNDERLINE_STYLE, 1);
         f.set(prop::TEXT_UNDERLINE_COLOR, Value::Other(crate::css_glue::INVALID_COLOR.into()));
         assert_eq!(text_style(0, Some(&f)).unwrap().4, None);
         f.set(prop::FOREGROUND_BRUSH, Value::Other("QBrush".into()));
         assert!(text_style(0, Some(&f)).is_err());
+        // A translucent colour is drawn (draw.rs blends it as alphamapblend_generic does).
         f.set(prop::FOREGROUND_BRUSH, Value::Brush(0x800a141e));
-        assert!(text_style(0, Some(&f)).is_err());
+        assert_eq!(text_style(0, Some(&f)).unwrap().0, 0x800a141e);
     }
 }
 
 /// The pen colour and decorations of text in format `f` (initWithScriptItem,
 /// qtextengine.cpp:3928-3942: TextUnderlineStyle when set, else the FontUnderline flag).
-/// Refused: a non-solid brush or a colour Color::rgba8 lacks, and underline styles other than
-/// single.
 /// A format's foreground as the pen draws it: its solid brush's colour, else the palette's
 /// text colour (black).
 fn foreground(index: usize, f: &crate::format::Format) -> Result<u32, Unsupported> {
     use crate::format::Value;
-    let color = match f.get(prop::FOREGROUND_BRUSH) {
-        None => BLACK,
-        Some(Value::Brush(c)) => *c,
-        Some(_) => return Err(Unsupported::Text(index, "a text brush without a solid colour")),
-    };
-    // A translucent pen takes another branch of alphamapblend_generic (a plain blend with the
-    // colour, then the gamma-corrected one; qdrawhelper.cpp:5459-5476), not ported.
-    if color >> 24 != 0xff {
-        return Err(Unsupported::Text(index, "a translucent text colour"));
+    match f.get(prop::FOREGROUND_BRUSH) {
+        None => Ok(BLACK),
+        Some(Value::Brush(c)) => Ok(*c),
+        Some(_) => Err(Unsupported::Text(index, "a text brush without a solid colour")),
     }
-    Ok(color)
 }
 
-fn text_style(index: usize, f: Option<&crate::format::Format>) -> Result<(u32, bool, bool, bool, Option<u32>), Unsupported> {
+/// A format's text colour, underline style (QTextCharFormat::underlineStyle: the property, or
+/// single for fontUnderline), strike-out, overline and valid underline colour. Refused: the
+/// spell-check underline, which takes the platform theme's style (qpainter.cpp:6020-6026) and
+/// which no HTML or CSS the parser reads produces.
+fn text_style(index: usize, f: Option<&crate::format::Format>) -> Result<(u32, i32, bool, bool, Option<u32>), Unsupported> {
     use crate::format::Value;
-    let Some(f) = f else { return Ok((BLACK, false, false, false, None)) };
+    let Some(f) = f else { return Ok((BLACK, 0, false, false, None)) };
     let color = foreground(index, f)?;
     let underline = if f.has(prop::TEXT_UNDERLINE_STYLE) {
         match f.int(prop::TEXT_UNDERLINE_STYLE) {
-            0 => false,
-            1 => true,
-            _ => return Err(Unsupported::Text(index, "an underline style other than single")),
+            s @ 0..=6 => s,
+            _ => return Err(Unsupported::Text(index, "the spell-check underline")),
         }
     } else {
-        f.bool(prop::FONT_UNDERLINE)
+        i32::from(f.bool(prop::FONT_UNDERLINE))
     };
     let underline_color = match f.get(prop::TEXT_UNDERLINE_COLOR) {
         None => None,
@@ -261,6 +315,10 @@ pub enum Bullet {
     Square(f64, f64, f64, f64, u32),
     Circle(f64, f64, f64, f64, u32),
     Disc(f64, f64, f64, f64, u32),
+    /// A checkbox marker (drawListItem, qtextdocumentlayout.cpp:2167-2196): the outer rect
+    /// (x, y, width, height) stroked with a cosmetic pen and no brush, after, when checked, the
+    /// inner rect's two diagonals with a 2 px square-capped pen; both antialiased.
+    Check { outer: (f64, f64, f64, f64), cross: Option<(f64, f64, f64, f64)>, color: u32 },
 }
 
 /// A rectangle drawBorder fills through qDrawEdge, `QPainter::drawRect` with no pen and a
@@ -292,6 +350,10 @@ pub enum Op {
     Rule(usize),
     /// One line's decorations, drawn after its text (drawDecorations).
     Decorations(usize),
+    /// A run's wave underline, drawn right after its glyphs.
+    Wave(usize),
+    /// A dotted or dashed table border edge.
+    Line(usize),
 }
 
 /// What page `page`'s band shows, and `order`, the order the painter draws it in: the root
@@ -311,7 +373,24 @@ pub struct Page {
     pub backgrounds: Vec<Fill>,
     /// Each line's underlines, strike-outs and overlines, in item order.
     pub decorations: Vec<Vec<Decoration>>,
+    /// Runs with a wave underline (Decoration::wave).
+    pub waves: Vec<Decoration>,
+    /// Dotted and dashed table border edges.
+    pub lines: Vec<BorderLine>,
     pub order: Vec<Op>,
+}
+
+/// One edge qDrawEdge strokes for a dotted or dashed border (qcssutil.cpp:197-206): QLineF(a, b)
+/// with qPenFromStyle's pen, `width` wide, flat-capped, of Qt::PenStyle `style` (2 dash, 3 dot,
+/// 4 dash dot, 5 dash dot dot), on the antialiased painter drawBorder and drawTableCellBorder
+/// set up. In document coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BorderLine {
+    pub a: (f64, f64),
+    pub b: (f64, f64),
+    pub width: f64,
+    pub style: i32,
+    pub color: u32,
 }
 
 impl Page {
@@ -339,6 +418,14 @@ impl Page {
         self.order.push(Op::Rule(self.rules.len()));
         self.rules.push(r);
     }
+    fn wave(&mut self, d: Decoration) {
+        self.order.push(Op::Wave(self.waves.len()));
+        self.waves.push(d);
+    }
+    fn line(&mut self, l: BorderLine) {
+        self.order.push(Op::Line(self.lines.len()));
+        self.lines.push(l);
+    }
     fn decorations(&mut self, d: Vec<Decoration>) {
         if !d.is_empty() {
             self.order.push(Op::Decorations(self.decorations.len()));
@@ -349,6 +436,7 @@ impl Page {
     /// `o` painted after what is already here.
     fn append(&mut self, o: Page) {
         let (f, bg, r, i, bu, ru, d) = (self.fills.len(), self.backgrounds.len(), self.runs.len(), self.images.len(), self.bullets.len(), self.rules.len(), self.decorations.len());
+        let (wv, ln) = (self.waves.len(), self.lines.len());
         self.order.extend(o.order.iter().map(|op| match *op {
             Op::Fill(k) => Op::Fill(k + f),
             Op::Background(k) => Op::Background(k + bg),
@@ -357,6 +445,8 @@ impl Page {
             Op::Bullet(k) => Op::Bullet(k + bu),
             Op::Rule(k) => Op::Rule(k + ru),
             Op::Decorations(k) => Op::Decorations(k + d),
+            Op::Wave(k) => Op::Wave(k + wv),
+            Op::Line(k) => Op::Line(k + ln),
         }));
         self.fills.extend(o.fills);
         self.backgrounds.extend(o.backgrounds);
@@ -365,6 +455,8 @@ impl Page {
         self.bullets.extend(o.bullets);
         self.rules.extend(o.rules);
         self.decorations.extend(o.decorations);
+        self.waves.extend(o.waves);
+        self.lines.extend(o.lines);
     }
 }
 
@@ -486,8 +578,15 @@ fn block(doc: &Document, layout: &DocumentLayout, i: usize, dy: f64, top: f64, b
             d.y += dy;
         }
         for bu in &mut part.bullets {
-            let (Bullet::Square(_, y, _, _, _) | Bullet::Circle(_, y, _, _, _) | Bullet::Disc(_, y, _, _, _)) = bu;
-            *y += dy;
+            match bu {
+                Bullet::Square(_, y, _, _, _) | Bullet::Circle(_, y, _, _, _) | Bullet::Disc(_, y, _, _, _) => *y += dy,
+                Bullet::Check { outer, cross, .. } => {
+                    outer.1 += dy;
+                    if let Some(c) = cross {
+                        c.1 += dy;
+                    }
+                }
+            }
         }
     }
     out.append(part);
@@ -519,17 +618,62 @@ fn to_rect((x, y, w, h): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
     (nx, ny, qround(w + (x - nx) / 2.0), qround(h + (y - ny) / 2.0))
 }
 
-/// QColor::lighter(150) for a grey (r = g = b), by its 16-bit HSV value: v * 150 / 100, capped,
-/// with the saturation (0) unchanged, then back to 8 bits (qcolor.cpp lighter, toHsv, toRgb).
-/// Other colours go through Qt's float HSV conversion, not ported.
-fn lighter(color: u32) -> Option<u32> {
-    let (r, g, b) = ((color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff);
-    if r != g || g != b {
-        return None;
+/// QColor::lighter(150) (qcolor.cpp:2806-2831): the colour to HSV (toHsv, :2182-2227, in
+/// float), the value times 1.5 (an overflow taken off the saturation), back to RGB (toRgb's Hsv
+/// case, :2046-2103, in float, qRound as x + copysign(0.5, x) truncated), each 16-bit channel
+/// then to 8 bits as QRgba64::toArgb32 does. Alpha is kept.
+fn lighter(color: u32) -> u32 {
+    let widen = |c: u32| c * 0x101;
+    let (r, g, b) = (widen((color >> 16) & 0xff), widen((color >> 8) & 0xff), widen(color & 0xff));
+    let qr = |f: f32| (f + 0.5f32.copysign(f)) as i32;
+    let (min, max) = (r.min(g).min(b), r.max(g).max(b));
+    let (mut hue, mut sat) = (u32::from(u16::MAX), 0i64);
+    if max != min {
+        let chroma = (max - min) as f32;
+        sat = i64::from(qr(chroma / max as f32 * 65535.0));
+        let h = if max == r {
+            let h = (g as f32 - b as f32) / chroma;
+            if h < 0.0 { h + 6.0 } else { h }
+        } else if max == g {
+            2.0 + (b as f32 - r as f32) / chroma
+        } else {
+            4.0 + (r as f32 - g as f32) / chroma
+        };
+        hue = qr(h * 6000.0) as u32;
     }
-    let v = (r * 0x101 * 150 / 100).min(0xffff);
-    let c = (v - (v >> 8) + 0x80) >> 8;
-    Some((color & 0xff00_0000) | (c << 16) | (c << 8) | c)
+    let mut v = 150 * max / 100;
+    if v > 0xffff {
+        sat = (sat - i64::from(v - 0xffff)).max(0);
+        v = 0xffff;
+    }
+    let (r, g, b) = if sat == 0 || hue == 0xffff {
+        (v, v, v)
+    } else {
+        let h = if hue == 36000 { 0.0 } else { hue as f32 / 6000.0 };
+        let s = sat as f32 / 65535.0;
+        let v = v as f32 / 65535.0;
+        let i = h as i32;
+        let f = h - i as f32;
+        let p = v * (1.0 - s);
+        let c = |x: f32| qr(x * 65535.0) as u32;
+        if i & 1 == 1 {
+            let q = v * (1.0 - s * f);
+            match i {
+                1 => (c(q), c(v), c(p)),
+                3 => (c(p), c(q), c(v)),
+                _ => (c(v), c(p), c(q)),
+            }
+        } else {
+            let t = v * (1.0 - s * (1.0 - f));
+            match i {
+                0 => (c(v), c(t), c(p)),
+                2 => (c(p), c(v), c(t)),
+                _ => (c(t), c(p), c(v)),
+            }
+        }
+    };
+    let to8 = |c: u32| ((c + 128) - ((c + 128) >> 8)) >> 8;
+    (color & 0xff00_0000) | (to8(r) << 16) | (to8(g) << 8) | to8(b)
 }
 
 // QCss::Edge.
@@ -540,35 +684,93 @@ const LEFT: usize = 3;
 // Where each QCss::Edge's cell border property sits in format.rs's top, bottom, left, right arrays.
 const TBLR: [usize; 4] = [0, 3, 1, 2];
 
-/// qDrawEdge (qcssutil.cpp:149-195) with no corner widths: the edge's rect filled, inset and
-/// outset lightening the bottom and right, or the top and left, edges. `style` is
-/// QTextFrameFormat::BorderStyle (QCss's minus one); none draws nothing.
+/// qDrawEdge (qcssutil.cpp:149-275) with no corner widths (both callers pass 0), by
+/// QTextFrameFormat::BorderStyle (QCss's minus one); `width` is the edge's height for the top
+/// and bottom, its width for the sides. None draws nothing. Solid fills the edge's rect; inset
+/// and outset lighten the bottom and right, or the top and left, edges first. Double, unless 2
+/// or thinner (then solid), is two solid edges qRound(width / 3) thick at the edge's two sides.
+/// Groove is an inset half qRound(width / 2) thick on the outer side and an outset rest on the
+/// inner side, ridge the other way round. Dotted, dashed, dot-dash and dot-dot-dash stroke one
+/// line with qPenFromStyle's flat-capped pen, `width` wide (a 1-wide dashed edge dotted):
+/// along the edge's top or left side ending a pixel short when width is 1, else through its
+/// middle, shortened by width / 2 at each end.
 fn q_draw_edge(t: usize, (x1, y1, x2, y2): (f64, f64, f64, f64), edge: usize, style: i32, color: u32, out: &mut Page) -> Result<(), Unsupported> {
     const NONE: i32 = 0;
+    const DOTTED: i32 = 1;
+    const DASHED: i32 = 2;
     const SOLID: i32 = 3;
+    const DOUBLE: i32 = 4;
+    const DOT_DASH: i32 = 5;
+    const DOT_DOT_DASH: i32 = 6;
+    const GROOVE: i32 = 7;
+    const RIDGE: i32 = 8;
     const INSET: i32 = 9;
     const OUTSET: i32 = 10;
-    if style == NONE {
-        return Ok(());
+    let horizontal = edge == TOP || edge == BOTTOM;
+    let width = if horizontal { y2 - y1 } else { x2 - x1 };
+    let style = if style == DOUBLE && width <= 2.0 { SOLID } else { style };
+    match style {
+        NONE => Ok(()),
+        SOLID | INSET | OUTSET => {
+            let light = (style == OUTSET && (edge == TOP || edge == LEFT)) || (style == INSET && (edge == BOTTOM || edge == RIGHT));
+            let c = if light { lighter(color) } else { color };
+            // drawRects normalizes and skips an empty rect.
+            let (rx, ry, rw, rh) = (x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs());
+            if rw > 0.0 && rh > 0.0 {
+                out.fill(Fill { rect: (rx, ry, rw, rh), color: c });
+            }
+            Ok(())
+        }
+        DOTTED | DASHED | DOT_DASH | DOT_DOT_DASH => {
+            // qPenFromStyle: Qt::DotLine 3, DashLine 2, DashDotLine 4, DashDotDotLine 5.
+            let pen = match style {
+                DOTTED => 3,
+                DASHED if width == 1.0 => 3,
+                DASHED => 2,
+                DOT_DASH => 4,
+                _ => 5,
+            };
+            let (a, b) = if width == 1.0 {
+                ((x1, y1), (x2 - 1.0, y2 - 1.0))
+            } else if horizontal {
+                ((x1 + width / 2.0, (y1 + y2) / 2.0), (x2 - width / 2.0, (y1 + y2) / 2.0))
+            } else {
+                (((x1 + x2) / 2.0, y1 + width / 2.0), ((x1 + x2) / 2.0, y2 - width / 2.0))
+            };
+            out.line(BorderLine { a, b, width, style: pen, color });
+            Ok(())
+        }
+        DOUBLE => {
+            let w = qround(width / 3.0);
+            let (first, second) = match edge {
+                TOP => ((x1, y1, x2, y1 + w), (x1, y2 - w, x2, y2)),
+                LEFT => ((x1, y1, x1 + w, y2), (x2 - w, y1, x2, y2)),
+                BOTTOM => ((x1, y1, x2, y1 + w), (x1, y2 - w, x2, y2)),
+                _ => ((x2 - w, y1, x2, y2), (x1, y1, x1 + w, y2)),
+            };
+            q_draw_edge(t, first, edge, SOLID, color, out)?;
+            q_draw_edge(t, second, edge, SOLID, color, out)
+        }
+        GROOVE | RIDGE => {
+            let (s1, s2) = if style == GROOVE { (INSET, OUTSET) } else { (OUTSET, INSET) };
+            let w = qround(width / 2.0);
+            let (first, second) = match edge {
+                TOP => ((x1, y1, x2, y1 + w), (x1, y1 + w, x2, y2)),
+                BOTTOM => ((x1, y1 + w, x2, y2), (x1, y1, x2, y1 + w)),
+                LEFT => ((x1, y1, x1 + w, y2), (x1 + w, y1, x2, y2)),
+                _ => ((x1 + w, y1, x2, y2), (x1, y1, x1 + w, y2)),
+            };
+            q_draw_edge(t, first, edge, s1, color, out)?;
+            q_draw_edge(t, second, edge, s2, color, out)
+        }
+        _ => Err(Unsupported::Table(t, "an unknown border style")),
     }
-    if !matches!(style, SOLID | INSET | OUTSET) {
-        return Err(Unsupported::Table(t, "a border style other than solid, inset and outset"));
-    }
-    let light = (style == OUTSET && (edge == TOP || edge == LEFT)) || (style == INSET && (edge == BOTTOM || edge == RIGHT));
-    let c = if light { lighter(color).ok_or(Unsupported::Table(t, "an inset or outset border that is not grey"))? } else { color };
-    // drawRects normalizes and skips an empty rect.
-    let (rx, ry, rw, rh) = (x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs());
-    if rw > 0.0 && rh > 0.0 {
-        out.fill(Fill { rect: (rx, ry, rw, rh), color: c });
-    }
-    Ok(())
 }
 
 /// QTextDocumentLayoutPrivate::drawBorder (qtextdocumentlayout.cpp:860-933): per page the rect
 /// covers (BorderPaginator, clipped to that page's margins when it spans pages), qDrawEdge for
-/// the left, top, right and bottom edges, `border` thick. qDrawEdge (qcssutil.cpp:149-195) with
-/// no corner widths fills each edge's rect; inset and outset lighten the bottom and right, or
-/// the top and left, edges. `style` is QTextFrameFormat::BorderStyle.
+/// the left, top, right and bottom edges, `border` thick (q_draw_edge). `style` is
+/// QTextFrameFormat::BorderStyle.
 #[allow(clippy::too_many_arguments)]
 fn draw_border(doc: &Document, t: usize, rect: (f64, f64, f64, f64), top_margin: f64, bottom_margin: f64, border: f64, color: u32, style: i32, out: &mut Page) -> Result<(), Unsupported> {
     if style == 0 {
@@ -820,13 +1022,7 @@ impl Cells<'_> {
             p1 = (p1.0 + d.0, p1.1 + d.1);
             p2 = (p2.0 + d.0, p2.1 + d.1);
         }
-        if style == 4 {
-            let width = if edge == TOP || edge == BOTTOM { wv } else { wh };
-            if width > 2.0 {
-                return Err(Unsupported::Table(self.ti, "a double border"));
-            }
-        }
-        q_draw_edge(self.ti, (p1.0, p1.1, p2.0 + wh, p2.1 + wv), edge, if style == 4 { 3 } else { style }, color, out)
+        q_draw_edge(self.ti, (p1.0, p1.1, p2.0 + wh, p2.1 + wv), edge, style, color, out)
     }
 
     /// drawTableCellBorder (qtextdocumentlayout.cpp:1697-1791): cell `i` at `cr` on every page it
@@ -1103,10 +1299,19 @@ fn marker(index: usize, b: &crate::document::Block, bl: &BlockLayout, m: &crate:
         let w = f64::from(m.line_spacing / 3);
         (w, w)
     };
-    let x = if rtl { pos.0 + f64::from(m.space) } else { pos.0 - f64::from(m.space) - w };
+    let mut x = if rtl { pos.0 + f64::from(m.space) } else { pos.0 - f64::from(m.space) - w };
     let y = pos.1 + f64::from(m.height / 2) - h / 2.0;
     let color = foreground(index, &b.char_format)?;
+    // A checkbox: r moves left by lineSpacing / 6 (an int), the box is r grown by that much on
+    // every side, and the bullet is not drawn; a numbered item's text moves with r.
+    if m.checkbox != 0 {
+        let adj = f64::from(m.line_spacing / 6);
+        x -= adj;
+        let cross = (m.checkbox == 2).then_some((x, y, w, h));
+        out.bullet(Bullet::Check { outer: (x - adj, y - adj, w + 2.0 * adj, h + 2.0 * adj), cross, color });
+    }
     match m.style {
+        ls::SQUARE | ls::CIRCLE | ls::DISC if m.checkbox != 0 => {}
         ls::SQUARE => out.bullet(Bullet::Square(x, y, w, h, color)),
         ls::CIRCLE => out.bullet(Bullet::Circle(x + 0.5, y + 0.5, w, h, color)),
         ls::DISC => out.bullet(Bullet::Disc(x, y, w, h, color)),
@@ -1160,9 +1365,15 @@ pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &
     let mut runs = Vec::new();
     let mut images = Vec::new();
     let mut decorations = Vec::new();
+    let mut waves = Vec::new();
     let mut backgrounds = Vec::new();
-    // Runs and images in item order: (is an image, index).
-    let mut items_out: Vec<(bool, usize)> = Vec::new();
+    // Runs, images and wave underlines in item order, as indexes into their vectors.
+    enum Out {
+        Run(usize),
+        Image(usize),
+        Wave(usize),
+    }
+    let mut items_out: Vec<Out> = Vec::new();
     let line_top = bl.rect.1 + (line.y - bl.y);
     let mut char_background = |f: Option<&crate::format::Format>, x0: Fixed, x1: Fixed| -> Result<(), Unsupported> {
         if let Some(f) = f
@@ -1196,7 +1407,7 @@ pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &
                 let float = f.and_then(|f| doc.object_for_format(f)).is_some_and(|ff| ff.int(prop::CSS_FLOAT) != 0);
                 if !float && let Some(f) = f {
                     let rect = (x.to_real(), baseline - it.ascent.to_real(), it.width.to_real(), (it.ascent + it.descent).to_real());
-                    items_out.push((true, images.len()));
+                    items_out.push(Out::Image(images.len()));
                     images.push(Image { name: f.string(prop::IMAGE_NAME), rect });
                 }
                 char_background(f, x, x + it.width)?;
@@ -1211,7 +1422,7 @@ pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &
         }
         let (gs, ge) = glyph_range(it, len, s - it.position, e - it.position);
         let format = b.ranges.iter().find(|(st, len, _)| it.position >= *st && it.position < st + len).map(|r| &r.2);
-        let (color, underline, strike_out, overline, underline_color) = if it.kind == ItemKind::Text { text_style(index, format)? } else { (BLACK, false, false, false, None) };
+        let (color, underline, strike_out, overline, underline_color) = if it.kind == ItemKind::Text { text_style(index, format)? } else { (BLACK, 0, false, false, None) };
         let start_x = x;
         // QTextLineItemIterator::next: a soft hyphen that ends the line is shown (shaping gave
         // it the hyphen's glyph and advance, qtextengine.cpp:1335).
@@ -1238,7 +1449,8 @@ pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &
                 x = x + it.advances[g] + just(g);
             }
         }
-        if it.kind == ItemKind::Text && (underline || strike_out || overline) && ge > gs {
+        let wave_from = decorations.len();
+        if it.kind == ItemKind::Text && (underline != 0 || strike_out || overline) && ge > gs {
             // drawTextItem's split by engine (the glyphs' high byte), each part as wide as its
             // effective advances, laid out from the run's left or, right to left, its right.
             let rtl = it.bidi_level % 2 == 1;
@@ -1266,8 +1478,15 @@ pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &
         }
         char_background(format, start_x, x)?;
         if it.kind == ItemKind::Text && !glyphs.is_empty() {
-            items_out.push((false, runs.len()));
+            items_out.push(Out::Run(runs.len()));
             runs.push(Run { block: index, font: it.font, glyphs, color });
+        }
+        if underline == 6 {
+            // drawTextItem draws a wave right after the glyphs of each engine's part.
+            for d in &decorations[wave_from..] {
+                items_out.push(Out::Wave(waves.len()));
+                waves.push(d.clone());
+            }
         }
     }
     let mut out = Page::default();
@@ -1275,11 +1494,11 @@ pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &
         out.background(bg);
     }
     let (mut runs, mut images) = (runs.into_iter().map(Some).collect::<Vec<_>>(), images.into_iter().map(Some).collect::<Vec<_>>());
-    for (image, k) in items_out {
-        if image {
-            out.image(images[k].take().expect("each image once"));
-        } else {
-            out.run(runs[k].take().expect("each run once"));
+    for o in items_out {
+        match o {
+            Out::Image(k) => out.image(images[k].take().expect("each image once")),
+            Out::Run(k) => out.run(runs[k].take().expect("each run once")),
+            Out::Wave(k) => out.wave(waves[k].clone()),
         }
     }
     out.decorations(decorations);

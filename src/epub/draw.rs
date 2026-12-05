@@ -4,9 +4,10 @@
 //! the app's Qt, client/qtext/README.md); the pixels come from the same font files' hinted
 //! outlines through tiny-skia, so they are close to Qt's DirectWrite rendering, not identical.
 //!
-//! Drawn, in qtext::paint's order: text in its colour, single underlines, strike-outs and
-//! overlines, backgrounds, images, horizontal rules, list markers and table borders (solid, inset
-//! and outset). Not yet: right-to-left blocks, DirectWrite's oblique simulation.
+//! Drawn, in qtext::paint's order: text in its colour (translucent included), underlines in
+//! every style, strike-outs and overlines, backgrounds, images (alpha blended as Qt blends them),
+//! horizontal rules, list markers (checkboxes included) and table borders in every style. Not
+//! yet: right-to-left blocks, DirectWrite's oblique simulation, gradient brushes.
 //! Bold simulation is Wine's (embolden.rs). Lines qtext::paint refuses come back as an error.
 
 use anyhow::{Result, anyhow};
@@ -109,8 +110,19 @@ pub fn page_into(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32
             Op::Decorations(i) => {
                 let engine = |d: &qtext::paint::Decoration| db.multi_engine(d.font, d.engine).map(|e| db.engine(e));
                 for l in qtext::paint::decoration_lines(&parts.decorations[i], engine, antialiased) {
-                    draw_decoration(&mut pm, map(l.x1, l.y), map(l.x2, l.y), l.width, k, l.color);
+                    draw_decoration(&mut pm, map(l.x1, l.y), map(l.x2, l.y), l.width, k, l.color, dash_pattern(l.style));
                 }
+            }
+            Op::Wave(i) => {
+                let d = &parts.waves[i];
+                let Some(fe) = db.multi_engine(d.font, d.engine).map(|e| db.engine(e)) else { continue };
+                if let Some(w) = d.wave(fe) {
+                    draw_wave(&mut pm, &w, k, (ox, oy), top);
+                }
+            }
+            Op::Line(i) => {
+                let l = &parts.lines[i];
+                draw_border_line(&mut pm, map(l.a.0, l.a.1), map(l.b.0, l.b.1), l.width, k, dash_pattern(l.style), l.color);
             }
         }
     }
@@ -145,24 +157,25 @@ fn text_gamma() -> &'static TextGamma {
     })
 }
 
-/// QColorTrcLut::convertWithTable on a 16-bit channel.
-fn trc(table: &[u16], v: u16) -> u16 {
-    let v = v - (v >> 8);
-    let t = table[usize::from(v >> 4)];
-    t.wrapping_add(t >> 8)
-}
-
 /// One glyph as QRasterPaintEngine::drawCachedGlyphs puts it on the RGB16 page, gamma corrected
 /// because QFontEngine::expectsGammaCorrectedBlending is true. The alpha map is
 /// QWindowsFontEngineDirectWrite::alphaMapForGlyph's: each coverage a becomes
 /// 255 - pow_gamma[255 - a] x 255 / 2047, truncated (qwindowsfontenginedirectwrite.cpp:766).
-/// qt_alphamapblit_quint16 hands a gamma-corrected blit to qt_alphamapblit_generic
-/// (qdrawhelper.cpp:5557-5651): a pixel the map covers fully takes the colour; a partial one is
-/// fetched to RGBA64, taken to linear, blended with the linear colour by blend_pixel(dst, src,
-/// coverage), taken back and stored as RGB16, truncated. The two gammas cancel for dark text
-/// on a light page and thicken light text on a dark one. APPROX: the coverage is tiny-skia's
-/// from the hinted outline, not DirectWrite's alpha texture.
+/// qt_alphamapblit_quint16 hands a gamma-corrected (or translucent) blit to
+/// qt_alphamapblit_generic (qdrawhelper.cpp:5459-5556), on RGBA64 pixels with the pen colour
+/// premultiplied (QSpanData::setup): a pixel the map covers fully gets blend_pixel(dst, colour);
+/// a partial one, for an opaque colour, is taken to linear, blended with the linear colour by
+/// blend_pixel(dst, src, coverage) and taken back; for a translucent colour the pixel is first
+/// blended with the colour as it is, and that result, taken to linear, is what gets blended in
+/// by coverage. Stored back as RGB16 (toArgb32, qUnpremultiply, truncated). The two gammas cancel for
+/// dark text on a light page and thicken light text on a dark one. A transparent pen draws
+/// nothing. APPROX: the coverage is tiny-skia's from the hinted outline, not DirectWrite's
+/// alpha texture.
 fn blend_glyph(pm: &mut Pixmap, path: &tiny_skia::Path, t: Transform, color: u32) {
+    let a8 = color >> 24;
+    if a8 == 0 {
+        return;
+    }
     let Some(dev) = path.clone().transform(t) else { return };
     let b = dev.bounds();
     let (x0, y0) = (b.left().floor() as i64, b.top().floor() as i64);
@@ -170,9 +183,12 @@ fn blend_glyph(pm: &mut Pixmap, path: &tiny_skia::Path, t: Transform, color: u32
     let Some(mut mask) = tiny_skia::Mask::new(w, h) else { return };
     mask.fill_path(&dev, FillRule::Winding, true, Transform::from_translate(-x0 as f32, -y0 as f32));
     let g = text_gamma();
-    let widen = |c: u32| (c as u16) << 8 | c as u16;
-    let src = [widen((color >> 16) & 0xff), widen((color >> 8) & 0xff), widen(color & 0xff)];
-    let src_lin = src.map(|c| trc(&g.to_linear, c));
+    let widen = |c: u32| c << 8 | c;
+    // QRgba64 premultiplied() (qrgba64.h:108-128): each channel x alpha, divided as
+    // multiplyAlpha65535 does.
+    let alpha = widen(a8);
+    let src: Rgba64 = premultiply64([widen((color >> 16) & 0xff), widen((color >> 8) & 0xff), widen(color & 0xff), alpha]);
+    let src_lin = linear(g, src, true);
     let (pw, ph) = (i64::from(pm.width()), i64::from(pm.height()));
     let stride = pm.width() as usize;
     let data = pm.data_mut();
@@ -193,40 +209,117 @@ fn blend_glyph(pm: &mut Pixmap, path: &tiny_skia::Path, t: Transform, color: u32
             }
             let i = 4 * (y as usize * stride + x as usize);
             let d = &mut data[i..i + 3];
-            let out: [u32; 3] = if cov == 255 {
-                [src[0], src[1], src[2]].map(u32::from)
+            // RGB16's fetch: the stored 5-6-5 value widened to 8 bits, then to 16.
+            let dst: Rgba64 = [widen(widened(0, d[0])), widen(widened(1, d[1])), widen(widened(2, d[2])), 0xffff];
+            let out = if cov == 255 {
+                over(dst, src)
             } else {
-                // blend_pixel(dst, src, coverage): src x coverage / 255 plus dst x (1 - that
-                // alpha), on the linear values (qrgba64_p.h:436-460, qt_div_255, qt_div_65535).
-                let div255 = |x: u32| (x + (x >> 8) + 0x80) >> 8;
-                let div65535 = |x: u32| x.wrapping_add(x >> 16).wrapping_add(0x8000) >> 16;
-                let ia = 0xffff - div255(0xffff * cov);
-                let mut o = [0u32; 3];
-                for k in 0..3 {
-                    // RGB16's fetch: the stored 5-6-5 value widened to 8 bits (convertPixelToRGB32).
-                    let q = u32::from(d[k]);
-                    let q = if k == 1 { ((q >> 2) << 2) | (q >> 6) } else { ((q >> 3) << 3) | (q >> 5) };
-                    let dl = trc(&g.to_linear, widen(q));
-                    let v = (div255(u32::from(src_lin[k]) * cov) + div65535(u32::from(dl) * ia)) & 0xffff;
-                    o[k] = u32::from(trc(&g.from_linear, v as u16));
+                // grayBlendPixel: the destination taken to linear, blended with the (linear)
+                // source by coverage, and taken back.
+                let s = if a8 == 255 { src_lin } else { linear(g, over(dst, src), true) };
+                let mut o = blend_coverage(linear(g, dst, true), s, cov);
+                if o[3] == 0xffff {
+                    o = linear(g, o, false);
+                } else if o[3] != 0 {
+                    o = premultiply64(linear(g, unpremultiply64(o), false));
                 }
                 o
             };
-            // toArgb32 (qrgba64_p.h:290-299) then the 5-6-5 store, kept widened as the page
-            // reads it back.
+            // toArgb32 (qrgba64_p.h:290-299), qUnpremultiply, then the 5-6-5 store, kept widened
+            // as the page reads it back.
+            let c8 = out.map(|c| {
+                let t = c + 128;
+                (t - (t >> 8)) >> 8
+            });
+            let c8 = unpremultiply32(c8);
             for k in 0..3 {
-                let t = out[k] + 128;
-                let c8 = (t - (t >> 8)) >> 8;
-                d[k] = if k == 1 { let g6 = c8 >> 2; ((g6 << 2) | (g6 >> 4)) as u8 } else { let c5 = c8 >> 3; ((c5 << 3) | (c5 >> 2)) as u8 };
+                d[k] = rgb16_channel(k, c8[k]);
             }
         }
     }
 }
 
+/// A QRgba64 as [red, green, blue, alpha].
+type Rgba64 = [u32; 4];
+
+/// multiplyAlpha65535 on one 16-bit channel (qrgba64_p.h:32-46, the SSE2 build's).
+fn mul65535(v: u32, a: u32) -> u32 {
+    let t = v * a;
+    (t + (t >> 16) + 0x8000) >> 16
+}
+
+/// blend_pixel(dst, src) (qrgba64_p.h:406-433): src over dst, src premultiplied.
+fn over(dst: Rgba64, src: Rgba64) -> Rgba64 {
+    if src[3] == 0xffff {
+        return src;
+    }
+    if src[3] == 0 {
+        return dst;
+    }
+    let ia = 0xffff - src[3];
+    [0, 1, 2, 3].map(|k| (src[k] + mul65535(dst[k], ia)) & 0xffff)
+}
+
+/// blend_pixel(dst, src, const_alpha) (qrgba64_p.h:436-460): the source scaled by
+/// multiplyAlpha255 (multiplyAlpha65535 by const_alpha x 257 in the SSE2 build), then over.
+fn blend_coverage(dst: Rgba64, src: Rgba64, cov: u32) -> Rgba64 {
+    if cov == 255 {
+        return over(dst, src);
+    }
+    if src[3] == 0 {
+        return dst;
+    }
+    let s = src.map(|c| mul65535(c, cov * 257));
+    let ia = 0xffff - s[3];
+    [0, 1, 2, 3].map(|k| (s[k] + mul65535(dst[k], ia)) & 0xffff)
+}
+
+/// QColorTrcLut::toLinear or fromLinear on a QRgba64 (convertWithTable, qcolortrclut_p.h:224-239):
+/// every lane v - (v >> 8), the colour lanes looked up, every lane plus (it >> 8).
+fn linear(g: &TextGamma, c: Rgba64, to: bool) -> Rgba64 {
+    let table = if to { &g.to_linear } else { &g.from_linear };
+    let mut v = c.map(|x| x - (x >> 8));
+    for x in &mut v[..3] {
+        *x = u32::from(table[(*x >> 4) as usize]);
+    }
+    v.map(|x| (x + (x >> 8)) & 0xffff)
+}
+
+/// QRgba64::premultiplied.
+fn premultiply64(c: Rgba64) -> Rgba64 {
+    if c[3] == 0xffff {
+        return c;
+    }
+    [mul65535(c[0], c[3]), mul65535(c[1], c[3]), mul65535(c[2], c[3]), c[3]]
+}
+
+/// QRgba64::unpremultiplied as the 64-bit build does it (unpremultiplied_64bit,
+/// qrgba64.h:165-176): fa = (0xffff00008000 + a / 2) / a, each colour lane (x * fa + 2^31) >> 32,
+/// kept to 16 bits.
+fn unpremultiply64(c: Rgba64) -> Rgba64 {
+    let a = u64::from(c[3]);
+    if a == 0xffff || a == 0 {
+        return c;
+    }
+    let fa = (0xffff_0000_8000u64 + a / 2) / a;
+    let f = |x: u32| ((u64::from(x) * fa + 0x8000_0000) >> 32) as u32 & 0xffff;
+    [f(c[0]), f(c[1]), f(c[2]), c[3]]
+}
+
+/// qUnpremultiply on 8-bit channels (qrgb.h:60-72): qt_inv_premul_factor[a] = 0x00ff00ff / a.
+fn unpremultiply32(c: [u32; 4]) -> [u32; 4] {
+    let a = c[3];
+    if a == 255 || a == 0 {
+        return if a == 0 { [0; 4] } else { c };
+    }
+    let inv = 0x00ff_00ff / a;
+    [(c[0] * inv + 0x8000) >> 16, (c[1] * inv + 0x8000) >> 16, (c[2] * inv + 0x8000) >> 16, a]
+}
+
 /// QRasterPaintEngine::fillRect(QRectF) without Antialiasing under a translation or scale
 /// (qpaintengine_raster.cpp:1696-1714): the mapped rect's edges qRound-ed
 /// (toNormalizedFillRect), filled whole. `a` and `b` are the top left and bottom right in device
-/// pixels. APPROX for a colour with alpha, blended as a coverage.
+/// pixels.
 fn fill_aligned(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), color: u32) {
     let r = |v: f64| if v >= 0.0 { (v + 0.5) as i64 } else { (v - 0.5) as i64 };
     let (mut x1, mut y1, mut x2, mut y2) = (r(a.0), r(a.1), r(b.0), r(b.1));
@@ -240,7 +333,7 @@ fn fill_aligned(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), color: u32) {
     let (x2, y2) = (x2.min(i64::from(pm.width())), y2.min(i64::from(pm.height())));
     for y in y1..y2 {
         for x in x1..x2 {
-            rgb16_span(pm, x, y, color, color >> 24);
+            rgb16_span(pm, x, y, color, 255);
         }
     }
 }
@@ -254,34 +347,278 @@ fn fill_aligned(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), color: u32) {
 /// QPaintEngineEx::drawLines strokes it to QRasterPaintEngine::stroke's line branch
 /// (:1554-1596): QRasterizer::rasterizeLine with width x scale over the length, no square cap,
 /// and a line whose ends meet draws nothing. Decorations are horizontal, so only those
-/// branches are ported.
-fn draw_decoration(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), width: f64, k: f64, color: u32) {
+/// branches are ported. A dashed underline (`pattern`, QPen::dashPattern) goes the same two
+/// ways: the cosmetic stroker's Dasher steps through the pattern taken as whole pixels, and the
+/// wide line goes through rasterizeLine_dashed.
+fn draw_decoration(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), width: f64, k: f64, color: u32, pattern: &[f64]) {
     if width * k <= 1.0 {
         let opacity = ((256.0 * width * k) as i32).clamp(0, 256);
         if a == b {
             rgb16_span(pm, a.0.floor() as i64, a.1.floor() as i64, color, ((255 * opacity) >> 8) as u32);
         } else {
-            cosmetic_hline(pm, a, b, (255 * opacity) >> 8, false, color);
+            cosmetic_hline(pm, a, b, (255 * opacity) >> 8, false, color, pattern);
         }
     } else if a != b {
-        let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
-        raster_hline(pm, a, b, width * k / len, false, color);
+        dashed(a, b, width * k, pattern, |p, q, w| raster_hline(pm, p, q, w, false, color));
     }
+}
+
+/// QPen::dashPattern (qpen.cpp:438-469) for a Qt::PenStyle, in pen widths: dash 4, dot 1,
+/// space 2. Solid (and anything else) has none.
+fn dash_pattern(style: i32) -> &'static [f64] {
+    match style {
+        2 => &[4.0, 2.0],
+        3 => &[1.0, 2.0],
+        4 => &[4.0, 2.0, 1.0, 2.0],
+        5 => &[4.0, 2.0, 1.0, 2.0, 1.0, 2.0],
+        _ => &[],
+    }
+}
+
+/// QRasterPaintEngine::stroke's line branch for a wide pen (qpaintengine_raster.cpp:1550-1604):
+/// a solid line is one rasterizeLine; a dashed one, from the pattern's start (dash offset 0,
+/// restarted for each line), goes through rasterizeLine_dashed (:3192-3241), which rasterizes
+/// each dash as its own line, `width` over its length, and the whole line solid when it would
+/// repeat the pattern more than QDashStroker::repetitionLimit (10000) times. `raster` is
+/// rasterizeLine(p1, p2, width relative to the length).
+fn dashed(a: (f64, f64), b: (f64, f64), width: f64, pattern: &[f64], mut raster: impl FnMut((f64, f64), (f64, f64), f64)) {
+    let total: f64 = pattern.iter().sum();
+    let length = (b.0 - a.0).hypot(b.1 - a.1);
+    if total <= 0.0 || length / (total * width) > 10000.0 {
+        raster(a, b, width / length);
+        return;
+    }
+    let (mut p1, p2) = (a, b);
+    let (mut index, mut offset, mut in_dash) = (0, 0.0, true);
+    let mut length = length;
+    while length > 0.0 {
+        let rasterize = in_dash;
+        let mut dash = (pattern[index] - offset) * width;
+        let end;
+        if dash >= length {
+            dash = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+            offset += dash / width;
+            length = 0.0;
+            end = p2;
+        } else {
+            offset = 0.0;
+            in_dash = !in_dash;
+            index = (index + 1) % pattern.len();
+            length -= dash;
+            // QLineF::setLength.
+            let old = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+            end = (p1.0 + dash * ((p2.0 - p1.0) / old), p1.1 + dash * ((p2.1 - p1.1) / old));
+        }
+        if rasterize && dash > 0.0 {
+            raster(p1, end, width / dash);
+        }
+        p1 = end;
+    }
+}
+
+/// A dotted or dashed table border edge: QPainter::drawLine with qPenFromStyle's flat-capped
+/// pen `width` wide on a painter with Antialiasing (drawBorder, drawTableCellBorder). Within
+/// the fast pen (width x scale <= 1, updatePen) it is QCosmeticStroker's antialiased line with
+/// the Dasher, no caps, opacity int(256 x width x scale); wider, rasterizeLine_dashed on the
+/// antialiased rasterizer (fill_rect). Border edges are horizontal or vertical.
+fn draw_border_line(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), width: f64, k: f64, pattern: &[f64], color: u32) {
+    if width * k <= 1.0 {
+        let opacity = ((256.0 * width * k) as i32).clamp(0, 256);
+        cosmetic_line_aa(pm, a, b, opacity, pattern, color);
+    } else if a != b {
+        dashed(a, b, width * k, pattern, |p, q, w| fill_rect(pm, p, q, w, color));
+    }
+}
+
+/// QCosmeticStroker's Dasher (qcosmeticstroker.cpp:53-98) for a line from a fresh stroker (dash
+/// offset 0): the pattern as cumulative 26.6 lengths (each int(length x 64), 1 to 65536),
+/// reversed for a line drawn backwards, stepped one pixel at a time from `start` to `stop`
+/// (26.6).
+struct Dasher {
+    pattern: Vec<i64>,
+    length: i64,
+    offset: i64,
+    index: usize,
+    on: usize,
+}
+
+impl Dasher {
+    fn new(pattern: &[f64], reverse: bool, start: i64, stop: i64) -> Option<Self> {
+        if pattern.is_empty() {
+            return None;
+        }
+        let mut cum = Vec::with_capacity(pattern.len());
+        let mut length = 0;
+        let ordered: Vec<f64> = if reverse { pattern.iter().rev().copied().collect() } else { pattern.to_vec() };
+        for p in ordered {
+            length += ((p * 64.0) as i64).clamp(1, 65536);
+            cum.push(length);
+        }
+        let delta = stop - start;
+        let mut offset = if reverse { length - delta - ((start & 63) - 32) } else { -((start & 63) - 32) } % length;
+        if offset < 0 {
+            offset += length;
+        }
+        let mut index = 0;
+        while index < cum.len() - 1 && offset >= cum[index] {
+            index += 1;
+        }
+        Some(Dasher { pattern: cum, length, offset, index, on: usize::from(!reverse) })
+    }
+    fn on(&self) -> bool {
+        (self.index + self.on) & 1 == 1
+    }
+    fn adjust(&mut self) {
+        self.offset += 64;
+        if self.offset >= self.pattern[self.index] {
+            self.index = (self.index + 1) % self.pattern.len();
+        }
+        self.offset %= self.length;
+    }
+}
+
+/// QCosmeticStroker's drawLineAA (qcosmeticstroker.cpp:910-1050) for one line from a fresh
+/// stroker without caps: the rough clip, 26.6 truncation, then along the major axis two pixels
+/// per step split by the 16.16 minor position's fraction, the first and last scaled by how much
+/// of them the line covers; with a `pattern`, only where the Dasher is on. Each pixel's coverage
+/// times `opacity` / 256 goes to blend_color_generic (rgb16_span).
+fn cosmetic_line_aa(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), opacity: i32, pattern: &[f64], color: u32) {
+    let (w, h) = (f64::from(pm.width()), f64::from(pm.height()));
+    let put = |pm: &mut Pixmap, x: i64, y: i64, cov: i64| rgb16_span(pm, x, y, color, ((cov * i64::from(opacity)) >> 8) as u32);
+    if a == b {
+        // drawPoints: the pixel under the point.
+        put(pm, a.0.floor() as i64, a.1.floor() as i64, 255);
+        return;
+    }
+    let ((mut rx1, mut ry1), (mut rx2, mut ry2)) = (a, b);
+    if !clip_line(&mut rx1, &mut ry1, &mut rx2, &mut ry2, (-1.0, w + 1.0, -1.0, h + 1.0)) {
+        return;
+    }
+    let f26 = |v: f64| (v * 64.0) as i32 as i64;
+    let (mut x1, mut y1, mut x2, mut y2) = (f26(rx1), f26(ry1), f26(rx2), f26(ry2));
+    let (dx, dy) = (x2 - x1, y2 - y1);
+    // Swap the axes so the loop always runs along the major one; `pix` swaps them back.
+    let vertical = dx.abs() < dy.abs();
+    if !vertical && dx == 0 {
+        return;
+    }
+    if vertical {
+        std::mem::swap(&mut x1, &mut y1);
+        std::mem::swap(&mut x2, &mut y2);
+    }
+    let pix = |u: i64, v: i64| if vertical { (v, u) } else { (u, v) };
+    let inc = ((y2 - y1) << 16) / (x2 - x1);
+    let swapped = x1 > x2;
+    if swapped {
+        std::mem::swap(&mut x1, &mut x2);
+        std::mem::swap(&mut y1, &mut y2);
+    }
+    let mut v = (y1 - 32) * (1 << 10);
+    v -= (((x1 & 63) - 32) * inc) >> 6;
+    let mut dasher = Dasher::new(pattern, swapped, x1, x2);
+    let on = |d: &Option<Dasher>| d.as_ref().is_none_or(Dasher::on);
+    let adjust = |d: &mut Option<Dasher>| {
+        if let Some(d) = d {
+            d.adjust();
+        }
+    };
+    let (mut u, us) = (x1 >> 6, x2 >> 6);
+    let (alpha_start, alpha_end) = if u == us { (x2 - x1, 0) } else { (64 - (x1 & 63), x2 & 63) };
+    let two = |pm: &mut Pixmap, u: i64, v: i64, scale: i64| {
+        let alpha = (v >> 8) & 0xff;
+        let (p, q) = (pix(u, v >> 16), pix(u, (v >> 16) + 1));
+        put(pm, p.0, p.1, ((255 - alpha) * scale) >> 6);
+        put(pm, q.0, q.1, (alpha * scale) >> 6);
+    };
+    if on(&dasher) {
+        two(pm, u, v, alpha_start);
+    }
+    adjust(&mut dasher);
+    v += inc;
+    u += 1;
+    while u < us {
+        if on(&dasher) {
+            two(pm, u, v, 64);
+        }
+        adjust(&mut dasher);
+        v += inc;
+        u += 1;
+    }
+    if alpha_end != 0 && on(&dasher) {
+        two(pm, u, v, alpha_end);
+    }
+}
+
+/// A wave underline (qtext::paint::Wave): generateWavyPixmap's tile, the half-wave path stroked
+/// with a square-capped pen on an antialiased painter into a transparent ARGB32 pixmap, then
+/// fillRect with it as a tiled brush. APPROX(qpainter.cpp:5949-6043): tiny-skia strokes the
+/// tile and draws the tiled fill (nearest-neighbour, as Qt without SmoothPixmapTransform), not
+/// Qt's stroker, gray rasterizer and texture blend, and the fill is not antialiased whatever
+/// drawTextItem's hint.
+fn draw_wave(pm: &mut Pixmap, w: &qtext::paint::Wave, k: f64, (ox, oy): (f64, f64), top: f64) {
+    let (Ok(tw), Ok(th)) = (u32::try_from(w.tile_width), u32::try_from(w.tile_height)) else { return };
+    let Some(mut tile) = Pixmap::new(tw, th) else { return };
+    let mut pb = PathBuilder::new();
+    pb.move_to(0.0, w.radius as f32);
+    let (mut xs, mut ys) = (0.0, w.radius);
+    while xs < f64::from(w.tile_width) {
+        xs += w.half_period;
+        ys = -ys;
+        pb.quad_to((xs - w.half_period / 2.0) as f32, (ys + w.radius) as f32, xs as f32, w.radius as f32);
+    }
+    let Some(path) = pb.finish() else { return };
+    let mut paint = Paint::default();
+    let c = w.color;
+    paint.set_color_rgba8((c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8);
+    paint.anti_alias = true;
+    let stroke = tiny_skia::Stroke { width: w.pen_width as f32, line_cap: tiny_skia::LineCap::Square, ..Default::default() };
+    tile.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    let page = Transform::from_translate(0.0, (-top) as f32).post_scale(k as f32, k as f32).post_translate(-ox as f32, -oy as f32);
+    let shader = tiny_skia::Pattern::new(tile.as_ref(), tiny_skia::SpreadMode::Repeat, tiny_skia::FilterQuality::Nearest, 1.0, Transform::from_translate(0.0, w.y as f32).post_concat(page));
+    let Some(rect) = tiny_skia::Rect::from_xywh(w.x as f32, w.y as f32, w.width as f32, w.height as f32) else { return };
+    let fill = Paint { shader, anti_alias: false, ..Default::default() };
+    pm.fill_rect(rect, &fill, page, None);
 }
 
 /// drawListItem's bullets on a painter with Antialiasing set, in the pen's colour: fillRect for a square,
 /// drawEllipse with a cosmetic pen and no brush for a circle, drawEllipse with the pen's brush
-/// and no pen for a disc. APPROX: tiny-skia's antialiased fill and hairline stand in for Qt's
-/// gray rasterizer and antialiased cosmetic stroker, and its oval for Qt's four-curve ellipse,
-/// so edge pixels are close, not identical.
+/// and no pen for a disc, and a checkbox's box and cross. APPROX: tiny-skia's antialiased fill,
+/// stroke and hairline stand in for Qt's gray rasterizer and antialiased cosmetic stroker, and
+/// its oval for Qt's four-curve ellipse, so edge pixels are close, not identical.
 fn draw_bullet(pm: &mut Pixmap, b: &qtext::paint::Bullet, k: f64, (ox, oy): (f64, f64), top: f64) {
     use qtext::paint::Bullet;
+    let dev = |x: f64, y: f64| ((x * k - ox) as f32, ((y - top) * k - oy) as f32);
     let (r, fill, c) = match *b {
         Bullet::Square(x, y, w, h, c) => ((x, y, w, h), Some(false), c),
         Bullet::Circle(x, y, w, h, c) => ((x, y, w, h), None, c),
         Bullet::Disc(x, y, w, h, c) => ((x, y, w, h), Some(true), c),
+        Bullet::Check { outer, cross, color } => {
+            // The diagonals with QPen(colour, 2): square cap, scaled with the painter; then
+            // drawRect(outer) with the cosmetic pen QPen(colour, 0), one pixel at any scale.
+            let mut paint = Paint::default();
+            paint.set_color_rgba8((color >> 16) as u8, (color >> 8) as u8, color as u8, (color >> 24) as u8);
+            paint.anti_alias = true;
+            if let Some((x, y, w, h)) = cross {
+                let mut pb = PathBuilder::new();
+                let (a, b2, c2, d2) = (dev(x, y), dev(x + w, y + h), dev(x + w, y), dev(x, y + h));
+                pb.move_to(a.0, a.1);
+                pb.line_to(b2.0, b2.1);
+                pb.move_to(c2.0, c2.1);
+                pb.line_to(d2.0, d2.1);
+                if let Some(p) = pb.finish() {
+                    let stroke = tiny_skia::Stroke { width: (2.0 * k) as f32, line_cap: tiny_skia::LineCap::Square, ..Default::default() };
+                    pm.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+                }
+            }
+            let (x0, y0) = dev(outer.0, outer.1);
+            let (x1, y1) = dev(outer.0 + outer.2, outer.1 + outer.3);
+            if let Some(rect) = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1) {
+                let p = PathBuilder::from_rect(rect);
+                pm.stroke_path(&p, &paint, &tiny_skia::Stroke { width: 0.0, ..Default::default() }, Transform::identity(), None);
+            }
+            return;
+        }
     };
-    let dev = |x: f64, y: f64| ((x * k - ox) as f32, ((y - top) * k - oy) as f32);
     let (x0, y0) = dev(r.0, r.1);
     let (x1, y1) = dev(r.0 + r.2, r.1 + r.3);
     let Some(rect) = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1) else { return };
@@ -317,15 +654,15 @@ fn draw_bullet(pm: &mut Pixmap, b: &qtext::paint::Bullet, k: f64, (ox, oy): (f64
 fn draw_rule(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), k: f64) {
     if k <= 1.0 {
         let opacity = ((256.0 * k) as i32).clamp(0, 256);
-        cosmetic_hline(pm, a, b, (255 * opacity) >> 8, true, BLACK);
+        cosmetic_hline(pm, a, b, (255 * opacity) >> 8, true, BLACK, &[]);
     } else {
         raster_hline(pm, a, b, k / ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt(), true, BLACK);
     }
 }
 
 /// QRasterizer::rasterizeLine (qrasterizer.cpp:703-865) without a square cap, antialiased, for
-/// a horizontal line, which is how drawRects hands it a rect: clipped to the device grown by
-/// half the band, turned into a vertical band, and spans whose coverage comes from the 16.16
+/// a horizontal line (how drawRects hands it a rect) or a vertical one: clipped to the device
+/// grown by half the band, a horizontal line turned into a vertical band, and spans whose coverage comes from the 16.16
 /// fractional pixel widths and row heights. Each span is blended as blend_color_generic does on
 /// RGB16 (rgb16_span).
 fn fill_rect(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), mut width: f64, color: u32) {
@@ -345,13 +682,15 @@ fn fill_rect(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), mut width: f64, colo
     }
     width *= (w0 / w).sqrt();
     let same = |p: f64, q: f64| ((q - p) * 64.0) as i64 == 0;
-    if !same(pa.1, pb.1) {
-        return; // only rects reach here, so the line is horizontal
-    }
-    let x = (pa.0 + pb.0) * 0.5;
-    let dy = width * (pb.0 - pa.0).abs() * 0.5;
-    let (y, width) = (pa.1, 1.0 / width);
-    let (mut pa, mut pb) = ((x, y - dy), (x, y + dy));
+    let (mut pa, mut pb, width) = if same(pa.1, pb.1) {
+        let x = (pa.0 + pb.0) * 0.5;
+        let dy = width * (pb.0 - pa.0).abs() * 0.5;
+        ((x, pa.1 - dy), (x, pa.1 + dy), 1.0 / width)
+    } else if same(pa.0, pb.0) {
+        (pa, pb, width)
+    } else {
+        return; // rects and border edges are horizontal or vertical
+    };
     if pa.1 > pb.1 {
         std::mem::swap(&mut pa, &mut pb);
     }
@@ -402,47 +741,88 @@ fn fill_rect(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), mut width: f64, colo
     }
 }
 
-/// blend_color_generic on Format_RGB16 for an opaque colour (qdrawhelper.cpp:3993-4025): the
-/// pixel read as ARGB32 (the widened 5-6-5 bits), comp_func_solid_Source's
-/// BYTE_MUL(color, coverage) + BYTE_MUL(dest, 255 - coverage), stored back truncated to 5-6-5.
+/// blend_color_generic on Format_RGB16 (qdrawhelper.cpp:3993-4025): the pixel read as ARGB32
+/// (the widened 5-6-5 bits) and stored back truncated to 5-6-5. An opaque colour turns
+/// SourceOver into Source, BYTE_MUL(color, coverage) + BYTE_MUL(dest, 255 - coverage); a
+/// translucent one stays SourceOver (comp_func_solid_SourceOver): the premultiplied colour
+/// (QSpanData::setup's qPremultiply on the QRgba64, then toArgb32), scaled by the coverage when
+/// below 255, plus BYTE_MUL(dest, 255 - its alpha). A transparent colour draws nothing.
 /// The pixmap keeps the widened value, as reading it back would give.
 fn rgb16_span(pm: &mut Pixmap, x: i64, y: i64, color: u32, coverage: u32) {
     if x < 0 || y < 0 || x >= i64::from(pm.width()) || y >= i64::from(pm.height()) {
         return;
     }
+    let a = color >> 24;
+    if a == 0 {
+        return;
+    }
     let i = 4 * (y as usize * pm.width() as usize + x as usize);
     let d = &mut pm.data_mut()[i..i + 3];
-    let byte_mul = |v: u32, a: u32| {
-        let t = v * a;
-        (t + (t >> 8) + 0x80) >> 8
-    };
     let src = [(color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff];
-    for (k, c) in d.iter_mut().enumerate() {
-        // The pixel as the RGB16 image holds it: glyphs are drawn in 8 bits and only rounded to
-        // 5-6-5 at the end (rgb16), so round them here first.
-        let q = u32::from(*c);
-        let dst = if k == 1 { ((q >> 2) << 2) | (q >> 6) } else { ((q >> 3) << 3) | (q >> 5) };
-        let v = if coverage == 255 { src[k] } else { byte_mul(src[k], coverage) + byte_mul(dst, 255 - coverage) };
-        *c = match k {
-            1 => {
-                let g6 = v >> 2;
-                ((g6 << 2) | (g6 >> 4)) as u8
-            }
-            _ => {
-                let c5 = v >> 3;
-                ((c5 << 3) | (c5 >> 2)) as u8
-            }
-        };
+    // The glyphs are drawn in 8 bits and only rounded to 5-6-5 at the end (rgb16), so the
+    // pixel is rounded here first, as the RGB16 image would hold it.
+    if a == 255 {
+        for (k, c) in d.iter_mut().enumerate() {
+            let dst = widened(k, *c);
+            let v = if coverage == 255 { src[k] } else { byte_mul(src[k], coverage) + byte_mul(dst, 255 - coverage) };
+            *c = rgb16_channel(k, v);
+        }
+        return;
     }
+    let pm8 = premultiplied32(color);
+    let pm8 = if coverage == 255 { pm8 } else { pm8.map(|c| byte_mul(c, coverage)) };
+    for (k, c) in d.iter_mut().enumerate() {
+        let v = pm8[k] + byte_mul(widened(k, *c), 255 - pm8[3]);
+        *c = rgb16_channel(k, v);
+    }
+}
+
+/// A QRgb colour as QSpanData::setup keeps it for a solid brush, premultiplied in 16 bits
+/// (QRgba64::premultiplied), then QRgba64::toArgb32: [red, green, blue, alpha].
+fn premultiplied32(color: u32) -> [u32; 4] {
+    let widen = |c: u32| c << 8 | c;
+    let a = widen(color >> 24);
+    let to8 = |c: u32| {
+        let t = c + 128;
+        (t - (t >> 8)) >> 8
+    };
+    let ch = |c: u32| to8(if a == 0xffff { widen(c) } else { mul65535(widen(c), a) });
+    [ch((color >> 16) & 0xff), ch((color >> 8) & 0xff), ch(color & 0xff), to8(a)]
 }
 
 const BLACK: u32 = 0xff00_0000;
 
+/// BYTE_MUL on one channel, as qPremultiply also computes it: v x a / 255 rounded the way Qt
+/// approximates the division.
+fn byte_mul(v: u32, a: u32) -> u32 {
+    let t = v * a;
+    (t + (t >> 8) + 0x80) >> 8
+}
+
+/// Channel `k` (0 red, 1 green, 2 blue) of a page pixel as the RGB16 image holds it, widened to
+/// 8 bits the way Qt reads it back (convertPixelToRGB32's bit replication).
+fn widened(k: usize, c: u8) -> u32 {
+    let q = u32::from(c);
+    if k == 1 { ((q >> 2) << 2) | (q >> 6) } else { ((q >> 3) << 3) | (q >> 5) }
+}
+
+/// An 8-bit channel stored into RGB16 (truncated to 5 or 6 bits) and widened back.
+fn rgb16_channel(k: usize, v: u32) -> u8 {
+    if k == 1 {
+        let g6 = v >> 2;
+        ((g6 << 2) | (g6 >> 4)) as u8
+    } else {
+        let c5 = v >> 3;
+        ((c5 << 3) | (c5 >> 2)) as u8
+    }
+}
+
 /// QCosmeticStroker::drawLine for one line from a fresh stroker (no previous pixel): the rough
 /// float clip to the device rect grown by 1 and 2, 26.6 truncation, capAdjust's half pixel at
 /// each end when `caps` (any cap but flat), and the horizontal branch of drawLine
-/// (qcosmeticstroker.cpp:709-907). Pixels blend as blend_color_generic does (rgb16_span).
-fn cosmetic_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), coverage: i32, caps: bool, color: u32) {
+/// (qcosmeticstroker.cpp:709-907), with the Dasher when there is a `pattern`. Pixels blend as
+/// blend_color_generic does (rgb16_span).
+fn cosmetic_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), coverage: i32, caps: bool, color: u32, pattern: &[f64]) {
     let (w, h) = (f64::from(pm.width()), f64::from(pm.height()));
     if a == b {
         // drawPoints: the pixel under the point.
@@ -460,7 +840,8 @@ fn cosmetic_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), coverage: i32, 
         return;
     }
     let mut y1 = y1;
-    if x1 > x2 {
+    let swapped = x1 > x2;
+    if swapped {
         std::mem::swap(&mut x1, &mut x2);
         std::mem::swap(&mut y1, &mut y2);
     }
@@ -475,8 +856,14 @@ fn cosmetic_hline(pm: &mut Pixmap, a: (f64, f64), b: (f64, f64), coverage: i32, 
     let round = if yinc > 0 { 32 } else { 0 };
     if x != xs {
         y += (((x << 6) + round - x1) * yinc) >> 6;
+        let mut dasher = Dasher::new(pattern, swapped, x << 6, xs << 6);
         loop {
-            rgb16_span(pm, x, y >> 16, color, coverage as u32);
+            if dasher.as_ref().is_none_or(Dasher::on) {
+                rgb16_span(pm, x, y >> 16, color, coverage as u32);
+            }
+            if let Some(d) = &mut dasher {
+                d.adjust();
+            }
             y += yinc;
             x += 1;
             if x >= xs {
@@ -606,8 +993,13 @@ fn missing_image() -> image::RgbaImage {
 /// qpaintengine_raster.cpp:4638). `r` is the rect in document units relative to the page top,
 /// `k` the painter's scale and `offset` its translation before the scale, in pixels.
 ///
-/// APPROX: a source with alpha goes through qt_scale_image_argb32_on_rgb16, whose sampling and
-/// RGB16 blend are not copied (the blend here is 8-bit, before the RGB16 rounding).
+/// The app draws on its DocumentWorker's thread, so QTextImageHandler::drawObject hands the
+/// painter the decoded QImage as it is (its QImage branch, qtextimagehandler.cpp:164-166), not a
+/// QPixmap: a PNG with alpha stays Format_ARGB32, which has no qScaleFunctions or qBlendFunctions
+/// entry on RGB16 either, so it takes the same texture path as an opaque image. The span's
+/// pixels go through blend_src_generic: the source fetched to ARGB32_Premultiplied (qPremultiply),
+/// the RGB16 destination widened to ARGB32, comp_func_SourceOver (the source where its alpha is
+/// 255, nothing where it is 0, else s + BYTE_MUL(d, 255 - alpha)), and stored back as RGB16.
 fn draw_image(pm: &mut Pixmap, img: &image::RgbaImage, r: (f64, f64, f64, f64), k: f64, offset: (f64, f64)) {
     let (rx, ry, rw, rh) = r;
     if rw <= 0.0 || rh <= 0.0 || img.width() == 0 || img.height() == 0 {
@@ -644,8 +1036,12 @@ fn draw_image(pm: &mut Pixmap, img: &image::RgbaImage, r: (f64, f64, f64, f64), 
             let s = img.get_pixel(sx, sy).0;
             let d = &mut data[4 * (py as usize * stride + px as usize)..][..4];
             let a = u32::from(s[3]);
+            if a == 0 {
+                continue;
+            }
             for c in 0..3 {
-                d[c] = ((u32::from(s[c]) * a + u32::from(d[c]) * (255 - a) + 127) / 255) as u8;
+                let v = if a == 255 { u32::from(s[c]) } else { byte_mul(u32::from(s[c]), a) + byte_mul(widened(c, d[c]), 255 - a) };
+                d[c] = rgb16_channel(c, v);
             }
         }
     }
@@ -778,7 +1174,7 @@ mod tests {
         for (caps, n) in [(false, 4), (true, 5)] {
             let mut pm = Pixmap::new(10, 20).unwrap();
             pm.fill(tiny_skia::Color::WHITE);
-            cosmetic_hline(&mut pm, (2.0, 10.5), (6.0, 10.5), 255, caps, BLACK);
+            cosmetic_hline(&mut pm, (2.0, 10.5), (6.0, 10.5), 255, caps, BLACK, &[]);
             assert_eq!(dark(&pm), (2..2 + n).map(|x| (x, 10, 0)).collect::<Vec<_>>());
         }
     }
