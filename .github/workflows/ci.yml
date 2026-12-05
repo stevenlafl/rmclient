@@ -39,7 +39,7 @@ jobs:
         shell: bash
         working-directory: client
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Install build tools (Linux)
       if: runner.os == 'Linux'
@@ -58,7 +58,7 @@ jobs:
     - name: Restore OpenSSL (Windows)
       if: runner.os == 'Windows'
       id: openssl
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: client/vendor/openssl
         key: openssl-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
@@ -74,7 +74,7 @@ jobs:
 
     - name: Save OpenSSL (Windows)
       if: runner.os == 'Windows' && steps.openssl.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: client/vendor/openssl
         key: openssl-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
@@ -99,7 +99,7 @@ jobs:
         shell: bash
         working-directory: client/qtext
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - uses: dtolnay/rust-toolchain@stable
 
@@ -116,11 +116,11 @@ jobs:
       run:
         working-directory: desktop/client/e2e
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         path: desktop
 
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         repository: stevenlafl/remarkable-cloud
         ssh-key: ${{ secrets.CLOUD_DEPLOY_KEY }}

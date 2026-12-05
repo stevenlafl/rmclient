@@ -39,7 +39,7 @@ jobs:
       run:
         shell: bash
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Install build tools (Linux)
       if: runner.os == 'Linux'
@@ -53,7 +53,7 @@ jobs:
     - name: Restore OpenSSL (Windows)
       if: runner.os == 'Windows'
       id: openssl
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: client/vendor/openssl
         key: openssl-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
@@ -64,7 +64,7 @@ jobs:
 
     - name: Save OpenSSL (Windows)
       if: runner.os == 'Windows' && steps.openssl.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: client/vendor/openssl
         key: openssl-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
@@ -83,7 +83,7 @@ jobs:
           cp client/target/release/rmclient client/target/release/rm_recover bin/
         fi
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: bin-${{ matrix.platform }}
         path: bin/
@@ -93,8 +93,8 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/download-artifact@v4
+    - uses: actions/checkout@v7
+    - uses: actions/download-artifact@v8
       with:
         name: bin-linux-x64
         path: bin
@@ -102,7 +102,7 @@ jobs:
       run: |
         version=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
         RMCLIENT_PREBUILT=$PWD/bin client/scripts/package.sh "$version" "${{ github.repository }}" dist
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: package-linux-x64
         path: dist/
@@ -115,8 +115,8 @@ jobs:
       run:
         shell: bash
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/download-artifact@v4
+    - uses: actions/checkout@v7
+    - uses: actions/download-artifact@v8
       with:
         name: bin-windows-x64
         path: bin
@@ -124,7 +124,7 @@ jobs:
       run: |
         version=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
         RMCLIENT_PREBUILT=$PWD/bin client/scripts/package.sh "$version" "${{ github.repository }}" dist
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: package-windows-x64
         path: dist/
@@ -140,8 +140,8 @@ jobs:
           - { platform: macos-x64, os: macos-15-intel }
     runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/download-artifact@v4
+    - uses: actions/checkout@v7
+    - uses: actions/download-artifact@v8
       with:
         name: bin-${{ matrix.platform }}
         path: bin
@@ -150,7 +150,7 @@ jobs:
         chmod 755 bin/rmclient bin/rm_recover
         version=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
         RMCLIENT_PREBUILT=$PWD/bin client/scripts/package.sh "$version" "${{ github.repository }}" dist
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: package-${{ matrix.platform }}
         path: dist/
@@ -163,7 +163,7 @@ jobs:
       contents: write
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         fetch-depth: 0  # Fetch all history for the changelog
 
@@ -188,7 +188,7 @@ jobs:
           git log --pretty=format:"- %s (%h)" --reverse ${PREV_TAG}..HEAD > RELEASE_NOTES.md
         fi
 
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@v8
       with:
         pattern: package-*
         path: dist
@@ -199,7 +199,7 @@ jobs:
 
     - name: Keep the release files (run by hand)
       if: github.event_name == 'workflow_dispatch'
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: release
         path: |
@@ -210,7 +210,7 @@ jobs:
 
     - name: Create Release
       if: startsWith(github.ref, 'refs/tags/v')
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@v3
       with:
         name: rmclient ${{ github.ref_name }}
         draft: false
