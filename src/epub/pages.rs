@@ -227,13 +227,15 @@ mod tests {
     #[test]
     fn embedded_fonts_lay_out_what_failed() {
         let Some(qrc) = crate::text::resources_dir() else { return };
-        let b = book("<p style=\"font-family: Georgia\">Set in Georgia on Windows.</p><p style=\"font-family: 'Courier New'\">Code</p><p>A check mark \u{2713} done.</p>");
+        let b = book("<p style=\"font-family: Georgia\">Set in Georgia on Windows.</p><p style=\"font-family: 'Courier New'\">Code</p><p>A check mark \u{2713} done.</p><p style=\"font-family: serif\">Generic</p>");
         assert!(rebuild::rebuild(&b, &plain(&qrc, None)).is_err());
         let fonts = Fonts::new(qrc, None);
         let index = rebuild::rebuild(&b, &*fonts.make).unwrap();
         assert!(index.page_count() >= 1);
         let r = fonts.report.lock().unwrap().clone();
-        assert!(r.families.iter().any(|(f, font)| f == &["Georgia"] && font == "DejaVu Sans"), "{r:?}");
+        assert!(r.families.iter().any(|(f, font)| f == &["Georgia"] && font == "Liberation Sans"), "{r:?}");
+        // CSS generic names land on Tahoma in Qt on Windows, so on Tahoma's stand-in here.
+        assert!(r.families.iter().any(|(f, font)| f.iter().any(|x| x == "serif") && font == "Liberation Sans"), "{r:?}");
         assert!(r.families.iter().any(|(f, font)| f == &["Courier New"] && font == "Liberation Mono"), "{r:?}");
         assert_eq!(r.glyphs.get(&0x2713).map(String::as_str), Some("DejaVu Sans"));
         assert!(!fonts.windows_fonts);

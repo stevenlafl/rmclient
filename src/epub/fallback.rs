@@ -14,10 +14,15 @@
 //!   generic name to them (familyForStyleHint is only reached with a style hint, which CSS
 //!   never sets), so `serif`, `sans-serif` and `monospace` go where Qt sends them, Tahoma.
 //!   All four styles each, so no style is synthesised.
-//! - DejaVu Sans 2.37 (Bitstream Vera licence) stands in for Tahoma, the end of every list Qt
-//!   resolves, and gives a character no registered font has (U+2713, which Windows takes from
-//!   Segoe UI Symbol): of the widely used free sans faces it covers the most of Unicode (5,918
-//!   characters, symbols and dingbats included). Regular and bold, as Tahoma has.
+//! - Liberation Sans also stands in for Tahoma, the end of every list Qt resolves, generic names
+//!   included: the target is still Windows' page count, and of the free fonts its widths are
+//!   the closest to Tahoma's (98.5% of Tahoma's advance on 20 KB of English text, where DejaVu
+//!   Sans is 112.9% and Liberation Serif 89.9%; Steven chose it, 2026-12-04). Tahoma has no
+//!   italic, so Qt on Windows slants its regular; here the italic is Liberation Sans Italic.
+//! - DejaVu Sans 2.37 (Bitstream Vera licence) gives a character no registered font has, after
+//!   Liberation Sans (U+2713, which Windows takes from Segoe UI Symbol): of the widely used free
+//!   sans faces it covers the most of Unicode (5,918 characters, symbols and dingbats
+//!   included). Regular and bold.
 
 use qtext::fontdb::{FreeFonts, FreeReport};
 use std::collections::{HashMap, VecDeque};
@@ -48,7 +53,8 @@ pub fn embedded() -> std::io::Result<FreeFonts> {
     f.stand_in("Times New Roman", serif);
     f.stand_in("Arial", sans);
     f.stand_in("Courier New", mono);
-    f.set_sans(dejavu);
+    f.set_sans(sans);
+    f.add_glyphs(sans);
     f.add_glyphs(dejavu);
     Ok(f)
 }
@@ -119,7 +125,7 @@ mod tests {
     #[test]
     fn embedded_fonts_parse() {
         let f = embedded().unwrap();
-        assert_eq!(f.glyph_fonts(), ["DejaVu Sans"]);
+        assert_eq!(f.glyph_fonts(), ["Liberation Sans", "DejaVu Sans"]);
     }
 
     #[test]
