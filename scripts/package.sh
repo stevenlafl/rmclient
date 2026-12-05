@@ -4,8 +4,8 @@
 # - Linux:   rmclient-<version>-linux-<arch>.tar.gz: rmclient, rm_recover, libpdfium.so and the
 #            notices, with no folder.
 # - Windows: rmclient-<version>-windows-<arch>.zip: rmclient.exe, rm_recover.exe, pdfium.dll,
-#            OpenSSL's libssl-3-x64.dll and libcrypto-3-x64.dll (datachannel links them, as
-#            reMarkable.exe ships them), the Visual C++ runtime DLLs (vcruntime140.dll,
+#            OpenSSL's libssl-3-<arch>.dll and libcrypto-3-<arch>.dll (datachannel links them,
+#            as reMarkable.exe ships the x64 pair), the Visual C++ runtime DLLs (vcruntime140.dll,
 #            vcruntime140_1.dll, msvcp140.dll, from Visual Studio's redist folder, which
 #            Microsoft lets apps ship beside themselves, so a machine without the VC++
 #            Redistributable runs it) and the notices, with no folder. Beside it
@@ -23,7 +23,7 @@
 #
 # Builds first with scripts/build-release.sh <repo>, unless RMCLIENT_PREBUILT names a folder
 # holding rmclient and rm_recover already built (and on Windows the two OpenSSL DLLs and
-# OPENSSL-LICENSE, else they come from vendor/openssl). Then it starts each binary from the
+# OPENSSL-LICENSE, else they come from vendor/openssl). <arch> is x64 or arm64, this machine's. Then it starts each binary from the
 # packed layout (rm_recover --version, and rmclient's usage exit) to show that every library it
 # needs is found there, and on macOS lists what each links (otool -L).
 # Fails if <version> is not the version in Cargo.toml.
@@ -41,10 +41,13 @@ case $(uname -s) in
   MINGW* | MSYS* | CYGWIN*) os=windows exe=.exe ;;
   *) echo "unsupported OS $(uname -s)" >&2; exit 1 ;;
 esac
-case $(uname -m) in
-  x86_64 | amd64) arch=x64 ;;
-  aarch64 | arm64) arch=arm64 ;;
-  *) echo "unsupported machine $(uname -m)" >&2; exit 1 ;;
+machine=$(uname -m)
+# On Windows the machine's own architecture, also from an x64 shell under emulation on ARM.
+[[ $os == windows ]] && machine=${PROCESSOR_ARCHITEW6432:-$PROCESSOR_ARCHITECTURE}
+case $machine in
+  x86_64 | amd64 | AMD64) arch=x64 ;;
+  aarch64 | arm64 | ARM64) arch=arm64 ;;
+  *) echo "unsupported machine $machine" >&2; exit 1 ;;
 esac
 
 if [[ -n ${RMCLIENT_PREBUILT:-} ]]; then
@@ -88,17 +91,18 @@ case $os in
   windows)
     name="rmclient-$version-windows-$arch.zip"
     ssl=$bin
-    [[ -f $ssl/libssl-3-x64.dll ]] || ssl="$here/vendor/openssl/x64-windows/bin"
+    ssldlls=("libssl-3-$arch.dll" "libcrypto-3-$arch.dll")
+    [[ -f $ssl/${ssldlls[0]} ]] || ssl="$here/vendor/openssl/$arch-windows/bin"
     lic="$ssl/OPENSSL-LICENSE"
-    [[ -f $lic ]] || lic="$here/vendor/openssl/x64-windows/share/openssl/copyright"
-    cp "$bin/rmclient.exe" "$bin/rm_recover.exe" "$pdfium/bin/pdfium.dll" "$ssl/libssl-3-x64.dll" "$ssl/libcrypto-3-x64.dll" "$stage/"
+    [[ -f $lic ]] || lic="$here/vendor/openssl/$arch-windows/share/openssl/copyright"
+    cp "$bin/rmclient.exe" "$bin/rm_recover.exe" "$pdfium/bin/pdfium.dll" "$ssl/${ssldlls[0]}" "$ssl/${ssldlls[1]}" "$stage/"
     cp "$pdfium/LICENSE" "$stage/PDFIUM-LICENSE"
     cp "$lic" "$stage/OPENSSL-LICENSE"
     cp "$here/src/recover/uuu/NOTICE" "$stage/NOTICE"
     crt=(vcruntime140.dll vcruntime140_1.dll msvcp140.dll)
     if [[ ! -f $bin/${crt[0]} ]]; then
       vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -property installationPath)
-      redist=$(ls -d "$(cygpath -u "$vs")"/VC/Redist/MSVC/*/x64/Microsoft.VC14*.CRT | sort -V | tail -1)
+      redist=$(ls -d "$(cygpath -u "$vs")"/VC/Redist/MSVC/*/$arch/Microsoft.VC14*.CRT | sort -V | tail -1)
     else
       redist=$bin
     fi
@@ -112,7 +116,7 @@ case $os in
     fi
     # Only the system's folders on PATH, so the DLLs must come from beside the executables.
     PATH="/c/Windows/System32:/c/Windows" check "$stage"
-    files=(rmclient.exe rm_recover.exe pdfium.dll libssl-3-x64.dll libcrypto-3-x64.dll "${crt[@]}" PDFIUM-LICENSE OPENSSL-LICENSE NOTICE)
+    files=(rmclient.exe rm_recover.exe pdfium.dll "${ssldlls[@]}" "${crt[@]}" PDFIUM-LICENSE OPENSSL-LICENSE NOTICE)
     # Windows' own bsdtar writes a zip when the name ends in .zip (-a).
     (cd "$stage" && /c/Windows/System32/tar.exe -a -c -f "$(cygpath -w "$out/$name")" "${files[@]}")
     makensis=$(command -v makensis || echo "/c/Program Files (x86)/NSIS/makensis.exe")

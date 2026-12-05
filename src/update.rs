@@ -26,8 +26,8 @@ pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The enclosure markers for this machine: WinSparkle takes "windows-<arch>" over "windows"
 /// over an enclosure with no sparkle:os. Ours are Rust's OS and architecture names, the same
-/// scheme on every OS: "linux-x86_64" and "linux", "windows-x86_64" and "windows",
-/// "macos-aarch64", "macos-x86_64" and "macos" (scripts/release.sh writes them).
+/// scheme on every OS: "<os>-x86_64" or "<os>-aarch64", then "<os>" for linux, windows and
+/// macos (scripts/appcast.sh writes them).
 const OS_GENERIC: &str = std::env::consts::OS;
 fn os_arch() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
@@ -481,19 +481,26 @@ mod tests {
         let item = |os: &str, file: &str| {
             format!(r#"<item><title>rmclient 0.2.0</title><sparkle:version>0.2.0</sparkle:version><enclosure url="https://x/v0.2.0/{file}" sparkle:os="{os}" length="1" type="application/zip"/></item>"#)
         };
-        let xml = format!(
-            r#"<rss version="2.0" xmlns:sparkle="{SPARKLE_NS}"><channel>{}{}{}{}</channel></rss>"#,
-            item("linux-x86_64", "rmclient-0.2.0-linux-x64.tar.gz"),
-            item("windows-x86_64", "rmclient-0.2.0-windows-x64.zip"),
-            item("macos-aarch64", "rmclient-0.2.0-macos-arm64.zip"),
-            item("macos-x86_64", "rmclient-0.2.0-macos-x64.zip"),
-        );
+        let items: String = [
+            ("linux-x86_64", "rmclient-0.2.0-linux-x64.tar.gz"),
+            ("linux-aarch64", "rmclient-0.2.0-linux-arm64.tar.gz"),
+            ("windows-x86_64", "rmclient-0.2.0-windows-x64.zip"),
+            ("windows-aarch64", "rmclient-0.2.0-windows-arm64.zip"),
+            ("macos-x86_64", "rmclient-0.2.0-macos-x64.zip"),
+            ("macos-aarch64", "rmclient-0.2.0-macos-arm64.zip"),
+        ]
+        .iter()
+        .map(|(os, file)| item(os, file))
+        .collect();
+        let xml = format!(r#"<rss version="2.0" xmlns:sparkle="{SPARKLE_NS}"><channel>{items}</channel></rss>"#);
         let items = parse_appcast(&xml).unwrap();
         let want = match (std::env::consts::OS, std::env::consts::ARCH) {
             ("linux", "x86_64") => Some("linux-x64.tar.gz"),
             ("windows", "x86_64") => Some("windows-x64.zip"),
             ("macos", "aarch64") => Some("macos-arm64.zip"),
             ("macos", "x86_64") => Some("macos-x64.zip"),
+            ("linux", "aarch64") => Some("linux-arm64.tar.gz"),
+            ("windows", "aarch64") => Some("windows-arm64.zip"),
             _ => None,
         };
         assert_eq!(items.iter().map(|i| i.download_url.rsplit_once("0.2.0-").unwrap().1).collect::<Vec<_>>(), want.into_iter().collect::<Vec<_>>());

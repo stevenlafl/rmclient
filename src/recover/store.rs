@@ -255,7 +255,9 @@ fn progress_clear() -> String {
 /// bucket holds `host/1.14.1/<arch>-unknown-linux-gnu-public/bin/uuu` and
 /// `host/1.14.1/<arch>-apple-darwin-public/bin/uuu` (HEAD 200, 2026-12-05), so those are the
 /// triples; the names `Linux` and `macOS` are inferred (no build of the tool for either was
-/// read).
+/// read). Windows on ARM keeps the exe's x86_64 config: the bucket has no
+/// aarch64-pc-windows-msvc uuu (HEAD 404, 2026-12-05), and Windows 11 on ARM runs the x64
+/// uuu.exe under emulation (inferred; not run).
 pub struct Host {
     pub name: &'static str,
     pub triple: String,
@@ -265,7 +267,7 @@ pub struct Host {
 pub fn host() -> Host {
     let arch = std::env::consts::ARCH;
     match std::env::consts::OS {
-        "windows" => Host { name: "Windows", triple: format!("{arch}-pc-windows-msvc"), uuu: "uuu.exe" },
+        "windows" => Host { name: "Windows", triple: "x86_64-pc-windows-msvc".into(), uuu: "uuu.exe" },
         "macos" => Host { name: "macOS", triple: format!("{arch}-apple-darwin"), uuu: "uuu" },
         _ => Host { name: "Linux", triple: format!("{arch}-unknown-linux-gnu"), uuu: "uuu" },
     }

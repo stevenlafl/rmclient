@@ -1,15 +1,14 @@
 name: Build & Release (Tagged Version)
 
-# A v* tag builds rmclient for Linux x64, Windows x64 and macOS (arm64 and x64) and publishes
+# A v* tag builds rmclient for Linux, Windows and macOS, each on x64 and arm64, and publishes
 # one GitHub release with their packages and the Sparkle appcast the built-in updater reads
 # (client/src/update.rs). Unsigned: no code signing or notarization.
 #
-# - build: one job per platform runs client/scripts/build-release.sh and uploads the binaries
-#   (and on Windows OpenSSL's DLLs and licence).
-# - package-linux, package-windows, package-macos: client/scripts/package.sh packs each
-#   platform's binaries with pdfium and the notices, starts them from the packed layout, and
-#   uploads the packages: the archive the updater installs, plus a per-user installer on
-#   Windows and a drag-to-Applications DMG on macOS.
+# - build: one job per platform and architecture runs client/scripts/build-release.sh and
+#   uploads the binaries (and on Windows OpenSSL's DLLs and licence).
+# - package: client/scripts/package.sh packs each build with pdfium and the notices, starts
+#   it from the packed layout, and uploads the packages: the archive the updater installs,
+#   plus a per-user installer on Windows and a drag-to-Applications DMG on macOS.
 # - release: client/scripts/appcast.sh writes one appcast item per package; on a tag the
 #   release is published.
 # Run by hand (workflow_dispatch) it does everything but publish: the packages and appcast are
@@ -26,16 +25,22 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Three platforms by two architectures, each on its own native runner, so every package's
+  # start-up check runs on the machine it is for.
   build:
     strategy:
       fail-fast: false
       matrix:
+        platform: [linux, windows, macos]
+        arch: [x64, arm64]
         include:
-          - { platform: linux-x64, os: ubuntu-24.04 }
-          - { platform: windows-x64, os: windows-latest }
-          - { platform: macos-arm64, os: macos-latest }
-          - { platform: macos-x64, os: macos-15-intel }
-    runs-on: ${{ matrix.os }}
+          - { platform: linux, arch: x64, runner: ubuntu-24.04 }
+          - { platform: linux, arch: arm64, runner: ubuntu-24.04-arm }
+          - { platform: windows, arch: x64, runner: windows-latest }
+          - { platform: windows, arch: arm64, runner: windows-11-arm }
+          - { platform: macos, arch: x64, runner: macos-15-intel }
+          - { platform: macos, arch: arm64, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: bash
@@ -57,7 +62,7 @@ jobs:
       uses: actions/cache/restore@v6
       with:
         path: client/vendor/openssl
-        key: openssl-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
+        key: openssl-${{ matrix.arch }}-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
 
     - name: Fetch OpenSSL (Windows)
       if: runner.os == 'Windows'
@@ -68,7 +73,7 @@ jobs:
       uses: actions/cache/save@v6
       with:
         path: client/vendor/openssl
-        key: openssl-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
+        key: openssl-${{ matrix.arch }}-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
 
     - name: Build
       run: client/scripts/build-release.sh "${{ github.repository }}"
@@ -77,41 +82,37 @@ jobs:
       run: |
         mkdir -p bin
         if [[ $RUNNER_OS == Windows ]]; then
+          ssl=client/vendor/openssl/${{ matrix.arch }}-windows
           cp client/target/release/rmclient.exe client/target/release/rm_recover.exe bin/
-          cp client/vendor/openssl/x64-windows/bin/libssl-3-x64.dll client/vendor/openssl/x64-windows/bin/libcrypto-3-x64.dll bin/
-          cp client/vendor/openssl/x64-windows/share/openssl/copyright bin/OPENSSL-LICENSE
+          cp "$ssl/bin/libssl-3-${{ matrix.arch }}.dll" "$ssl/bin/libcrypto-3-${{ matrix.arch }}.dll" bin/
+          cp "$ssl/share/openssl/copyright" bin/OPENSSL-LICENSE
         else
           cp client/target/release/rmclient client/target/release/rm_recover bin/
         fi
 
     - uses: actions/upload-artifact@v7
       with:
-        name: bin-${{ matrix.platform }}
+        name: bin-${{ matrix.platform }}-${{ matrix.arch }}
         path: bin/
         if-no-files-found: error
 
-  package-linux:
+  # Packs each build on the same kind of runner: the archive the updater installs, plus a
+  # per-user installer on Windows and a drag-to-Applications DMG on macOS.
+  package:
     needs: build
-    runs-on: ubuntu-24.04
-    steps:
-    - uses: actions/checkout@v7
-    - uses: actions/download-artifact@v8
-      with:
-        name: bin-linux-x64
-        path: bin
-    - name: Package
-      run: |
-        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
-        RMCLIENT_PREBUILT=$PWD/bin client/scripts/package.sh "$version" "${{ github.repository }}" dist
-    - uses: actions/upload-artifact@v7
-      with:
-        name: package-linux-x64
-        path: dist/
-        if-no-files-found: error
-
-  package-windows:
-    needs: build
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux, windows, macos]
+        arch: [x64, arm64]
+        include:
+          - { platform: linux, arch: x64, runner: ubuntu-24.04 }
+          - { platform: linux, arch: arm64, runner: ubuntu-24.04-arm }
+          - { platform: windows, arch: x64, runner: windows-latest }
+          - { platform: windows, arch: arm64, runner: windows-11-arm }
+          - { platform: macos, arch: x64, runner: macos-15-intel }
+          - { platform: macos, arch: arm64, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: bash
@@ -119,48 +120,24 @@ jobs:
     - uses: actions/checkout@v7
     - uses: actions/download-artifact@v8
       with:
-        name: bin-windows-x64
+        name: bin-${{ matrix.platform }}-${{ matrix.arch }}
         path: bin
-    - name: Install NSIS
+    - name: Install NSIS (Windows)
+      if: runner.os == 'Windows'
       run: command -v makensis || [[ -x "/c/Program Files (x86)/NSIS/makensis.exe" ]] || choco install nsis -y --no-progress
     - name: Package
       run: |
+        [[ $RUNNER_OS == Windows ]] || chmod 755 bin/rmclient bin/rm_recover
         version=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
         RMCLIENT_PREBUILT=$PWD/bin client/scripts/package.sh "$version" "${{ github.repository }}" dist
     - uses: actions/upload-artifact@v7
       with:
-        name: package-windows-x64
-        path: dist/
-        if-no-files-found: error
-
-  package-macos:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { platform: macos-arm64, os: macos-latest }
-          - { platform: macos-x64, os: macos-15-intel }
-    runs-on: ${{ matrix.os }}
-    steps:
-    - uses: actions/checkout@v7
-    - uses: actions/download-artifact@v8
-      with:
-        name: bin-${{ matrix.platform }}
-        path: bin
-    - name: Package
-      run: |
-        chmod 755 bin/rmclient bin/rm_recover
-        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
-        RMCLIENT_PREBUILT=$PWD/bin client/scripts/package.sh "$version" "${{ github.repository }}" dist
-    - uses: actions/upload-artifact@v7
-      with:
-        name: package-${{ matrix.platform }}
+        name: package-${{ matrix.platform }}-${{ matrix.arch }}
         path: dist/
         if-no-files-found: error
 
   release:
-    needs: [package-linux, package-windows, package-macos]
+    needs: package
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Writes the Sparkle appcast rmclient's updater reads (src/update.rs) for the packages of one
 # release in <dir>: one <item> per package, each with one enclosure whose sparkle:os is the
-# package's OS and architecture in Rust's names (linux-x86_64, windows-x86_64, macos-aarch64,
-# macos-x86_64), which is what update.rs matches on.
+# package's OS and architecture in Rust's names (linux-, windows- or macos- with x86_64 or
+# aarch64), which is what update.rs matches on.
 #
 #   appcast.sh <version> <repo> <notes file> <dir>
 #

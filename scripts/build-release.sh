@@ -17,10 +17,11 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 case $(uname -s) in
   MINGW* | MSYS* | CYGWIN*)
     "$here/scripts/fetch-openssl-windows.sh"
-    root="$here/vendor/openssl/x64-windows"
-    export OPENSSL_ROOT_DIR CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
+    case ${PROCESSOR_ARCHITEW6432:-$PROCESSOR_ARCHITECTURE} in ARM64) triplet=arm64-windows ;; *) triplet=x64-windows ;; esac
+    root="$here/vendor/openssl/$triplet"
+    export OPENSSL_ROOT_DIR RUSTFLAGS
     OPENSSL_ROOT_DIR=$(cygpath -w "$root")
-    CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-L native=$(cygpath -w "$root/lib")"
+    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-L native=$(cygpath -w "$root/lib")"
     ;;
 esac
 
