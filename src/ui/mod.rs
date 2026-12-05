@@ -1921,7 +1921,7 @@ impl App {
         // The load timer's cleanupIntermediateFiles, before requestLoadLibrary.
         crate::pageedit::cleanup_intermediate_files(&dir);
         // loadLibrary's per-entry writes (loadEntryWithCache), then the entries themselves.
-        crate::library::load_entry_writes(&dir);
+        crate::library::load_entry_writes(&dir, self.author);
         self.entries = crate::library::load(&dir);
         crate::template::sync_custom(&dir, &self.entries);
         // Postload sets the library state to ready before the stale cleanup starts.
@@ -1953,10 +1953,11 @@ impl App {
                 // onEntryUpdate on each open document: its updated pages reload in the view,
                 // the main window's and every ChildWindow's.
                 let reload = |app: &mut App| {
+                    let now = app.now();
                     if let Some(doc) = app.document.as_mut()
                         && let Some((_, pages)) = updated.iter().find(|(id, _)| *id == doc.id)
                     {
-                        doc.sync_updated(pages);
+                        doc.sync_updated(pages, now);
                     }
                 };
                 reload(self);
@@ -4659,6 +4660,41 @@ mod tests {
         let stored = crate::lines::File::read(&std::fs::read(dir.join(D).join(format!("{p}.rm"))).unwrap()).unwrap();
         assert!(stored.authors().any(|a| a.uuid == app.author) && stored.items().count() == tablet.items().count());
         assert!(!app.document.as_ref().unwrap().doc.pending.contains_key(&p));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// DocumentViewport.qml 330-339: after a sync changes the page list the view stays on the
+    /// current page's ID, else goes to lastOpenedPage.
+    #[test]
+    fn a_synced_page_list_keeps_the_view_on_its_page() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d7";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-syncfollow-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let content = |pages: serde_json::Value| {
+            let c = serde_json::json!({"fileType": "notebook", "formatVersion": 2, "cPages": {
+                "lastOpened": {"timestamp": "1:1", "value": "B"}, "pages": pages}});
+            std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        };
+        let page = |id: &str, idx: &str| serde_json::json!({"id": id, "idx": {"timestamp": "1:1", "value": idx}});
+        content(serde_json::json!([page("A", "ba"), page("B", "bb"), page("C", "bc")]));
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.open_document(&ctx, D, None);
+        assert_eq!(app.document.as_ref().unwrap().current, 1);
+        // Another device put a page in front: the view stays on B.
+        content(serde_json::json!([page("Z", "aa"), page("A", "ba"), page("B", "bb"), page("C", "bc")]));
+        app.event(&ctx, Event::LibraryChanged { updated: vec![(D.into(), vec![])] });
+        assert_eq!(app.document.as_ref().unwrap().current, 2);
+        // B deleted elsewhere: lastOpenedPage 0.
+        let mut b = page("B", "bb");
+        b["deleted"] = serde_json::json!({"timestamp": "1:2", "value": 1});
+        content(serde_json::json!([page("Z", "aa"), page("A", "ba"), b, page("C", "bc")]));
+        app.event(&ctx, Event::LibraryChanged { updated: vec![(D.into(), vec![])] });
+        assert_eq!(app.document.as_ref().unwrap().current, 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -276,15 +276,30 @@ impl DocumentView {
     /// page, whose clearDirtyAndUpdateIfNeeded FUN_140556a00 reads the page file into the
     /// page's scene). That read keeps what the scene holds (lines::merge), so a page the view
     /// holds unstored keeps its held content with the downloaded file's read into it, and stays
-    /// held for the next store. Inferred: that the current page keeps its index
-    /// (docs/traces/document-open.md 6).
-    pub fn sync_updated(&mut self, pages: &[String]) {
+    /// held for the next store. The view then follows the page list as DocumentViewport.qml
+    /// 330-339 does on Document::pageMapChanged (emitted by the pageMapMerged handler
+    /// FUN_14065aff0, docs/traces/document-open.md 6): it stays on the current page's ID, else
+    /// goes to the document's lastOpenedPage; setCurrentPage ignores an index outside the pages
+    /// (677-681), so the index then stays, kept inside the list.
+    pub fn sync_updated(&mut self, pages: &[String], now: f64) {
         self.end_item_selection();
         for p in pages {
             self.read_file_into_held(p);
         }
         let pdf = self.doc.pdf.clone();
+        let id = self.doc.pages.get(self.current).map(|p| p.0.clone());
         self.reload(self.current);
+        let target = match id.and_then(|id| self.doc.pages.iter().position(|(q, _)| *q == id)) {
+            Some(i) => Some(i),
+            None => {
+                let meta: Option<serde_json::Value> =
+                    std::fs::read(self.doc.dir.join(format!("{}.metadata", self.id))).ok().and_then(|b| serde_json::from_slice(&b).ok());
+                usize::try_from(crate::library::metadata_last_opened_page(meta.as_ref().and_then(|m| m.get("lastOpenedPage")))).ok()
+            }
+        };
+        if let Some(n) = target {
+            self.go_to_page(n, now);
+        }
         if self.doc.is_pdf || self.doc.is_epub {
             self.doc.pdf = pdf;
         }
