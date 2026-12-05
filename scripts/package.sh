@@ -42,8 +42,18 @@ case $(uname -s) in
   *) echo "unsupported OS $(uname -s)" >&2; exit 1 ;;
 esac
 machine=$(uname -m)
-# On Windows the machine's own architecture, also from an x64 shell under emulation on ARM.
-[[ $os == windows ]] && machine=${PROCESSOR_ARCHITEW6432:-$PROCESSOR_ARCHITECTURE}
+if [[ $os == windows ]]; then
+  # The architecture rmclient.exe was built for, from its PE header's Machine field (8664 x64,
+  # aa64 arm64): Git Bash on Windows on ARM is x64 under emulation, so uname says x86_64.
+  pe=${RMCLIENT_PREBUILT:-$here/target/release}/rmclient.exe
+  [[ -f $pe ]] || "$here/scripts/build-release.sh" "$repo"
+  off=$(od -An -tu4 -j60 -N4 "$pe" | tr -d ' ')
+  machine=$(od -An -tx2 -j$((off + 4)) -N2 "$pe" | tr -d ' ')
+fi
+case $machine in
+  8664) machine=x86_64 ;;
+  aa64) machine=aarch64 ;;
+esac
 case $machine in
   x86_64 | amd64 | AMD64) arch=x64 ;;
   aarch64 | arm64 | ARM64) arch=arm64 ;;

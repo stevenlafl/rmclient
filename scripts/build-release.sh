@@ -17,7 +17,8 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 case $(uname -s) in
   MINGW* | MSYS* | CYGWIN*)
     "$here/scripts/fetch-openssl-windows.sh"
-    case ${PROCESSOR_ARCHITEW6432:-$PROCESSOR_ARCHITECTURE} in ARM64) triplet=arm64-windows ;; *) triplet=x64-windows ;; esac
+    # Rust's host, as fetch-openssl-windows.sh picks it.
+    case $(rustc -vV | sed -n 's/^host: //p') in aarch64-*) triplet=arm64-windows ;; *) triplet=x64-windows ;; esac
     root="$here/vendor/openssl/$triplet"
     export OPENSSL_ROOT_DIR RUSTFLAGS
     OPENSSL_ROOT_DIR=$(cygpath -w "$root")

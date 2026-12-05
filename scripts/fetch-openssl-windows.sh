@@ -24,11 +24,13 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 tag=2026.10.16
 out="$here/vendor/openssl"
-# The machine's own architecture, also from an x64 shell under emulation on ARM.
-case ${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-}} in
-  ARM64) arch=arm64 ;;
-  AMD64) arch=x64 ;;
-  *) echo "unsupported Windows architecture ${PROCESSOR_ARCHITECTURE:-?}" >&2; exit 1 ;;
+# The architecture Rust builds for here (its host). Not PROCESSOR_ARCHITECTURE: Git Bash on
+# Windows on ARM is x64 under emulation, which is told AMD64.
+host=$(rustc -vV | sed -n 's/^host: //p')
+case $host in
+  aarch64-pc-windows-msvc) arch=arm64 ;;
+  x86_64-pc-windows-msvc) arch=x64 ;;
+  *) echo "unsupported Rust host $host" >&2; exit 1 ;;
 esac
 triplet=$arch-windows
 dlls=("$out/$triplet/bin/libssl-3-$arch.dll" "$out/$triplet/bin/libcrypto-3-$arch.dll")
