@@ -1783,6 +1783,75 @@ async fn a_402_marks_the_entry_inactive() {
     }
 }
 
+/// A 402 on an entry schema while the server tree is built (onEntrySchemaFailed ->
+/// onNetworkJobFailed case 0xb, docs/traces/inactive.md 3.7): the run goes on, the other
+/// entries sync, and that entry is rolled back and marked INACTIVE. A local edit to it then
+/// leaves the root as the server's line. Limited keeps it out of later runs; Full clears the
+/// mark, and the next run downloads the server's change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_402_on_an_entry_schema_marks_it_inactive() {
+    for scopes in ["sync:fox", "sync:tortoise"] {
+        let cfg = rmbench::Config { scopes: scopes.into(), ..Default::default() };
+        let addr = rmbench::spawn("127.0.0.1:0", cfg).await.unwrap();
+        let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+        let mut tablet_api = paired(&base, "SERIAL-S", "remarkable").await;
+        let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+        let desk = paired(&base, "desk-s", "desktop-windows").await;
+        let user = desk.user.as_ref().unwrap().user_id();
+        let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("inactive-schema-{scopes}-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
+        let (locked, other) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222");
+        let mut docs = BTreeMap::new();
+        for (id, name) in [(locked, "Locked"), (other, "Other")] {
+            docs.insert(id.to_owned(), vec![(format!("{id}.content"), br#"{"fileType":"notebook"}"#.to_vec()), (format!("{id}.metadata"), meta(name, "DocumentType", ""))]);
+        }
+        w.publish(&docs).await;
+        a.run(&user).await.unwrap();
+        // The tablet changes both; the locked one's new schema answers 402.
+        for id in [locked, other] {
+            docs.get_mut(id).unwrap().push((format!("{id}/p1.rm"), format!("page of {id}").into_bytes()));
+        }
+        w.publish(&docs).await;
+        let mut files: Vec<&(String, Vec<u8>)> = docs[locked].iter().collect();
+        files.sort_by(|x, y| x.0.cmp(&y.0));
+        let mut h = Sha256::new();
+        for (_, body) in files {
+            h.update(Sha256::digest(body));
+        }
+        let schema_hash = hex::encode(h.finalize());
+        let c = reqwest::Client::new();
+        c.post(base.join("/bench/v1/sync/fault").unwrap()).json(&json!({"path": format!("/sync/v3/files/{schema_hash}"), "status": 402})).send().await.unwrap();
+        let out = a.run(&user).await.expect("a 402 on a schema does not fail the run");
+        assert!(a.library.join(format!("{other}/p1.rm")).exists(), "{scopes}: the other entry syncs");
+        assert!(!a.library.join(format!("{locked}/p1.rm")).exists(), "{scopes}: nothing of the 402 entry comes down");
+        let tree: Value = serde_json::from_slice(&std::fs::read(&a.tree_file).unwrap()).unwrap();
+        if scopes == "sync:fox" {
+            assert_eq!(out.inactive, [locked], "Limited: listed as inactive");
+            assert_eq!(tree["entries"][locked]["inactive"], true);
+            // Still inactive: rolled back again with the schema readable, nothing downloaded.
+            let next = a.run(&user).await.unwrap();
+            assert_eq!(next.inactive, [locked]);
+            assert!(!a.library.join(format!("{locked}/p1.rm")).exists(), "Limited: an inactive entry stays rolled back");
+            // A local edit to the other entry goes up with the 402 entry's server line kept.
+            std::fs::write(a.library.join(format!("{other}/p1.rm")), b"edited").unwrap();
+            a.run(&user).await.unwrap();
+            let root = c.get(base.join("/sync/v4/root").unwrap()).bearer_auth(w.token.clone()).send().await.unwrap().json::<Value>().await.unwrap();
+            let index = c.get(base.join(&format!("/sync/v3/files/{}", root["hash"].as_str().unwrap())).unwrap()).bearer_auth(w.token.clone()).send().await.unwrap().text().await.unwrap();
+            let line = index.lines().find(|l| l.contains(locked)).unwrap().to_owned();
+            assert!(line.starts_with(&schema_hash), "the server's hash stays: {line}");
+            let size: usize = docs[locked].iter().map(|f| f.1.len()).sum();
+            assert_eq!(line.split(':').skip(3).collect::<Vec<_>>(), ["3".to_owned(), size.to_string()], "the server's count and size stay: {line}");
+        } else {
+            assert!(out.inactive.is_empty(), "Full: the mark is cleared before the tree is saved");
+            assert!(tree["entries"][locked].get("inactive").is_none());
+            a.run(&user).await.unwrap();
+            assert!(a.library.join(format!("{locked}/p1.rm")).exists(), "Full: the next run downloads it");
+        }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+}
+
 /// The token stored at startup builds the sync helper before XoApp+0x188 is set, so the app
 /// requests no sync until the notifications connect; a login requests a full sync at once.
 #[tokio::test]
