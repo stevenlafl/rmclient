@@ -1277,8 +1277,8 @@ impl Library {
                             {
                                 super::covers::paint(ui, cover, &t);
                             }
-                            if doc.is_some_and(|d| self.covers.borrow().load_error(d)) {
-                                super::covers::error_overlay(ui, cover);
+                            if let Some(t) = doc.and_then(|d| self.covers.borrow().load_error(d)) {
+                                super::covers::error_overlay(ui, cover, t);
                             }
                             let edge = if picked { egui::Stroke::new(3.0, pal().dark) } else { egui::Stroke::new(1.0, pal().gray3) };
                             p_.rect_stroke(cover, 2.0, edge, egui::StrokeKind::Inside);
@@ -1761,7 +1761,7 @@ impl Library {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool, cover_tex: Option<&egui::TextureHandle>, unviewable: bool, inactive: bool, status: TileStatus) {
+fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool, cover_tex: Option<&egui::TextureHandle>, unviewable: Option<crate::docload::LoadErrorType>, inactive: bool, status: TileStatus) {
     let p = ui.painter();
     let cover = egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.bottom() - BOTTOM));
     if hovered {
@@ -1771,8 +1771,8 @@ fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovere
     if let Some(t) = cover_tex {
         super::covers::paint(ui, cover, t);
     }
-    if unviewable {
-        super::covers::error_overlay(ui, cover);
+    if let Some(t) = unviewable {
+        super::covers::error_overlay(ui, cover, t);
     }
     if e.locked_by_password {
         padlock(ui, cover.center());

@@ -543,10 +543,18 @@ pub fn load_entry_writes(dir: &Path) {
                     log::error!("failed to create content metadata: {e:#}");
                 }
             }
-            // loadAuxiliaryData's legacy notebook step (formats.md row 10): a `<id>.lines`
-            // becomes `<id>/<n>.rm` pages, or `convertLegacyFailed` is set; a failure now or
-            // before is setLoadError(1) (FUN_140667ed0).
-            if crate::lines_legacy::convert_notebook(dir, &id) == crate::lines_legacy::NotebookConversion::Failed {
+            // loadAuxiliaryData (Document.c:471-541), in its order: a format version above 2
+            // (setLoadError(2)) ends the load and an archived document (setLoadError(4)) skips
+            // the rest, both set by load_error_checks at every entry load; otherwise the legacy
+            // notebook step (formats.md row 10): a `<id>.lines` becomes `<id>/<n>.rm` pages, or
+            // `convertLegacyFailed` is set; a failure now or before is setLoadError(1)
+            // (FUN_140667ed0).
+            let content = std::fs::read(&cp).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).unwrap_or_default();
+            let newer = crate::docload::format_version_error(&content).is_some();
+            if newer {
+                log::warn!("{id}: format version {} is newer than {}", crate::docload::format_version(&content), crate::docload::SUPPORTED_FORMAT_VERSION);
+            }
+            if !newer && !crate::thumbs::archived(dir, &id) && crate::lines_legacy::convert_notebook(dir, &id) == crate::lines_legacy::NotebookConversion::Failed {
                 crate::docload::set_load_error(dir, &id, Some(crate::docload::LoadErrorType::LegacyLinesConversionFailed));
             }
         }
@@ -626,12 +634,43 @@ pub fn load(dir: &Path) -> Vec<Entry> {
                 e.cover_page_number = c.get("coverPageNumber").map_or(-1, qt_to_int_or_minus1);
                 e.current_page = current_page(&c, e.last_opened_page);
                 e.locked_by_password = c.get("lockedByPassword").is_some();
+                if e.kind == Kind::Document {
+                    load_error_checks(dir, id, &c);
+                }
                 out.push(e)
             }
             None => log::warn!("cannot read {name}"),
         }
     }
     out
+}
+
+/// loadAuxiliaryData's first two tests (Document.c:471-480 and FUN_140669d10) on every load of
+/// an entry, so a document a sync brings in or updates gets them too (the app's loadEntry and
+/// updateFromDisk run loadAuxiliaryData, inferred for both): a format version above 2 is
+/// UnsupportedFormatVersion; otherwise setArchived(`<id>.cloudarchive` exists, FUN_140666910)
+/// sets CloudArchive when it turns on and clears it when it turns off. An UnsupportedFormatVersion
+/// whose `.content` is now readable is cleared (inferred: the app's next load would not set it
+/// and nothing else clears it but loadingSucceeded). Other errors are left alone.
+fn load_error_checks(dir: &Path, id: &str, content: &Value) {
+    use crate::docload::{LoadErrorType as T, format_version_error, load_error, set_load_error};
+    let cur = load_error(dir, id);
+    if let Some(t) = format_version_error(content) {
+        set_load_error(dir, id, Some(t));
+        return;
+    }
+    let cur = if cur == Some(T::UnsupportedFormatVersion) {
+        set_load_error(dir, id, None);
+        None
+    } else {
+        cur
+    };
+    let archived = crate::thumbs::archived(dir, id);
+    if archived && cur.is_none() {
+        set_load_error(dir, id, Some(T::CloudArchive));
+    } else if !archived && cur == Some(T::CloudArchive) {
+        set_load_error(dir, id, None);
+    }
 }
 
 /// LibraryView.Filter bits (library.md 2.3).

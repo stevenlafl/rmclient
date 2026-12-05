@@ -62,7 +62,7 @@ pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
     // above 0xf: ensureDocumentRendererAvailable with NotIfPreviouslyFailed, 0x14056715a); with
     // none it logs "no document renderer!" and draws nothing, cover included. A failed
     // initialize is one of those: it also sets load error 15 (docload::ensure).
-    if let Err(e) = crate::docload::ensure(&doc.dir, &doc.id, doc.is_epub, crate::docload::LoadType::NotIfPreviouslyFailed) {
+    if let Err(e) = crate::docload::ensure(&doc.dir, &doc.id, doc.file_type(), doc.password.as_deref(), crate::docload::LoadType::NotIfPreviouslyFailed) {
         anyhow::bail!("no document renderer! ({e})");
     }
     // A PDF's renderer is a PdfRenderer whose initialize fails when pdfium cannot load the file

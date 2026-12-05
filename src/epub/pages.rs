@@ -166,7 +166,7 @@ pub fn render_into(dir: &Path, id: &str, n: i32, size: (u32, u32), offset: (f64,
     let r = match get() {
         Some(r) => r,
         None => {
-            crate::docload::ensure(dir, id, true, crate::docload::LoadType::NotIfPreviouslyFailed)?;
+            crate::docload::ensure(dir, id, crate::library::FileType::Ebook, None, crate::docload::LoadType::NotIfPreviouslyFailed)?;
             get().ok_or_else(|| anyhow!("no document renderer!"))?
         }
     };

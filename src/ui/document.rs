@@ -173,7 +173,7 @@ impl DocumentView {
         // 0x140457d9b), loadDocument(Unconditional). It passes a crash marker and a recorded
         // load error, so opening is how the user gets a PotentiallyUnstable book back. A failed
         // initialize shows on the page (the viewer's page render meets it again).
-        if let Err(e) = crate::docload::ensure(dir, id, doc.is_epub, crate::docload::LoadType::Unconditional) {
+        if let Err(e) = crate::docload::ensure(dir, id, doc.file_type(), doc.password.as_deref(), crate::docload::LoadType::Unconditional) {
             log::debug!("renderer of {id}: {e:#}");
         }
         let mut v = DocumentView {

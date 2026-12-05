@@ -13,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
+use crate::library::FileType;
+
 /// DocumentWorker::DocumentLoadType.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadType {
@@ -20,9 +22,9 @@ pub enum LoadType {
     NotIfPreviouslyFailed = 1,
 }
 
-/// DocumentIO::LoadErrorType (meta 0x140c98ce0). rmclient records LegacyLinesConversionFailed
-/// (library::load_entry_writes), PotentiallyUnstable and
-/// Unspecified (an EPUB renderer's failed initialize).
+/// DocumentIO::LoadErrorType (meta 0x140c98ce0). rmclient records LegacyLinesConversionFailed,
+/// UnsupportedFormatVersion and CloudArchive (library::load_entry_writes), PotentiallyUnstable,
+/// and Unspecified and MissingPdf (a renderer's failed initialize).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadErrorType {
     LegacyLinesConversionFailed = 1,
@@ -46,6 +48,31 @@ impl LoadErrorType {
     }
 }
 
+/// The highest `.content` formatVersion this build reads (FUN_1406cdad0 returns 2).
+pub const SUPPORTED_FORMAT_VERSION: i64 = 2;
+
+/// The document's format version as the content reader takes it (FUN_1406cefc0, document
+/// +0x254): `formatVersion` through QJsonValue::toInt(0), so only a number with an integral
+/// value in int range counts, raised to at least 1; with no key, 1 (FUN_1406cf2b0).
+pub fn format_version(content: &serde_json::Value) -> i64 {
+    match content.get("formatVersion") {
+        None => 1,
+        Some(v) => {
+            let n = v.as_f64().filter(|f| f.fract() == 0.0 && *f >= f64::from(i32::MIN) && *f <= f64::from(i32::MAX)).map_or(0, |f| f as i64);
+            n.max(1)
+        }
+    }
+}
+
+/// Document::loadAuxiliaryData's first test after the required files (Document.c:471-480,
+/// FUN_140661180 region): a format version above SUPPORTED_FORMAT_VERSION is setLoadError(2)
+/// UnsupportedFormatVersion, and the load stops there (no archive check, no legacy notebook
+/// conversion). Its other branch, a version below 1 (setLoadError(15)), cannot come from the
+/// reader, which raises every value to 1.
+pub fn format_version_error(content: &serde_json::Value) -> Option<LoadErrorType> {
+    (format_version(content) > SUPPORTED_FORMAT_VERSION).then_some(LoadErrorType::UnsupportedFormatVersion)
+}
+
 /// Why ensure gave no renderer.
 #[derive(Debug)]
 pub enum Failure {
@@ -54,6 +81,9 @@ pub enum Failure {
     PreviouslyFailed,
     /// This load emitted documentError(type); the document now carries it.
     Error(LoadErrorType),
+    /// The PDF needs a password this load did not have: the renderer's invalidPassword flag
+    /// skips the error report, so nothing is recorded (pdf-password.md 2).
+    InvalidPassword,
 }
 
 impl std::fmt::Display for Failure {
@@ -61,6 +91,7 @@ impl std::fmt::Display for Failure {
         match self {
             Failure::PreviouslyFailed => write!(f, "no document renderer: the document failed to load before"),
             Failure::Error(t) => write!(f, "no document renderer: load error {t:?}"),
+            Failure::InvalidPassword => write!(f, "no document renderer: incorrect password"),
         }
     }
 }
@@ -134,27 +165,42 @@ pub fn guard<T>(dir: &Path, id: &str, load: LoadType, init: impl FnOnce() -> T) 
     Ok(r)
 }
 
-/// ensureDocumentRendererAvailable for document `id`: Ok when the document has a renderer
-/// after it. Only an EPUB does anything here; the other types' renderers have no guard and
-/// rmclient opens them where they draw. For an EPUB, in the app's order:
+/// ensureDocumentRendererAvailable for document `id` of type `ft` (the worker's fileType):
+/// Ok when the document has a renderer after it. A notebook's NotebookBackgroundRenderer has
+/// nothing that can fail, so for a notebook only the failed-flag test applies. Renderers are
+/// kept for the process (PDF_READY, epub::pages), where the app's die with the worker (APPROX:
+/// a PDF whose file goes after its first load in a run gets no error 3). In the app's order:
 /// - a renderer already made: Ok, and an Unconditional load emits loadingSucceeded, which
 ///   clears the load error;
 /// - a document that failed before, on a NotIfPreviouslyFailed load: PreviouslyFailed;
-/// - otherwise the guard, around the PdfRenderer's initialize when `<id>.pdf` exists (the
+/// - an EPUB: the guard, around the PdfRenderer's initialize when `<id>.pdf` exists (the
 ///   check at 0x14056071c) and the EPubRenderer's otherwise. A refused load sets error 5
-///   (failed flag, errorOccurred, documentError(PotentiallyUnstable), 0x140560671); a
-///   successful one clears the load error;
-/// - an initialize that fails sets error 15 the same way (0x14056113d-0x140561232: the renderer
-///   is dropped, the failed flag set, errorOccurred, then documentError(Unspecified); the
-///   MissingPdf (3) branch there needs fileType "pdf", and the invalid-password flag is a PDF's),
-///   so NotIfPreviouslyFailed loads are refused until an Unconditional load succeeds. The
-///   renderer's cancel flag, which skips all of it, is never set on this path in rmclient.
-pub fn ensure(dir: &Path, id: &str, epub: bool, load: LoadType) -> Result<(), Failure> {
-    if !epub {
+///   (failed flag, errorOccurred, documentError(PotentiallyUnstable), 0x140560671);
+/// - a PDF: the PdfRenderer's initialize (pdfium on `<id>.pdf` with `password`, the
+///   renderer's +0x70), with no guard;
+/// - a successful initialize clears the load error. One that fails on the password sets the
+///   renderer's invalidPassword flag, which skips the error report (0x140561145): InvalidPassword,
+///   nothing recorded. Any other failure drops the renderer, sets the failed flag and emits
+///   errorOccurred, then documentError (0x14056113d-0x140561232): MissingPdf (3) when the
+///   fileType is "pdf" and `<id>.pdf` does not exist, else Unspecified (15). So
+///   NotIfPreviouslyFailed loads are refused until an Unconditional load succeeds. The
+///   renderer's cancel flag, which skips the report, is never set on this path in rmclient.
+pub fn ensure(dir: &Path, id: &str, ft: FileType, password: Option<&str>, load: LoadType) -> Result<(), Failure> {
+    let epub = ft == FileType::Ebook;
+    if !epub && ft != FileType::Pdf {
+        // The failed-flag test (0x14056018e) comes before the renderer is chosen, so a
+        // notebook with a load error (1, 2 or 4 from the entry load) is refused too; an
+        // Unconditional load makes the renderer and clears the error.
+        if load == LoadType::NotIfPreviouslyFailed && load_error(dir, id).is_some() {
+            return Err(Failure::PreviouslyFailed);
+        }
+        if load == LoadType::Unconditional {
+            set_load_error(dir, id, None);
+        }
         return Ok(());
     }
     let pdf = pdf_path(dir, id, "");
-    let by_pdf = pdf.is_file();
+    let by_pdf = !epub || pdf.is_file();
     let made = || if by_pdf { PDF_READY.lock().unwrap_or_else(|e| e.into_inner()).contains(&key(dir, id)) } else { crate::epub::pages::has_renderer(dir, id) };
     let ready = || {
         if load == LoadType::Unconditional {
@@ -176,28 +222,41 @@ pub fn ensure(dir: &Path, id: &str, epub: bool, load: LoadType) -> Result<(), Fa
     }
     let init = || -> anyhow::Result<()> {
         if by_pdf {
-            log::debug!("Creating PDF renderer for EPUB document");
+            if epub {
+                log::debug!("Creating PDF renderer for EPUB document");
+            }
             let bytes = std::fs::read(&pdf)?;
-            crate::pdf::import_info(&bytes, None)?;
+            if let Err(e) = crate::pdf::import_info(&bytes, password) {
+                return Err(if crate::pdf::is_password_error(&e) { anyhow::Error::new(Failure::InvalidPassword) } else { e });
+            }
             PDF_READY.lock().unwrap_or_else(|e| e.into_inner()).insert(key(dir, id));
             Ok(())
         } else {
             crate::epub::pages::initialize(dir, id)
         }
     };
-    match guard(dir, id, load, init) {
-        Err(t) => {
-            set_load_error(dir, id, Some(t));
-            Err(Failure::Error(t))
+    let r = if epub {
+        match guard(dir, id, load, init) {
+            Err(t) => {
+                set_load_error(dir, id, Some(t));
+                return Err(Failure::Error(t));
+            }
+            Ok(r) => r,
         }
-        Ok(Ok(())) => {
+    } else {
+        init()
+    };
+    match r {
+        Ok(()) => {
             set_load_error(dir, id, None);
             Ok(())
         }
-        Ok(Err(e)) => {
+        Err(e) if matches!(e.downcast_ref::<Failure>(), Some(Failure::InvalidPassword)) => Err(Failure::InvalidPassword),
+        Err(e) => {
             log::warn!("document renderer initialize failed for {id}: {e:#}");
-            set_load_error(dir, id, Some(LoadErrorType::Unspecified));
-            Err(Failure::Error(LoadErrorType::Unspecified))
+            let t = if ft == FileType::Pdf && !pdf.exists() { LoadErrorType::MissingPdf } else { LoadErrorType::Unspecified };
+            set_load_error(dir, id, Some(t));
+            Err(Failure::Error(t))
         }
     }
 }
@@ -241,21 +300,22 @@ mod tests {
         assert_eq!(guard(&d, "m", LoadType::NotIfPreviouslyFailed, || ran = true), Err(LoadErrorType::PotentiallyUnstable));
         assert!(!ran && marker.exists());
 
-        assert!(matches!(ensure(&d, "m", true, LoadType::NotIfPreviouslyFailed), Err(Failure::Error(LoadErrorType::PotentiallyUnstable))));
+        assert!(matches!(ensure(&d, "m", FileType::Ebook, None, LoadType::NotIfPreviouslyFailed), Err(Failure::Error(LoadErrorType::PotentiallyUnstable))));
         assert!(marker.exists());
         assert_eq!(load_error(&d, "m"), Some(LoadErrorType::PotentiallyUnstable));
-        assert!(matches!(ensure(&d, "m", true, LoadType::NotIfPreviouslyFailed), Err(Failure::PreviouslyFailed)));
-        // A PDF and a notebook have no guard.
-        assert!(ensure(&d, "m", false, LoadType::NotIfPreviouslyFailed).is_ok());
+        assert!(matches!(ensure(&d, "m", FileType::Ebook, None, LoadType::NotIfPreviouslyFailed), Err(Failure::PreviouslyFailed)));
+        // A notebook has no guard and nothing to fail, but the failed-flag test comes first.
+        assert!(ensure(&d, "nb", FileType::Notebook, None, LoadType::NotIfPreviouslyFailed).is_ok());
+        assert!(matches!(ensure(&d, "m", FileType::Notebook, None, LoadType::NotIfPreviouslyFailed), Err(Failure::PreviouslyFailed)));
 
         // The force-open: the view's Unconditional load. With `<id>.pdf` the PdfRenderer is
         // made, the marker goes and the error clears.
         std::fs::write(d.join("m.pdf"), crate::pdf::tests::square_pdf()).unwrap();
-        ensure(&d, "m", true, LoadType::Unconditional).unwrap();
+        ensure(&d, "m", FileType::Ebook, None, LoadType::Unconditional).unwrap();
         assert!(!marker.exists());
         assert_eq!(load_error(&d, "m"), None);
         // The renderer exists now: every load type gets it.
-        ensure(&d, "m", true, LoadType::NotIfPreviouslyFailed).unwrap();
+        ensure(&d, "m", FileType::Ebook, None, LoadType::NotIfPreviouslyFailed).unwrap();
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -279,6 +339,36 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
+    /// A PDF document's PdfRenderer initialize (0x14056113d-0x140561232): a missing `<id>.pdf`
+    /// is MissingPdf, an unreadable one Unspecified, and a locked one without its password
+    /// records nothing (invalidPassword). No crash marker is written for a PDF. An
+    /// Unconditional load that succeeds clears the error; the renderer is then kept.
+    #[test]
+    fn a_pdfs_failed_initialize_is_missing_pdf_or_unspecified() {
+        crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        let d = tempdir("pdfinit");
+        let pdf = FileType::Pdf;
+        let r = ensure(&d, "gone", pdf, None, LoadType::NotIfPreviouslyFailed);
+        assert!(matches!(r, Err(Failure::Error(LoadErrorType::MissingPdf))), "{r:?}");
+        assert_eq!(load_error(&d, "gone"), Some(LoadErrorType::MissingPdf));
+        assert!(matches!(ensure(&d, "gone", pdf, None, LoadType::NotIfPreviouslyFailed), Err(Failure::PreviouslyFailed)));
+        assert!(!d.join("gone.pdf.temp").exists());
+
+        std::fs::write(d.join("bad.pdf"), b"%PDF").unwrap();
+        let r = ensure(&d, "bad", pdf, None, LoadType::NotIfPreviouslyFailed);
+        assert!(matches!(r, Err(Failure::Error(LoadErrorType::Unspecified))), "{r:?}");
+        std::fs::write(d.join("bad.pdf"), crate::pdf::tests::square_pdf()).unwrap();
+        ensure(&d, "bad", pdf, None, LoadType::Unconditional).unwrap();
+        assert_eq!(load_error(&d, "bad"), None);
+        ensure(&d, "bad", pdf, None, LoadType::NotIfPreviouslyFailed).unwrap();
+
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pdf/locked-secret.pdf"), d.join("lock.pdf")).unwrap();
+        assert!(matches!(ensure(&d, "lock", pdf, None, LoadType::NotIfPreviouslyFailed), Err(Failure::InvalidPassword)));
+        assert_eq!(load_error(&d, "lock"), None);
+        ensure(&d, "lock", pdf, Some("secret"), LoadType::Unconditional).unwrap();
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     /// A normal open of an EPUB document leaves no marker: a NotIfPreviouslyFailed load with
     /// nothing left over makes the renderer (here the PdfRenderer for `<id>.pdf`) and cleans
     /// up. A failing initialize (no book to read) also leaves none, and records error 15, which
@@ -287,19 +377,19 @@ mod tests {
     fn a_normal_open_leaves_no_marker() {
         let d = tempdir("normal");
         std::fs::write(d.join("n.pdf"), crate::pdf::tests::square_pdf()).unwrap();
-        ensure(&d, "n", true, LoadType::NotIfPreviouslyFailed).unwrap();
+        ensure(&d, "n", FileType::Ebook, None, LoadType::NotIfPreviouslyFailed).unwrap();
         assert!(!d.join("n.pdf.temp").exists());
         assert_eq!(load_error(&d, "n"), None);
-        let r = ensure(&d, "x", true, LoadType::NotIfPreviouslyFailed);
+        let r = ensure(&d, "x", FileType::Ebook, None, LoadType::NotIfPreviouslyFailed);
         assert!(matches!(r, Err(Failure::Error(LoadErrorType::Unspecified))), "{r:?}");
         assert!(!d.join("x.pdf.temp").exists());
         assert_eq!(load_error(&d, "x"), Some(LoadErrorType::Unspecified));
-        assert!(matches!(ensure(&d, "x", true, LoadType::NotIfPreviouslyFailed), Err(Failure::PreviouslyFailed)));
+        assert!(matches!(ensure(&d, "x", FileType::Ebook, None, LoadType::NotIfPreviouslyFailed), Err(Failure::PreviouslyFailed)));
         // An Unconditional load runs initialize again: failing, the error stays.
-        assert!(matches!(ensure(&d, "x", true, LoadType::Unconditional), Err(Failure::Error(LoadErrorType::Unspecified))));
+        assert!(matches!(ensure(&d, "x", FileType::Ebook, None, LoadType::Unconditional), Err(Failure::Error(LoadErrorType::Unspecified))));
         // Once the book can be read, an Unconditional load succeeds and clears it.
         std::fs::write(d.join("x.pdf"), crate::pdf::tests::square_pdf()).unwrap();
-        ensure(&d, "x", true, LoadType::Unconditional).unwrap();
+        ensure(&d, "x", FileType::Ebook, None, LoadType::Unconditional).unwrap();
         assert_eq!(load_error(&d, "x"), None);
         std::fs::remove_dir_all(&d).ok();
     }
