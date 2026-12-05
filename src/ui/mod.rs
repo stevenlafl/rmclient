@@ -2098,8 +2098,14 @@ impl App {
         if self.document.as_ref().is_none_or(|d| d.id != id) {
             return;
         }
-        let paper = explicit_paper_size();
         let held = self.document.as_ref().map(|d| d.doc.pending.clone()).unwrap_or_default();
+        // UX-FIX(FUN_140490510, docs/traces/handwriting.md 6): the app passes explicitPaperSize,
+        // invalid for a page opened from disk, so the converted page is an unstamped
+        // 1404 x 1872, which a Paper Pro Move shows scaled down with scrollbars (seen
+        // 2026-12-04); rmclient takes the size of the last converted page, as addNoteAction's
+        // paperSizeFromPage does, so every page written is one the app writes.
+        let from = new_page.saturating_sub(1);
+        let paper = self.lib_page_paper(&id, from, &held).unwrap_or_else(explicit_paper_size);
         if let Some(added) = self.page_op("addPage", |lib| crate::pageedit::add_converted(lib, &id, new_page, paper, &blocks, &held)) {
             // applyFormattedText writes into the new page's scene in memory; the store set
             // writes it with the text (root-text-edit.md 4.3).
@@ -2138,7 +2144,13 @@ impl App {
         let Some(d) = self.document.as_ref() else { return };
         let (id, pos) = (d.id.clone(), d.current + 1);
         let held = d.doc.pending.clone();
-        let paper = explicit_paper_size();
+        // UX-FIX(FUN_140490510, docs/traces/page-edits.md 3.1.1): the app passes
+        // explicitPaperSize, invalid for a page opened from disk, so its new page is an
+        // unstamped 1404 x 1872 whatever the current page's size, which a Paper Pro Move shows
+        // scaled down with scrollbars (seen 2026-12-04); rmclient takes the current page's size,
+        // as the page overview's addNoteAction does (paperSizeFromPage), so every page written
+        // is one the app writes.
+        let paper = self.lib_page_paper(&id, pos - 1, &held).unwrap_or_else(explicit_paper_size);
         let Some(added) = self.page_op("addPage", |lib| crate::pageedit::add_sized(lib, &id, pos, paper, &held)) else { return };
         let (cur, now) = (added.current, ctx.input(|i| i.time));
         // doAddPage keeps the new scene in memory and marks the page dirty (page-edits-open.md B).
@@ -2287,6 +2299,12 @@ impl App {
             self.library.covers.get_mut().forget(&d.id);
         }
         out
+    }
+
+    /// Page `index`'s paper size in document `id`, held scenes first (pageedit::page_paper).
+    fn lib_page_paper(&self, id: &str, index: usize, held: &crate::pageedit::Held) -> Option<(u32, u32)> {
+        let dir = self.library_dir.as_deref()?;
+        crate::pageedit::page_paper(&crate::pageedit::Library { dir, author: self.author }, id, index, held)
     }
 
     /// The deferred thumbnail set, emptied, as page indexes of the open document.
@@ -3718,6 +3736,41 @@ mod tests {
     /// on it, its scene held for the store set; the add's own store requests one upload, the
     /// store timer writes the `.rm`, and shutdown stores a page still held. Without clientEdit
     /// nothing happens, and the library's naming dialog never opens.
+    #[test]
+    fn the_document_views_add_page_takes_the_current_pages_size() {
+        // UX-FIX(FUN_140490510): the app's + adds an unstamped 1404 x 1872 page to a Paper Pro
+        // Move notebook, which the tablet shows scaled down; rmclient copies the current page.
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d5";
+        const MOVE: (u32, u32) = (954, 1696);
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-viewadd-size-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 2, "pages": ["A", "B"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{D}.pagedata")), "Blank\nBlank\n").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        std::fs::write(dir.join(D).join("A.rm"), crate::pageedit::blank_page_sized(&app.author, "Layer 1", MOVE)).unwrap();
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        app.run(&ctx, A::CreateNew);
+        let d = app.document.as_ref().unwrap();
+        let new = d.doc.pages[1].0.clone();
+        let f = crate::lines::File::read(&d.doc.pending[&new]).unwrap();
+        assert_eq!(crate::scene::Scene::from_file(&f).paper(), (MOVE.0 as f64, MOVE.1 as f64), "the current page's size");
+        // The next add copies the new page, held in memory and not stored yet.
+        app.run(&ctx, A::CreateNew);
+        let d = app.document.as_ref().unwrap();
+        let (second, third) = (d.doc.pages[2].0.clone(), d.doc.pages[1].0.clone());
+        assert_eq!(third, new);
+        let f = crate::lines::File::read(&d.doc.pending[&second]).unwrap();
+        assert_eq!(crate::scene::Scene::from_file(&f).paper(), (MOVE.0 as f64, MOVE.1 as f64), "a held page counts");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn the_document_views_add_page_inserts_after_the_current_page() {
         const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d4";

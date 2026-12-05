@@ -159,7 +159,7 @@ fn scene_bytes(folder: &Path, page: &str, held: &Held) -> Option<Vec<u8>> {
 }
 
 /// The paper size of page `index`'s scene, rounded as the SceneInfo writer rounds it.
-fn page_paper(lib: &Library, id: &str, index: usize, held: &Held) -> Option<(u32, u32)> {
+pub fn page_paper(lib: &Library, id: &str, index: usize, held: &Held) -> Option<(u32, u32)> {
     let d = Open::new(lib, id).ok()?;
     let page = d.edit.live().get(index)?.to_string();
     let bytes = scene_bytes(&d.folder(lib), &page, held)?;
