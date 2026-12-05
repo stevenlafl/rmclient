@@ -1709,6 +1709,56 @@ impl DocumentView {
         self.place_picture(pic, pos)
     }
 
+    /// pasteClipboardContent with a picture alone in text mode (FUN_140444c30 ->
+    /// insertImageAsSceneItem, slot 121, FUN_1404420e0; images.md 5.1): the insert position
+    /// (FUN_1404428b0: the cursor, or the selection's start once the selection is removed as
+    /// its own step), the picture stored as the page's resource, then the scene's item and the
+    /// room in the text as one undo step (FUN_140951040's mark and fold). Text mode stays on
+    /// and nothing is selected. The app does nothing more without a root text, and logs
+    /// "failed to persist image resource: {}" when the store fails. Inferred: the cursor
+    /// stays at the insert position (nothing in the closure moves it).
+    pub fn insert_picture_in_text(&mut self, pic: &crate::images::place::Picture, now: f64, out: &mut Vec<Out>) -> bool {
+        if !self.text.active || !self.text_editor() || !self.text.ed.as_ref().is_some_and(|e| e.has_root()) {
+            return false;
+        }
+        if crate::text::paragraph_pitch().is_none() {
+            // APPROX: without the app's fonts there is no layout to measure the room with;
+            // placed as outside text mode.
+            log::warn!("no text layout without the app's fonts: picture placed as outside text mode");
+            return self.paste_picture(pic, None);
+        }
+        let (pos, e) = self.text.image_insert_pos(now);
+        self.text_edited(e, now, out);
+        self.reclaim_text();
+        let (library, doc) = (self.doc.dir.clone(), self.id.clone());
+        let Some(ed) = self.editor() else { return false };
+        let Some(layer) = ed.scene.current_layer() else { return false };
+        let p = match crate::images::place::persist(&library, &doc, &ed.page, pic) {
+            Ok(p) => p,
+            Err(err) => {
+                log::warn!("failed to persist image resource: {err:#}");
+                self.text_editor();
+                return false;
+            }
+        };
+        let Some((acts, add)) = ed.scene.insert_image_in_text(layer, &p, pos) else {
+            self.text_editor();
+            return false;
+        };
+        let m = ed.stack.mark();
+        for a in acts {
+            ed.stack.push(Box::new(crate::sceneedit::TextEdit::new(a)), &mut ed.scene);
+        }
+        ed.stack.push(Box::new(add), &mut ed.scene);
+        ed.stack.fold(m);
+        self.stored();
+        out.push(Out::PageEdited(self.current));
+        self.text_editor();
+        self.text.cursor = pos;
+        self.text.anchor = pos;
+        true
+    }
+
     /// imageFileDropArea.onDropped (DocumentViewport.qml 233-316): with editing on, a note
     /// page and no item selection, up to 25 .png, .jpg or .jpeg files (case ignored) are placed:
     /// selection mode on, the first centred on the drop point, each further one with its top
@@ -1795,6 +1845,11 @@ impl DocumentView {
         self.text.pushed.push(textmode::Push::Merge(crate::textedit::Action::Group(acts)));
         self.text_edited(textmode::Edit::Pushed, now, out);
         true
+    }
+
+    /// DocumentView.textMode.
+    pub fn text_mode(&self) -> bool {
+        self.text.active
     }
 
     /// sceneController.hasTextSelection.

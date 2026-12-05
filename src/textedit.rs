@@ -2178,6 +2178,68 @@ impl Editor {
         Some(Action::InlineImage { pos, id, key: key.to_owned() })
     }
 
+    /// FUN_140a4ed10, the room FUN_140951040 makes in the text for items `height` tall at
+    /// `pos` (images.md 5.1): `n` newlines measured in Paragraph lines (FUN_140930fd0), typed
+    /// at `pos` with no format state (FUN_14092fb70; one more when `pos` is the end), the new
+    /// paragraphs set to Paragraph (SceneTextParagraphFormatAction, cursor mode 2,
+    /// IndentHandling 1), and the paragraph after them given back the style `pos` had
+    /// (FUN_14092ffa0(.., 0, 1)) when it changed. Returns the actions, applied, and the y the
+    /// items' top goes to before the caller's 50 above: the middle of the gap left between the
+    /// block at `pos` (its top when `pos` starts it, else its bottom) and the block at the
+    /// returned index. None without the app's fonts (no layout).
+    pub fn make_room(&mut self, pos: usize, height: f64) -> Option<(Vec<Action>, f64)> {
+        let pitch = crate::text::paragraph_pitch()?;
+        let d = self.doc();
+        let lay = d.layout()?;
+        let len = self.len();
+        let pos = pos.min(len);
+        let (_, start, end) = d.block_at(pos);
+        let (at_start, at_end) = (pos == start, pos == end);
+        let empty_start = at_start && start == end;
+        let saved = (!at_end).then(|| self.paragraph_style_at(pos));
+        let mut n = if empty_start {
+            let (t, b) = d.block_y(&lay, pos)?;
+            ((height - (b - t)) / pitch).ceil() as i64
+        } else {
+            let n = (height / pitch).ceil() as i64;
+            if !at_start && !at_end { n + 1 } else { n }
+        };
+        n = n.max(0);
+        log::debug!("insertionIndex={pos} atBlockStart={} atBlockEnd={} blockIsEmpty={} newlines={n}", at_start as i32, at_end as i32, (start == end) as i32);
+        let n = n as usize;
+        let idx = pos + n + usize::from(at_end);
+        let count = n + usize::from(pos == len);
+        let mut acts = Vec::new();
+        if count > 0 {
+            // No format state: placed where the text there is, no range format after (inferred
+            // from FUN_14092fb70's branch without one).
+            let want = self.locate(pos).2.on();
+            acts.extend(self.insert(pos, &"\n".repeat(count), want));
+            let skip = if empty_start { 1 } else { usize::from(!at_start) };
+            let k = (n + usize::from(at_end)).saturating_sub(skip);
+            if k > 0 {
+                let s = pos + skip;
+                acts.extend(self.paragraph_action(s, s + k - 1, ParagraphStyle::PARAGRAPH, false));
+            }
+            if let Some(saved) = saved
+                && self.len() > idx
+                && self.paragraph_style_at(idx) != saved
+            {
+                acts.extend(self.paragraph_action(idx, idx, saved, false));
+            }
+        }
+        let d = self.doc();
+        let lay = d.layout()?;
+        let (t, b) = d.block_y(&lay, pos)?;
+        let y0 = if at_start { t } else { b };
+        let mut gap = d.block_y(&lay, idx)?.0 - y0 - height;
+        if gap < 0.0 {
+            log::warn!("Incorrect spacing. This is a bug");
+            gap = 0.0;
+        }
+        Some((acts, gap * 0.5 + y0))
+    }
+
     /// FUN_140aba250, a range format's undo and later redo: the markers it added are deleted
     /// ("undo format: found item to delete"), the ones it deleted are inserted again, each
     /// right after its old ID with a new tick in list order, so a deleted pair comes back as a

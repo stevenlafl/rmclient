@@ -291,6 +291,19 @@ fn old_list(code: u8) -> u32 {
 }
 
 /// The paragraph style table (FUN_140a3c480, anchors.md 5, root-text.md 3).
+/// FUN_140930fd0 for the Paragraph button's style (FUN_1408b6140): the style table's line
+/// metric for it (FUN_140a3cc30, kind 2 level 0 -> +0x20, which FUN_140a3c480 sets to
+/// FUN_140a3bfd0 on the bare format: QFontMetricsF::height of Sans 32 px) plus the block
+/// format's LineHeight (0.2 h), top margin (32 x 0.75 = 24) and bottom margin (0). None
+/// without the app's fonts.
+pub fn paragraph_pitch() -> Option<f64> {
+    fonts()?;
+    let h = PaintFont::get("reMarkableSans-Regular.ttf")?.face.height(32.0);
+    let st = style(None, h);
+    let LineHeight::Distance(d) = st.line else { return None };
+    Some(h + d + st.top)
+}
+
 fn style(p: Option<Para>, h_plain: f64) -> Style {
     let plain = Style { family: Family::Sans, weight: 400, px: 32.0, top: 24.0, line: LineHeight::Distance(0.2 * h_plain), list: None, indent: 0 };
     let text = |level: u8| match level {
@@ -981,6 +994,20 @@ impl Doc {
         let bl = lay.blocks.get(b)?;
         let (f, l) = (bl.lines.first()?, bl.lines.last()?);
         Some((x0 + MARGIN, y0 + f.top, self.text_width - 2.0 * MARGIN, l.top + l.h - f.top))
+    }
+
+    /// The top and bottom of the block holding `i` as FUN_1409339c0 gives them:
+    /// QTextDocumentLayout::blockBoundingRect (the layout's position, its lines from the first
+    /// one's top to the last one's top plus its ceiled height, leading included) moved by the
+    /// text position, its top raised by the block's top margin (0x1030) and its bottom lowered
+    /// by the bottom margin (0x1031, never set, so 0). The top margin is taken off the first
+    /// block too, which Qt lays out without it. In scene units.
+    pub fn block_y(&self, lay: &Layout, i: usize) -> Option<(f64, f64)> {
+        let (b, _, _) = self.block_at(i.min(self.units.len()));
+        let bl = lay.blocks.get(b)?;
+        let (f, l) = (bl.lines.first()?, bl.lines.last()?);
+        let y0 = self.text_pos.1;
+        Some((y0 + f.top - bl.st.top, y0 + l.top + l.step))
     }
 
     /// The inline pictures as the layout draws them (QTextLine::draw hands each object

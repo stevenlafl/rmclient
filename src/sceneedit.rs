@@ -966,6 +966,40 @@ impl PageScene {
         self.add_and_select(layer, vec![Node::image(img)], pos).context("image not added")
     }
 
+    /// insertImageAsSceneItem's scene-thread closure (FUN_14042ca90, images.md 5.1) for a
+    /// picture `persist` stored, at text position `pos`: the table entry (a tick), then
+    /// FUN_140950bd0's item: scale = min(1, root text width (+0x500, 740 when not above 0) /
+    /// picture width) (FUN_140440ce0), field 2 and the key's change ID (two ticks), rect
+    /// (-w/2, 0, w, h) at that scale, identity transform. FUN_140951040 then makes room in the
+    /// text for h + 50 + 38 (Editor::make_room) and moves the item down to the room's y + 50.
+    /// Returns the text actions and the item's add, all applied, for one undo step.
+    /// APPROX(FUN_14096ca70): the app hands the item to the anchor manager (mode 2), which
+    /// puts it in a group anchored to the text (selection.md 6, not built); rmclient appends it
+    /// to `layer` as FUN_140951040 does on a scene with no anchor manager
+    /// (SceneAddItemsActionCrdt). None without a root text or without the app's fonts.
+    pub fn insert_image_in_text(&mut self, layer: Id, p: &Persisted, pos: usize) -> Option<(Vec<crate::textedit::Action>, SwapItems)> {
+        let width = self.with_text(|t| t.doc().width)?;
+        crate::text::paragraph_pitch()?;
+        if let Err(e) = self.add_image_entry(p) {
+            log::warn!("image table not updated: {e:#}");
+            return None;
+        }
+        let width = if width > 0.0 { width } else { 740.0 };
+        let (pw, ph) = (f64::from(p.size.0), f64::from(p.size.1));
+        let scale = if pw > 0.0 { (width / pw).min(1.0) } else { 1.0 };
+        let (w, h) = (pw * scale, ph * scale);
+        let change = self.tick();
+        let key_ts = self.tick();
+        let mut img = place::Item::new(p.key, key_ts, change, p.size);
+        img.rect = [-w * 0.5, 0.0, w, h];
+        img.pic = Some(Arc::new(p.pic.clone()));
+        let mut node = Node::image(img);
+        let (acts, y) = self.with_text(|t| t.make_room(pos, h + 50.0 + 38.0))??;
+        translate(&mut node, (0.0, 50.0 + y));
+        let added = self.add_items(layer, vec![node]);
+        Some((acts, SwapItems::new("scene-add-items-crdt", vec![Swap { parent: layer, deleted: Vec::new(), inserted: added }])))
+    }
+
     /// FUN_1409af310: the items' united bounds centred on `pos` (vtable +0x48 on each), appended
     /// at the end of `layer`'s own node (FUN_1408c2ae0), one action, the new items selected.
     fn add_and_select(&mut self, layer: Id, mut items: Vec<Node>, pos: (f64, f64)) -> Option<(SwapItems, Vec<Selected>)> {

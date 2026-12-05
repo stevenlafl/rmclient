@@ -293,6 +293,17 @@ impl TextMode {
         }
     }
 
+    /// FUN_1404428b0, where insertImageAsSceneItem puts its picture: with no selection the
+    /// cursor, clamped to the text; with one, its start, after the selected text is removed
+    /// (FUN_14094cf50 -> FUN_140952fc0, its own undo step).
+    pub fn image_insert_pos(&mut self, now: f64) -> (usize, Edit) {
+        let (a, b) = self.range();
+        if a == b {
+            return (self.cursor.min(self.len()), Edit::None);
+        }
+        (a, self.remove_range(a, b, now))
+    }
+
     fn remove_range(&mut self, a: usize, b: usize, now: f64) -> Edit {
         let r = self.ed.as_mut().and_then(|e| e.remove(a, b));
         if r.is_some() {
