@@ -24,8 +24,10 @@
 # Builds first with scripts/build-release.sh <repo>, unless RMCLIENT_PREBUILT names a folder
 # holding rmclient and rm_recover already built (and on Windows the two OpenSSL DLLs and
 # OPENSSL-LICENSE, else they come from vendor/openssl). <arch> is x64 or arm64, this machine's. Then it starts each binary from the
-# packed layout (rm_recover --version, and rmclient's usage exit) to show that every library it
-# needs is found there, and on macOS lists what each links (otool -L).
+# packed layout (rm_recover --version, and rmclient's usage exit) to show that every library
+# they link is found there, loads the packed pdfium (which rmclient opens at run time, so the
+# starts do not show it) with Python's ctypes and calls FPDF_InitLibrary, and on macOS lists
+# what each links (otool -L).
 # Fails if <version> is not the version in Cargo.toml.
 set -euo pipefail
 [[ $# -eq 3 ]] || { sed -n '2,31p' "$0" >&2; exit 2; }
@@ -73,12 +75,18 @@ pdfium="$here/vendor/pdfium/$os-$arch"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 stage=$(mktemp -d)
+# Python for check's pdfium load, found before check narrows PATH on Windows (where python3 can
+# be the Store's stub).
+if [[ $os == windows ]]; then py=$(command -v python || true); else py=$(command -v python3 || true); fi
+[[ -n $py ]] || { echo "no python to load the packed pdfium" >&2; exit 1; }
 trap 'rm -rf -- "${stage:?}"' EXIT
 
 # Starts the packed binaries: rm_recover prints its version, rmclient `pair` with no code
-# prints its usage and exits 2. Both fail at once if a library is missing.
+# prints its usage and exits 2. Both fail at once if a library is missing. Then loads the packed
+# pdfium (<dir>/<pdfium file>) and initialises it; on macOS this also fails for a dylib with no
+# valid signature.
 check() {
-  local dir=$1 v
+  local dir=$1 lib=$2 v
   v=$("$dir/rm_recover$exe" --version)
   echo "packed rm_recover: $v"
   set +e
@@ -86,6 +94,9 @@ check() {
   local code=$?
   set -e
   [[ $code -eq 2 ]] || { echo "packed rmclient did not start (exit $code)" >&2; exit 1; }
+  local path="$dir/$lib"
+  [[ $os == windows ]] && path=$(cygpath -w "$path")
+  "$py" -c 'import ctypes, sys; l = ctypes.CDLL(sys.argv[1]); l.FPDF_InitLibrary(); l.FPDF_DestroyLibrary(); print("packed pdfium loads")' "$path"
 }
 
 case $os in
@@ -95,7 +106,7 @@ case $os in
     cp "$pdfium/LICENSE" "$stage/PDFIUM-LICENSE"
     cp "$here/src/recover/uuu/NOTICE" "$stage/NOTICE"
     chmod 755 "$stage/rmclient" "$stage/rm_recover"
-    check "$stage"
+    check "$stage" libpdfium.so
     tar -czf "$out/$name" -C "$stage" rmclient rm_recover PDFIUM-LICENSE libpdfium.so NOTICE
     ;;
   windows)
@@ -125,7 +136,7 @@ case $os in
       done
     fi
     # Only the system's folders on PATH, so the DLLs must come from beside the executables.
-    PATH="/c/Windows/System32:/c/Windows" check "$stage"
+    PATH="/c/Windows/System32:/c/Windows" check "$stage" pdfium.dll
     files=(rmclient.exe rm_recover.exe pdfium.dll "${ssldlls[@]}" "${crt[@]}" PDFIUM-LICENSE OPENSSL-LICENSE NOTICE)
     # Windows' own bsdtar writes a zip when the name ends in .zip (-a).
     (cd "$stage" && /c/Windows/System32/tar.exe -a -c -f "$(cygpath -w "$out/$name")" "${files[@]}")
@@ -166,7 +177,8 @@ case $os in
 </plist>
 PLIST
     for f in rmclient rm_recover libpdfium.dylib; do otool -L "$app/Contents/MacOS/$f"; done
-    check "$app/Contents/MacOS"
+    codesign -dv "$app/Contents/MacOS/libpdfium.dylib" 2>&1 | sed -n 's/^Signature=/libpdfium.dylib signature: /p'
+    check "$app/Contents/MacOS" libpdfium.dylib
     ditto -c -k --keepParent "$app" "$out/$name"
     dmg="rmclient-$version-macos-$arch.dmg"
     ln -s /Applications "$stage/Applications"
