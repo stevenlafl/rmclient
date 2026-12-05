@@ -301,60 +301,19 @@ fn text_button(ui: &mut egui::Ui, r: Rect, text: &str, kind: Kind) -> bool {
     resp.clicked()
 }
 
-/// The onboarding SVGs (Illustrator exports: `path`, `polygon` and `rect` filled with the one
-/// `.st0` class colour, #1D1D1B) drawn `h` px high, viewBox stretched to fit. Looks only; the
-/// app draws them through QtSvg.
+/// An onboarding SVG drawn `h` px high through crate::qsvg (QtSvg in the app), its defaultSize
+/// scaled to that height with the aspect kept.
 pub fn render_svg(svg: &str, h: u32) -> Option<egui::ColorImage> {
-    let doc = roxmltree::Document::parse(svg).ok()?;
-    let root = doc.root_element();
-    let vb: Vec<f64> = root.attribute("viewBox")?.split([' ', ',']).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
-    let [_, _, vw, vh] = vb[..] else { return None };
-    let s = h as f64 / vh;
-    let w = (vw * s).round() as u32;
-    let mut pm = tiny_skia::Pixmap::new(w.max(1), h.max(1))?;
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color_rgba8(0x1d, 0x1d, 0x1b, 0xff);
-    paint.anti_alias = true;
-    let xf = tiny_skia::Transform::from_scale(s as f32, s as f32);
-    for n in root.descendants().filter(|n| n.is_element()) {
-        let bez = match n.tag_name().name() {
-            "path" => kurbo::BezPath::from_svg(n.attribute("d")?).ok()?,
-            "polygon" => {
-                let v: Vec<f64> = n.attribute("points")?.split([' ', ',', '\n', '\t', '\r']).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
-                let mut b = kurbo::BezPath::new();
-                for (i, c) in v.chunks_exact(2).enumerate() {
-                    if i == 0 {
-                        b.move_to((c[0], c[1]));
-                    } else {
-                        b.line_to((c[0], c[1]));
-                    }
-                }
-                b.close_path();
-                b
-            }
-            "rect" => {
-                let f = |k: &str| n.attribute(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-                kurbo::Shape::to_path(&kurbo::Rect::new(f("x"), f("y"), f("x") + f("width"), f("y") + f("height")), 0.1)
-            }
-            _ => continue,
-        };
-        let mut pb = tiny_skia::PathBuilder::new();
-        for el in bez.elements() {
-            use kurbo::PathEl::*;
-            match *el {
-                MoveTo(p) => pb.move_to(p.x as f32, p.y as f32),
-                LineTo(p) => pb.line_to(p.x as f32, p.y as f32),
-                QuadTo(a, p) => pb.quad_to(a.x as f32, a.y as f32, p.x as f32, p.y as f32),
-                CurveTo(a, b, p) => pb.cubic_to(a.x as f32, a.y as f32, b.x as f32, b.y as f32, p.x as f32, p.y as f32),
-                ClosePath => pb.close(),
-            }
-        }
-        if let Some(path) = pb.finish() {
-            pm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, xf, None);
-        }
+    let doc = crate::qsvg::load(svg.as_bytes())?;
+    let (dw, dh) = doc.default_size();
+    if dw <= 0 || dh <= 0 {
+        return None;
     }
-    // tiny-skia holds premultiplied RGBA.
-    Some(egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data()))
+    let w = (f64::from(dw) * f64::from(h) / f64::from(dh)).round() as u32;
+    let mut pm = tiny_skia::Pixmap::new(w.max(1), h.max(1))?;
+    doc.render(&mut pm.as_mut(), tiny_skia::Transform::identity(), None);
+    let img = crate::qsvg::to_rgba(&pm);
+    Some(egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()))
 }
 
 #[cfg(test)]
