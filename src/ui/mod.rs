@@ -454,6 +454,9 @@ pub struct App {
     /// window.activeWindow when it is a ChildWindow (None: the main window).
     active_child: Option<ViewportId>,
     next_child: u64,
+    /// The ChildWindow whose pass raised the open dialog: it is drawn there and its result
+    /// runs with that window's view (None: the main window's).
+    dialog_owner: Option<ViewportId>,
     /// Dev hook RMCLIENT_OPEN_DOCUMENT=<id>: opens that document once it is in the library;
     /// `export:<id>` selects it and opens the Export dialog instead; `select:<id>` only selects
     /// its tile; `window:<id>` selects it and opens it in a new window; `view-export:<id>`
@@ -562,6 +565,7 @@ impl App {
             children: Vec::new(),
             active_child: None,
             next_child: 0,
+            dialog_owner: None,
             auto_open: std::env::var("RMCLIENT_OPEN_DOCUMENT").ok(),
             picked: Arc::default(),
             open_with: None,
@@ -818,7 +822,7 @@ impl App {
                 password: e.locked_by_password.then(|| self.export_password.clone()),
                 keep: e.locked_by_password && self.export_dialog.1,
                 pages: self.export_pages.clone(),
-                held: self.document.as_ref().filter(|d| d.id == e.id).map(|d| d.doc.pending.clone()).unwrap_or_default(),
+                held: self.held_scenes(&e.id),
             };
             match req.prepare() {
                 Ok(req) => self.exports.push(ExportJob::start(req)),
@@ -1761,7 +1765,11 @@ impl App {
 
     fn event(&mut self, ctx: &egui::Context, e: Event) {
         match e {
-            Event::Converted(out) => self.converted(ctx, out),
+            // The job's document may be shown in a ChildWindow.
+            Event::Converted(out) => {
+                let id = self.hwc_bar.as_ref().map(|b| b.doc.clone()).unwrap_or_default();
+                self.with_doc(&id, |app| app.converted(ctx, out));
+            }
             Event::LibraryChanged { updated } => {
                 if let Some(d) = &self.library_dir {
                     self.entries = crate::library::load(d);
@@ -1770,11 +1778,18 @@ impl App {
                     self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
                 }
                 self.library.covers.get_mut().forget_all();
-                // onEntryUpdate on the open document: its updated pages reload in the view.
-                if let Some(doc) = self.document.as_mut()
-                    && let Some((_, pages)) = updated.iter().find(|(id, _)| *id == doc.id)
-                {
-                    doc.sync_updated(pages);
+                // onEntryUpdate on each open document: its updated pages reload in the view,
+                // the main window's and every ChildWindow's.
+                let reload = |app: &mut App| {
+                    if let Some(doc) = app.document.as_mut()
+                        && let Some((_, pages)) = updated.iter().find(|(id, _)| *id == doc.id)
+                    {
+                        doc.sync_updated(pages);
+                    }
+                };
+                reload(self);
+                for k in 0..self.children.len() {
+                    self.with_child(k, reload);
                 }
             }
             // main.rs routes them to the sync task; nothing for the UI.
@@ -1988,7 +2003,7 @@ impl App {
                 if self.dialog == Some(Dialog::LogoutConfirm) {
                     self.dialogs(ui);
                 }
-            } else if self.dialog.is_some() {
+            } else if self.dialog.is_some() && self.dialog_owner.is_none() {
                 self.dialogs(ui);
             } else if self.password.is_some() {
                 self.password_screen(ui);

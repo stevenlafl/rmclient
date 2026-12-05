@@ -63,6 +63,27 @@ impl App {
         r
     }
 
+    /// Runs `f` with the view showing document `id` in App::document: a ChildWindow's when one
+    /// shows it, else the main window's.
+    pub(super) fn with_doc<R>(&mut self, id: &str, f: impl FnOnce(&mut Self) -> R) -> R {
+        let main = self.document.as_ref().is_some_and(|d| d.id == id);
+        match self.children.iter().position(|c| c.doc == id) {
+            Some(k) if !main => self.with_child(k, f),
+            _ => f(self),
+        }
+    }
+
+    /// The held scenes of document `id` in whichever window shows it (export reads them, as the
+    /// worker does, export.md 0).
+    pub(super) fn held_scenes(&self, id: &str) -> std::collections::HashMap<String, Vec<u8>> {
+        self.document
+            .iter()
+            .chain(self.children.iter().filter_map(|c| c.view.as_ref()))
+            .find(|d| d.id == id)
+            .map(|d| d.doc.pending.clone())
+            .unwrap_or_default()
+    }
+
     /// Each child's store set and upload timers (App::document_timers per view).
     pub(super) fn child_timers(&mut self, ctx: &egui::Context, now: f64) {
         for k in 0..self.children.len() {
@@ -118,20 +139,45 @@ impl App {
             if self.document.is_some() {
                 self.hide_document(&ctx);
             }
+            self.drop_dialog_of(id);
             return false;
         }
+        // UX-FIX(main.md 10.3, SearchResultsHeader.qml): in a ChildWindow the app's search bar
+        // reads documentView.pageCount and currentPage, which resolve to the main window's
+        // view, so its progress and start page are the main document's; ours uses this
+        // window's view, because searching one document by another's page count is wrong.
+        let had_dialog = self.dialog.is_some();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(pal().light)).show(ui, |ui| {
-            if self.document.is_some() {
+            if self.dialog.is_some() && self.dialog_owner == Some(id) {
+                // A dialog this window's view raised (Export, the page overview's Tag): drawn
+                // over this window, its result applied to this view. Inferred: the app's
+                // dialogs are children of the view's window.
+                self.dialogs(ui);
+            } else if self.document.is_some() {
                 // Escape (Keys.onEscapePressed: childWindow.close()) and every other way the
                 // view hides itself end in hide_document, which clears App::document.
                 self.document_screen(ui);
             }
         });
+        if !had_dialog && self.dialog.is_some() {
+            self.dialog_owner = Some(id);
+        } else if self.dialog.is_none() && self.dialog_owner == Some(id) {
+            self.dialog_owner = None;
+        }
         if self.document.is_none() {
+            self.drop_dialog_of(id);
             ctx.send_viewport_cmd_to(id, ViewportCommand::Close);
             return false;
         }
         true
+    }
+
+    /// A closing window takes its dialog with it.
+    fn drop_dialog_of(&mut self, id: ViewportId) {
+        if self.dialog_owner == Some(id) {
+            self.dialog = None;
+            self.dialog_owner = None;
+        }
     }
 
     /// closeAction (ActionManager.qml:325-338): the active window if it is not the main one,
@@ -157,6 +203,9 @@ impl App {
         }
         self.children.clear();
         self.active_child = None;
+        if self.dialog_owner.take().is_some() {
+            self.dialog = None;
+        }
     }
 }
 
@@ -256,6 +305,57 @@ mod tests {
         eframe::App::on_exit(&mut app);
         assert!(app.children.is_empty());
         assert!(b.exists(), "~DocumentWorker stores the held page");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two views at once, X in the main window and Y in a ChildWindow: work routed by document
+    /// id (a conversion's result, a sync's page reload, export's held scenes) reaches the view
+    /// that shows it, and an edit in Y leaves X alone. A dialog Y's pass raised is drawn in Y,
+    /// not over the main window, and goes when Y closes.
+    #[test]
+    fn work_for_a_windowed_document_reaches_its_window_and_not_the_main_view() {
+        const X: &str = "6f0d6a6e-0000-4000-8000-0000000000c2";
+        const Y: &str = "6f0d6a6e-0000-4000-8000-0000000000c3";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-childwin2-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        for d in [X, Y] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["P"]});
+            std::fs::write(dir.join(format!("{d}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+            std::fs::write(dir.join(format!("{d}.metadata")), br#"{"visibleName":"n","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        }
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.library.selection = vec![Y.to_string()];
+        app.run(&ctx, A::OpenWindow);
+        app.open_document(&ctx, X, None);
+        assert_eq!((app.document.as_ref().map(|d| d.id.as_str()), app.children.len()), (Some(X), 1));
+        // An edit routed to Y holds Y's page only.
+        app.with_doc(Y, |app| app.layer_op(layers::Op::AddLayer, 1.0));
+        assert!(app.document.as_ref().unwrap().doc.pending.is_empty(), "X untouched");
+        assert!(app.held_scenes(Y).contains_key("P") && app.held_scenes(X).is_empty());
+        // with_doc on the main document stays on the main view.
+        assert_eq!(app.with_doc(X, |app| app.document.as_ref().map(|d| d.id.clone())), Some(X.to_string()));
+        assert_eq!(app.with_doc(Y, |app| app.document.as_ref().map(|d| d.id.clone())), Some(Y.to_string()));
+        // A dialog owned by Y is not drawn by the main window, and closing Y drops it.
+        app.dialog = Some(Dialog::PageTags);
+        app.dialog_owner = Some(app.children[0].id);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        assert!(app.document.is_some(), "the main window still drew its own view");
+        app.active_child = Some(app.children[0].id);
+        app.run(&ctx, A::Close);
+        ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| {
+            app.main_window(ui);
+            app.child_windows(ui.ctx());
+        })
+        .textures_delta.clear();
+        assert!(app.children.is_empty() && app.dialog.is_none() && app.dialog_owner.is_none());
+        assert!(dir.join(Y).join("P.rm").exists(), "Y's hide() stored its held page");
+        assert!(app.document.as_ref().is_some_and(|d| d.id == X), "the main view stays");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
