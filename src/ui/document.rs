@@ -138,7 +138,7 @@ pub struct DocumentView {
     /// signal, onModifiedPageId), by page id.
     edited: Vec<String>,
     /// The view mapping as of the last frame.
-    view: Option<super::selection::View>,
+    pub(crate) view: Option<super::selection::View>,
     /// Per page, a hash of the page file the held scene already contains (the file an edit
     /// started from, or the one a store wrote), so only a file a sync replaced is read into a
     /// held page (the app's dirty mark).
@@ -922,6 +922,8 @@ impl DocumentView {
         self.text.active = true;
         // editingText = true hides the format menu on the initial show (onStatusChanged).
         self.text.editing = true;
+        // cursorEnabled turns on: CursorBlinkManager.start() shows the cursor at once.
+        self.text.start_blink(now);
         self.refresh_content();
         let e = self.text.ensure_root();
         self.text_edited(e, now, out);
@@ -946,6 +948,7 @@ impl DocumentView {
         if fresh {
             self.text.cursor = 0;
             self.text.anchor = 0;
+            self.text.focused = false;
         }
         self.text.sync();
         self.text.ed.is_some()
@@ -1149,7 +1152,15 @@ impl DocumentView {
         }
         let (c, center) = (view.center(), self.center);
         let to_view = move |x: f64, y: f64| Pos2::new(c.x + ((x - center.0) * scale) as f32, c.y + ((y - center.1) * scale) as f32);
-        let painter = ui.painter().with_clip_rect(view);
+        // The app draws the cursor, the selection and the preedit into the scene's tiles
+        // (FUN_14093bb80), and DocumentView's ShadowOverlay (outsidePageBounds, z above the
+        // SceneView) covers everything outside the page bounds, a note page's twice as tall
+        // (DocumentView.qml:339-351, ShadowOverlay.qml). So a cursor outside the page, as the
+        // 936-wide default text box gives on an 820-wide Paper Pro Move page, is not seen.
+        let (px, py, pw, ph) = self.page().map(|p| p.rect()).unwrap_or((-702.0, 0.0, 1404.0, 1872.0));
+        let ph = if self.note_page() { ph * 2.0 } else { ph };
+        let hole = Rect::from_min_max(to_view(px, py), to_view(px + pw, py + ph));
+        let painter = ui.painter().with_clip_rect(view.intersect(hole));
         self.text.paint(&painter, &to_view, scale, now);
         // UX-FIX(SceneView inputMethodQuery FUN_140456030): the app answers the input method's
         // cursor rectangle with QRectF(-1.318e305, -1.318e305, 0, 0) (DAT_140c8bf40), so the

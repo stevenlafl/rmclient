@@ -66,6 +66,11 @@ pub struct TextMode {
     /// The cursor position and the selection anchor (textCursorIndex, textCursorAnchorIndex).
     pub cursor: usize,
     pub anchor: usize,
+    /// The cursor controller's current item is the root text (controller +0x18, set by
+    /// FUN_14094ddb0 on focus, a press or any cursor placing): focusRootDocument then leaves
+    /// the cursor alone (FUN_14042c700). Nothing in text mode clears it; it goes with the
+    /// page's scene (a page change).
+    pub focused: bool,
     /// The format the next typed text takes when it differs from the text around it (the
     /// controller's pending FormatState, set by setTextStyle without a selection).
     pub pending: Option<(bool, bool)>,
@@ -108,8 +113,11 @@ impl TextMode {
         (self.cursor.min(self.anchor), self.cursor.max(self.anchor))
     }
 
-    /// Leaves text mode (exitEditMode, textMode = false): the selection is cleared and the
-    /// cursor hidden. The editor stays with the page.
+    /// Leaves text mode (exitEditMode, textMode = false): the selection is cleared
+    /// (clearSelectedText, FUN_14094bce0: the anchor goes to the cursor) and the cursor hidden
+    /// (setCursorVisible(false), FUN_140954590 -> FUN_14093d590 clears +0x524). The cursor
+    /// index, the placeholder lines and the controller's item stay, so the next entry finds
+    /// the cursor where it was. The editor stays with the page.
     pub fn exit(&mut self) {
         self.active = false;
         self.anchor = self.cursor;
@@ -121,6 +129,13 @@ impl TextMode {
     pub fn forget(&mut self) {
         self.page = None;
         self.view = None;
+        self.focused = false;
+    }
+
+    /// CursorBlinkManager.start() when cursorEnabled turns on: the cursor shown at once and
+    /// the 500 ms timer restarted.
+    pub fn start_blink(&mut self, now: f64) {
+        self.blink = now;
     }
 
     /// The lent editor's state taken in: the layout again, the cursor kept inside the text,
@@ -132,6 +147,7 @@ impl TextMode {
         if let Some(h) = self.ed.as_mut().and_then(|e| e.cursor_hint.take()) {
             self.cursor = h;
             self.anchor = h;
+            self.focused = true;
         }
         self.refresh();
         self.clamp();
@@ -161,15 +177,18 @@ impl TextMode {
     /// FUN_1409311c0): the cursor at FUN_14093a750(R.left, R.bottom + 2 pitches, mode 1), R
     /// the content rect, and the overscroll as placeholder lines. With ink below the text
     /// that is the end of the text and a line per pitch down to one pitch below the ink; else
-    /// the end. Without the app's fonts the end.
-    /// APPROX(FUN_14042c700): the app leaves the cursor alone when the cursor controller
-    /// already has the root text; rmclient focuses again each time text mode turns on, as it
-    /// did when it put the cursor at the end (what exitEditMode does to the controller's item
-    /// was not traced).
+    /// the end. Without the app's fonts the end. When the cursor controller already has the
+    /// root text (an earlier entry on this page's scene) focusRootDocument does nothing
+    /// (FUN_14042c700): the cursor and the placeholder lines stay as text mode left them.
     pub fn ensure_root(&mut self) -> Edit {
         let Some(ed) = self.ed.as_mut() else { return Edit::None };
         let created = ed.ensure_root();
         self.refresh();
+        if self.focused && !created {
+            self.clamp();
+            return Edit::None;
+        }
+        self.focused = true;
         let pitch = self.view.as_ref().and_then(|(d, _)| d.line_pitch());
         let (c, over) = match (self.content_rect(), pitch) {
             (Some(r), Some(p)) => self.locate((r.0, r.1 + r.3 + 2.0 * p), Overscroll::Allowed),
@@ -222,6 +241,7 @@ impl TextMode {
         self.cursor = c;
         self.anchor = c;
         self.set_lines(over);
+        self.focused = true;
         self.moved(now);
     }
 
@@ -841,6 +861,7 @@ impl TextMode {
             let (c, over) = self.locate(scene, mode);
             self.cursor = c;
             self.set_lines(over);
+            self.focused = true;
             if !shift {
                 self.anchor = self.cursor;
             }
@@ -1288,6 +1309,8 @@ mod tests {
         let p = d.line_pitch().unwrap();
         let ink = (x, y + h + 4.0 * p, 10.0, 10.0);
         t.content = Some(ink);
+        // focusRootDocument on a scene whose controller has no item yet (a fresh page view).
+        t.focused = false;
         t.ensure_root();
         let n0 = t.lines();
         assert_eq!(t.cursor, 1);
@@ -1337,6 +1360,7 @@ mod tests {
         assert_eq!((t.cursor, t.lines()), (1, 0));
         // No ink below: no placeholder lines.
         t.content = None;
+        t.focused = false;
         t.ensure_root();
         assert_eq!((t.cursor, t.lines()), (1, 0));
     }

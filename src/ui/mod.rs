@@ -7124,4 +7124,187 @@ mod tests {
         eframe::App::on_exit(&mut app);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// A tablet page whose SceneInfo gives only paperSize (field 5), with strokes and no root
+    /// text, written for the cursor tests.
+    fn inked_page(paper: (u32, u32), ys: &[f32]) -> Vec<u8> {
+        use crate::lines::{self, Id, ItemValue, Sub};
+        let me = [9u8; 16];
+        let mut s = crate::sceneedit::PageScene::load(&crate::pageedit::blank_page_layout(&me, "Layer 1", crate::pageedit::DEFAULT_PAPER, 1), &me).unwrap();
+        let layer = s.current_layer().unwrap();
+        for &y in ys {
+            let n = crate::sceneedit::Node {
+                id: Id::default(),
+                left: Id::default(),
+                right: Id::default(),
+                deleted: 0,
+                value: Some(Sub {
+                    v: ItemValue::Line(lines::Line {
+                        tool: Some(15),
+                        color: Some(0),
+                        thickness_scale: Some(2.0),
+                        starting_length: Some(0.0),
+                        points: Some(Sub {
+                            v: lines::Points::V2(vec![
+                                lines::Point { x: -300.0, y, speed: 0, width: 8, direction: 0, pressure: 100 },
+                                lines::Point { x: 300.0, y: y + 20.0, speed: 0, width: 8, direction: 0, pressure: 100 },
+                            ]),
+                            extra: vec![],
+                        }),
+                        last_change_id: Some(Id { author: 0, counter: 1 }),
+                        move_id: None,
+                        argb: None,
+                        source_id: None,
+                    }),
+                    extra: vec![],
+                }),
+                extra: vec![],
+                tag: lines::tag::LINE_ITEM,
+                version: 2,
+                min_version: 2,
+                image: None,
+            };
+            s.append(layer, n);
+        }
+        let mut f = lines::File::read(&s.write()).unwrap();
+        for b in &mut f.blocks {
+            if let lines::BlockBody::SceneInfo(i) = &mut b.body {
+                i.paper_size = Some(Sub { v: [paper.0, paper.1], extra: vec![] });
+                i.paper_size_f = None;
+                i.lww_paper_size_f = None;
+                i.preferred_layout = None;
+                i.extended_content_rect = None;
+            }
+        }
+        f.write()
+    }
+
+    /// The screen rects of the black caret shapes a frame paints, each cut to its clip rect;
+    /// empty when the caret is clipped away or blinked off.
+    fn carets(fo: &egui::FullOutput) -> Vec<egui::Rect> {
+        fo.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) if r.fill == egui::Color32::BLACK => Some(r.rect.intersect(cs.clip_rect)),
+                _ => None,
+            })
+            .filter(|r| r.width() > 0.0 && r.height() > 0.0)
+            .collect()
+    }
+
+    /// A one-page notebook in a fresh library dir, the page's .rm given (None: no file).
+    fn one_page_doc(name: &str, id: &str, rm: Option<Vec<u8>>) -> (App, std::path::PathBuf) {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let dir = std::env::temp_dir().join(format!("rmclient-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(id)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{id}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{id}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        if let Some(b) = rm {
+            std::fs::write(dir.join(id).join("A.rm"), b).unwrap();
+        }
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        (app, dir)
+    }
+
+    /// An 820 x 1458 page (a Paper Pro Move's paper, field 5 only) with ink and no
+    /// preferredLayout: the scene keeps layout 1, so the empty text's box is FUN_1408a55f0's
+    /// 936 wide at x -468, past both page edges (-410..410), and the cursor at x -464 is outside
+    /// the page. The app draws the cursor into the tiles, which ShadowOverlay masks outside the
+    /// page; rmclient's overlay cursor is clipped the same way. Needs the app's fonts.
+    #[test]
+    fn the_cursor_outside_the_page_is_masked() {
+        if crate::text::paragraph_pitch().is_none() {
+            return;
+        }
+        let (mut app, dir) = one_page_doc("cursor-masked", "6f0d6a6e-0000-4000-8000-0000000000f1", Some(inked_page((820, 1458), &[500.0, 600.0])));
+        let ctx = egui::Context::default();
+        app.open_document(&ctx, "6f0d6a6e-0000-4000-8000-0000000000f1", None);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        ctx.run_ui(egui::RawInput { screen_rect: screen, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        app.enter_text_mode(0.0);
+        let mut fo = ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(0.05), ..Default::default() }, |ui| app.main_window(ui));
+        fo.textures_delta.clear();
+        let d = app.document.as_ref().unwrap();
+        assert!(d.text.active);
+        let (x, _, _) = d.text.cursor_scene().unwrap();
+        assert_eq!(x, -464.0, "the empty text's cursor, left of the page's -410");
+        let v = d.view.unwrap();
+        let left = v.rect.center().x + ((-410.0 - v.center.0) * v.scale) as f32;
+        let right = v.rect.center().x + ((410.0 - v.center.0) * v.scale) as f32;
+        for r in carets(&fo) {
+            assert!(r.min.x >= left - 0.5 && r.max.x <= right + 0.5, "a caret drawn outside the page {left}..{right}: {r:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Steven's path in a new notebook: text mode on, typing, the cursor moved, then the
+    /// selection tool and the Text button again. exitEditMode hides the cursor
+    /// (setCursorVisible(false)) and keeps its index; focusRootDocument then finds the
+    /// controller on the root text and leaves the cursor where it was (FUN_14042c700), and
+    /// CursorBlinkManager.start() shows it at once.
+    #[test]
+    fn text_mode_off_and_on_keeps_the_cursor() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000f2";
+        let (mut app, dir) = one_page_doc("cursor-reentry", D, None);
+        let ctx = egui::Context::default();
+        app.open_document(&ctx, D, None);
+        app.enter_text_mode(0.0);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let mut t = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 0.05;
+            let mut fo = ctx.run_ui(egui::RawInput { screen_rect: screen, events, time: Some(t), ..Default::default() }, |ui| app.main_window(ui));
+            fo.textures_delta.clear();
+            carets(&fo)
+        };
+        // Ctrl+Home (Start), which needs no layout.
+        let home = egui::Event::Key { key: egui::Key::Home, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        frame(&mut app, vec![egui::Event::Text("Hello".into())]);
+        let start = frame(&mut app, vec![home]);
+        assert_eq!(app.document.as_ref().unwrap().text.cursor, 0);
+        let click = |at: Pos2| {
+            [
+                vec![egui::Event::PointerMoved(at)],
+                vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+                vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            ]
+        };
+        // The header's Selection tool and Text buttons (sixth and seventh from the right).
+        let button = |n: f32| 1270.0 - 8.0 - n * 72.0 - 36.0;
+        for y in (2..120).step_by(4) {
+            for ev in click(Pos2::new(button(5.0), y as f32)) {
+                frame(&mut app, ev);
+            }
+            if app.document.as_ref().unwrap().selection_mode {
+                break;
+            }
+        }
+        let d = app.document.as_ref().unwrap();
+        assert!(d.selection_mode && !d.text.active);
+        for _ in 0..12 {
+            assert!(frame(&mut app, vec![]).is_empty(), "no cursor outside text mode");
+        }
+        let mut shown = Vec::new();
+        for y in (2..120).step_by(4) {
+            for ev in click(Pos2::new(button(6.0), y as f32)) {
+                shown = frame(&mut app, ev);
+            }
+            if app.document.as_ref().unwrap().text.active {
+                break;
+            }
+        }
+        let d = app.document.as_ref().unwrap();
+        assert!(d.text.active && !d.selection_mode);
+        assert_eq!((d.text.cursor, d.text.anchor), (0, 0), "focusRootDocument leaves the cursor alone");
+        // With the app's fonts the caret shows at once where Ctrl+Home left it.
+        if crate::text::paragraph_pitch().is_some() {
+            assert_eq!(start.len(), 1);
+            assert_eq!(shown, start);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
