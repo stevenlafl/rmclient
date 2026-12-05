@@ -4874,6 +4874,78 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The conversion paste with ink below the selection: the cursor overscrolls past the end
+    /// of the text (FUN_14093a750 mode 1), the pending lines are written out before the text
+    /// (FUN_14094d710 -> FUN_14094be00, its own entries, and on the empty text the initial
+    /// anchors, each its own entry), and the paste joins the last of those entries
+    /// (MergeWithPreviousAction), not the strokes' delete. Needs the app's fonts.
+    #[test]
+    fn a_conversion_paste_above_ink_overscrolls_and_writes_the_lines_out_first() {
+        if crate::text::paragraph_pitch().is_none() {
+            return;
+        }
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000eb";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = stroke_notebook("selpaste-below", D);
+        let rm = dir.join(D).join("A.rm");
+        let mut s = crate::sceneedit::PageScene::load(&std::fs::read(&rm).unwrap(), &[5; 16]).unwrap();
+        let strokes_bottom = s.items_rect().map(|r| r.1 + r.3).unwrap();
+        let layer = s.current_layer().unwrap();
+        let pic = crate::images::place::Picture { w: 2, h: 1, rgba: vec![255; 8], alpha: false };
+        let p = crate::images::place::Persisted { key: [5; 16], name: "x.png".into(), size: (100, 50), pic };
+        s.place_image(layer, &p, (0.0, strokes_bottom + 1500.0)).unwrap();
+        std::fs::write(&rm, s.write()).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        let frame = |app: &mut App| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))), ..Default::default() };
+            ctx.run_ui(input, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        frame(&mut app);
+        let d = app.document.as_mut().unwrap();
+        d.selection_mode = true;
+        d.add_selection_rect((-100_000, -100_000, 200_000, 100_000 + strokes_bottom.ceil() as i64 + 10), false);
+        let strokes = d.selection_strokes().len();
+        assert!(strokes > 0);
+        app.run(&ctx, A::ConvertSelectionToText);
+        let word = |t: &str, brk: bool| crate::hwc::Word { rect: crate::hwc::Rect { x: 100.0, y: 100.0, w: 50.0, h: 40.0 }, text: t.into(), brk };
+        let mut pages = std::collections::BTreeMap::new();
+        pages.insert(0, vec![vec![word("Buy", false), word(" milk", true)]]);
+        app.converted(&ctx, crate::hwc::job::Outcome { status: crate::hwc::job::Status::Done, error: crate::hwc::job::ConvertError::NoError, pages });
+        let text = |app: &mut App| {
+            let d = app.document.as_mut().unwrap();
+            let held = d.doc.pending.get(&d.doc.pages[0].0).cloned().unwrap();
+            String::from_utf16_lossy(&crate::textedit::Editor::open_page(Some(&held), true, &app.author).unwrap().units())
+        };
+        let t = text(&mut app);
+        let n = t.len() - "Buy milk".len();
+        assert!(n >= 1 && t == format!("{}Buy milk", "\n".repeat(n)), "{t:?}");
+        assert_eq!(app.document.as_ref().unwrap().text.lines(), 0);
+        // Undo walks back: the paste with the last write-out entry, then the rest of them, the
+        // newlines, and last the strokes' delete.
+        let mut seen = vec![t];
+        for _ in 0..64 {
+            app.run(&ctx, A::Undo);
+            let t = text(&mut app);
+            if seen.last() != Some(&t) {
+                seen.push(t);
+            }
+            let d = app.document.as_mut().unwrap();
+            d.selection_mode = true;
+            d.add_selection_rect((-100_000, -100_000, 200_000, 100_000 + strokes_bottom.ceil() as i64 + 10), false);
+            if d.selection_strokes().len() == strokes {
+                break;
+            }
+        }
+        assert!(!seen[1].contains("Buy"), "the first undo takes the paste: {seen:?}");
+        assert_eq!(seen.last().map(String::as_str), Some(""), "{seen:?}");
+        assert!(seen.iter().any(|t| t == &"\n".repeat(n)), "the newlines are their own entry: {seen:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Images through the shell: a dropped PNG is placed and selected, the page stored with its
     /// resource and the stale marker cleared; a click selects it in selection mode (not on its
     /// clear part) and, outside selection mode, turns selection mode on; Copy and Paste store the
@@ -5173,14 +5245,19 @@ mod tests {
         assert_eq!(first.map(|f| f.0), Some(1));
         assert!(first.is_some_and(|f| f.1 > 15), "{first:?}");
         // The first typing on the empty text anchors the ink (FUN_14096e060): the line is now a
-        // copy in an anchored group, its move ID the original's, its last change ID kept.
+        // copy in an anchored group, its move ID the original's, its last change ID kept. Without
+        // the app's fonts there is no layout to anchor on and the line stays as it was.
         let line = f.items().find_map(|(_, i)| match &i.value.as_ref()?.v {
-            crate::lines::ItemValue::Line(l) => Some((i.id.unwrap().counter, l.move_id.unwrap().counter, l.last_change_id.unwrap().counter)),
+            crate::lines::ItemValue::Line(l) => Some((i.id.unwrap().counter, l.move_id.map(|m| m.counter), l.last_change_id.unwrap().counter)),
             _ => None,
         });
         let line = line.unwrap();
-        assert_eq!((line.1, line.2), (14, 15));
-        assert!(line.0 > 15, "{line:?}");
+        if crate::text::paragraph_pitch().is_some() {
+            assert_eq!((line.1, line.2), (Some(14), 15));
+            assert!(line.0 > 15, "{line:?}");
+        } else {
+            assert_eq!((line.0, line.2), (14, 15));
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

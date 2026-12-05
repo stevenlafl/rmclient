@@ -957,4 +957,33 @@ mod tests {
         assert_eq!(s.clock, clock + 1);
         assert_eq!(s.parents_now().get(&id), Some(&Id::default()));
     }
+
+    /// Writing the placeholder lines out after a checkbox tree: FUN_14092ef90's insert goes
+    /// through Editor::stage, so the checkbox manager's pushes stay inside the entry and
+    /// nothing is left for the next edit. Needs the app's fonts.
+    #[test]
+    fn placeholder_lines_after_a_checkbox_tree_leave_no_upkeep_behind() {
+        use crate::textedit::{Editor, ParagraphStyle};
+        if crate::text::paragraph_pitch().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        let cb = |indent: u32, st: u32| ParagraphStyle { kind: 3, props: indent | 1 << 4 | st << 8 };
+        let mut ed = Editor::open_page(None, false, &[5; 16]).unwrap();
+        assert!(ed.ensure_root());
+        ed.insert(0, "Task\nsub", (false, false)).unwrap();
+        ed.set_paragraph_style(0, 0, cb(0, 1)).unwrap();
+        ed.set_paragraph_style(5, 5, cb(1, 3)).unwrap();
+        let bytes = ed.write_page().unwrap();
+        for keep in [false, true] {
+            let mut s = PageScene::load(&bytes, &[0x22; 16]).unwrap();
+            let len = s.with_text(|t| t.len()).unwrap();
+            s.with_text(|t| t.placeholder = 2).unwrap();
+            let entries = if keep { s.write_placeholder(len) } else { s.before_text_edit(len) };
+            assert!(!entries.is_empty());
+            assert!(s.with_text(|t| t.placeholder == 0 && t.take_nested().is_empty() && t.flush_pending().is_none()).unwrap(), "keep {keep}: nothing left for the next edit");
+            assert_eq!(s.with_text(|t| String::from_utf16_lossy(&t.units())).unwrap(), "Task\nsub\n\n");
+        }
+    }
+
 }
