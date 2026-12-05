@@ -11,8 +11,8 @@ fn main() -> anyhow::Result<()> {
     println!("{:<28} {:>9} {:>11} {:>7} {:>9} {:>12}", "book", "fragments", "index pages", "blank", "unshown", "differing");
     for path in std::env::args().skip(1) {
         let b = book::Book::open(book::Archive::from_zip(&std::fs::read(&path)?)?).map_err(anyhow::Error::msg)?;
-        let index = rebuild::rebuild(&b, &fonts)?;
-        let display = rebuild::display_with(&b, &fonts, &mut |_| {})?;
+        let index = rebuild::rebuild(&b, &*fonts.make)?;
+        let display = rebuild::display_with(&b, &*fonts.make, &mut |_| {})?;
         let (mut blank, mut unshown, mut differ) = (0, 0, 0);
         for f in &index.fragments {
             let d = display.fragments.iter().find(|d| d.href == f.href).map_or(0, |d| d.page_count);

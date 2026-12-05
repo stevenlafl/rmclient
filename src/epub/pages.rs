@@ -3,25 +3,60 @@
 //! book's index, its fragment laid out in the renderer's context, and that page's band drawn
 //! into the requested size.
 
-use super::{book, draw, index, matcher, rebuild};
+use super::{book, draw, fallback, index, matcher, rebuild};
 use anyhow::{Context, Result, anyhow};
-use qtext::fontdb::FontDb;
+use qtext::fontdb::{FontDb, FreeReport};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// The fonts a book is laid out with on this machine: the app's own from its extracted
-/// resources, plus the Windows fonts folder the user named (settings), as import uses them.
-pub fn app_fonts() -> Result<impl Fn() -> std::io::Result<FontDb> + Send + 'static> {
+/// resources, the Windows fonts folder the user named (settings), and last the embedded free
+/// fonts (fallback.rs, a UX-FIX), which every database `make` builds shares one report of.
+#[derive(Clone)]
+pub struct Fonts {
+    pub make: Arc<dyn Fn() -> std::io::Result<FontDb> + Send + Sync>,
+    pub report: Arc<Mutex<FreeReport>>,
+    /// Whether a Windows fonts folder is set.
+    pub windows_fonts: bool,
+}
+
+impl Fonts {
+    pub fn new(qrc: PathBuf, windows_fonts: Option<PathBuf>) -> Fonts {
+        let report: Arc<Mutex<FreeReport>> = Default::default();
+        let (r, set) = (report.clone(), windows_fonts.is_some());
+        let make = move || {
+            let mut db = FontDb::app_fonts(&qrc, qtext::font::Mode::B, qtext::fontdb::Platform::Wine)?;
+            if let Some(d) = &windows_fonts {
+                db.add_system_dir(d)?;
+            }
+            Ok(db.with_free(fallback::fonts(), r.clone()))
+        };
+        Fonts { make: Arc::new(make), report, windows_fonts: set }
+    }
+
+    /// Hands what the free fonts were used for so far to fallback::report, for document `id`.
+    pub fn report(&self, id: &str, name: &str) {
+        let r = self.report.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        fallback::report(id, name, &r, self.windows_fonts);
+    }
+
+    /// `make` as EpubContext keeps it.
+    pub fn boxed(&self) -> Box<dyn Fn() -> std::io::Result<FontDb> + Send> {
+        let m = self.make.clone();
+        Box::new(move || m())
+    }
+}
+
+/// Fonts as import and the renderer use them, with the Windows fonts folder from settings.
+pub fn app_fonts() -> Result<Fonts> {
     let qrc = crate::text::resources_dir().ok_or_else(|| anyhow!("no app fonts to lay the book out with"))?;
-    let sys = crate::store::load_settings().windows_fonts.map(PathBuf::from);
-    Ok(move || {
-        let mut db = FontDb::app_fonts(&qrc, qtext::font::Mode::B, qtext::fontdb::Platform::Wine)?;
-        if let Some(d) = &sys {
-            db.add_system_dir(d)?;
-        }
-        Ok(db)
-    })
+    Ok(Fonts::new(qrc, crate::store::load_settings().windows_fonts.map(PathBuf::from)))
+}
+
+/// The name a book's notices and warnings use: its title, else its id.
+pub fn book_name(book: &book::Book, id: &str) -> String {
+    book.metadata.get("title").filter(|t| !t.is_empty()).cloned().unwrap_or_else(|| id.to_string())
 }
 
 /// A document's EPubRenderer: the book, its index and the context that draws, and the fragment
@@ -31,6 +66,7 @@ struct Renderer {
     index: index::Index,
     ctx: rebuild::EpubContext,
     loaded: Option<(String, Option<rebuild::Display>)>,
+    fonts: Fonts,
 }
 
 /// One renderer per document for the life of the process. APPROX: the app's renderer lives as
@@ -74,16 +110,17 @@ impl Renderer {
             }
             Some(_) => {
                 log::debug!(" -> incompatible index..");
-                (rebuild::rebuild(&book, &fonts)?, true)
+                (rebuild::rebuild(&book, &*fonts.make)?, true)
             }
             None => {
                 log::debug!(" -> failed to load index, must be recreated..");
-                (rebuild::rebuild(&book, &fonts)?, true)
+                (rebuild::rebuild(&book, &*fonts.make)?, true)
             }
         };
         crate::sync::write_atomic(&path, &index.write())?;
-        let ctx = rebuild::EpubContext::new(&book, Box::new(fonts), rebuilt)?;
-        Ok(Renderer { book, index, ctx, loaded: None })
+        let ctx = rebuild::EpubContext::new(&book, fonts.boxed(), rebuilt)?;
+        fonts.report(id, &book_name(&book, id));
+        Ok(Renderer { book, index, ctx, loaded: None, fonts })
     }
 }
 
@@ -150,6 +187,7 @@ pub fn render_into(dir: &Path, id: &str, n: i32, size: (u32, u32), offset: (f64,
     let Some(href) = f.href.clone() else { return Ok(None) };
     if r.loaded.as_ref().is_none_or(|(h, _)| *h != href) {
         let d = r.ctx.fragment(&r.book, &href)?;
+        r.fonts.report(id, &book_name(&r.book, id));
         r.loaded = Some((href.clone(), d));
     }
     let Some((_, Some(d))) = &r.loaded else { return Ok(None) };
@@ -157,4 +195,64 @@ pub fn render_into(dir: &Path, id: &str, n: i32, size: (u32, u32), offset: (f64,
     let book = &r.book;
     let images = |name: &str| rebuild::chapter_image(book, &href, name, &d.svgs);
     draw::page_into(&d.doc, &d.layout, &r.ctx.db, n - f.first_page, size, offset, target_h, &images).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-chapter book with `body` as its chapter's body.
+    fn book(body: &str) -> book::Book {
+        let container = br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#;
+        let opf = br#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata><dc:title>T</dc:title><dc:language>en</dc:language></metadata>
+<manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/></spine></package>"#;
+        let a = format!(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{}</body></html>"#, body.repeat(40));
+        let archive = book::Archive::from_files(&[("mimetype", b"application/epub+zip"), ("META-INF/container.xml", container), ("content.opf", opf), ("a.xhtml", a.as_bytes())]);
+        book::Book::open(archive).unwrap()
+    }
+
+    fn plain(qrc: &Path, windows: Option<&Path>) -> impl Fn() -> std::io::Result<FontDb> {
+        move || {
+            let mut db = FontDb::app_fonts(qrc, qtext::font::Mode::B, qtext::fontdb::Platform::Wine)?;
+            if let Some(d) = windows {
+                db.add_system_dir(d)?;
+            }
+            Ok(db)
+        }
+    }
+
+    /// Without Windows fonts, a family nobody registers and a character no registered font has
+    /// used to fail the book; with the embedded fonts it lays out, and the report says what
+    /// they gave. Skipped without the app's fonts.
+    #[test]
+    fn embedded_fonts_lay_out_what_failed() {
+        let Some(qrc) = crate::text::resources_dir() else { return };
+        let b = book("<p style=\"font-family: Georgia\">Set in Georgia on Windows.</p><p style=\"font-family: 'Courier New'\">Code</p><p>A check mark \u{2713} done.</p>");
+        assert!(rebuild::rebuild(&b, &plain(&qrc, None)).is_err());
+        let fonts = Fonts::new(qrc, None);
+        let index = rebuild::rebuild(&b, &*fonts.make).unwrap();
+        assert!(index.page_count() >= 1);
+        let r = fonts.report.lock().unwrap().clone();
+        assert!(r.families.iter().any(|(f, font)| f == &["Georgia"] && font == "DejaVu Sans"), "{r:?}");
+        assert!(r.families.iter().any(|(f, font)| f == &["Courier New"] && font == "Liberation Mono"), "{r:?}");
+        assert_eq!(r.glyphs.get(&0x2713).map(String::as_str), Some("DejaVu Sans"));
+        assert!(!fonts.windows_fonts);
+    }
+
+    /// (c) With the Windows fonts folder (scripts/windows-fonts.sh) the embedded fonts change
+    /// nothing for text it covers: a family it has, one it lacks (Tahoma), and a character the
+    /// book font lacks (from a Windows font through Qt's fallback). Skipped without both.
+    #[test]
+    fn windows_fonts_win() {
+        let Some(qrc) = crate::text::resources_dir() else { return };
+        let win = Path::new(env!("CARGO_MANIFEST_DIR")).join("../windows-fonts");
+        if !win.join("tahoma.ttf").exists() {
+            return;
+        }
+        let b = book("<p style=\"font-family: Georgia\">Georgia.</p><p style=\"font-family: Nowhere, serif\">Tahoma.</p><p>Hebrew \u{5d0}\u{5d1} in a Latin book.</p>");
+        let before = rebuild::rebuild(&b, &plain(&qrc, Some(&win))).unwrap();
+        let fonts = Fonts::new(qrc, Some(win));
+        assert_eq!(rebuild::rebuild(&b, &*fonts.make).unwrap(), before);
+        assert!(fonts.report.lock().unwrap().is_empty());
+    }
 }

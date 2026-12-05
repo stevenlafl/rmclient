@@ -2938,6 +2938,14 @@ impl App {
 
     fn paint_toast(&mut self, ui: &mut egui::Ui) {
         let now = ui.input(|i| i.time);
+        // UX-FIX(QFontDatabasePrivate::findFont): app never lacks Windows' fonts; we tell the
+        // user once per book when we lay one out in the embedded fallback fonts (epub/fallback.rs),
+        // for 8 s as the login toasts, since the text is long.
+        if self.toast.is_none()
+            && let Some(m) = crate::epub::fallback::take_notice()
+        {
+            self.toast = Some((m, now + LOGIN_TOAST_SECS));
+        }
         if std::mem::take(&mut self.toast_pending)
             && let Some((_, until)) = self.toast.as_mut()
         {

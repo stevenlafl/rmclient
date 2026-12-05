@@ -7,6 +7,7 @@ pub mod css;
 pub mod dom;
 pub mod draw;
 pub mod embolden;
+pub mod fallback;
 pub mod imagesize;
 pub mod index;
 pub mod kzip;

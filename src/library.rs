@@ -1416,7 +1416,9 @@ pub mod edit {
     /// rebuilt and written to `<id>.epubindex`, the title replacing the name, and the paginated
     /// page count stored as the worker's first load would. Not like the app: a book qtext cannot
     /// lay out the way Qt would (an unported layout feature), or no app fonts to lay out with,
-    /// fails the import instead of storing a page count that would differ.
+    /// fails the import instead of storing a page count that would differ. A font or character
+    /// Windows has and this machine lacks does not: it comes from the embedded free fonts, and
+    /// the user gets a notice (epub/fallback.rs, a UX-FIX).
     pub fn import_epub(dir: &Path, file: &Path, parent: &str, visual_name: &str, source: &str) -> Result<String> {
         use crate::epub::{book, rebuild};
         ensure!(file.exists(), "Dropped non-existent file");
@@ -1434,8 +1436,8 @@ pub mod edit {
             .and_then(|b| book::Archive::from_zip(&b))
             .and_then(|a| book::Book::open(a).map_err(|e| anyhow::anyhow!("The document was not loaded: {e}")));
         let b = opened.map_err(fail)?;
-        let index = crate::epub::pages::app_fonts().and_then(|fonts| rebuild::rebuild(&b, &fonts));
-        let index = index.map_err(fail)?;
+        let fonts = crate::epub::pages::app_fonts().map_err(fail)?;
+        let index = rebuild::rebuild(&b, &*fonts.make).map_err(fail)?;
         crate::sync::write_atomic(&dir.join(format!("{id}.epubindex")), &index.write()).map_err(fail)?;
         let n = index.page_count();
         let get = |k: &str| b.metadata.get(k).filter(|v| !v.is_empty());
@@ -1512,6 +1514,7 @@ pub mod edit {
         // the pages doSetPageCount made, template "" (import.md section 4), so page 0 takes the
         // direct branch; the "Blank" a later load gives them comes from the v1 conversion.
         log::info!("EPUB {id}: {n} pages");
+        fonts.report(&id, &name);
         let mut doc = crate::scene::Doc::open(dir, &id);
         doc.templates = vec![String::new(); doc.pages.len()];
         if let Err(e) = crate::thumbs::generate(&doc, 0) {

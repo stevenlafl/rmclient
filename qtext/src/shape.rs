@@ -7,6 +7,8 @@
 //
 // Refused rather than approximated: a character no registered font has, unless FontDb::complete
 // says the registered fonts are all there are (Qt then shows the matched font's notdef glyph).
+// A FontDb with free fonts (FreeFonts, a UX-FIX) takes such a character from them, after every
+// slot Qt has, and one they lack too gets the notdef glyph; it never refuses.
 
 use crate::fixed::Fixed;
 use crate::font::Engine;
@@ -124,7 +126,8 @@ fn map_engines(s: &[u16], start: usize, end: usize, db: &mut FontDb, multi: usiz
             last_fallback = None;
         }
         if !found && !is_ignorable(c) {
-            let n_slots = db.multi_slots(multi).min(255);
+            let qt_slots = db.multi_qt_slots(multi);
+            let n_slots = qt_slots.min(255);
             for x in 1..=n_slots {
                 let Some(e) = db.ensure_multi_engine(multi, x).map_err(Unsupported::Font)? else { continue };
                 if db.engine(e).glyph_index(c) != 0 {
@@ -132,6 +135,26 @@ fn map_engines(s: &[u16], start: usize, end: usize, db: &mut FontDb, multi: usiz
                     found = true;
                     last_fallback = Some(x);
                     break;
+                }
+            }
+            // UX-FIX(QFontEngineMulti::stringToCMap): where the Windows font that has the
+            // character is not registered, a free font gives it (fontdb::FreeFonts); with none,
+            // the matched font's glyph 0, as Qt draws a character no font has. A slot past 255
+            // cannot be named in a glyph id.
+            if !found && !db.complete && db.has_free() {
+                for x in qt_slots + 1..=db.multi_slots(multi).min(255) {
+                    let Some(e) = db.ensure_multi_engine(multi, x).map_err(Unsupported::Font)? else { continue };
+                    if db.engine(e).glyph_index(c) != 0 {
+                        db.note_free_glyph(multi, x, c);
+                        slot = x;
+                        found = true;
+                        last_fallback = Some(x);
+                        break;
+                    }
+                }
+                if !found {
+                    db.note_missing_glyph(c);
+                    found = true;
                 }
             }
             if !found && !db.complete {

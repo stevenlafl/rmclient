@@ -9,6 +9,11 @@
 // (findFont step 4), and each text item's engine is a QFontEngineMulti whose fallback slots
 // (multi_for, fallbacks_for_family) give glyph fallback (docs/epub-port.md section 1.4).
 //
+// Not Qt: a FontDb given FreeFonts (with_free) falls back to free fonts where the ported
+// resolution would fail, because Windows has a font the registered ones lack: a stand-in for the
+// family list, or a free font for a character no registered font has. It records what it
+// substituted in a FreeReport for the caller.
+//
 // Variable fonts (docs/epub-port.md section 7): Qt passes each application font file through
 // IDWriteFontSetBuilder1 (qwindowsfontdatabasebase.cpp:836-866), which on Windows lists a variable
 // font's named instances as separate faces (inferred; Microsoft's page does not say). Wine lists
@@ -19,8 +24,8 @@
 use crate::document::Document;
 use crate::font::{Engine, Face, Mode};
 use crate::format::{prop, Format, Value};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 /// The QFont properties layout depends on.
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +155,112 @@ pub enum Unsupported {
 /// QWindowsFontDatabaseBase::familyForStyleHint(AnyStyle) (qwindowsfontdatabasebase.cpp:942-963).
 pub const FALLBACK_FAMILY: &str = "Tahoma";
 
+/// UX-FIX(QFontDatabasePrivate::findFont step 4, QFontEngineMulti::stringToCMap): the app always
+/// has the Windows fonts its lists end on (Tahoma, Times New Roman, Arial, Courier New, Segoe UI
+/// Symbol); rmclient may run without them, since Microsoft's fonts cannot be bundled, so a FontDb
+/// given free fonts lays the text out in them instead of refusing it (Steven, 2026-12-04). They
+/// are the last resort only: they are kept apart from the registered faces, never join Qt's
+/// fallback lists or match a family a book names, and are reached only where the ported
+/// resolution would fail, so a book whose text the registered fonts cover lays out exactly as
+/// without them. A family list that matches nothing registered, Tahoma included, goes to the
+/// stand-in for the first family in it that has one (stand_in), else to the sans in Tahoma's
+/// place; a character no registered font has comes from the glyph fonts, after every slot Qt
+/// would try, and one they lack too keeps the matched font's glyph 0, as Qt draws a character
+/// no font has. Every use is recorded in the FontDb's FreeReport. Which fonts they are is the
+/// caller's choice (client/src/epub/fallback.rs).
+#[derive(Default)]
+pub struct FreeFonts {
+    families: Vec<FreeFamily>,
+    /// Windows family names with the free family that stands in for each.
+    stand_ins: Vec<(String, usize)>,
+    sans: Option<usize>,
+    glyphs: Vec<usize>,
+}
+
+struct FreeFamily {
+    /// The name reports and logs use.
+    label: String,
+    faces: Vec<Registered>,
+}
+
+impl FreeFonts {
+    /// Adds family `label` from font files' bytes (every face of each, matched by style as a
+    /// registered family is); a label added before keeps its faces. Returns its handle.
+    pub fn add_family(&mut self, label: &str, files: &[&[u8]]) -> std::io::Result<usize> {
+        if let Some(i) = self.families.iter().position(|f| f.label == label) {
+            return Ok(i);
+        }
+        let mut faces = Vec::new();
+        for data in files {
+            faces.extend(faces_of(Arc::from(*data), label)?);
+        }
+        if faces.is_empty() {
+            return Err(std::io::Error::other(format!("{label}: no font files")));
+        }
+        self.families.push(FreeFamily { label: label.into(), faces });
+        Ok(self.families.len() - 1)
+    }
+
+    /// Family `f` stands in for the Windows family `windows` (compared case-insensitively).
+    pub fn stand_in(&mut self, windows: &str, f: usize) {
+        self.stand_ins.push((windows.into(), f));
+    }
+
+    /// Family `f` is laid out in Tahoma's place.
+    pub fn set_sans(&mut self, f: usize) {
+        self.sans = Some(f);
+    }
+
+    /// Family `f` is tried, after those added before it, for a character no registered font has.
+    pub fn add_glyphs(&mut self, f: usize) {
+        if !self.glyphs.contains(&f) {
+            self.glyphs.push(f);
+        }
+    }
+
+    /// The labels of the glyph fonts, in the order they are tried.
+    pub fn glyph_fonts(&self) -> Vec<&str> {
+        self.glyphs.iter().map(|&g| self.families[g].label.as_str()).collect()
+    }
+
+    /// The free family a family list goes to when nothing in it, nor Tahoma, is registered.
+    fn for_families(&self, families: &[String]) -> Option<usize> {
+        families
+            .iter()
+            .find_map(|f| self.stand_ins.iter().find(|(w, _)| w.eq_ignore_ascii_case(f)).map(|&(_, g)| g))
+            .or(self.sans)
+    }
+}
+
+/// What a FontDb took from its FreeFonts. Every FontDb given the same report adds to it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FreeReport {
+    /// Family lists that matched nothing registered, with the label of the free font each was
+    /// laid out in.
+    pub families: Vec<(Vec<String>, String)>,
+    /// Characters no registered font has, with the label of the free font that gave each.
+    pub glyphs: BTreeMap<u32, String>,
+    /// Characters no font has, free ones included, drawn as the matched font's glyph 0.
+    pub missing: BTreeSet<u32>,
+}
+
+impl FreeReport {
+    pub fn is_empty(&self) -> bool {
+        self.families.is_empty() && self.glyphs.is_empty() && self.missing.is_empty()
+    }
+}
+
+/// Every face of a font file or collection, named as DWrite names it; `name` is for errors.
+fn faces_of(data: Arc<[u8]>, name: &str) -> std::io::Result<Vec<Registered>> {
+    let bad = |e: read_fonts::ReadError| std::io::Error::other(format!("{name}: {e:?}"));
+    let mut out = Vec::new();
+    for i in 0..Face::count(&data).map_err(bad)? {
+        let face = Face::from_index(data.clone(), i).map_err(bad)?;
+        out.push(Registered { family: face.family.clone(), weight: face.weight, italic: face.italic, face: Arc::new(face) });
+    }
+    Ok(out)
+}
+
 pub struct FontDb {
     pub mode: Mode,
     pub platform: Platform,
@@ -162,6 +273,10 @@ pub struct FontDb {
     cache: HashMap<(usize, u64, bool), usize>,
     multis: Vec<Multi>,
     multi_cache: HashMap<(usize, Vec<String>, u32, i32, bool), usize>,
+    free: Option<Arc<FreeFonts>>,
+    free_report: Arc<Mutex<FreeReport>>,
+    /// Engines of free fonts by (family, face, pixel size, bold simulation).
+    free_cache: HashMap<(usize, usize, u64, bool), usize>,
 }
 
 /// A QFontEngineMulti: the matched engine, then one slot per fallback family, each loaded the
@@ -173,8 +288,11 @@ struct Multi {
     style: Option<bool>,
     /// request.fallBackFamilies: the rest of the CSS family list, not filtered.
     request_fallbacks: Vec<String>,
-    /// The slot families: request_fallbacks then the platform fallbacks for the matched family.
+    /// The slot families: request_fallbacks then the platform fallbacks for the matched family,
+    /// then the free glyph fonts (FreeFonts), which Qt does not have.
     slots: Vec<String>,
+    /// How many of `slots` are Qt's.
+    qt_slots: usize,
     /// Per slot: not loaded yet, a Box engine (None) or an engine.
     engines: Vec<Option<Option<usize>>>,
 }
@@ -202,7 +320,33 @@ fn compare_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
 
 impl FontDb {
     pub fn new(mode: Mode, platform: Platform) -> FontDb {
-        FontDb { mode, platform, complete: false, faces: vec![], engines: vec![], cache: HashMap::new(), multis: vec![], multi_cache: HashMap::new() }
+        FontDb {
+            mode,
+            platform,
+            complete: false,
+            faces: vec![],
+            engines: vec![],
+            cache: HashMap::new(),
+            multis: vec![],
+            multi_cache: HashMap::new(),
+            free: None,
+            free_report: Default::default(),
+            free_cache: HashMap::new(),
+        }
+    }
+
+    /// This database with free fonts to fall back on where Windows would have Tahoma or a font
+    /// for a character (FreeFonts), recording what it takes from them in `report`. Set before
+    /// the first layout: a QFontEngineMulti made earlier has no free slots.
+    pub fn with_free(mut self, fonts: Arc<FreeFonts>, report: Arc<Mutex<FreeReport>>) -> FontDb {
+        self.free = Some(fonts);
+        self.free_report = report;
+        self
+    }
+
+    /// What this database has taken from its free fonts so far.
+    pub fn free_report(&self) -> FreeReport {
+        self.free_report.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// QFontDatabase::addApplicationFont for one face: family, weight and style from the file's
@@ -240,12 +384,7 @@ impl FontDb {
     /// QFontDatabase::addApplicationFont for a file: every face in it (a collection has
     /// several), each with family, weight and style as DWrite reads them.
     pub fn add_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
-        let bad = |e: read_fonts::ReadError| std::io::Error::other(format!("{}: {e:?}", path.display()));
-        let data: Arc<[u8]> = std::fs::read(path)?.into();
-        for i in 0..Face::count(&data).map_err(bad)? {
-            let face = Face::from_index(data.clone(), i).map_err(bad)?;
-            self.faces.push(Registered { family: face.family.clone(), weight: face.weight, italic: face.italic, face: Arc::new(face) });
-        }
+        self.faces.extend(faces_of(std::fs::read(path)?.into(), &path.display().to_string())?);
         Ok(())
     }
 
@@ -301,16 +440,50 @@ impl FontDb {
         // first installed entry is familyForStyleHint(AnyStyle), Tahoma: nothing in the HTML or
         // CSS import sets a style hint or fixed pitch (docs/epub-port.md 1.4). Tahoma is on every
         // Windows desktop, so the later fallbacks (extraTryFonts, every system family) are never
-        // reached there; without it registered (no Windows fonts given) this is an error.
+        // reached there; without it registered (no Windows fonts given) a free font stands in
+        // (FreeFonts, a UX-FIX), and without free fonts this is an error.
         let family = spec
             .families
             .iter()
             .map(String::as_str)
             .chain(std::iter::once(FALLBACK_FAMILY))
             .find(|f| self.faces.iter().any(|r| r.family.eq_ignore_ascii_case(f)))
-            .ok_or_else(|| Unsupported::Family(spec.families.clone()))?
-            .to_string();
-        self.single_engine(&family, spec)
+            .map(str::to_string);
+        match family {
+            Some(family) => self.single_engine(&family, spec),
+            None => {
+                let free = self.free.clone().ok_or_else(|| Unsupported::Family(spec.families.clone()))?;
+                let group = free.for_families(&spec.families).ok_or_else(|| Unsupported::Family(spec.families.clone()))?;
+                let mut report = self.free_report.lock().unwrap_or_else(|e| e.into_inner());
+                if !report.families.iter().any(|(l, _)| *l == spec.families) {
+                    report.families.push((spec.families.clone(), free.families[group].label.clone()));
+                }
+                drop(report);
+                Ok(self.free_engine(group, spec))
+            }
+        }
+    }
+
+    /// single_engine for free family `group`: the closest style, the same way.
+    fn free_engine(&mut self, group: usize, spec: &FontSpec) -> usize {
+        let free = self.free.clone().expect("free fonts");
+        let faces = &free.families[group].faces;
+        let best = faces
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, r)| ((r.italic != spec.italic) as i32, (r.weight - spec.weight).abs()))
+            .map(|(i, _)| i)
+            .expect("a free family has faces");
+        let r = &faces[best];
+        let bold_sim = spec.weight >= 600 && r.weight < 600;
+        let px = spec.engine_pixel_size();
+        let key = (group, best, px.to_bits(), bold_sim);
+        if let Some(&e) = self.free_cache.get(&key) {
+            return e;
+        }
+        self.engines.push(Engine::with_simulation(r.face.clone(), px, self.mode, bold_sim));
+        self.free_cache.insert(key, self.engines.len() - 1);
+        self.engines.len() - 1
     }
 
     fn has_family(&self, family: &str) -> bool {
@@ -433,8 +606,12 @@ impl FontDb {
         let style = if !request_fallbacks.is_empty() || face_italic || !spec.italic { Some(face_italic) } else { None };
         let mut slots = request_fallbacks.clone();
         slots.extend(self.fallbacks_for_family(&matched, style, script));
+        let qt_slots = slots.len();
+        if let Some(free) = &self.free {
+            slots.extend(free.glyph_fonts().into_iter().map(String::from));
+        }
         let engines = vec![None; slots.len()];
-        self.multis.push(Multi { engine0, spec: spec.clone(), style, request_fallbacks, slots, engines });
+        self.multis.push(Multi { engine0, spec: spec.clone(), style, request_fallbacks, slots, qt_slots, engines });
         self.multi_cache.insert(key, self.multis.len() - 1);
         Ok(self.multis.len() - 1)
     }
@@ -456,6 +633,27 @@ impl FontDb {
         self.multis[m].slots.len()
     }
 
+    /// The slots Qt's QFontEngineMulti has; the rest are free glyph fonts (FreeFonts).
+    pub fn multi_qt_slots(&self, m: usize) -> usize {
+        self.multis[m].qt_slots
+    }
+
+    /// Records that `c` came from free glyph slot `at` of multi `m`.
+    pub fn note_free_glyph(&self, m: usize, at: usize, c: u32) {
+        let label = self.multis[m].slots[at - 1].clone();
+        self.free_report.lock().unwrap_or_else(|e| e.into_inner()).glyphs.insert(c, label);
+    }
+
+    /// Whether this database has free fonts (with_free).
+    pub fn has_free(&self) -> bool {
+        self.free.is_some()
+    }
+
+    /// Records that no font, free ones included, has `c`.
+    pub fn note_missing_glyph(&self, c: u32) {
+        self.free_report.lock().unwrap_or_else(|e| e.into_inner()).missing.insert(c);
+    }
+
     /// QFontEngineMulti::ensureEngineAt and loadEngine: findFont for the slot's family with
     /// NoFontMerging and Script_Common. A family nobody registered goes through findFont's step
     /// 4: the request's fallBackFamilies, then fallbacksForFamily for that name, first
@@ -467,8 +665,14 @@ impl FontDb {
         if let Some(e) = self.multis[m].engines[at - 1] {
             return Ok(e);
         }
-        let name = self.multis[m].slots[at - 1].clone();
         let spec = self.multis[m].spec.clone();
+        if at > self.multis[m].qt_slots {
+            let group = self.free.as_ref().expect("free slots come from free fonts").glyphs[at - 1 - self.multis[m].qt_slots];
+            let e = Some(self.free_engine(group, &spec));
+            self.multis[m].engines[at - 1] = Some(e);
+            return Ok(e);
+        }
+        let name = self.multis[m].slots[at - 1].clone();
         let family = if self.has_family(&name) {
             Some(name)
         } else {

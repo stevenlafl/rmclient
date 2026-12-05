@@ -53,7 +53,10 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   adjustment, point sizes rounded to whole pixels as QFontDatabase does) and matching over the
   fonts the app registers, in its order (reMarkable Sans and Serif, the icon font, EB Garamond),
   plus Windows system fonts from a folder (add_system_dir). A family list with no registered
-  name goes to Tahoma (familyForStyleHint), else Unsupported. Each text item gets a
+  name goes to Tahoma (familyForStyleHint), else, in a FontDb given free fonts (with_free,
+  FreeFonts: rmclient's embedded fallback, not Qt), to a free stand-in, else Unsupported. A
+  character no registered font has comes from those free fonts after Qt's slots, else glyph 0.
+  Each text item gets a
   QFontEngineMulti (multi_for) whose fallback families are the CSS list's rest, then Tahoma, the
   extra try fonts for a non-CJK locale, Segoe UI Emoji and Symbol, then every family with the
   item's writing system in Qt's sorted order, those with a face in the list's style first (the
@@ -117,7 +120,7 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   and the few CSS constructs css_glue refuses return Unsupported. pre, tt, code and kbd
   import; their default fonts (the system fixed font Courier New, Noto Sans Mono) are not ones
   the app registers, so they lay out only with Windows fonts registered (Noto Sans Mono then
-  goes to Tahoma).
+  goes to Tahoma) or free fonts given.
 - src/app.rs: the app's pipeline around setHtml (default font and style sheet, root frame
   margins, the block pass for direction and justification): HTML in, Document out.
 - src/xml/: QXmlStreamReader and QXmlStreamWriter (qxmlstream.cpp, qxmlstreamparser_p.h), the
