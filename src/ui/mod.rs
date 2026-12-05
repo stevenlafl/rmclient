@@ -3620,6 +3620,7 @@ impl App {
                         self.open_document(&ctx, &id, None);
                     }
                 }
+                library::Out::OpenEntry(id) => self.open_document(&ctx, &id, None),
                 library::Out::OpenPage(doc, page) => self.open_document(&ctx, &doc, Some(page)),
                 library::Out::AbortExport(id) => self.abort_export(&id),
                 library::Out::TogglePinned(id) => {

@@ -208,8 +208,10 @@ pub enum Out {
     OpenSettings,
     /// setTopLevel: hide the settings panel and the document.
     TopLevel,
-    /// Double-click on a document: openEntry (the viewer is stage 3).
+    /// Open the one selected document (Enter, the tags view's double click).
     Open,
+    /// A document tile double-clicked: openEntry(entry), that tile whatever is selected.
+    OpenEntry(String),
     /// updateVisibleName: LibraryController.setVisibleName(id, text).
     Rename(String, String),
     /// A dropdown row: Settings HomeSortOrder and entryModel.sortOrder.
@@ -810,6 +812,7 @@ impl Library {
         }
         let scroll_to = if std::mem::take(&mut self.scroll_focus) { self.focus.clone() } else { None };
         let mut clicked: Option<(String, bool, bool)> = None;
+        let mut double: Option<String> = None;
         let mut right: Option<String> = None;
         let mut enter: Option<Entry> = None;
         let mut selection = self.selection.clone();
@@ -909,7 +912,11 @@ impl Library {
                             if folder || searching {
                                 enter = Some((*e).clone());
                             } else {
-                                out.push(Out::Open);
+                                // onDoubleClicked (ContentEntriesBase.qml:417-448): selectEntry()
+                                // again, which undoes the first click's toggle, then
+                                // openEntry(entry) for this tile whatever the selection holds.
+                                // So a tile already selected opens too.
+                                double = Some(e.id.clone());
                             }
                         } else if resp.clicked() {
                             clicked = Some((e.id.clone(), ctrl, shift));
@@ -955,6 +962,8 @@ impl Library {
             } else {
                 self.enter(&e);
             }
+        } else if let Some(id) = double {
+            out.push(self.double_click(id));
         } else if let Some((id, ctrl, shift)) = clicked {
             self.focus = Some(id.clone());
             if shift && !ctrl {
@@ -1631,6 +1640,15 @@ impl Library {
     }
 
     /// selectEntry / Ctrl toggle (library.md 4.1).
+    /// onDoubleClicked on a document tile (ContentEntriesBase.qml:417-448): the double click's
+    /// first click has already run selectEntry; selectEntry again, then openEntry(entry) for
+    /// this tile, whatever the selection now holds.
+    fn double_click(&mut self, id: String) -> Out {
+        self.focus = Some(id.clone());
+        self.click(id.clone(), false);
+        Out::OpenEntry(id)
+    }
+
     fn click(&mut self, id: String, ctrl: bool) {
         if ctrl {
             if let Some(i) = self.selection.iter().position(|s| *s == id) {
@@ -2164,6 +2182,29 @@ mod tests {
         let mut out = Vec::new();
         ctx.run_ui(input, |ui| l.drag_frame(ui, all, &mut out)).textures_delta.clear();
         out
+    }
+
+    /// A double click opens the tile clicked, selected before or not: Steven saw an already
+    /// selected document only unselect, because rmclient opened "the one selected" after the
+    /// first click had cleared it.
+    #[test]
+    fn a_double_click_opens_its_tile_whatever_was_selected() {
+        let pair = |l: &mut Library| {
+            l.click("a".into(), false);
+            l.double_click("a".into())
+        };
+        let mut l = Library { selection: vec!["a".into()], ..Default::default() };
+        assert_eq!(pair(&mut l), Out::OpenEntry("a".into()));
+        assert_eq!(l.selection, vec!["a".to_string()], "the two selectEntry calls cancel out");
+        let mut l = Library { selection: vec!["a".into(), "b".into()], ..Default::default() };
+        assert_eq!(pair(&mut l), Out::OpenEntry("a".into()));
+        let mut l = Library::default();
+        assert_eq!(pair(&mut l), Out::OpenEntry("a".into()));
+        assert!(l.selection.is_empty(), "as the app: selected by the first click, cleared by the second");
+        // A single click on the one selected tile still unselects it.
+        let mut l = Library { selection: vec!["a".into()], ..Default::default() };
+        l.click("a".into(), false);
+        assert!(l.selection.is_empty());
     }
 
     #[test]
