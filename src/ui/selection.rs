@@ -78,8 +78,9 @@ enum Drag {
 pub enum Out {
     /// addSelectionRect(rect in scene units, toggle).
     SelectRect { rect: (i64, i64, i64, i64), toggle: bool },
-    /// A short click outside the selection: endItemSelection, then selectImageAtPoint.
-    ClickOutside,
+    /// A short click outside the selection: endItemSelection, then selectImageAtPoint at the
+    /// point (scene units).
+    ClickOutside { at: (f64, f64) },
     /// The pending edit changed (the preview needs drawing again).
     Pending,
     Cut,
@@ -249,6 +250,16 @@ fn inside(c: &[Pos2; 4], p: Pos2) -> bool {
 pub struct Tool {
     pub handler: Option<Handler>,
     drag: Option<Drag>,
+    /// getLineBoundingRectsToBeSelected's boxes in scene units, set by the view each frame.
+    pub boxes: Vec<(i64, i64, i64, i64)>,
+}
+
+/// viewToScene(rect), then the QRectF to QRect conversion of the addSelectionRect parameter
+/// (QRectF::toRect rounds; inferred).
+fn scene_rect(v: &View, r: Rect) -> (i64, i64, i64, i64) {
+    let a = v.to_scene(r.min);
+    let b = v.to_scene(r.max);
+    (a.0.round() as i64, a.1.round() as i64, (b.0 - a.0).round() as i64, (b.1 - a.1).round() as i64)
 }
 
 impl Tool {
@@ -286,22 +297,17 @@ impl Tool {
         }
         if resp.drag_stopped() {
             let d = self.drag.take();
+            let at = v.to_scene(resp.interact_pointer_pos().unwrap_or_default());
             if matches!(d, Some(Drag::Outside)) {
-                out.push(Out::ClickOutside);
+                out.push(Out::ClickOutside { at });
             }
             if let Some(Drag::Rubber { start }) = d {
                 let end = resp.interact_pointer_pos().unwrap_or(start);
                 let r = Rect::from_two_pos(start, end);
                 if r.width() > RUBBER_THRESHOLD && r.height() > RUBBER_THRESHOLD {
-                    // viewToScene(rect), then the QRectF to QRect conversion of the
-                    // addSelectionRect parameter (QRectF::toRect rounds; inferred).
-                    let a = v.to_scene(r.min);
-                    let b = v.to_scene(r.max);
-                    let (x, y) = (a.0.round() as i64, a.1.round() as i64);
-                    let (w, h) = ((b.0 - a.0).round() as i64, (b.1 - a.1).round() as i64);
-                    out.push(Out::SelectRect { rect: (x, y, w, h), toggle: reselecting });
+                    out.push(Out::SelectRect { rect: scene_rect(v, r), toggle: reselecting });
                 } else {
-                    out.push(Out::ClickOutside);
+                    out.push(Out::ClickOutside { at: v.to_scene(end) });
                 }
             }
         } else if resp.clicked() && !menu_hit {
@@ -309,7 +315,7 @@ impl Tool {
             // selection (and tries an image at the point).
             let p = resp.interact_pointer_pos().unwrap_or_default();
             if !reselecting && !self.handler.as_ref().is_some_and(|h| h.contains(v, p)) {
-                out.push(Out::ClickOutside);
+                out.push(Out::ClickOutside { at: v.to_scene(p) });
             }
         }
         if !ui.input(|i| i.pointer.primary_down()) && matches!(self.drag, Some(Drag::Handle { .. })) {
@@ -319,10 +325,42 @@ impl Tool {
         out
     }
 
+    /// The rubber band in scene units while one is dragged (showRects' area), for the boxes
+    /// of what it would select.
+    pub fn rubber(&self, v: &View, pointer: Option<Pos2>) -> Option<(i64, i64, i64, i64)> {
+        match (&self.drag, pointer) {
+            (Some(Drag::Rubber { start }), Some(at)) => Some(scene_rect(v, Rect::from_two_pos(*start, at))),
+            _ => None,
+        }
+    }
+
+    /// Whether the per-item boxes show (selectionLineBoundingRects.visible): while the rubber
+    /// band is out, or while the handler shows its controls (not during a handle drag,
+    /// controlsAreVisible).
+    pub fn boxes_visible(&self) -> bool {
+        match &self.drag {
+            Some(Drag::Rubber { .. }) => true,
+            Some(Drag::Handle { live: true, .. }) => false,
+            _ => self.handler.is_some(),
+        }
+    }
+
     fn paint(&self, ui: &egui::Ui, v: &View, pointer: Option<Pos2>) {
         let p = ui.painter().with_clip_rect(v.rect);
+        // selectionLineBoundingRects: each box sceneToView, a 1 px border in
+        // selectionToolBlue at opacity 0.8, no fill.
+        if self.boxes_visible() {
+            let c = super::pal().selection_blue.gamma_multiply(0.8);
+            for b in &self.boxes {
+                let r = Rect::from_two_pos(v.to_view((b.0 as f64, b.1 as f64)), v.to_view(((b.0 + b.2) as f64, (b.1 + b.3) as f64)));
+                p.rect_stroke(r, 0.0, Stroke::new(1.0, c), egui::StrokeKind::Inside);
+            }
+        }
+        // selectionDragRect: a border of Values.scale * 2 and a fill at opacity 0.15, both
+        // selectionToolBlue.
         if let (Some(Drag::Rubber { start }), Some(at)) = (&self.drag, pointer) {
             let r = Rect::from_two_pos(*start, at);
+            p.rect_filled(r, 0.0, super::pal().selection_blue.gamma_multiply(0.15));
             p.rect_stroke(r, 0.0, Stroke::new(1.0, super::pal().selection_blue), egui::StrokeKind::Inside);
         }
         let Some(h) = &self.handler else { return };

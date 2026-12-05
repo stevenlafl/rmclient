@@ -1613,6 +1613,20 @@ impl ImageValue {
     /// The writer's form (FUN_1409a9720): field 1 at `ts`, field 2 `change`, the vertices and
     /// the fixed index list. For tests and for placing images.
     pub fn write(&self, ts: Id, change: Id) -> Vec<u8> {
+        self.write_moved(ts, change, None)
+    }
+
+    /// The value writer FUN_1409a52d0: fields 1 to 4 as `write`, then field 5, the move ID
+    /// (+0x20), only when it is not zero (its 48-bit counter, as for line field 7).
+    pub fn write_moved(&self, ts: Id, change: Id, move_id: Option<Id>) -> Vec<u8> {
+        let mut w = self.write_fields(ts, change);
+        if let Some(m) = move_id.filter(|m| m.counter & 0xffff_ffff_ffff != 0) {
+            m.write(&mut w, 5);
+        }
+        w.v
+    }
+
+    fn write_fields(&self, ts: Id, change: Id) -> Wr {
         let mut w = Wr::default();
         w.sub(1, |w| {
             ts.write(w, 1);
@@ -1629,8 +1643,59 @@ impl ImageValue {
             w.varint(self.indices.len() as u64);
             self.indices.iter().for_each(|x| w.u32(*x));
         });
-        w.v
+        w
     }
+}
+
+/// An image value's IDs (reader FUN_1409a1b20): field 1's change ID (+0x58), field 2 (+0xd0)
+/// and field 5, the move ID (+0x20), when present.
+pub fn image_ids(bytes: &[u8]) -> Result<(Id, Id, Option<Id>)> {
+    let mut r = Rd::new(bytes, 0, bytes.len(), Default::default());
+    let mut lww = r.sub(1)?.context("image value has no key")?;
+    let ts = Id::read(&mut lww, 1)?.unwrap_or_default();
+    let change = Id::read(&mut r, 2)?.unwrap_or_default();
+    r.sub(3)?.context("image value has no vertices")?;
+    r.sub(4)?.context("image value has no indices")?;
+    let mv = Id::read(&mut r, 5)?;
+    Ok((ts, change, mv))
+}
+
+/// The table's body with one entry added (FUN_140a277d0: the key, the file name at change ID
+/// `ts`, no rect), or a new table holding only it. The entries already there keep their bytes.
+/// Inferred: the new entry goes last; the app keeps the table in a hash map, whose write order
+/// was not traced.
+pub fn images_table_add(body: Option<&[u8]>, key: [u8; 16], name: &str, ts: Id) -> Result<Vec<u8>> {
+    let (mut entries, mut inner_rest, mut outer_rest) = (Vec::new(), Vec::new(), Vec::new());
+    if let Some(body) = body {
+        let mut r = Rd::new(body, 0, body.len(), Default::default());
+        if let Some(mut t) = r.sub(1)? {
+            let n = t.varint()?;
+            for _ in 0..n {
+                let start = t.p;
+                t.sub(0)?.context("image table entry")?;
+                entries.push(body[start..t.p].to_vec());
+            }
+            inner_rest = t.rest();
+        }
+        outer_rest = r.rest();
+    }
+    let mut w = Wr::default();
+    w.sub(1, |w| {
+        w.varint(entries.len() as u64 + 1);
+        for e in &entries {
+            w.bytes(e);
+        }
+        w.sub(0, |w| {
+            w.bytes(&key);
+            w.sub(1, |w| {
+                ts.write(w, 1);
+                w.sub(2, |w| Str { encoding: 1, bytes: name.as_bytes().to_vec() }.write_body(w));
+            });
+        });
+        w.bytes(&inner_rest);
+    });
+    w.bytes(&outer_rest);
+    Ok(w.v)
 }
 
 /// SceneImagesTable (tag 0x0e, FUN_1409f03e0) from a block body kept raw: each key and its

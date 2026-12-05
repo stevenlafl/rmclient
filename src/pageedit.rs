@@ -263,6 +263,15 @@ pub fn store_lines(lib: &Library, id: &str, pages: &[(String, Vec<u8>)]) -> Resu
         };
         crate::sync::write_atomic(&folder.join(format!("{}.rm", safe(page)?)), &bytes)?;
         log::debug!("   page stored with size {}", bytes.len());
+        // storePage's resource step: checkResourcesForPage (FUN_1405b0a10) runs for a page with
+        // a stale marker (a placed or pasted image sets one, FUN_14094c420), and once the `.rm`
+        // is written the marker is cleared (FUN_14083e9e0), so sync no longer holds the
+        // document back. Inferred: the check is the stale cleanup's (unreferenced resources
+        // tombstoned and removed, then the marker cleared); its futures chain was not traced
+        // in full.
+        if folder.join(format!("{}.staleresources", safe(page)?)).exists() && !clean_page(&folder, id, page) {
+            log::warn!("Failed to clear stale marker for page {page}");
+        }
         // pageStored's handler: lastModified and the page's modifed from one clock reading.
         let now = now_ms();
         d.meta.insert("lastModified".into(), Value::String(now.to_string()));

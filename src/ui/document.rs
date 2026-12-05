@@ -700,8 +700,17 @@ impl DocumentView {
             self.center.1 -= d.y as f64 / scale;
         }
         if released && self.text_selecting {
-            self.text.release();
+            let single = self.text.release();
             self.text_selecting = false;
+            // mainMouse onReleased, clickCount 1 without a drag inside the page: try an
+            // image there; on a hit selection mode turns on (resetClickState).
+            if single && let Some(p) = pointer.filter(|p| on_page(*p, self)) {
+                let sp = self.to_scene(view, scale, p);
+                if self.select_image_at(sp) {
+                    self.set_selection_mode(true);
+                    self.text.reset_clicks();
+                }
+            }
         }
         // egui moves keyboard focus on Tab; in text mode Tab is the editor's (indent), so a
         // focus that Tab just gave a widget, while the viewport had the keys, goes back.
@@ -1005,6 +1014,23 @@ impl DocumentView {
     }
 }
 
+/// The drop area's file filter: a name ending .png, .jpg or .jpeg, case ignored.
+pub fn is_image_file(p: &std::path::Path) -> bool {
+    let n = p.to_string_lossy().to_lowercase();
+    n.ends_with(".png") || n.ends_with(".jpg") || n.ends_with(".jpeg")
+}
+
+/// The selected items of `scene` put through the pending edit, as the preview shows them.
+fn preview_transform(scene: &mut crate::sceneedit::PageScene, sel: &[crate::sceneedit::Selected], m: [f64; 6]) {
+    for s in sel {
+        if let Some(seq) = scene.seqs.get_mut(&s.parent) {
+            for n in seq.iter_mut().filter(|n| s.ids.contains(&n.id)) {
+                crate::sceneedit::transform(n, m);
+            }
+        }
+    }
+}
+
 /// The selection tool and the undo stack (docs/traces/selection.md).
 impl DocumentView {
     /// The current page's bytes as the worker would load them: held in memory, else the file,
@@ -1103,13 +1129,16 @@ impl DocumentView {
     fn selection_frame(&mut self, ui: &mut egui::Ui, resp: &egui::Response, out: &mut Vec<Out>, can_edit: bool) {
         let Some(v) = self.view else { return };
         let note = self.note_page();
+        self.update_boxes(ui, &v);
         for o in self.tool.ui(ui, resp, &v, note, can_edit) {
             use super::selection::Out as S;
             match o {
                 S::SelectRect { rect, toggle } => self.add_selection_rect(rect, toggle),
-                // endItemSelection, then selectImageAtPoint (not built: rmclient keeps image
-                // items raw, so there is no image to select).
-                S::ClickOutside => self.end_item_selection(),
+                // endItemSelection, then selectImageAtPoint.
+                S::ClickOutside { at } => {
+                    self.end_item_selection();
+                    self.select_image_at(at);
+                }
                 S::Pending => self.refresh_preview(),
                 S::Cut => out.push(Out::Act(super::actions::A::Cut)),
                 S::Copy => out.push(Out::Act(super::actions::A::Copy)),
@@ -1127,6 +1156,65 @@ impl DocumentView {
         self.view
     }
 
+    /// selectionLineBoundingRects' model for this frame: with the rubber band out
+    /// showRects(area), else updateRects() over the selection as the preview holds it.
+    fn update_boxes(&mut self, ui: &egui::Ui, v: &super::selection::View) {
+        if !self.tool.boxes_visible() {
+            self.tool.boxes.clear();
+            return;
+        }
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let area = self.tool.rubber(v, pointer);
+        let (sel, pending) = self.tool.handler.as_ref().map(|h| (h.sel.clone(), h.pending)).unwrap_or((Vec::new(), super::selection::IDENTITY));
+        // The editor as loaded (it is when a selection shows; a first rubber band, or one on
+        // another page, loads it).
+        let current = self.doc.pages.get(self.current).map(|p| p.0.clone());
+        if self.editor.as_ref().is_none_or(|e| Some(&e.page) != current.as_ref()) {
+            self.editor();
+        }
+        let Some(e) = self.editor.as_ref() else { return };
+        let Some(layer) = e.scene.current_layer() else { return };
+        let boxes = e.scene.rects_to_be_selected(layer, &sel, area, pending);
+        self.tool.boxes = boxes;
+    }
+
+    /// The current page's picture for `key` from its resource folder, as the scene's cache
+    /// loads it (loadResource FUN_1405b1810, no EXIF rotation).
+    fn picture(&self, key: &[u8; 16]) -> Option<std::sync::Arc<crate::images::place::Picture>> {
+        let e = self.editor.as_ref()?;
+        let names = crate::lines::images_table(e.scene.images_table()?).ok()?;
+        let name = &names.iter().find(|(k, _)| k == key)?.1;
+        let path = crate::images::resource_dir(&self.doc.dir, &self.id, &e.page).join(name);
+        if std::fs::metadata(&path).ok()?.len() > 0xa0_0000 {
+            return None;
+        }
+        match crate::images::place::Picture::from_file(&path, false) {
+            Ok(p) => Some(std::sync::Arc::new(p)),
+            Err(err) => {
+                log::warn!("Failed to load image (id={name},err={err:#})");
+                None
+            }
+        }
+    }
+
+    /// selectImageAtPoint(pos, currentLayer): the image under the point selected (areaSelected
+    /// opens the handler). Returns whether one was.
+    pub(super) fn select_image_at(&mut self, at: (f64, f64)) -> bool {
+        let Some(e) = self.editor() else { return false };
+        let Some(layer) = e.scene.current_layer() else { return false };
+        let keys: Vec<[u8; 16]> = e.scene.layer_nodes(layer).iter().flat_map(|n| e.scene.live(*n).filter_map(|x| x.image.as_ref().map(|i| i.key)).collect::<Vec<_>>()).collect();
+        let pics: Vec<([u8; 16], std::sync::Arc<crate::images::place::Picture>)> = keys.iter().filter_map(|k| self.picture(k).map(|p| (*k, p))).collect();
+        let Some(e) = self.editor.as_ref() else { return false };
+        let hit = e.scene.select_image_at_point(layer, at, |k| pics.iter().find(|(x, _)| x == k).map(|(_, p)| (p.w, p.h, &p.rgba[..])));
+        match hit {
+            Some(sel) => {
+                self.open_selection(vec![sel], false);
+                self.tool.handler.is_some()
+            }
+            None => false,
+        }
+    }
+
     pub(super) fn add_selection_rect(&mut self, rect: (i64, i64, i64, i64), toggle: bool) {
         // A pending edit is committed first, so the toggle sees the moved items.
         self.apply_pending();
@@ -1141,6 +1229,7 @@ impl DocumentView {
     /// endItemSelection for an empty one ("invalid selection").
     fn open_selection(&mut self, sel: Vec<crate::sceneedit::Selected>, from_paste: bool) {
         let rect = self.editor.as_ref().and_then(|e| e.scene.bounds(&sel)).filter(|r| r.2 > 0.0 && r.3 > 0.0);
+        let contains_stroke = self.editor.as_ref().is_some_and(|e| e.scene.contains_stroke(&sel));
         match rect {
             Some(rect) if !sel.is_empty() => {
                 log::debug!("selected {} items", sel.iter().map(|s| s.ids.len()).sum::<usize>());
@@ -1149,8 +1238,8 @@ impl DocumentView {
                     rect,
                     pending: super::selection::IDENTITY,
                     from_paste,
-                    // SelectionAnalyzer: any item of type 3 (rmclient selects lines only).
-                    contains_stroke: true,
+                    // SelectionAnalyzer: any item of type 3.
+                    contains_stroke,
                 });
             }
             _ => {
@@ -1209,15 +1298,7 @@ impl DocumentView {
         }
         let mut copy = e.scene.clone();
         let pid = e.page.clone();
-        for s in &h.sel {
-            if let Some(seq) = copy.seqs.get_mut(&s.parent) {
-                for n in seq.iter_mut().filter(|n| s.ids.contains(&n.id)) {
-                    if let Some(crate::lines::Sub { v: crate::lines::ItemValue::Line(l), .. }) = &mut n.value {
-                        crate::sceneedit::transform_line(l, h.pending);
-                    }
-                }
-            }
-        }
+        preview_transform(&mut copy, &h.sel, h.pending);
         if let Some(r) = copy.bounds(&h.sel)
             && let Some(t) = self.tool.handler.as_mut()
         {
@@ -1284,11 +1365,12 @@ impl DocumentView {
         let m = super::selection::then(&[s, 0.0, 0.0, s, 0.0, 0.0], &h.pending);
         if !(crate::sceneedit::fuzzy_one(s) && h.pending == super::selection::IDENTITY) {
             for it in &mut items {
-                if let Some(crate::lines::Sub { v: crate::lines::ItemValue::Line(l), .. }) = &mut it.value {
-                    crate::sceneedit::transform_line(l, m);
-                }
+                crate::sceneedit::transform(it, m);
             }
         }
+        // The copies carry their decoded pictures (FUN_1409a75b0 before the copy), which a
+        // paste stores again.
+        crate::sceneedit::fill_pictures(&mut items, |k| self.picture(k));
         items
     }
 
@@ -1315,12 +1397,109 @@ impl DocumentView {
             scale *= bounds.2 / w;
             pos.0 = mid.0;
         }
+        let (library, doc) = (self.doc.dir.clone(), self.id.clone());
         let Some(e) = self.editor() else { return };
         let Some(layer) = e.scene.current_layer() else { return };
-        let Some((action, sel)) = e.scene.paste(layer, items, scale, pos) else { return };
+        let page = e.page.clone();
+        let mut persist = |p: &crate::images::place::Picture| crate::images::place::persist(&library, &doc, &page, p);
+        let Some((action, sel)) = e.scene.paste(layer, items, scale, pos, &mut persist) else { return };
         e.stack.push(Box::new(action), &mut e.scene);
         self.stored();
         self.open_selection(sel, true);
+    }
+
+    /// FUN_1404377b0 for one picture: stored as the page's resource
+    /// (createPersistedSceneImageItem), added to the current layer centred on `pos` (scene
+    /// units) and selected, one undo step that the first commit joins. False when it was not
+    /// placed ("failed to persist image resource: {}").
+    pub fn place_picture(&mut self, pic: &crate::images::place::Picture, pos: (f64, f64)) -> bool {
+        let (library, doc) = (self.doc.dir.clone(), self.id.clone());
+        let Some(e) = self.editor() else { return false };
+        let Some(layer) = e.scene.current_layer() else { return false };
+        let placed = crate::images::place::persist(&library, &doc, &e.page, pic).and_then(|p| e.scene.place_image(layer, &p, pos));
+        let (action, sel) = match placed {
+            Ok(x) => x,
+            Err(err) => {
+                log::warn!("failed to persist image resource: {err:#}");
+                return false;
+            }
+        };
+        e.stack.push(Box::new(action), &mut e.scene);
+        self.stored();
+        self.open_selection(sel, true);
+        true
+    }
+
+    /// floatingImagePastePosition (DocumentViewport.qml): the pointer when it is over the page,
+    /// else the view's centre, in scene units.
+    pub fn floating_paste_pos(&mut self, pointer: Option<Pos2>) -> Option<(f64, f64)> {
+        let v = self.view?;
+        let bounds = self.page().map(|p| p.rect()).unwrap_or((-702.0, 0.0, 1404.0, 1872.0));
+        let on_page = |q: (f64, f64)| q.0 > bounds.0 && q.0 < bounds.0 + bounds.2 && q.1 > bounds.1 && q.1 < bounds.1 + 2.0 * bounds.3;
+        Some(pointer.filter(|p| v.rect.contains(*p)).map(|p| v.to_scene(p)).filter(|q| on_page(*q)).unwrap_or_else(|| v.to_scene(v.rect.center())))
+    }
+
+    /// pasteClipboardContentAsFloatingSceneImage's caller (pasteClipboardData off text mode):
+    /// the item selection ends, selection mode turns on, and the picture goes in at the
+    /// floating paste position.
+    pub fn paste_picture(&mut self, pic: &crate::images::place::Picture, pointer: Option<Pos2>) -> bool {
+        if self.tool.handler.is_some() {
+            self.end_item_selection();
+        }
+        self.set_selection_mode(true);
+        let Some(pos) = self.floating_paste_pos(pointer) else { return false };
+        self.place_picture(pic, pos)
+    }
+
+    /// imageFileDropArea.onDropped (DocumentViewport.qml 233-316): with editing on, a note
+    /// page and no item selection, up to 25 .png, .jpg or .jpeg files (case ignored) are placed:
+    /// selection mode on, the first centred on the drop point, each further one with its top
+    /// left 40 * i past the first's top left (centred by its own natural size). Each file is
+    /// read with EXIF rotation applied (insertImageFileAsSceneItem); one that does not load is
+    /// logged and skipped. Returns how many were placed.
+    pub fn drop_files(&mut self, paths: &[std::path::PathBuf], at: Pos2, can_edit: bool) -> usize {
+        if !self.accepts_drop(paths, can_edit) {
+            return 0;
+        }
+        let Some(v) = self.view else { return 0 };
+        let urls: Vec<&std::path::PathBuf> = paths.iter().filter(|p| is_image_file(p)).take(25).collect();
+        self.set_selection_mode(true);
+        let first = v.to_scene(at);
+        let mut top_left = None;
+        let mut placed = 0;
+        for (i, path) in urls.iter().enumerate() {
+            let pic = match crate::images::place::Picture::from_file(path, true) {
+                Ok(p) => p,
+                Err(e) => {
+                    log::warn!("Failed to load image from: {} error: {e:#}", path.display());
+                    continue;
+                }
+            };
+            let pos = match top_left {
+                None => first,
+                Some((x, y)) => {
+                    let off = 40.0 * i as f64;
+                    (x + off + f64::from(pic.w) / 2.0, y + off + f64::from(pic.h) / 2.0)
+                }
+            };
+            if i == 0 {
+                top_left = Some((first.0 - f64::from(pic.w) / 2.0, first.1 - f64::from(pic.h) / 2.0));
+            }
+            if self.place_picture(&pic, pos) {
+                placed += 1;
+            }
+        }
+        placed
+    }
+
+    /// Whether `p` is over the page view.
+    pub fn view_contains(&self, p: Pos2) -> bool {
+        self.view.is_some_and(|v| v.rect.contains(p))
+    }
+
+    /// imageFileDropArea's enabled and onEntered checks.
+    pub fn accepts_drop(&self, paths: &[std::path::PathBuf], can_edit: bool) -> bool {
+        can_edit && self.note_page() && self.tool.handler.is_none() && paths.iter().any(|p| is_image_file(p))
     }
 
     /// The strokes a selection conversion sends (startSelectionToolJob with the clones): the

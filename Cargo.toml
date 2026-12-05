@@ -42,6 +42,9 @@ harfrust = "0.15"
 tiny-skia = "0.11"
 # Already in the tree through egui: SVG path data for the onboarding images (src/ui/onboarding.rs).
 kurbo = "0.13"
+# Already in the tree through egui-winit: the system clipboard's images, HTML and file lists
+# for pasting pictures onto a page (docs/traces/images.md 5).
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 # Already in the tree through eframe; jpeg for pictures on pages (docs/traces/images.md 2).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "pnm"] }
 ab_glyph = "0.2"

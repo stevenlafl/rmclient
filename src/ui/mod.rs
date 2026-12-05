@@ -396,6 +396,17 @@ pub struct App {
     clip: Option<Clip>,
     /// Clipboard.items: the scene items a selection copy or cut put there (cloneSelectedItems).
     scene_clip: Vec<crate::sceneedit::Node>,
+    /// The system clipboard's fingerprint when the items were copied: while it is unchanged,
+    /// lastCopiedType is Items (a change of the system clipboard makes it Text).
+    clip_mark: Option<u64>,
+    /// Clipboard.hasText as last read off the UI thread (1 true, 0 false). APPROX: the app is
+    /// told by systemClipboardDataChanged; rmclient reads the clipboard again when the main
+    /// window gains focus, when a document opens and after a copy.
+    clip_text: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    clip_viewing: bool,
+    /// scripts/document-shot.sh images-select (false) or images-place (true), run once the
+    /// document view has drawn.
+    shot_image: Option<bool>,
     /// movePageSelection, the page overview's page clipboard (main.md 11.2).
     page_clip: Option<overview::Clip>,
     /// The library authorId: the CRDT author of this install's page edits (library.md 10).
@@ -533,6 +544,10 @@ impl App {
             hwc_bar: None,
             clip: None,
             scene_clip: Vec::new(),
+            clip_mark: None,
+            clip_text: Default::default(),
+            clip_viewing: false,
+            shot_image: None,
             page_clip: None,
             author: crate::pageedit::uuid_v5(&crate::pageedit::X500, b""),
             sync_kick: None,
@@ -889,6 +904,40 @@ impl App {
         }
     }
 
+    /// Clipboard.hasText for the Paste action: read again off the UI thread when the document
+    /// view starts showing or the window regains focus (clip_viewing cleared).
+    fn watch_clipboard(&mut self) {
+        let viewing = self.document.as_ref().is_some_and(|d| d.overview.is_none());
+        if viewing && !self.clip_viewing {
+            let flag = self.clip_text.clone();
+            std::thread::spawn(move || flag.store(crate::images::clip::Offer::read().has_text(), Ordering::SeqCst));
+        }
+        self.clip_viewing = viewing;
+    }
+
+    /// The images-select and images-place screenshot steps, once the view has a mapping.
+    fn shot_image_step(&mut self, ctx: &egui::Context) {
+        let Some(place) = self.shot_image else { return };
+        let Some(d) = self.document.as_mut() else { return };
+        if d.floating_paste_pos(None).is_none() {
+            return;
+        }
+        self.shot_image = None;
+        d.set_selection_mode(true);
+        if place {
+            let (w, h) = (300u32, 200u32);
+            let rgba = (0..w * h).flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [(x * 255 / w) as u8, 90, (y * 255 / h) as u8, if (90..110).contains(&y) { 0 } else { 255 }]
+            });
+            let pic = crate::images::place::Picture { w, h, rgba: rgba.collect(), alpha: true };
+            d.place_picture(&pic, (150.0, 750.0));
+        } else {
+            d.select_image_at((-250.0, 450.0));
+        }
+        self.document_edits(ctx);
+    }
+
     /// DropManager.handleDropped for an external drop on the grid: importFromUrls into the
     /// current folder, only when every file is supported (supportedFormat). In the Trash the
     /// overlay passes no target (DocumentDropOverlay.qml onEntered, "Drops in Trash should
@@ -896,6 +945,18 @@ impl App {
     fn take_drop(&mut self, ctx: &egui::Context) {
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).filter(|p| !p.as_os_str().is_empty()).collect());
         if dropped.is_empty() || !self.logged_in {
+            return;
+        }
+        // imageFileDropArea over a note page in the document view.
+        let at = ctx.input(|i| i.pointer.hover_pos());
+        let can_edit = self.client_edit;
+        if let (Some(d), Some(at)) = (self.document.as_mut(), at)
+            && d.overview.is_none()
+            && d.view_contains(at)
+            && d.accepts_drop(&dropped, can_edit)
+        {
+            d.drop_files(&dropped, at, can_edit);
+            self.document_edits(ctx);
             return;
         }
         if dropped.iter().all(|p| crate::library::edit::is_supported_format(p)) {
@@ -1411,6 +1472,7 @@ impl App {
                 undo_available: d.undo_available(),
                 redo_available: d.redo_available(),
                 clipboard_items: !self.scene_clip.is_empty(),
+                clipboard_text: self.clip_text.load(Ordering::SeqCst),
                 background_visible: d.background_visible_loaded(),
                 has_template: d.doc.templates.get(d.current).is_none_or(|t| t != layers::DEFAULT_TEMPLATE),
             }),
@@ -1604,19 +1666,36 @@ impl App {
             A::Copy if c.viewing => {
                 if let Some(d) = self.document.as_mut() {
                     self.scene_clip = d.clone_selection();
+                    self.clip_mark = Some(crate::images::clip::Offer::read().mark());
                 }
             }
             A::Cut if c.viewing => {
                 if let Some(d) = self.document.as_mut() {
                     self.scene_clip = d.clone_selection();
+                    self.clip_mark = Some(crate::images::clip::Offer::read().mark());
                     d.delete_selection();
                 }
                 self.document_edits(ctx);
             }
+            // pasteAction.onTriggered (DocumentViewport.qml 1061-1096): the items when the last
+            // copy was of items, else on a note page pasteClipboardData.
             A::Paste if c.viewing => {
                 let pointer = ctx.input(|i| i.pointer.hover_pos());
+                let offer = crate::images::clip::Offer::read();
+                self.clip_text.store(offer.has_text(), Ordering::SeqCst);
+                let items_last = !self.scene_clip.is_empty() && self.clip_mark == Some(offer.mark());
                 if let Some(d) = self.document.as_mut() {
-                    d.paste_items(&self.scene_clip, pointer);
+                    if items_last {
+                        d.paste_items(&self.scene_clip, pointer);
+                    } else if d.note_page() && c.can_edit_documents {
+                        match offer.content() {
+                            crate::images::clip::Content::Image(pic) => {
+                                d.paste_picture(&pic, pointer);
+                            }
+                            crate::images::clip::Content::Text(_) => log::info!("pasting clipboard text into the page is not built"),
+                            crate::images::clip::Content::Empty => {}
+                        }
+                    }
                 }
                 self.document_edits(ctx);
             }
@@ -1868,7 +1947,7 @@ impl App {
             self.run(&ctx, A::CreateNew);
         } else if let Some(h) = hook {
             let (mode, id) = match h.split_once(':') {
-                Some((m @ ("export" | "select" | "view-export" | "overview" | "overview-dup" | "overview-delete" | "convert" | "convert-overview" | "layers" | "select-all" | "text" | "zoom"), i)) => (m, i.to_owned()),
+                Some((m @ ("export" | "select" | "view-export" | "overview" | "overview-dup" | "overview-delete" | "convert" | "convert-overview" | "layers" | "select-all" | "text" | "zoom" | "images-select" | "images-place"), i)) => (m, i.to_owned()),
                 _ => ("open", h.clone()),
             };
             if self.entries.iter().any(|e| e.id == id) {
@@ -1899,6 +1978,11 @@ impl App {
                     self.open_document(&ctx, &id, None);
                     let page = self.document.as_ref().map_or(0, |d| d.current);
                     self.start_convert(ctx.input(|i| i.time), vec![page]);
+                } else if matches!(mode, "images-select" | "images-place") {
+                    // Screenshot views of images on a page (scripts/document-shot.sh): the
+                    // view needs a frame for its mapping before the click or the placing.
+                    self.open_document(&ctx, &id, None);
+                    self.shot_image = Some(mode == "images-place");
                 } else if matches!(mode, "layers" | "select-all" | "text" | "zoom") {
                     // Screenshot views of the document view (scripts/document-shot.sh).
                     self.open_document(&ctx, &id, None);
@@ -3702,6 +3786,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self_screenshot(&ctx, &mut self.frames);
         self.take_drop(&ctx);
+        self.shot_image_step(&ctx);
         ctx.input(|i| {
             if let Some(r) = i.viewport().inner_rect {
                 self.main_size = r.size();
@@ -3713,9 +3798,11 @@ impl eframe::App for App {
             let focused = i.viewport().focused.unwrap_or(false);
             if focused && !self.main_focused {
                 self.viewer_is_active_window.store(false, Ordering::SeqCst);
+                self.clip_viewing = false;
             }
             self.main_focused = focused;
         });
+        self.watch_clipboard();
         // Action shortcuts belong to the main window (main.md 4.4). Text fields keep their keys.
         if self.main_focused && !ctx.egui_wants_keyboard_input() {
             let c = self.ctx();

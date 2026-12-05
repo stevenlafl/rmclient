@@ -4,7 +4,7 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release --bin rmclient --example import --example image_page) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|settings|epub|convert|convert-wait|convert-error|convert-overview|new-notebook|check-sync|onboarding|layers|select-all|text|zoom [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|images-select|images-place|settings|epub|convert|convert-wait|convert-error|convert-overview|new-notebook|check-sync|onboarding|layers|select-all|text|zoom [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
 # whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
@@ -21,7 +21,10 @@
 # templates notebook's page overview with page 2 selected; overview-dup then duplicates it
 # (the copy lands as page 3, selected) and overview-delete asks to delete it; images opens a
 # page with a picture placed twice (once rotated) and an item whose picture file is missing
-# (examples/image_page.rs; the placeholder's icon needs the app's resources); settings opens
+# (examples/image_page.rs; the placeholder's icon needs the app's resources); images-select
+# then clicks the upright picture in selection mode (selectImageAtPoint), which shows the box
+# and the item's own outline; images-place places a generated 300 x 200 picture with a clear
+# band centred at (150, 750) as a drop or paste does, selected; settings opens
 # the Settings sheet's General page with a long Windows fonts folder set; epub imports
 # ../epub-books/$BOOK.epub (default the-waste-land) on desk B, which desk A downloads without
 # its index and opens at page $PAGE (default 2: page 1 of that book is the blank page its
@@ -131,7 +134,7 @@ if [ "$WHICH" = templates ] || [ "${WHICH%%-*}" = overview ]; then
   TEMPLATES="P Lines small,P Grid medium,P Hexagon small,P Calligraphy large,P Week US,Isometric" content notebook t1 t2 t3 t4 t5 t6 >"$LIB/$TPL.content"
 fi
 IMG=77777777-7777-4777-8777-777777777777
-if [ "$WHICH" = images ]; then
+if [ "${WHICH%%-*}" = images ]; then
   meta "Images" >"$LIB/$IMG.metadata"
   content notebook i1 >"$LIB/$IMG.content"
   mkdir -p "$LIB/$IMG/i1"
@@ -196,7 +199,7 @@ s["Onboarding/ClientEdit"]=True
 os.makedirs(os.path.dirname(p),exist_ok=True); json.dump(s,open(p,"w"))
 PY
 fi
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL; [ "$WHICH" = images ] && ID=$IMG; [ "$WHICH" = settings ] && ID=settings; [ "$WHICH" = new-notebook ] && ID=new-notebook; [ "$WHICH" = check-sync ] && ID=check-sync; [ "$WHICH" = epub ] && ID=$EPUB; [ "${WHICH%%-*}" = convert ] && ID=convert:$NB; [ "$WHICH" = convert-overview ] && ID=convert-overview:$NB; case $WHICH in layers|select-all|text|zoom) ID=$WHICH:$NB;; esac
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL; [ "$WHICH" = images ] && ID=$IMG; [ "$WHICH" = settings ] && ID=settings; [ "$WHICH" = new-notebook ] && ID=new-notebook; [ "$WHICH" = check-sync ] && ID=check-sync; [ "$WHICH" = epub ] && ID=$EPUB; [ "${WHICH%%-*}" = convert ] && ID=convert:$NB; [ "$WHICH" = convert-overview ] && ID=convert-overview:$NB; case $WHICH in layers|select-all|text|zoom) ID=$WHICH:$NB;; images-select|images-place) ID=$WHICH:$IMG;; esac
 fault() { curl -sf -o /dev/null -X POST -H 'content-type: application/json' --data "$1" "$URL/bench/v1/convert/fault"; }
 [ "$WHICH" = convert-wait ] && fault '{"delayMs": 20000}'
 [ "$WHICH" = convert-error ] && fault '{"status": 408, "times": 3}'

@@ -22,9 +22,14 @@
 //! differ in fields the desktop writer adds or drops), and blocks this reader keeps raw (other
 //! than the images table) are written after the items, where the app would not write them.
 
+use crate::images::place::{self, Persisted, Picture};
 use crate::lines::{self, Block, BlockBody, File, Id, Item, ItemValue, Sub};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+/// The item value kind of an image (SceneItemType 7).
+pub const IMAGE_KIND: u8 = 7;
 
 /// One node of a group's sequence: a live item, or a run of deleted IDs.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,9 +45,47 @@ pub struct Node {
     pub tag: u8,
     pub version: u8,
     pub min_version: u8,
+    /// An image item's state as the app holds it (rect and transform in f64, IDs, the decoded
+    /// picture), when its value reads; `value` holds its bytes, rewritten on each edit.
+    pub image: Option<Box<place::Item>>,
 }
 
 impl Node {
+    /// A live image item of `img` in the writer's form (block tag 0x0f, version 2, min 2,
+    /// the value kind 7), with no ID yet.
+    pub fn image(img: place::Item) -> Node {
+        let mut n = Node {
+            id: Id::default(),
+            left: Id::default(),
+            right: Id::default(),
+            deleted: 0,
+            value: None,
+            extra: Vec::new(),
+            tag: lines::tag::IMAGE_ITEM,
+            version: 2,
+            min_version: 2,
+            image: Some(Box::new(img)),
+        };
+        n.sync_image();
+        n
+    }
+
+    /// The image's value bytes written again from its state (FUN_1409a52d0).
+    fn sync_image(&mut self) {
+        if let Some(img) = &self.image {
+            let extra = self.value.as_ref().map(|v| v.extra.clone()).unwrap_or_default();
+            self.value = Some(Sub { v: ItemValue::Raw { kind: IMAGE_KIND, bytes: img.bytes() }, extra });
+        }
+    }
+
+    /// The image item's state after `f`, its bytes rewritten.
+    pub fn edit_image(&mut self, f: impl FnOnce(&mut place::Item)) {
+        if let Some(img) = self.image.as_deref_mut() {
+            f(img);
+            self.sync_image();
+        }
+    }
+
     /// The run's last ID (FUN_1408c80c0).
     pub fn last(&self) -> Id {
         Id { author: self.id.author, counter: self.id.counter + u64::from(self.deleted.max(1)) - 1 }
@@ -182,6 +225,7 @@ impl PageScene {
                     tag: b.tag,
                     version: b.version,
                     min_version: b.min_version,
+                    image: if deleted == 0 { image_of(i.value.as_ref()) } else { None },
                 });
             }
             seqs.insert(*p, seq);
@@ -261,6 +305,7 @@ impl PageScene {
         let was = seq[i].clone();
         seq[i].deleted = 1;
         seq[i].value = None;
+        seq[i].image = None;
         if i + 1 < seq.len() && !seq[i + 1].live() && joins(&seq[i], &seq[i + 1]) {
             seq[i].deleted += seq[i + 1].deleted;
             seq.remove(i + 1);
@@ -375,13 +420,24 @@ impl PageScene {
     }
 }
 
-/// The move ID (item +0x20): line field 7. Other kinds keep theirs (images write field 5 from
-/// the same member; rmclient keeps image values as read, so an image's is not set here).
+/// The move ID (item +0x20): line field 7, image field 5. Other kinds keep theirs.
 fn set_move_id(n: &mut Node, old: Id) {
     if let Some(Sub { v: ItemValue::Line(l), .. }) = &mut n.value
         && l.move_id.is_none_or(|m| m.counter == 0)
     {
         l.move_id = Some(old);
+    }
+    if n.image.as_ref().is_some_and(|i| i.move_id.is_none_or(|m| m.counter == 0)) {
+        n.edit_image(|i| i.move_id = Some(old));
+    }
+}
+
+/// An image value's state as the reader builds it; None when it does not read or its geometry
+/// is refused (the item stays raw and is not drawn, images.md 1.3).
+fn image_of(v: Option<&Sub<ItemValue>>) -> Option<Box<place::Item>> {
+    match v.map(|v| &v.v) {
+        Some(ItemValue::Raw { kind, bytes }) if *kind == IMAGE_KIND => place::Item::read(bytes).ok().map(Box::new),
+        _ => None,
     }
 }
 
@@ -601,10 +657,10 @@ impl PageScene {
     }
 
     /// Scene::selectArea (FUN_1409b2ab0) with kind 1 for a rect (addSelectionRect): per node,
-    /// the selectable live lines with a point in `r` (FUN_1408c9250). Initial selection takes
-    /// the hits; toggle flips each hit against `prev`. A node with nothing selected keeps what
-    /// `prev` had there (FUN_1408cdb10 is not called for it). APPROX: images are not selected
-    /// (rmclient keeps image items raw).
+    /// the selectable live items that meet `r` (FUN_1408c9250): a line with a point in it, an
+    /// image whose mapped rect meets it (FUN_140442e80). Initial selection takes the hits;
+    /// toggle flips each hit against `prev`. A node with nothing selected keeps what `prev` had
+    /// there (FUN_1408cdb10 is not called for it).
     pub fn select_area(&self, layer: Id, r: (i64, i64, i64, i64), toggle: bool, prev: &[Selected]) -> Vec<Selected> {
         let mut out = Vec::new();
         for node in self.layer_nodes(layer) {
@@ -612,8 +668,7 @@ impl PageScene {
             let ids: Vec<Id> = self
                 .live(node)
                 .filter_map(|n| {
-                    let l = line_of(n).filter(|l| selectable(l))?;
-                    let hit = line_hits(l, r);
+                    let hit = item_hits(n, r)?;
                     let on = if toggle { hit != was.contains(&n.id) } else { hit };
                     on.then_some(n.id)
                 })
@@ -632,12 +687,120 @@ impl PageScene {
         let mut r = None;
         for s in sel {
             for id in &s.ids {
-                if let Some(b) = self.item(s.parent, *id).and_then(line_of).and_then(line_rect) {
+                if let Some(b) = self.item(s.parent, *id).and_then(item_rect) {
                     r = unite(r, b);
                 }
             }
         }
         r
+    }
+
+    /// Whether the selection holds a line (the handler's containsStroke, which shows Convert to
+    /// text; images alone hide it).
+    pub fn contains_stroke(&self, sel: &[Selected]) -> bool {
+        sel.iter().any(|s| s.ids.iter().any(|id| self.item(s.parent, *id).and_then(line_of).is_some()))
+    }
+
+    /// getLineBoundingRectsToBeSelected (FUN_14043f390): per node of the layer, its selected
+    /// items, or with `area` the items selectArea would select there (the hits when the node has
+    /// no selection, else each hit flipped against it, inferred from the set combination);
+    /// each item's boundingRect as QRectF::toRect. Without an area the selected items are taken
+    /// through `pending`, the preview's edit (the app's scene holds the previewed items).
+    pub fn rects_to_be_selected(&self, layer: Id, sel: &[Selected], area: Option<(i64, i64, i64, i64)>, pending: [f64; 6]) -> Vec<(i64, i64, i64, i64)> {
+        let mut out = Vec::new();
+        for node in self.layer_nodes(layer) {
+            let was: &[Id] = sel.iter().find(|s| s.parent == node).map_or(&[], |s| &s.ids);
+            for n in self.live(node) {
+                let on = match area {
+                    None => was.contains(&n.id),
+                    Some(r) => item_hits(n, r).is_some_and(|hit| if was.is_empty() { hit } else { hit != was.contains(&n.id) }),
+                };
+                if !on {
+                    continue;
+                }
+                let r = if area.is_none() && pending != place::IDENTITY {
+                    let mut c = n.clone();
+                    transform(&mut c, pending);
+                    item_rect(&c)
+                } else {
+                    item_rect(n)
+                };
+                if let Some(b) = r {
+                    out.push(place::to_rect([b.0, b.1, b.2, b.3]));
+                }
+            }
+        }
+        out
+    }
+
+    /// selectImageAtPoint (FUN_140447760): the topmost live image of the layer's nodes (nodes
+    /// last first, items last first, scene::itemselection::itemAt FUN_1409b1650) whose rect
+    /// holds `p`, kept only when its picture is not transparent there (FUN_140440b40; no
+    /// fallback to an image under it). `alpha` gives a key's picture as (w, h, pixels).
+    pub fn select_image_at_point<'a>(&self, layer: Id, p: (f64, f64), alpha: impl Fn(&[u8; 16]) -> Option<(u32, u32, &'a [u8])>) -> Option<Selected> {
+        for node in self.layer_nodes(layer).into_iter().rev() {
+            let hit = self.live(node).collect::<Vec<_>>().into_iter().rev().find(|n| n.image.as_ref().is_some_and(|i| i.contains(p)));
+            if let Some(n) = hit {
+                let img = n.image.as_ref()?;
+                let pic = img.pic.as_ref().map(|q| (q.w, q.h, &q.rgba[..]));
+                let ok = match pic {
+                    Some(q) => img.opaque_at(p, Some(q)),
+                    None => img.opaque_at(p, alpha(&img.key)),
+                };
+                return ok.then(|| Selected { parent: node, ids: vec![n.id] });
+            }
+        }
+        None
+    }
+
+    /// The SceneImagesTable body (tag 0x0e), when the scene has one.
+    pub fn images_table(&self) -> Option<&[u8]> {
+        self.rest.iter().find_map(|b| match &b.body {
+            BlockBody::Raw(t) if b.tag == lines::tag::SCENE_IMAGES_TABLE => Some(&t[..]),
+            _ => None,
+        })
+    }
+
+    /// FUN_140a277d0 with the tick FUN_14094c420 takes for it: the persisted picture's key and
+    /// file name entered in the table (a new table, version 3, when there is none).
+    fn add_image_entry(&mut self, p: &Persisted) -> Result<()> {
+        let ts = self.tick();
+        let body = lines::images_table_add(self.images_table(), p.key, &p.name, ts)?;
+        match self.rest.iter_mut().find(|b| b.tag == lines::tag::SCENE_IMAGES_TABLE) {
+            Some(b) => b.body = BlockBody::Raw(body),
+            None => self.rest.push(Block { tag: lines::tag::SCENE_IMAGES_TABLE, version: 3, min_version: 3, extra_header: Vec::new(), body: BlockBody::Raw(body) }),
+        }
+        Ok(())
+    }
+
+    /// createPersistedSceneImageItem (FUN_14043c3c0) for a picture `persist` has stored: the
+    /// table entry (one tick), field 2 (a tick), the key's change ID (a tick), the rect
+    /// (-w/2, -h/2, w, h) with the identity transform; then FUN_1404377b0 adds it to `layer`
+    /// centred on `pos` and selects it (FUN_1409af310). Returns the action, already applied, and
+    /// the selection.
+    pub fn place_image(&mut self, layer: Id, p: &Persisted, pos: (f64, f64)) -> Result<(SwapItems, Vec<Selected>)> {
+        self.add_image_entry(p)?;
+        let change = self.tick();
+        let key_ts = self.tick();
+        let mut img = place::Item::new(p.key, key_ts, change, p.size);
+        img.pic = Some(Arc::new(p.pic.clone()));
+        self.add_and_select(layer, vec![Node::image(img)], pos).context("image not added")
+    }
+
+    /// FUN_1409af310: the items' united bounds centred on `pos` (vtable +0x48 on each), appended
+    /// at the end of `layer`'s own node (FUN_1408c2ae0), one action, the new items selected.
+    fn add_and_select(&mut self, layer: Id, mut items: Vec<Node>, pos: (f64, f64)) -> Option<(SwapItems, Vec<Selected>)> {
+        let r = items_rect(&items)?;
+        let off = (pos.0 - (r.0 + r.2 * 0.5), pos.1 - (r.1 + r.3 * 0.5));
+        for it in &mut items {
+            translate(it, off);
+        }
+        let added = self.add_items(layer, items);
+        if added.is_empty() {
+            return None;
+        }
+        let sel = vec![Selected { parent: layer, ids: added.iter().map(|n| n.id).collect() }];
+        Some((SwapItems::new("scene-delete-append-items-crdt", vec![Swap { parent: layer, deleted: Vec::new(), inserted: added }]), sel))
     }
 
     /// The selection's clones as the selection record holds them (FUN_1409b2ab0,
@@ -673,6 +836,14 @@ impl PageScene {
                         transform_line(l, [scale, 0.0, 0.0, scale, 0.0, 0.0]);
                     }
                 }
+                // The image copy constructor (FUN_1409a6510) zeroes the move ID; slot +0x58 with
+                // ID 0 scales it.
+                c.edit_image(|i| {
+                    i.move_id = None;
+                    if !fuzzy_one(scale) {
+                        i.apply(&[scale, 0.0, 0.0, scale, 0.0, 0.0], None);
+                    }
+                });
                 out.push(c);
             }
         }
@@ -753,9 +924,7 @@ impl PageScene {
             }
             let mut fin = Vec::new();
             for mut c in again {
-                if let Some(Sub { v: ItemValue::Line(l), .. }) = &mut c.value {
-                    transform_line(l, m);
-                }
+                transform(&mut c, m);
                 let id = self.append(s.parent, c);
                 fin.push(self.seqs[&s.parent].iter().find(|n| n.id == id).cloned().expect("appended"));
             }
@@ -766,33 +935,85 @@ impl PageScene {
     }
 
     /// cloneAddAndSelectItems (FUN_14043a060, then FUN_1409af310 on the scene): the clipboard
-    /// items scaled by `scale` about the origin (unless 1), moved so their bounds centre on
-    /// `pos`, and added at the end of the layer's own node. Returns the action, already
+    /// items scaled by `scale` about the origin (unless 1); each image's picture stored again
+    /// through `persist` with a new file and key and a table entry (FUN_1409b1a90; the key's
+    /// change ID and field 2 kept; one without a picture is dropped); then moved so their bounds
+    /// centre on `pos` and added at the end of the layer's own node. Returns the action, already
     /// applied, and the selection of the new items.
-    pub fn paste(&mut self, layer: Id, items: &[Node], scale: f64, pos: (f64, f64)) -> Option<(SwapItems, Vec<Selected>)> {
-        let mut items: Vec<Node> = items.to_vec();
-        for it in &mut items {
+    pub fn paste(&mut self, layer: Id, items: &[Node], scale: f64, pos: (f64, f64), persist: &mut dyn FnMut(&Picture) -> Result<Persisted>) -> Option<(SwapItems, Vec<Selected>)> {
+        let mut out = Vec::new();
+        for it in items {
+            let mut it = it.clone();
             it.id = Id::default();
-            if let Some(Sub { v: ItemValue::Line(l), .. }) = &mut it.value
-                && !fuzzy_one(scale)
-            {
-                transform_line(l, [scale, 0.0, 0.0, scale, 0.0, 0.0]);
+            if !fuzzy_one(scale) {
+                transform(&mut it, [scale, 0.0, 0.0, scale, 0.0, 0.0]);
             }
-        }
-        let r = items.iter().filter_map(line_of).filter_map(line_rect).fold(None, unite)?;
-        let off = (pos.0 - (r.0 + r.2 * 0.5), pos.1 - (r.1 + r.3 * 0.5));
-        for it in &mut items {
-            // vtable +0x48 (FUN_140b3ffd0): the float points moved.
-            if let Some(Sub { v: ItemValue::Line(l), .. }) = &mut it.value {
-                transform_line(l, [1.0, 0.0, 0.0, 1.0, off.0, off.1]);
+            if let Some(img) = it.image.as_deref() {
+                let Some(pic) = img.pic.clone() else {
+                    log::warn!("dropping inserted image item, failed to load source image ref");
+                    continue;
+                };
+                match persist(&pic).and_then(|p| self.add_image_entry(&p).map(|_| p)) {
+                    Ok(p) => it.edit_image(|i| {
+                        i.key = p.key;
+                        i.pic = Some(Arc::new(p.pic));
+                    }),
+                    Err(e) => {
+                        log::warn!("failed to persist image resource: {e:#}");
+                        log::warn!("dropping inserted image item, failed to load source image ref");
+                        continue;
+                    }
+                }
             }
+            out.push(it);
         }
-        let added = self.add_items(layer, items);
-        if added.is_empty() {
-            return None;
+        self.add_and_select(layer, out, pos)
+    }
+}
+
+/// An item's boundingRect (slot +0x18): a line's (FUN_140b3d760), an image's mapped rect.
+pub fn item_rect(n: &Node) -> Option<RectF> {
+    if let Some(i) = &n.image {
+        let b = i.bounds();
+        return Some((b[0], b[1], b[2], b[3]));
+    }
+    line_of(n).and_then(line_rect)
+}
+
+/// The rect test of selectArea (slot +0x40) for a selectable item; None for one that is not
+/// selectable. An image is (SceneImageItem's isSelectable, inferred true as for any image).
+fn item_hits(n: &Node, r: (i64, i64, i64, i64)) -> Option<bool> {
+    if let Some(i) = &n.image {
+        return Some(i.intersects(r));
+    }
+    let l = line_of(n).filter(|l| selectable(l))?;
+    Some(line_hits(l, r))
+}
+
+/// An item through the affine `m` (a then m): a line's points (FUN_140b3d4d0), an image's
+/// transform (slot +0x58 with ID 0, field 2 kept).
+pub fn transform(n: &mut Node, m: [f64; 6]) {
+    if let Some(Sub { v: ItemValue::Line(l), .. }) = &mut n.value {
+        transform_line(l, m);
+    }
+    n.edit_image(|i| i.apply(&m, None));
+}
+
+/// Slot +0x48: a line's float points moved (FUN_140b3ffd0), an image's transform times a
+/// translation (FUN_140449940).
+fn translate(n: &mut Node, off: (f64, f64)) {
+    transform(n, [1.0, 0.0, 0.0, 1.0, off.0, off.1]);
+}
+
+/// The pictures of the image items, from `get` (a clone carries its decoded picture, as
+/// FUN_1409a75b0 loads it before the copy).
+pub fn fill_pictures(items: &mut [Node], get: impl Fn(&[u8; 16]) -> Option<Arc<Picture>>) {
+    for n in items {
+        if let Some(i) = n.image.as_deref_mut()
+            && i.pic.is_none()
+        {
+            i.pic = get(&i.key);
         }
-        let sel = vec![Selected { parent: layer, ids: added.iter().map(|n| n.id).collect() }];
-        Some((SwapItems::new("scene-delete-append-items-crdt", vec![Swap { parent: layer, deleted: Vec::new(), inserted: added }]), sel))
     }
 }
 
@@ -803,7 +1024,7 @@ pub fn fuzzy_one(s: f64) -> bool {
 
 /// getItemBoundingRect (FUN_14043f320): the union of the items' bounding rects.
 pub fn items_rect(items: &[Node]) -> Option<RectF> {
-    items.iter().filter_map(line_of).filter_map(line_rect).fold(None, unite)
+    items.iter().filter_map(item_rect).fold(None, unite)
 }
 
 /// getSelectionPastePos (FUN_14043fb50): the centre point for a paste of `items` at `pos`,
