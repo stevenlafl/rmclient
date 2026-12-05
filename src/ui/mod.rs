@@ -9,6 +9,7 @@
 pub mod actions;
 mod covers;
 mod document;
+mod fmtbar;
 mod hwc;
 mod icons;
 mod imports;
@@ -5805,6 +5806,178 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// ENHANCEMENT (ui/fmtbar.rs): the format bar through frames. It shows only in text mode;
+    /// each control runs the existing action (cycleParagraphStyle, setTextStyle, the Tab key's
+    /// indentParagraph, undoAction and redoAction); the inverted state follows the paragraph,
+    /// a list line showing the Body t not inverted; the foldout picks a text style and a press
+    /// outside only closes it; a click on B keeps the selection. Undo and Redo on the bar and in
+    /// the header follow the stack. Needs no fonts.
+    #[test]
+    fn the_format_bar_runs_the_text_actions() {
+        use crate::textedit::ParagraphStyle;
+        use fmtbar::{Ctl, Icon};
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000ec";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-fmtbar-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let t = std::cell::Cell::new(0.0);
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            t.set(t.get() + 0.05);
+            ctx.run_ui(egui::RawInput { screen_rect: screen, time: Some(t.get()), events, ..Default::default() }, |ui| {
+                app.action_keys(ui.ctx());
+                app.main_window(ui);
+            })
+            .textures_delta
+            .clear();
+        };
+        let click = |app: &mut App, at: Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(at)]);
+            frame(app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+            frame(app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+            frame(app, vec![]);
+        };
+        fn doc(app: &App) -> &document::DocumentView {
+            app.document.as_ref().unwrap()
+        }
+        let rect = |app: &App, c: Ctl| doc(app).text.bar.rects.iter().find(|r| r.0 == c).map(|r| r.1).unwrap();
+        let tap = |app: &mut App, c: Ctl| {
+            let at = rect(app, c).center();
+            click(app, at);
+        };
+        let header = |app: &App, a: A| doc(app).undo_buttons.iter().find(|b| b.0 == a).map(|b| b.1).unwrap();
+        // The bar as drawn now, from the same state the view reads.
+        let state = |app: &App| {
+            let d = doc(app);
+            fmtbar::buttons(d.text.current_style(), d.text.char_styles(), d.undo_available(), d.redo_available())
+        };
+        let button = |app: &App, c: Ctl| *state(app).iter().find(|b| b.ctl == c).unwrap();
+        let style = |app: &App| doc(app).text.current_style().unwrap();
+        let text = |app: &App| {
+            let b = doc(app).doc.pending.get("A").cloned().unwrap();
+            String::from_utf16_lossy(&crate::textedit::Editor::open_page(Some(&b), true, &app.author).unwrap().units())
+        };
+        let html = |app: &mut App| {
+            let t = app.document.as_mut().unwrap().copy_text().unwrap();
+            crate::textedit::clip_html(&t.paras)
+        };
+
+        // Outside text mode: no bar; the header's Undo and Redo show, both off.
+        frame(&mut app, vec![]);
+        assert!(doc(&app).text.bar.rects.is_empty(), "no bar outside text mode");
+        assert_eq!(doc(&app).undo_buttons.iter().map(|b| b.0).collect::<Vec<_>>(), [A::Redo, A::Undo]);
+        assert!(header(&app, A::Undo).max.x < 1270.0 - 8.0 - 7.0 * 72.0, "left of the seven tool buttons");
+
+        app.enter_text_mode(0.0);
+        frame(&mut app, vec![]);
+        let order: Vec<Ctl> = doc(&app).text.bar.rects.iter().map(|r| r.0).collect();
+        assert_eq!(order, [Ctl::Tab, Ctl::Undo, Ctl::Redo, Ctl::Style, Ctl::Bullets, Ctl::Numbered, Ctl::Checkboxes, Ctl::Bold, Ctl::Italic]);
+        // The fresh Title paragraph: its serif T, inverted; createRootDocument is not pushed,
+        // so Undo is off on the bar and in the header, and a click on either does nothing.
+        assert_eq!((button(&app, Ctl::Style).icon, button(&app, Ctl::Style).inverted), (Icon::Title, true));
+        assert!(!button(&app, Ctl::Undo).enabled && !button(&app, Ctl::Redo).enabled);
+        tap(&mut app, Ctl::Undo);
+        let at = header(&app, A::Undo).center();
+        click(&mut app, at);
+        assert_eq!(style(&app), ParagraphStyle::TITLE);
+
+        frame(&mut app, vec![egui::Event::Text("Hello".into())]);
+        assert_eq!(text(&app), "Hello");
+        assert!(button(&app, Ctl::Undo).enabled && !button(&app, Ctl::Redo).enabled);
+
+        // Bullets: cycleParagraphStyle(Bulletpoint). The list line shows the Body t, not
+        // inverted, and the Bullets button inverted.
+        tap(&mut app, Ctl::Bullets);
+        assert_eq!(style(&app), ParagraphStyle::BULLET);
+        assert_eq!((button(&app, Ctl::Style).icon, button(&app, Ctl::Style).inverted), (Icon::Body, false));
+        let lit = |app: &App| state(app).iter().filter(|b| b.inverted).map(|b| b.ctl).collect::<Vec<_>>();
+        assert_eq!(lit(&app), [Ctl::Bullets]);
+        // Tab: the Tab key's indentParagraph, a bullet one level in; no tab typed.
+        tap(&mut app, Ctl::Tab);
+        assert_eq!(style(&app), ParagraphStyle { kind: 3, props: 0x001 });
+        assert_eq!(text(&app), "Hello");
+        tap(&mut app, Ctl::Numbered);
+        assert!(style(&app).matches_button(ParagraphStyle::NUMBERED));
+        assert_eq!(lit(&app), [Ctl::Numbered]);
+        tap(&mut app, Ctl::Checkboxes);
+        assert!(style(&app).matches_button(ParagraphStyle::CHECKBOX));
+        assert_eq!(lit(&app), [Ctl::Checkboxes]);
+
+        // The foldout: the style button opens it, a row picks the style and closes it.
+        tap(&mut app, Ctl::Style);
+        assert!(doc(&app).text.bar.foldout);
+        let rows: Vec<A> = doc(&app).text.bar.row_rects.iter().map(|r| r.0).collect();
+        assert_eq!(rows, [A::Title, A::Subheading, A::Subheading2, A::Paragraph]);
+        let sub = doc(&app).text.bar.row_rects[1].1.center();
+        click(&mut app, sub);
+        assert_eq!(style(&app), ParagraphStyle::SUBHEADING);
+        assert!(!doc(&app).text.bar.foldout);
+        assert_eq!((button(&app, Ctl::Style).icon, button(&app, Ctl::Style).inverted), (Icon::Subheading, true));
+        // Open again; a press on the page only closes it: the cursor stays.
+        tap(&mut app, Ctl::Style);
+        assert!(doc(&app).text.bar.foldout);
+        let cursor = doc(&app).text.cursor;
+        click(&mut app, Pos2::new(635.0, 300.0));
+        assert!(!doc(&app).text.bar.foldout);
+        assert_eq!(doc(&app).text.cursor, cursor);
+        assert_eq!(style(&app), ParagraphStyle::SUBHEADING);
+
+        // Ctrl+A, then B and I: setTextStyle over the selection, which the click keeps.
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        frame(&mut app, vec![egui::Event::ModifiersChanged(ctrl), egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: ctrl }]);
+        frame(&mut app, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        let sel = |app: &App| (doc(app).text.anchor, doc(app).text.cursor);
+        assert_eq!(sel(&app), (0, 5));
+        assert!(!button(&app, Ctl::Bold).inverted);
+        tap(&mut app, Ctl::Bold);
+        assert_eq!(sel(&app), (0, 5), "the click on B does not move the cursor");
+        assert!(html(&mut app).contains("font-weight:"), "bold");
+        assert!(button(&app, Ctl::Bold).inverted && !button(&app, Ctl::Italic).inverted);
+        tap(&mut app, Ctl::Italic);
+        assert!(html(&mut app).contains("font-style:italic"));
+        assert!(button(&app, Ctl::Bold).inverted && button(&app, Ctl::Italic).inverted);
+
+        // The bar's Undo takes italic off; Redo is on in both places; the header's Redo brings
+        // it back and both Redo buttons go off.
+        tap(&mut app, Ctl::Undo);
+        assert!(!html(&mut app).contains("font-style:italic"));
+        assert!(button(&app, Ctl::Redo).enabled);
+        frame(&mut app, vec![]);
+        let at = header(&app, A::Redo).center();
+        click(&mut app, at);
+        assert!(html(&mut app).contains("font-style:italic"));
+        assert!(!button(&app, Ctl::Redo).enabled);
+        tap(&mut app, Ctl::Redo);
+        assert!(html(&mut app).contains("font-style:italic"));
+
+        // Without a selection B and I show the format at the cursor, and B there is the
+        // pending format (no edit).
+        frame(&mut app, vec![egui::Event::ModifiersChanged(ctrl), egui::Event::Key { key: egui::Key::End, physical_key: None, pressed: true, repeat: false, modifiers: ctrl }]);
+        frame(&mut app, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        assert_eq!(sel(&app), (5, 5));
+        assert!(button(&app, Ctl::Bold).inverted);
+        let before = text(&app);
+        tap(&mut app, Ctl::Bold);
+        assert!(!button(&app, Ctl::Bold).inverted && button(&app, Ctl::Italic).inverted);
+        assert_eq!(text(&app), before);
+
+        // Escape leaves text mode: the bar goes, the header's buttons stay.
+        frame(&mut app, vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        frame(&mut app, vec![]);
+        assert!(!doc(&app).text.active && doc(&app).text.bar.rects.is_empty());
+        assert_eq!(doc(&app).undo_buttons.len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// clipboard_events gives text fields what egui-winit's clipboard shortcuts gave them,
     /// keeping the key events for the actions: Copy and Cut, and Paste only with text/plain.
     /// A focused field pastes it, and no action runs.
@@ -7284,7 +7457,8 @@ mod tests {
                 egui::Shape::Rect(r) if r.fill == egui::Color32::BLACK => Some(r.rect.intersect(cs.clip_rect)),
                 _ => None,
             })
-            .filter(|r| r.width() > 0.0 && r.height() > 0.0)
+            // Caret-thin only: the format bar's inverted buttons are black-filled too.
+            .filter(|r| r.width() > 0.0 && r.width() < 8.0 && r.height() > 0.0)
             .collect()
     }
 

@@ -25,6 +25,8 @@ const HEADER_H: f32 = 64.0;
 const NAV_PAD: f32 = 8.0;
 const NAV_BUTTON: Vec2 = Vec2::new(72.0, 48.0);
 const NAV_ICON: f32 = 24.0;
+/// ENHANCEMENT: the format bar's distance from the bottom of the view (the page label's).
+const FMTBAR_MARGIN: f32 = 24.0;
 
 /// What the shell must do after a frame.
 #[derive(Debug, PartialEq)]
@@ -127,6 +129,8 @@ pub struct DocumentView {
     follow_pending: bool,
     /// Text mode (DocumentView textMode).
     pub text: TextMode,
+    /// ENHANCEMENT: the header's Undo and Redo buttons as last drawn.
+    pub undo_buttons: Vec<(super::actions::A, Rect)>,
     /// The library author (the scene's setAuthor UUID), for text edits.
     pub author: [u8; 16],
     /// DocumentView.selectionMode.
@@ -253,6 +257,7 @@ impl DocumentView {
             keys_free: true,
             follow_pending: false,
             text: TextMode::default(),
+            undo_buttons: Vec::new(),
             author: [0; 16],
             selection_mode: false,
             tool: Default::default(),
@@ -544,6 +549,7 @@ impl DocumentView {
         self.view = Some(super::selection::View { rect: view, center: self.center, scale });
         self.paint(ui, view, scale);
         self.text_overlay(ui, view, scale, now, &mut out);
+        self.format_bar(ui, view, now, &mut out);
         // The selection tool button shows only with canEditDocuments.
         if self.selection_mode && !can_edit {
             self.selection_mode = false;
@@ -740,6 +746,26 @@ impl DocumentView {
                     }
                     _ => Out::Layers,
                 });
+            }
+        }
+        // ENHANCEMENT (Steven): Undo and Redo in the header in every tool, left of the tool
+        // buttons, disabled when the stack has nothing to undo or redo. They trigger the Edit
+        // menu's undoAction and redoAction (A::Undo, A::Redo). Hidden with the other tools while
+        // the search bar shows, so its bounds are unchanged.
+        self.undo_buttons.clear();
+        if tools && can_edit {
+            x -= 16.0;
+            for (a, icon, enabled) in [(super::actions::A::Redo, super::fmtbar::Icon::Redo, self.redo_available()), (super::actions::A::Undo, super::fmtbar::Icon::Undo, self.undo_available())] {
+                let b = Rect::from_min_size(Pos2::new(x - NAV_BUTTON.y, inner.min.y), Vec2::splat(NAV_BUTTON.y));
+                x -= NAV_BUTTON.y;
+                self.undo_buttons.push((a, b));
+                let tip = if a == super::actions::A::Undo { "Undo" } else { "Redo" };
+                let resp = ui.interact(b, ui.scope_id().with(("doc-btn", tip)), if enabled { Sense::click() } else { Sense::hover() }).on_hover_text(tip);
+                let colour = if enabled { nav_button(ui, b, &resp, false) } else { pal().item_text.gamma_multiply(0.35) };
+                super::fmtbar::paint_icon(ui.painter(), icon, b, colour);
+                if enabled && resp.clicked() {
+                    out.push(Out::Act(a));
+                }
             }
         }
         if self.search.visible {
@@ -1153,14 +1179,41 @@ impl DocumentView {
     }
 
     /// onTextCursorPositionChanged: keep the cursor 5% of the height from the top and bottom.
+    /// ENHANCEMENT: and above the format bar, which covers the bottom of the view in text mode.
     fn follow_cursor(&mut self, view: Rect, scale: f64) {
         let Some((_, y, h)) = self.text.cursor_scene() else { return };
         let half = view.height() as f64 / 2.0 / scale;
         let edge = (view.height() as f64 * 0.05).round() / scale;
+        let bar = if self.text.active { f64::from(self.bottom_bar + FMTBAR_MARGIN + super::fmtbar::HEIGHT) / scale } else { 0.0 };
+        let bottom = edge.max(bar + edge / 2.0);
         if y - edge < self.center.1 - half {
             self.center.1 = y - edge + half;
-        } else if y + h + edge > self.center.1 + half {
-            self.center.1 = y + h + edge - half;
+        } else if y + h + bottom > self.center.1 + half {
+            self.center.1 = y + h + bottom - half;
+        }
+    }
+
+    /// ENHANCEMENT(../tablet FormatMenuVirtualKeyboard.qml): the format bar (ui/fmtbar.rs),
+    /// centred along the bottom of the view while text mode is on, above a notification bar.
+    /// Each control runs an existing path: the A:: actions through the shell (Out::Act, so
+    /// App::run's enabled checks), Tab through `text_action` like the Tab key.
+    fn format_bar(&mut self, ui: &mut egui::Ui, view: Rect, now: f64, out: &mut Vec<Out>) {
+        if !self.text.active {
+            self.text.bar.rects.clear();
+            self.text.bar.row_rects.clear();
+            return;
+        }
+        let style = self.text.current_style();
+        let buttons = super::fmtbar::buttons(style, self.text.char_styles(), self.undo_available(), self.redo_available());
+        let rows = super::fmtbar::rows(style);
+        let w = super::fmtbar::Bar::width();
+        // Centred, but clear of the page label's widest form (page_label: 24 + 84 + 110).
+        let x = (view.center().x - w / 2.0).max(view.min.x + 24.0 + 194.0 + 12.0);
+        let at = Pos2::new(x, view.max.y - self.bottom_bar - FMTBAR_MARGIN);
+        match self.text.bar.ui(ui, at, &buttons, &rows) {
+            Some(super::fmtbar::Click::Act(a)) => out.push(Out::Act(a)),
+            Some(super::fmtbar::Click::Tab) => self.text_action(textmode::Key::Tab { back: false }, now, out),
+            None => {}
         }
     }
 
@@ -2045,7 +2098,10 @@ impl DocumentView {
         let e = match k {
             textmode::Key::Style(s) => self.text.paragraph_style(s, now),
             textmode::Key::Char(c) => self.text.char_style(c, now),
-            k @ textmode::Key::SelectAll => self.text.key(k, now),
+            // ENHANCEMENT: the format bar's Tab (ui/fmtbar.rs) runs the Tab key's
+            // indentParagraph; the tablet's button calls indentParagraph() directly
+            // (FormatMenuVirtualKeyboard.qml:70), so like the actions it skips textEdited().
+            k @ (textmode::Key::SelectAll | textmode::Key::Tab { back: false }) => self.text.key(k, now),
             k => {
                 log::warn!("{k:?} is no action's trigger");
                 return;
