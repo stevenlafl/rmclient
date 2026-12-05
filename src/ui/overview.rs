@@ -403,7 +403,13 @@ impl PageOverview {
                 let faded = (self.drop_at.is_some() || dragging) && selected;
                 let covered = self.selection.is_empty() && cut.contains(&page);
                 let page_tags = tags.per_page.get(page).map_or(&[][..], Vec::as_slice);
-                card(ui, cellr, page, page == self.current, selected, portrait, tex.as_ref(), faded, covered, page_tags);
+                // The thumbnail's x (PageGridItem.qml:12, 83-84): baseMargin, twice that under a
+                // drop before the card (dropLeft), 0 under a drop after it (dropRight), moving
+                // with the default NumberAnimation (250 ms, OutCubic).
+                let drop_right = !selected && self.drop_at == Some(count) && page + 1 == count;
+                let drop_left = !selected && self.drop_at == Some(page) && !drop_right;
+                let shift = slide(ui.ctx(), ui.scope_id().with(("slide", page)), drop_left, drop_right);
+                card(ui, cellr, page, page == self.current, selected, portrait, tex.as_ref(), faded, covered, page_tags, shift);
                 let marker = match self.drop_at {
                     Some(d) if d == page && !selected => Some(cellr.left()),
                     Some(d) if d == count && page + 1 == count => Some(cellr.right() - 3.0),
@@ -659,7 +665,26 @@ fn drag_image(ui: &egui::Ui, pointer: Pos2, cw: f32, ch: f32, n: usize) {
     }
 }
 
-fn card(ui: &egui::Ui, cell: Rect, page: usize, current: bool, selected: bool, portrait: bool, tex: Option<&egui::TextureHandle>, faded: bool, covered: bool, tags: &[String]) {
+/// The thumbnail's offset from its resting x (baseMargin): +baseMargin while a drop would land
+/// before the card, -baseMargin while it would land after it, eased over 250 ms.
+fn slide(ctx: &egui::Context, id: egui::Id, left: bool, right: bool) -> f32 {
+    let ease = egui::emath::easing::cubic_out;
+    let l = ctx.animate_bool_with_time_and_easing(id.with("l"), left, SLIDE_SECS, ease);
+    let r = ctx.animate_bool_with_time_and_easing(id.with("r"), right, SLIDE_SECS, ease);
+    slide_shift(l, r)
+}
+
+/// NumberAnimation's default duration (Behavior on x, PageGridItem.qml).
+const SLIDE_SECS: f32 = 0.25;
+
+/// The offset from baseMargin at animation progress `l` (dropLeft) and `r` (dropRight), each 0
+/// to 1: x = dropRight ? 0 : dropLeft ? 2 * baseMargin : baseMargin.
+fn slide_shift(l: f32, r: f32) -> f32 {
+    MARGIN * (l - r)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card(ui: &egui::Ui, cell: Rect, page: usize, current: bool, selected: bool, portrait: bool, tex: Option<&egui::TextureHandle>, faded: bool, covered: bool, tags: &[String], shift: f32) {
     // While dragged and selected the card is at 30% opacity.
     let mut p = ui.painter().clone();
     if faded {
@@ -669,7 +694,7 @@ fn card(ui: &egui::Ui, cell: Rect, page: usize, current: bool, selected: bool, p
         p.rect_filled(cell, 0.0, pal().dark);
     }
     let top_h = if portrait { cell.width() * ASPECT } else { cell.width() / ASPECT };
-    let thumb = Rect::from_min_size(cell.min + Vec2::splat(MARGIN), Vec2::new(cell.width() - 2.0 * MARGIN, top_h - 2.0 * MARGIN));
+    let thumb = Rect::from_min_size(cell.min + Vec2::new(MARGIN + shift, MARGIN), Vec2::new(cell.width() - 2.0 * MARGIN, top_h - 2.0 * MARGIN));
     p.rect_filled(thumb, 0.0, Color32::WHITE);
     if let Some(t) = tex {
         let [w, h] = t.resolution();
@@ -780,6 +805,18 @@ mod tests {
         assert_eq!(o.selection, [2, 1, 0]);
         // A reopened overview starts with no filter (TagFilter.onVisibleChanged: reset()).
         assert!(PageOverview::open(0).tag_filter.selected.is_empty());
+    }
+
+    /// PageGridItem.qml:12, 83-84: the thumbnail sits at baseMargin, at twice that under a drop
+    /// before the card, at 0 under a drop after it, moving over the default 250 ms.
+    #[test]
+    fn a_drop_slides_the_thumbnail_by_base_margin() {
+        let x = |l, r| MARGIN + slide_shift(l, r);
+        assert_eq!(x(0.0, 0.0), MARGIN);
+        assert_eq!(x(1.0, 0.0), 2.0 * MARGIN);
+        assert_eq!(x(0.0, 1.0), 0.0);
+        assert_eq!(MARGIN, 8.0);
+        assert_eq!(SLIDE_SECS, 0.25);
     }
 
     #[test]
