@@ -113,7 +113,7 @@ fn anchor_block(doc: &qtext::document::Document, name: &str) -> Option<usize> {
 /// `svgcache:n` name its cut-out SVG drawn at FUN_140711990's size, and any other name the
 /// book file at baseUrl.resolved(name).path(FullyDecoded), decoded by QImage. A name that loads
 /// nothing is left out (Qt's 16 x 16 fallback); a `data` URL loads FUN_140713cc0's bytes. Err
-/// for what is not ported: an ICO file, and an SVG svg::default_size cannot size.
+/// for what is not ported: an ICO file.
 fn image_sizes(doc: &qtext::document::Document, book: &Book, href: &str, svgs: &[Vec<u8>], page: Page) -> Result<std::collections::HashMap<String, (f64, f64)>, String> {
     let image_box = ((page.width - (page.left + page.right)) as i32, (page.height - (page.top + page.bottom + 15.0)) as i32);
     let mut out = std::collections::HashMap::new();
@@ -129,7 +129,7 @@ fn image_sizes(doc: &qtext::document::Document, book: &Book, href: &str, svgs: &
         let size = if let Some(key) = name.strip_prefix("svgcache:") {
             let svg = key.parse::<usize>().ok().filter(|n| n.to_string() == key && *n >= 1).and_then(|n| svgs.get(n - 1));
             match svg {
-                Some(b) => Some(super::svg::image_size(b, image_box)?),
+                Some(b) => Some(super::svg::image_size(b, image_box)),
                 None => {
                     log::warn!("Couldn't find SVG {key}");
                     None
@@ -169,15 +169,16 @@ fn image_sizes(doc: &qtext::document::Document, book: &Book, href: &str, svgs: &
 /// The image QTextImageHandler draws for `name` in chapter `href`: loadResource's bytes, read the
 /// way QImage::loadFromData reads them, or for `svgcache:n` FUN_140711990's image of the cut-out
 /// SVG `svgs[n - 1]`. Ok(None) when the book has no such file, QImage could not read its header,
-/// or the SVG is missing (Qt draws its file icon then). Err for what the port does not draw yet:
-/// an SVG svg::render does not port, an SVG or ICO file (a `data` URL's bytes come from
+/// or the SVG is missing (Qt draws its file icon then). An SVG file is the qsvg image plugin's
+/// image (crate::qsvg::image: defaultSize, transparent). Err for what the port does not draw
+/// yet: a cut-out svg::render refuses, an ICO file (a `data` URL's bytes come from
 /// FUN_140713cc0), and an image whose header reads but that the image crate cannot decode.
 pub fn chapter_image(book: &Book, href: &str, name: &str, svgs: &[Vec<u8>]) -> Result<Option<image::RgbaImage>> {
     if let Some(key) = name.strip_prefix("svgcache:") {
         let Some(svg) = key.parse::<usize>().ok().filter(|n| n.to_string() == key && *n >= 1).and_then(|n| svgs.get(n - 1)) else { return Ok(None) };
         let page = Page::DESKTOP;
         let image_box = ((page.width - (page.left + page.right)) as i32, (page.height - (page.top + page.bottom + 15.0)) as i32);
-        let (w, h) = super::svg::image_size(svg, image_box).map_err(|e| anyhow!("img {name}: {e}"))?;
+        let (w, h) = super::svg::image_size(svg, image_box);
         return super::svg::render(svg, (w, h)).map(Some).map_err(|e| anyhow!("img {name}: not drawn yet: {e}"));
     }
     let url = Url::parse(name);
@@ -189,9 +190,11 @@ pub fn chapter_image(book: &Book, href: &str, name: &str, svgs: &[Vec<u8>]) -> R
         let Some(b) = book.archive.open(&super::url::resource_path(href, name)) else { return Ok(None) };
         b
     };
-    let head = b.iter().copied().skip_while(u8::is_ascii_whitespace).take(5).collect::<Vec<u8>>();
-    if head.starts_with(b"<") || b.starts_with(b"\x1f\x8b") || b.starts_with(&[0, 0, 1, 0]) {
-        return Err(anyhow!("img {name:.60}: an SVG or ICO file, not drawn yet"));
+    if super::imagesize::is_svg(b) {
+        return Ok(crate::qsvg::image(b).map(|pm| crate::qsvg::to_rgba(&pm)));
+    }
+    if b.starts_with(&[0, 0, 1, 0]) {
+        return Err(anyhow!("img {name:.60}: an ICO file, not drawn yet"));
     }
     if super::imagesize::qimage_size(b) == super::imagesize::INVALID {
         return Ok(None);

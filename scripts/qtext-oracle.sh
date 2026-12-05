@@ -25,6 +25,14 @@
 #   qtext-oracle.sh svg <svg> <w> <h> <out.ppm>
 #                                              QSvgRenderer(bytes).render onto a zero-filled
 #                                              RGB16 QImage of w x h, as a PPM
+#   qtext-oracle.sh svgs <dir>                 every "name w h m11 m22 dx dy rx ry rw rh" line of
+#                                              <dir>/list.tsv: <dir>/name.svg through
+#                                              QSvgRenderer onto a transparent ARGB32_PM image,
+#                                              painter translate(dx, dy) scale(m11, m22), render
+#                                              into (rx, ry, rw, rh) or, for rw <= 0, the device;
+#                                              writes <dir>/name.qt.pam and prints one JSON line
+#                                              each (isValid, viewBoxF, defaultSize); the app's
+#                                              fonts are registered
 #   qtext-oracle.sh linebreaktest [N] [opts]   compare the first N (default all) cases of the
 #                                              UCD 17.0.0 LineBreakTest.txt with Qt's line breaks
 #
@@ -138,6 +146,16 @@ svg)
     run svg in.svg "$3" "$4" out.ppm
     [[ -s $work/out.ppm ]] || { echo "oracle wrote nothing" >&2; exit 1; }
     cp -- "$work/out.ppm" "$5"
+    ;;
+svgs)
+    [[ $# -eq 2 && -f $2/list.tsv ]] || { echo "usage: $0 svgs <dir with list.tsv>" >&2; exit 2; }
+    mkdir "$work/in"
+    cp -- "$2"/list.tsv "$2"/*.svg "$work/in/"
+    plugins="Z:${app//\//\\}"
+    run svgs in out.json "$(winpath "$qrc")"
+    [[ -s $work/out.json ]] || { echo "oracle wrote nothing" >&2; exit 1; }
+    cp -- "$work"/in/*.qt.pam "$2/" 2>/dev/null || true
+    cat "$work/out.json"
     ;;
 linebreaktest)
     # Fetched once into the gitignored build dir; Qt 6.10.3's tables are Unicode 17.0
