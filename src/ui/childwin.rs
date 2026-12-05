@@ -121,17 +121,22 @@ impl App {
         if focused {
             self.active_child = Some(id);
         }
+        // eframe runs App::raw_input_hook for the root viewport only.
+        ctx.input_mut(|i| super::clipboard_events(&mut i.events, crate::images::clip::Offer::read_text));
         // ActionManager's shortcuts fire while a ChildWindow has focus (transient parent,
         // main.md 4.4). Inferred: an action that reaches a document view reaches this one, as
         // the active window's focus item takes it. Ctrl+F4 is closeAction alone (the
         // round-robin with the window's own Close Shortcut is a UX-FIX, actions.rs
         // match_shortcut).
-        if focused && !ctx.egui_wants_keyboard_input() {
-            let c = self.ctx();
-            let text_mode = self.document.as_ref().is_some_and(|d| d.text.active && d.overview.is_none());
-            if let Some(a) = ctx.input(|i| super::actions::match_shortcut(i, &c)).filter(|a| !(text_mode && super::scene_key(*a))) {
-                self.run(&ctx, a);
-            }
+        // UX-FIX(ActionManager.qml:23, 385; main.qml:569-591): the actionHandler is the active
+        // window's focus item, this window's view, but importFilesAction's and deleteAction's
+        // conditions read the main window's documentView.visible. With the main window on the
+        // library, Ctrl+I in this window's text mode alternates between Italic and Import, and
+        // Del trashes the library selection instead of deleting a character. We judge them by
+        // this window's view (Ctx.document_visible), because a key typed into a document should
+        // not act on the library.
+        if focused {
+            self.action_keys(&ctx);
         }
         // onClosing (the window's close button, or closeAction): childDocumentView.hide(),
         // "Release document lock".
@@ -356,6 +361,67 @@ mod tests {
         assert!(app.children.is_empty() && app.dialog.is_none() && app.dialog_owner.is_none());
         assert!(dir.join(Y).join("P.rm").exists(), "Y's hide() stored its held page");
         assert!(app.document.as_ref().is_some_and(|d| d.id == X), "the main view stays");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A ChildWindow's pass runs the action shortcuts too (eframe's raw_input_hook is the root
+    /// viewport's only): in its text mode Ctrl+V reaches pasteAction with only text/html on
+    /// the clipboard, Ctrl+Z is undoAction once, and Ctrl+Shift+Z reaches keyAction.
+    #[test]
+    fn a_child_windows_text_mode_takes_the_action_shortcuts() {
+        use crate::images::clip::{Offer, set_test_offer};
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000c4";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-childwin3-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["P"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"n","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.library.selection = vec![D.to_string()];
+        app.run(&ctx, A::OpenWindow);
+        app.with_child(0, |app| app.enter_text_mode(0.0));
+        set_test_offer(None);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let key = |k: egui::Key, m: egui::Modifiers| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m };
+        // The child is embedded in this single-window context, so it reads the root's input.
+        let frame = |app: &mut App, events: Vec<egui::Event>, m: egui::Modifiers| {
+            let mut raw = egui::RawInput { screen_rect: screen, events: [vec![egui::Event::ModifiersChanged(m)], events].concat(), ..Default::default() };
+            raw.viewports.entry(ViewportId::ROOT).or_default().focused = Some(true);
+            ctx.run_ui(raw, |ui| {
+                app.main_window(ui);
+                app.child_windows(ui.ctx());
+            })
+            .textures_delta
+            .clear();
+        };
+        let text = |app: &App| {
+            let d = app.children[0].view.as_ref().unwrap();
+            let b = d.doc.pending.get("P").cloned().unwrap_or_default();
+            String::from_utf16_lossy(&crate::textedit::Editor::open_page(Some(&b), true, &app.author).unwrap().units())
+        };
+        frame(&mut app, vec![], egui::Modifiers::NONE);
+        frame(&mut app, vec![egui::Event::Text("ab".into())], egui::Modifiers::NONE);
+        assert_eq!(text(&app), "ab");
+        let html = crate::textedit::clipboard_html(&[(crate::textedit::ParagraphStyle::PARAGRAPH, "c".into())]);
+        app.clip_text.store(false, Ordering::SeqCst);
+        app.set_clipboard_html(html.clone());
+        set_test_offer(Some(Offer { html: Some(html), ..Default::default() }));
+        frame(&mut app, vec![key(egui::Key::V, ctrl)], ctrl);
+        assert_eq!(text(&app), "abc", "Ctrl+V reached the child's pasteAction");
+        // Ctrl+Z once: undoAction, the paste alone.
+        frame(&mut app, vec![key(egui::Key::Z, ctrl)], ctrl);
+        assert_eq!(text(&app), "ab");
+        // Ctrl+Shift+Z is keyAction's Redo.
+        frame(&mut app, vec![key(egui::Key::Z, ctrl | egui::Modifiers::SHIFT)], ctrl | egui::Modifiers::SHIFT);
+        assert_eq!(text(&app), "abc");
+        set_test_offer(None);
+        app.release_children();
         std::fs::remove_dir_all(&dir).ok();
     }
 }
