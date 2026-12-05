@@ -3,7 +3,8 @@
 //! SceneKeyHandlerActions, and TextFormattingMenu.qml (docs/traces/text-mode.md).
 
 use crate::text;
-use crate::textedit::{Action, CharStyle, ClipText, Editor, ParagraphStyle};
+use crate::textcursor::{Doc, Laid, Op};
+use crate::textedit::{Action, CharStyle, ClipText, Editor, ParagraphStyle, Upkeep};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 
 /// What a text edit asks of the view.
@@ -27,6 +28,30 @@ pub enum Push {
     Fold(Vec<Action>),
     /// stack::pushAndMerge (FUN_1408f4040): joined with the top entry.
     Merge(Action),
+    /// The checkbox manager's pending batch at the stack's changed() (FUN_140982f50): pushed
+    /// when its init kept something, then FUN_1408f3920(stack, 2) folds the top two entries.
+    Upkeep(Option<Action>),
+}
+
+/// One editor call's pushes in the app's order (docs/traces/text-mode.md B.4.6): the checkbox
+/// manager's batches pushed while the call's action ran (they land under it), the action
+/// (stack::push, or pushAndMerge when `merge`), then the manager's pending batch flushed at
+/// the stack's changed().
+fn staged(ed: &mut Editor, a: Option<Action>, merge: bool) -> Vec<Push> {
+    let Some(a) = a else { return Vec::new() };
+    let mut out: Vec<Push> = ed
+        .take_nested()
+        .into_iter()
+        .map(|u| match u {
+            Upkeep::Push(b) => Push::Fold(vec![b]),
+            Upkeep::Fold(b) => Push::Upkeep(b),
+        })
+        .collect();
+    out.push(if merge { Push::Merge(a) } else { Push::Fold(vec![a]) });
+    if let Some(Upkeep::Fold(b)) = ed.flush_pending() {
+        out.push(Push::Upkeep(b));
+    }
+    out
 }
 
 #[derive(Default)]
@@ -158,9 +183,10 @@ impl TextMode {
         Edit::Pushed
     }
 
-    /// One action pushed on its own.
+    /// One action pushed on its own, with the checkbox manager's pushes around it.
     fn one(&mut self, a: Option<Action>, now: f64) -> Edit {
-        self.apply(vec![Push::Fold(a.into_iter().collect())], now)
+        let steps = self.ed.as_mut().map_or_else(Vec::new, |ed| staged(ed, a, false));
+        self.apply(steps, now)
     }
 
     /// FUN_140952940: the selection (if any) removed and `s` inserted at the cursor with the
@@ -171,15 +197,13 @@ impl TextMode {
         let Some(ed) = self.ed.as_mut() else { return Vec::new() };
         let mut acts: Vec<Action> = Vec::new();
         if a < b {
-            acts.extend(ed.remove(a, b));
+            let r = ed.remove(a, b);
+            ed.stage(&mut acts, r);
         }
         let fmt = self.pending.take().unwrap_or_else(|| ed.format_at(a));
         let before = ed.len();
-        match ed.insert(a, s, fmt) {
-            Some(Action::Group(v)) => acts.extend(v),
-            Some(x) => acts.push(x),
-            None => {}
-        }
+        let r = ed.insert(a, s, fmt);
+        ed.stage(&mut acts, r);
         let to = a + (ed.len() - before);
         self.cursor = to;
         self.anchor = to;
@@ -230,7 +254,8 @@ impl TextMode {
         acts.extend(ed.set_paragraph_style(start, start, style));
         self.cursor = start;
         self.anchor = start;
-        // FUN_140949960 pushes one SceneMacroAction.
+        // FUN_140949960 pushes one SceneMacroAction; the checkbox manager's pushes from its
+        // redo land under it.
         let m = if acts.len() > 1 { Some(Action::Group(acts)) } else { acts.pop() };
         self.one(m, now)
     }
@@ -254,7 +279,21 @@ impl TextMode {
                     return Edit::None;
                 }
                 let c = self.cursor;
-                let r = self.ed.as_mut().and_then(|e| e.remove_char(c, next_char(&units, c), false));
+                let Some(ed) = self.ed.as_mut() else { return Edit::None };
+                // FUN_140952c90 direction 1: the separator and the image blocks after it
+                // (FUN_140951730) as one SceneTextRemoveAction; else one grapheme forward, or
+                // with FUN_140951b50 the emptied paragraph between image blocks and the
+                // separator before it.
+                let next = next_char(&units, c);
+                let r = if let Some(b) = images_after(ed, &units, c) {
+                    ed.remove(c, b)
+                } else if around_image(ed, &units, c, next) {
+                    self.cursor = c - 1;
+                    self.anchor = c - 1;
+                    ed.remove(c - 1, next)
+                } else {
+                    ed.remove_char(c, next, false)
+                };
                 self.one(r, now)
             }
             Key::DeleteWord { back } => {
@@ -262,7 +301,13 @@ impl TextMode {
                     let (a, b) = self.range();
                     return self.remove_range(a, b, now);
                 }
-                let (a, b) = if back { (word_left(&units, self.cursor), self.cursor) } else { (self.cursor, word_right(&units, self.cursor)) };
+                // deleteText (FUN_14094cf50): FUN_140932150 with StartOfWord or EndOfWord.
+                let Some(ed) = self.ed.as_ref() else { return Edit::None };
+                let op = if back { Op::StartOfWord } else { Op::EndOfWord };
+                let (a, b) = Doc::of(ed, &units).word_range(self.cursor, op);
+                if a == b {
+                    return Edit::None;
+                }
                 self.remove_range(a, b, now)
             }
             Key::Tab { back } => self.tab(back, &units, now),
@@ -312,9 +357,14 @@ impl TextMode {
         let keep = hi != units.len() && units[hi] != nl && (lo == 0 || units[lo - 1] == nl);
         let saved = ed.paragraph_style_at(hi);
         let before = ed.paragraph_style_at(self.cursor);
-        let mut steps = vec![Push::Fold(ed.remove(lo, hi).into_iter().collect())];
+        // FUN_140951b50 first: a whole paragraph between two image blocks goes with the
+        // separator before it.
+        let from = if lo < hi && around_image(ed, units, lo, hi) { lo - 1 } else { lo };
+        let r = ed.remove(from, hi);
+        let mut steps = staged(ed, r, false);
         if keep && before != saved {
-            steps.extend(ed.set_paragraph_style(lo, lo, saved).map(Push::Merge));
+            let r = ed.set_paragraph_style(lo, lo, saved);
+            steps.extend(staged(ed, r, true));
         }
         self.cursor = lo;
         self.anchor = lo;
@@ -341,10 +391,25 @@ impl TextMode {
         }
         // At the start of a non-empty paragraph after an empty one, its style survives.
         let keep = pos < units.len() && units[pos] != nl && units[pos - 1] == nl && (pos <= 1 || units[pos - 2] == nl);
-        let to = prev_char(units, pos);
-        let mut steps = vec![Push::Fold(ed.remove_char(to, pos, true).into_iter().collect())];
+        // FUN_140952c90 direction 0. After image blocks (FUN_140951530) they all go, with the
+        // separator before them when a paragraph precedes, as one SceneTextRemoveAction.
+        // Otherwise one grapheme as a SceneTextRemoveCharAction, unless it empties a paragraph
+        // between two image blocks (FUN_140951b50): then the paragraph and the separator
+        // before it go as a SceneTextRemoveAction.
+        let mut to = prev_char(units, pos);
+        let r = if let Some(a) = images_before(ed, units, pos) {
+            to = a;
+            ed.remove(a, pos)
+        } else if around_image(ed, units, to, pos) {
+            to -= 1;
+            ed.remove(to, pos)
+        } else {
+            ed.remove_char(to, pos, true)
+        };
+        let mut steps = staged(ed, r, false);
         if keep && ed.paragraph_style_at(to) != style {
-            steps.extend(ed.set_paragraph_style(to, to, style).map(Push::Merge));
+            let r = ed.set_paragraph_style(to, to, style);
+            steps.extend(staged(ed, r, true));
         }
         self.cursor = to;
         self.anchor = to;
@@ -374,9 +439,13 @@ impl TextMode {
         }
         let mut steps = vec![Push::Fold(acts)];
         if list || not_end {
-            // "merge newline with formatting": pushAndMerge, one undo step with the insert.
+            // "merge newline with formatting": pushAndMerge, one undo step with the insert
+            // unless the checkbox manager pushed during its redo (then it joins that batch).
             let c = self.cursor;
-            steps.extend(self.ed.as_mut().and_then(|e| e.set_paragraph_style(c, c, Editor::unchecked(style))).map(Push::Merge));
+            if let Some(ed) = self.ed.as_mut() {
+                let r = ed.set_paragraph_style(c, c, Editor::unchecked(style));
+                steps.extend(staged(ed, r, true));
+            }
         }
         self.apply(steps, now)
     }
@@ -387,7 +456,7 @@ impl TextMode {
     fn tab(&mut self, back: bool, units: &[u16], now: f64) -> Edit {
         let Some(ed) = self.ed.as_mut() else { return Edit::None };
         let (a, b) = (self.cursor.min(self.anchor), self.cursor.max(self.anchor));
-        if ed.indents(self.cursor) {
+        if ed.indents_selection(self.cursor, a, b) {
             let r = if back { ed.unindent(a, b) } else { ed.indent(a, b) };
             return self.one(r, now);
         }
@@ -434,7 +503,8 @@ impl TextMode {
         let Some(ed) = self.ed.as_mut() else { return Edit::None };
         let mut acts: Vec<Action> = Vec::new();
         if a < b {
-            acts.extend(ed.remove(a, b));
+            let r = ed.remove(a, b);
+            ed.stage(&mut acts, r);
         }
         // FUN_140930600 at the position: the pending format, else the one there.
         let cur = self.pending.take().unwrap_or_else(|| ed.format_at(a));
@@ -470,7 +540,8 @@ impl TextMode {
                 for p in self.pushed.drain(before..).collect::<Vec<_>>() {
                     match p {
                         Push::Fold(v) => acts.extend(v),
-                        Push::Merge(a) => acts.push(a),
+                        Push::Merge(a) | Push::Upkeep(Some(a)) => acts.push(a),
+                        Push::Upkeep(None) => {}
                     }
                 }
             }
@@ -514,37 +585,31 @@ impl TextMode {
         self.one(r, now)
     }
 
-    /// The cursor position a move operation (SceneTextItem::MoveOperation) goes to.
+    /// The cursor position a move operation (SceneTextItem::MoveOperation) goes to: QTextCursor
+    /// and FUN_1409377f0's rules (crate::textcursor).
     fn target(&self, op: Move, keep: bool, units: &[u16]) -> usize {
         let len = units.len();
         let c = self.cursor;
-        let Some((d, Some(lay))) = self.view.as_ref() else {
-            return match op {
-                Move::Left if !keep && self.has_selection() => self.range().0,
-                Move::Right if !keep && self.has_selection() => self.range().1,
-                Move::Left => prev_char(units, c),
-                Move::Right => next_char(units, c),
-                Move::Start => 0,
-                Move::End => len,
-                _ => c,
-            };
-        };
+        let Some(ed) = self.ed.as_ref() else { return c };
+        let doc = Doc::of(ed, units);
         match op {
             // With a selection, Left and Right with MoveAnchor collapse it (QTextCursor's
             // Left/Right; inferred from Qt's behaviour); with KeepAnchor (Shift) they extend it
             // (FUN_140951c10 skips the move only for MoveAnchor, text-mode.md C.2e).
-            Move::Left if !keep && self.has_selection() => self.range().0,
-            Move::Right if !keep && self.has_selection() => self.range().1,
-            Move::Left => prev_char(units, c),
-            Move::Right => next_char(units, c),
-            Move::WordLeft => word_left(units, c),
-            Move::WordRight => word_right(units, c),
-            Move::Start => 0,
-            Move::End => len,
-            Move::StartOfBlock | Move::EndOfBlock => {
-                let (_, a, b) = d.block_at(c);
-                if op == Move::StartOfBlock { a } else { b }
-            }
+            Move::Left if !keep && self.has_selection() => return self.range().0,
+            Move::Right if !keep && self.has_selection() => return self.range().1,
+            Move::Left => return doc.moved(c, Op::Left),
+            Move::Right => return doc.moved(c, Op::Right),
+            Move::WordLeft => return doc.moved(c, Op::WordLeft),
+            Move::WordRight => return doc.moved(c, Op::WordRight),
+            Move::StartOfBlock => return doc.moved(c, Op::StartOfBlock),
+            Move::EndOfBlock => return doc.moved(c, Op::EndOfBlock),
+            Move::Start => return 0,
+            Move::End => return len,
+            _ => {}
+        }
+        let Some((d, Some(lay))) = self.view.as_ref() else { return c };
+        match op {
             Move::StartOfLine | Move::EndOfLine => {
                 let (x, y, h) = d.cursor_at(lay, c);
                 let _ = x;
@@ -552,16 +617,20 @@ impl TextMode {
                 let right = d.hit(lay, f64::MAX / 4.0, y + h / 2.0);
                 if op == Move::StartOfLine { left } else { right }
             }
+            // Up and Down from the layout, then FUN_1409377f0's image-block rule.
             Move::Up | Move::Down => {
                 let (x, y, h) = d.cursor_at(lay, c);
                 if op == Move::Up {
-                    if y - 1.0 < d.cursor_at(lay, 0).1 + 1.0 { 0 } else { d.hit(lay, x, y - h / 2.0) }
+                    let to = if y - 1.0 < d.cursor_at(lay, 0).1 + 1.0 { 0 } else { d.hit(lay, x, y - h / 2.0) };
+                    doc.laid(c, Laid::Up(to))
                 } else {
                     let ny = y + h * 1.5;
                     let (_, ly, lh) = d.cursor_at(lay, len);
-                    if y + 1.0 > ly && (ly + lh) > 0.0 && y >= ly - 0.5 { len } else { d.hit(lay, x, ny) }
+                    let to = if y + 1.0 > ly && (ly + lh) > 0.0 && y >= ly - 0.5 { len } else { d.hit(lay, x, ny) };
+                    doc.laid(c, Laid::Down(to))
                 }
             }
+            _ => c,
         }
     }
 
@@ -788,9 +857,11 @@ impl TextMode {
         if index < 0 {
             return Edit::None;
         }
-        let Some(a) = self.ed.as_mut().and_then(|e| e.toggle_checkbox(index)) else { return Edit::None };
+        let Some(ed) = self.ed.as_mut() else { return Edit::None };
+        let Some(a) = ed.toggle_checkbox(index) else { return Edit::None };
+        let steps = staged(ed, Some(a), false);
         self.refresh();
-        self.pushed.push(Push::Fold(vec![a]));
+        self.pushed.extend(steps);
         Edit::Pushed
     }
 }
@@ -903,6 +974,74 @@ pub fn keys(i: &egui::InputState) -> Vec<Key> {
     out
 }
 
+/// The paragraphs as QTextBlocks: (start, length with the separator, image block). The last
+/// block's length counts the document's closing separator, as QTextBlock::length does.
+fn blocks(ed: &Editor) -> Vec<(usize, usize, bool)> {
+    let p = ed.paragraphs();
+    let end = ed.len() + 1;
+    p.iter().enumerate().map(|(i, &(s, st))| (s, p.get(i + 1).map_or(end, |n| n.0) - s, st.kind == 4)).collect()
+}
+
+fn block_of(b: &[(usize, usize, bool)], pos: usize) -> usize {
+    b.partition_point(|x| x.0 <= pos).saturating_sub(1)
+}
+
+/// FUN_140951530: `pos` starts a block that follows an image block (FUN_1408b5da0, kind 4),
+/// with a paragraph separator before it ("Image block does not end with a newline" otherwise).
+fn after_image(b: &[(usize, usize, bool)], units: &[u16], pos: usize) -> bool {
+    let i = block_of(b, pos);
+    b[i].0 == pos && i > 0 && b[i - 1].2 && units.get(pos.wrapping_sub(1)) == Some(&u16::from(b'\n'))
+}
+
+/// FUN_140951730: `pos` ends a block (before its separator) that an image block follows.
+fn before_image(b: &[(usize, usize, bool)], units: &[u16], pos: usize) -> bool {
+    let i = block_of(b, pos);
+    pos == b[i].0 + b[i].1 - 1 && b.get(i + 1).is_some_and(|n| n.2) && units.get(pos) == Some(&u16::from(b'\n'))
+}
+
+/// FUN_140951b50(start, length): the range is a whole paragraph between two image blocks.
+fn around_image(ed: &Editor, units: &[u16], a: usize, b: usize) -> bool {
+    let bl = blocks(ed);
+    a > 0 && after_image(&bl, units, a) && before_image(&bl, units, b)
+}
+
+/// FUN_140952c90's backward walk: the start of the range Backspace at `pos` removes when image
+/// blocks come before it: every image block back to the first non-image one, plus that block's
+/// separator when there is one.
+fn images_before(ed: &Editor, units: &[u16], pos: usize) -> Option<usize> {
+    let b = blocks(ed);
+    if !after_image(&b, units, pos) {
+        return None;
+    }
+    let mut j = block_of(&b, pos);
+    let mut n = 0;
+    while j > 0 && b[j - 1].2 {
+        n += b[j - 1].1;
+        j -= 1;
+    }
+    if j > 0 {
+        n += 1;
+    }
+    Some(pos - n)
+}
+
+/// FUN_140952c90's forward walk: the end of the range Delete at `pos` removes when image blocks
+/// follow: the separator and every image block up to the next non-image one. Inferred: when the
+/// images run to the end, the closing separator QTextBlock::length counts is not removed.
+fn images_after(ed: &Editor, units: &[u16], pos: usize) -> Option<usize> {
+    let b = blocks(ed);
+    if !before_image(&b, units, pos) {
+        return None;
+    }
+    let mut j = block_of(&b, pos) + 1;
+    let mut n = 1;
+    while j < b.len() && b[j].2 {
+        n += b[j].1;
+        j += 1;
+    }
+    Some((pos + n).min(units.len()))
+}
+
 fn is_word(u: u16) -> bool {
     char::from_u32(u32::from(u)).is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
@@ -914,33 +1053,6 @@ fn prev_char(u: &[u16], c: usize) -> usize {
 
 fn next_char(u: &[u16], c: usize) -> usize {
     if c + 1 < u.len() && (0xd800..0xdc00).contains(&u[c]) && (0xdc00..0xe000).contains(&u[c + 1]) { c + 2 } else { (c + 1).min(u.len()) }
-}
-
-/// QTextCursor WordLeft: back over spaces, then to the start of the word.
-fn word_left(u: &[u16], c: usize) -> usize {
-    let mut i = c.min(u.len());
-    while i > 0 && !is_word(u[i - 1]) && u[i - 1] != u16::from(b'\n') {
-        i -= 1;
-    }
-    if i == c && i > 0 && !is_word(u[i - 1]) {
-        return i - 1;
-    }
-    while i > 0 && is_word(u[i - 1]) {
-        i -= 1;
-    }
-    i
-}
-
-/// QTextCursor WordRight: to the end of the word, then over the spaces after it.
-fn word_right(u: &[u16], c: usize) -> usize {
-    let mut i = c;
-    while i < u.len() && is_word(u[i]) {
-        i += 1;
-    }
-    while i < u.len() && !is_word(u[i]) && u[i] != u16::from(b'\n') {
-        i += 1;
-    }
-    if i == c { (c + 1).min(u.len()) } else { i }
 }
 
 /// The word around `c` (SelectToken): a run of word characters, else the one character.
@@ -1017,6 +1129,79 @@ mod tests {
         assert_eq!((text(&t), style(&t)), ("T\t\nx".to_string(), ParagraphStyle::PARAGRAPH));
         t.key(Key::Backspace, 0.0);
         assert_eq!(text(&t), "T\tx");
+    }
+
+    /// Tab on a list item that starts with tabs folds them into the indent: tabs - 1, the tabs
+    /// removed in the same action (FUN_140a452d0, FUN_1408b6510); one undo restores both.
+    #[test]
+    fn tab_folds_leading_tabs() {
+        let mut t = on();
+        typed(&mut t, "T\n[] x");
+        t.cursor = 2;
+        t.anchor = 2;
+        t.type_text("\t\t", 0.0);
+        assert_eq!(text(&t), "T\n\t\tx");
+        t.pushed.clear();
+        t.key(Key::Tab { back: false }, 0.0);
+        assert_eq!(text(&t), "T\nx");
+        assert_eq!(style(&t), ParagraphStyle { kind: 3, props: 0x011 });
+        assert!(matches!(&t.pushed[..], [Push::Fold(v)] if matches!(&v[..], [Action::Group(g)] if matches!(&g[..], [Action::Remove { .. }, Action::Paragraph { .. }]))));
+        let mut s = crate::undo::Stack::new();
+        let steps = std::mem::take(&mut t.pushed);
+        let mut ed = t.ed.take().unwrap();
+        replay(&mut s, &mut ed, steps);
+        s.undo(&mut ed);
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "T\n\t\tx");
+        assert_eq!(ed.paragraphs()[1].1, ParagraphStyle::CHECKBOX);
+        s.redo(&mut ed);
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "T\nx");
+    }
+
+    /// A list style set over a paragraph that starts with tabs folds them too
+    /// (FUN_140a451a0); a list over a list with IndentHandling 0 keeps its indent instead.
+    #[test]
+    fn list_style_folds_leading_tabs() {
+        let mut t = on();
+        typed(&mut t, "T\n\t\t\tx");
+        t.key(Key::SetStyle(ParagraphStyle::BULLET), 0.0);
+        assert_eq!(text(&t), "T\nx");
+        assert_eq!(style(&t), ParagraphStyle { kind: 3, props: 2 });
+    }
+
+    /// Tab over a selection from a block start through its last non-space character indents
+    /// a kind 2 paragraph (FUN_140955000); Shift+Tab on a Paragraph at indent 0 then takes one
+    /// leading tab.
+    #[test]
+    fn tab_with_a_selection_indents_paragraphs() {
+        let sub = |t: &mut TextMode| t.key(Key::SetStyle(ParagraphStyle::SUBHEADING), 0.0);
+        let mut t = on();
+        typed(&mut t, "T\nabc  ");
+        sub(&mut t);
+        t.anchor = 2;
+        t.cursor = 5;
+        t.key(Key::Tab { back: false }, 0.0);
+        assert_eq!(text(&t), "T\nabc  ");
+        assert_eq!(style(&t), ParagraphStyle { kind: 2, props: 0x103 });
+        // Short of the last non-space character it types a tab over the selection.
+        let mut t = on();
+        typed(&mut t, "T\nabc");
+        sub(&mut t);
+        t.anchor = 2;
+        t.cursor = 4;
+        t.key(Key::Tab { back: false }, 0.0);
+        assert_eq!(text(&t), "T\n\tc");
+        // A Paragraph (from Backspace at a checkbox's start) that starts with a tab.
+        let mut t = on();
+        typed(&mut t, "T\n[] \tab");
+        t.cursor = 2;
+        t.anchor = 2;
+        t.key(Key::Backspace, 0.0);
+        assert_eq!(style(&t), ParagraphStyle::PARAGRAPH);
+        t.anchor = 2;
+        t.cursor = 5;
+        t.key(Key::Tab { back: true }, 0.0);
+        assert_eq!(text(&t), "T\nab");
+        assert_eq!(style(&t), ParagraphStyle::PARAGRAPH);
     }
 
     /// Typing over a selection replaces it, as one undo step, with the cursor after the text;
@@ -1103,18 +1288,225 @@ mod tests {
         assert_eq!(t.pushed.len(), n + 2);
     }
 
+    /// A text action on a stack of the editor alone, as sceneedit::TextEdit is on the scene's.
+    struct Step(Action, bool);
+
+    impl crate::undo::Edit<Editor> for Step {
+        fn redo(&mut self, ed: &mut Editor) {
+            if !std::mem::take(&mut self.1) {
+                ed.redo(&mut self.0);
+            }
+        }
+        fn undo(&mut self, ed: &mut Editor) {
+            ed.undo(&mut self.0);
+        }
+        fn merge(&mut self, next: &mut Box<dyn crate::undo::Edit<Editor>>) -> bool {
+            let Some(n) = next.as_any().and_then(|a| a.downcast_mut::<Step>()) else { return false };
+            crate::textedit::merge(&mut self.0, &n.0)
+        }
+        fn name(&self) -> &'static str {
+            "text"
+        }
+        fn as_any(&mut self) -> Option<&mut dyn std::any::Any> {
+            Some(self)
+        }
+    }
+
+    /// The view's replay of the pushes (ui/document.rs text_edited).
+    fn replay(s: &mut crate::undo::Stack<Editor>, ed: &mut Editor, steps: Vec<Push>) {
+        for p in steps {
+            match p {
+                Push::Fold(v) => {
+                    let m = s.mark();
+                    for a in v {
+                        s.push(Box::new(Step(a, true)), ed);
+                    }
+                    s.fold(m);
+                }
+                Push::Merge(a) => s.push_and_merge(Box::new(Step(a, true)), ed),
+                Push::Upkeep(a) => {
+                    if let Some(a) = a {
+                        s.push(Box::new(Step(a, true)), ed);
+                    }
+                    s.fold_top(2);
+                }
+            }
+        }
+    }
+
+    fn cbs(indent: u32, state: u32) -> ParagraphStyle {
+        ParagraphStyle { kind: 3, props: indent | 1 << 4 | state << 8 }
+    }
+
+    /// "[x] P" with "a" derived-checked under it, Enter at the end of "a": the new unchecked
+    /// item gets its record and the walk up from it makes P partial, pushed as a batch while
+    /// the new item's style ran, so the pushAndMerge joins that batch instead of the newline
+    /// (B.4.6): two undo steps, ticks in the order insert, new item, P.
+    #[test]
+    fn enter_under_a_checked_parent_makes_it_partial() {
+        let mut t = on();
+        typed(&mut t, "T\n[] P\n");
+        t.key(Key::Tab { back: false }, 0.0);
+        typed(&mut t, "a");
+        t.toggle_checkbox(2);
+        assert_eq!(t.ed.as_ref().unwrap().paragraphs(), [(0, ParagraphStyle::TITLE), (2, cbs(0, 1)), (4, cbs(1, 3))]);
+        t.pushed.clear();
+        let c = t.ed.as_ref().unwrap().clock.counter;
+        t.key(Key::Return, 0.0);
+        let ed = t.ed.as_ref().unwrap();
+        assert_eq!(ed.paragraphs(), [(0, ParagraphStyle::TITLE), (2, cbs(0, 2)), (4, cbs(1, 3)), (6, cbs(1, 0))]);
+        let ticks = |p: &Push| match p {
+            Push::Fold(v) => match &v[..] {
+                [Action::Insert { first, .. }] => (0, first.counter),
+                [Action::Paragraph { changes }] => (1, changes[0].3.counter),
+                x => panic!("{x:?}"),
+            },
+            Push::Merge(Action::Paragraph { changes }) => (2, changes[0].3.counter),
+            x => panic!("{x:?}"),
+        };
+        assert_eq!(t.pushed.iter().map(ticks).collect::<Vec<_>>(), [(0, c + 1), (1, c + 3), (2, c + 2)]);
+        // P's state 2 writes the unchecked code 6 with fields 2 and 3.
+        let f = ed.formats.iter().find(|e| e.timestamp.is_some_and(|ts| ts.counter == c + 3)).and_then(|e| e.format.clone()).unwrap();
+        assert_eq!((f.style, f.field2, f.field3), (Some(6), Some(3), Some(0x210)));
+        // On a stack: the newline alone, then the batch and the new item's style together.
+        let mut s = crate::undo::Stack::new();
+        let steps = std::mem::take(&mut t.pushed);
+        let mut ed = t.ed.take().unwrap();
+        replay(&mut s, &mut ed, steps);
+        s.undo(&mut ed);
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "T\nP\na\n");
+        assert_eq!(ed.paragraphs(), [(0, ParagraphStyle::TITLE), (2, cbs(0, 1)), (4, cbs(1, 3)), (6, ParagraphStyle::PLAIN)]);
+        s.undo(&mut ed);
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "T\nP\na");
+        assert!(!s.undo_available());
+        s.redo(&mut ed);
+        s.redo(&mut ed);
+        assert_eq!(ed.paragraphs().iter().map(|p| p.1).collect::<Vec<_>>(), [ParagraphStyle::TITLE, cbs(0, 2), cbs(1, 3), cbs(1, 0)]);
+        assert_eq!(ed.checkboxes.recs.iter().map(|r| (r.index, r.parent)).collect::<Vec<_>>(), [(2, -1), (4, 2), (6, 2)]);
+    }
+
+    /// Tab moves an unchecked item under a checked one: the parent's new state goes through
+    /// the pending map, pushed after the indent and folded with it into one undo step.
+    #[test]
+    fn tab_under_a_checked_parent_is_one_step_with_its_upkeep() {
+        let mut t = on();
+        typed(&mut t, "T\n[] P\nc");
+        t.toggle_checkbox(2);
+        t.pushed.clear();
+        t.key(Key::Tab { back: false }, 0.0);
+        assert!(matches!(&t.pushed[..], [Push::Fold(v), Push::Upkeep(Some(Action::Paragraph { .. }))] if matches!(v[..], [Action::Paragraph { .. }])));
+        assert_eq!(t.ed.as_ref().unwrap().paragraphs()[1..], [(2, cbs(0, 0)), (4, cbs(1, 0))]);
+        let mut s = crate::undo::Stack::new();
+        let steps = std::mem::take(&mut t.pushed);
+        let mut ed = t.ed.take().unwrap();
+        replay(&mut s, &mut ed, steps);
+        s.undo(&mut ed);
+        assert!(!s.undo_available());
+        assert_eq!(ed.paragraphs()[1..], [(2, cbs(0, 1)), (4, cbs(0, 0))]);
+    }
+
+    const IMAGE: ParagraphStyle = ParagraphStyle { kind: 4, props: 0 };
+
+    /// "a", two image blocks, then "b" (positions: a 0, images 2 and 4, b 6).
+    fn with_images() -> TextMode {
+        let mut t = on();
+        let ed = t.ed.as_mut().unwrap();
+        ed.insert(0, "a\n\n\nb", (false, false)).unwrap();
+        ed.insert_inline_image(2, "00000000-0000-0000-0000-000000000001").unwrap();
+        ed.insert_inline_image(4, "00000000-0000-0000-0000-000000000002").unwrap();
+        ed.set_paragraph_style(2, 4, IMAGE).unwrap();
+        assert_eq!(ed.paragraphs().iter().map(|p| p.0).collect::<Vec<_>>(), [0, 2, 4, 6]);
+        t
+    }
+
+    fn removes(t: &TextMode) -> Vec<(usize, usize)> {
+        t.pushed
+            .iter()
+            .flat_map(|p| match p {
+                Push::Fold(v) => v.clone(),
+                _ => Vec::new(),
+            })
+            .filter_map(|a| match a {
+                Action::Remove { pos, pieces, dir, .. } => Some((pos, pieces.iter().map(|p| p.units.len()).sum::<usize>() + if dir.is_some() { 100 } else { 0 })),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Backspace after image blocks takes them all and the separator before them
+    /// (FUN_140952c90 with FUN_140951530): one SceneTextRemoveAction, "b" joins "a".
+    #[test]
+    fn backspace_after_image_blocks_removes_them() {
+        let mut t = with_images();
+        t.cursor = 6;
+        t.anchor = 6;
+        t.pushed.clear();
+        t.key(Key::Backspace, 0.0);
+        assert_eq!(text(&t), "ab");
+        assert_eq!(t.cursor, 1);
+        assert_eq!(removes(&t), [(1, 5)]);
+    }
+
+    /// Delete before image blocks takes the separator and the images (FUN_140951730).
+    #[test]
+    fn delete_before_image_blocks_removes_them() {
+        let mut t = with_images();
+        t.cursor = 1;
+        t.anchor = 1;
+        t.pushed.clear();
+        t.key(Key::Delete, 0.0);
+        assert_eq!(text(&t), "ab");
+        assert_eq!(t.cursor, 1);
+        assert_eq!(removes(&t), [(1, 5)]);
+    }
+
+    /// Emptying a paragraph between two image blocks removes the paragraph with the separator
+    /// before it (FUN_140951b50), whichever key does it.
+    #[test]
+    fn emptying_a_paragraph_between_images_removes_it() {
+        for k in [Key::Backspace, Key::Delete] {
+            let mut t = on();
+            let ed = t.ed.as_mut().unwrap();
+            ed.insert(0, "\nx\n", (false, false)).unwrap();
+            ed.insert_inline_image(0, "00000000-0000-0000-0000-000000000001").unwrap();
+            ed.insert_inline_image(4, "00000000-0000-0000-0000-000000000002").unwrap();
+            ed.set_paragraph_style(0, 0, IMAGE).unwrap();
+            ed.set_paragraph_style(4, 4, IMAGE).unwrap();
+            assert_eq!(ed.paragraphs().iter().map(|p| (p.0, p.1.kind)).collect::<Vec<_>>(), [(0, 4), (2, 1), (4, 4)]);
+            let c = if k == Key::Backspace { 3 } else { 2 };
+            t.cursor = c;
+            t.anchor = c;
+            t.pushed.clear();
+            t.key(k, 0.0);
+            assert_eq!(t.ed.as_ref().unwrap().paragraphs().iter().map(|p| (p.0, p.1.kind)).collect::<Vec<_>>(), [(0, 4), (2, 4)]);
+            assert_eq!(t.cursor, 1);
+            assert_eq!(removes(&t), [(1, 2)]);
+        }
+    }
+
     fn u(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
     }
 
     #[test]
-    fn word_moves() {
+    fn word_at_takes_the_word() {
         let t = u("one two  three");
-        assert_eq!(word_right(&t, 0), 4);
-        assert_eq!(word_right(&t, 4), 9);
-        assert_eq!(word_left(&t, 9), 4);
-        assert_eq!(word_left(&t, 4), 0);
         assert_eq!(word_at(&t, 5), (4, 7));
+    }
+
+    /// Ctrl+Backspace and Ctrl+Delete remove FUN_140932150's range, apostrophes included.
+    #[test]
+    fn word_deletes_follow_the_app_rules() {
+        let mut t = on();
+        typed(&mut t, "we don't go");
+        t.key(Key::DeleteWord { back: true }, 0.0);
+        assert_eq!(text(&t), "we don't ");
+        t.key(Key::DeleteWord { back: true }, 0.0);
+        assert_eq!(text(&t), "we ");
+        t.cursor = 0;
+        t.anchor = 0;
+        t.key(Key::DeleteWord { back: false }, 0.0);
+        assert_eq!(text(&t), " ");
     }
 
     #[test]

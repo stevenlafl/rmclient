@@ -929,6 +929,12 @@ impl DocumentView {
                     ed.stack.fold(m);
                 }
                 textmode::Push::Merge(a) => ed.stack.push_and_merge(Box::new(crate::sceneedit::TextEdit::new(a)), &mut ed.scene),
+                textmode::Push::Upkeep(a) => {
+                    if let Some(a) = a {
+                        ed.stack.push(Box::new(crate::sceneedit::TextEdit::new(a)), &mut ed.scene);
+                    }
+                    ed.stack.fold_top(2);
+                }
             }
         }
         match e {

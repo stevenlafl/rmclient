@@ -6,10 +6,10 @@
 //! States (props bits 8-10 of a list kind 1 style): 0 unchecked, 1 checked by the user, 2
 //! partly checked, 3 checked because its parent is (or all of its items are).
 //!
-//! Records here are rebuilt from the text for each use. The app keeps them up to date as the
-//! text changes (FUN_140989280, FUN_140982d40, FUN_140985760, FUN_140987eb0); inferred: its
-//! incremental updates leave the same records a rebuild gives. Those handlers also push
-//! derived states of their own after structural edits, which rmclient does not build (B.4).
+//! [`Manager`] keeps the records as the app does: built once with the root text
+//! (FUN_140986bc0), then updated from the text item's signals (FUN_140989280 on inserts and
+//! removes, FUN_140982d40 on paragraph styles), which also compute the derived states the app
+//! pushes after an edit (B.4.6). The editor (textedit.rs) feeds it and pushes what it returns.
 
 use crate::content::{fnv1a, msvc_insert};
 use crate::links::SceneLink;
@@ -95,13 +95,18 @@ pub struct Record {
 /// parent (FUN_140a5b340). `paragraphs` is every paragraph's (start, style).
 pub fn records(paragraphs: &[(usize, ParagraphStyle)]) -> Vec<Record> {
     let mut out: Vec<Record> = paragraphs.iter().filter(|p| is_checkbox(p.1)).map(|&(p, s)| Record { index: p as i32, parent: -1, style: s }).collect();
-    // lambda_2 of the constructor (FUN_140983f50): the paragraphs between two positions, both
-    // ends excluded, hold one that is not a checkbox.
-    let separated = |a: i32, b: i32| paragraphs.iter().any(|&(p, s)| (p as i32) > a && (p as i32) < b && !is_checkbox(s));
+    let separated = |a: i32, b: i32| separated(paragraphs, a, b);
     for i in 0..out.len() {
         out[i].parent = parent_of(&out, i, &separated);
     }
     out
+}
+
+/// lambda_2 of the constructor (FUN_140983f50, the walk's +0x40 callback): the paragraphs
+/// between two positions, both ends excluded, hold one that is not a checkbox. It reads the
+/// text item's block styles as they stand when it is called.
+fn separated(paragraphs: &[(usize, ParagraphStyle)], a: i32, b: i32) -> bool {
+    paragraphs.iter().any(|&(p, s)| (p as i32) > a && (p as i32) < b && !is_checkbox(s))
 }
 
 /// FUN_140a5b340: no parent at indent 0 or for the first record. Otherwise, when the record
@@ -117,6 +122,7 @@ fn parent_of(recs: &[Record], i: usize, separated: &dyn Fn(i32, i32) -> bool) ->
 
 /// The change map (an MSVC unordered_map<int, ParagraphStyle>, 8 buckets, max load 1.0) in its
 /// list order: FUN_14097f430 inserts a new key before the first node of its bucket.
+#[derive(Clone, Debug)]
 struct Changes {
     list: Vec<(i32, ParagraphStyle)>,
     buckets: usize,
@@ -299,6 +305,229 @@ pub fn toggle(recs: &[Record], index: i32) -> Vec<(i32, ParagraphStyle)> {
     w.changes.set(index, toggled(recs[i].style));
     w.propagate(i, true);
     w.changes.list
+}
+
+/// A change list in the change map's order: (record index, style).
+pub type ChangeList = Vec<(i32, ParagraphStyle)>;
+
+/// SceneCheckboxManager's state: the records (+0x20, sorted by index) and the pending map
+/// (+0x88) that an indent change fills and the stack's changed() empties (FUN_140982f50).
+#[derive(Clone, Debug)]
+pub struct Manager {
+    pub recs: Vec<Record>,
+    pending: Changes,
+}
+
+impl Manager {
+    /// The constructor's connect (FUN_1409853f0) ends with FUN_140986bc0: the records from
+    /// the text as it is when the root text is installed (FUN_1408a61f0).
+    pub fn build(paragraphs: &[(usize, ParagraphStyle)]) -> Manager {
+        Manager { recs: records(paragraphs), pending: Changes::new() }
+    }
+
+    /// toggleCheckboxByIndex (FUN_140988a80) on these records.
+    pub fn toggle(&self, index: i32) -> ChangeList {
+        toggle(&self.recs, index)
+    }
+
+    /// FUN_140989280(pos, shift), the inserted (+length) and removed (-length) handlers
+    /// (FUN_140987250, FUN_1409872c0). The records after `pos` (upper bound) move by `shift`;
+    /// a remove first drops those in (pos, pos + length], the paragraphs it merged away. With a
+    /// shift, every record's parent is found again (FUN_140a5b340) and the new parent of each
+    /// record whose parent changed goes into a set (FUN_140980260, an MSVC unordered_set);
+    /// each one in the set's list order is rederived (FUN_140a5c0d0) into a fresh change map,
+    /// which the caller pushes as a batch (FUN_140986040). No walk runs for a dropped record.
+    pub fn shifted(&mut self, pos: i32, shift: i32, paragraphs: &[(usize, ParagraphStyle)]) -> ChangeList {
+        if self.recs.is_empty() {
+            log::debug!("No checkboxes to update...");
+            return Vec::new();
+        }
+        let k = self.recs.partition_point(|r| r.index <= pos);
+        if shift < 0 {
+            while k < self.recs.len() && self.recs[k].index <= pos - shift {
+                self.recs.remove(k);
+            }
+        }
+        for r in &mut self.recs[k..] {
+            r.index += shift;
+        }
+        if shift == 0 {
+            return Vec::new();
+        }
+        let sep = |a: i32, b: i32| separated(paragraphs, a, b);
+        let (mut set, mut buckets): (Vec<i32>, usize) = (Vec::new(), 8);
+        for i in 0..self.recs.len() {
+            let p = parent_of(&self.recs, i, &sep);
+            if self.recs[i].parent != p {
+                if !set.contains(&p) {
+                    msvc_insert(&mut set, &mut buckets, p, |e| fnv1a(&e.to_le_bytes()));
+                }
+                self.recs[i].parent = p;
+            }
+        }
+        if set.is_empty() {
+            return Vec::new();
+        }
+        let mut w = Walk { recs: &self.recs, changes: Changes::new() };
+        for p in set {
+            // FUN_140a5c0d0: -1 or an index no record has does nothing.
+            if let Some(i) = (p != -1).then(|| w.find(p)).flatten() {
+                w.rederive(i);
+            }
+        }
+        w.changes.list
+    }
+
+    /// FUN_140982d40(pos, style), the paragraph-style handler (FUN_140987360). Returns the
+    /// changes to push at once (FUN_140985760 for a new checkbox, FUN_140987eb0 for one that
+    /// stopped being one). A checkbox whose indent changed goes through FUN_140a5be30, and its
+    /// changes join the pending map when `collect` (the stack's +0x48 is clear), to be pushed
+    /// at the stack's next changed().
+    pub fn styled(&mut self, pos: i32, style: ParagraphStyle, paragraphs: &[(usize, ParagraphStyle)], collect: bool) -> ChangeList {
+        let k = self.recs.partition_point(|r| r.index < pos);
+        let cb = is_checkbox(style);
+        let found = k < self.recs.len() && self.recs[k].index == pos;
+        if !found {
+            return if cb { self.added(pos, style, paragraphs) } else { Vec::new() };
+        }
+        if !cb {
+            return self.dropped(k);
+        }
+        let old = self.recs[k].style;
+        self.recs[k].style = style;
+        if indent(style) != indent(old) {
+            let ch = self.indent_changed(k, indent(old), paragraphs);
+            if collect {
+                for (i, s) in ch {
+                    self.pending.set(i, s);
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// FUN_140982f50's take: the pending map in its list order (emptied, a fresh map in its
+    /// place), or None when it is empty.
+    pub fn take_pending(&mut self) -> Option<ChangeList> {
+        if self.pending.list.is_empty() {
+            return None;
+        }
+        Some(std::mem::replace(&mut self.pending, Changes::new()).list)
+    }
+
+    /// FUN_140985760: a record for a paragraph that became a checkbox, inserted after the
+    /// records at or before `pos` (upper bound), its parent found (FUN_140a5b340), the records
+    /// after it re-parented (FUN_140a5b880 with -1), then FUN_140a5bb40 from it with up set.
+    fn added(&mut self, pos: i32, style: ParagraphStyle, paragraphs: &[(usize, ParagraphStyle)]) -> ChangeList {
+        let sep = |a: i32, b: i32| separated(paragraphs, a, b);
+        let k = self.recs.partition_point(|r| r.index <= pos);
+        self.recs.insert(k, Record { index: pos, parent: -1, style });
+        self.recs[k].parent = parent_of(&self.recs, k, &sep);
+        self.followers(k, -1, &sep);
+        let mut w = Walk { recs: &self.recs, changes: Changes::new() };
+        w.propagate(k, true);
+        w.changes.list
+    }
+
+    /// FUN_140987eb0: the record of a paragraph that stopped being a checkbox. FUN_140a5b950
+    /// hands its children to its parent (stopping at the first later record, not its child,
+    /// with an indent not above its own); the record goes; then FUN_140a5ba80 walks from its
+    /// old parent with up set (observed: r9 passes through as 1).
+    fn dropped(&mut self, k: usize) -> ChangeList {
+        let (me, parent, own) = (self.recs[k].index, self.recs[k].parent, indent(self.recs[k].style));
+        for r in &mut self.recs[k + 1..] {
+            if r.parent == me {
+                r.parent = parent;
+            } else if indent(r.style) <= own {
+                break;
+            }
+        }
+        self.recs.remove(k);
+        let mut w = Walk { recs: &self.recs, changes: Changes::new() };
+        if let Some(p) = (parent != -1).then(|| w.find(parent)).flatten() {
+            w.propagate(p, true);
+        }
+        w.changes.list
+    }
+
+    /// The re-parenting loop of FUN_140a5b880 and FUN_140a5be30 over the records after `k`:
+    /// it stops at the first one separated from `k` by a non-checkbox paragraph; a deeper one
+    /// whose parent is not after `k` becomes `k`'s child; one that was `k`'s child but is no
+    /// longer deeper takes `fallback`; anything else stops it.
+    fn followers(&mut self, k: usize, fallback: i32, sep: &dyn Fn(i32, i32) -> bool) {
+        let (me, own) = (self.recs[k].index, indent(self.recs[k].style));
+        for f in k + 1..self.recs.len() {
+            if sep(me, self.recs[f].index) {
+                return;
+            }
+            let r = &mut self.recs[f];
+            if indent(r.style) > own && r.parent <= me {
+                r.parent = me;
+            } else if r.parent == me {
+                r.parent = fallback;
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// FUN_140a5be30(record, old indent, map): the record's style already holds the new
+    /// indent. Its new parent: none at indent 0 or for the first record; one level out, the
+    /// old parent when that is shallower than the new indent, else the old parent's parent;
+    /// one level in (with no gap before it), walking back, the parent of the first record at
+    /// the same indent or the first shallower record. Then the records after it are
+    /// re-parented (falling back to its old parent), it is rederived when its parent changed
+    /// and it is not checked by the user, FUN_140a5bb40 runs from it with up set, and after an
+    /// outdent the old parent (the record at or after its index) is rederived and walked.
+    fn indent_changed(&mut self, k: usize, old: u32, paragraphs: &[(usize, ParagraphStyle)]) -> ChangeList {
+        let sep = |a: i32, b: i32| separated(paragraphs, a, b);
+        let old_parent = self.recs[k].parent;
+        let new = indent(self.recs[k].style);
+        let mut parent = old_parent;
+        if new != old {
+            parent = -1;
+            if new != 0 && k != 0 {
+                if new < old {
+                    if old_parent != -1 {
+                        let q = self.recs.partition_point(|r| r.index < old_parent);
+                        if q < self.recs.len() && self.recs[q].index == old_parent {
+                            parent = if indent(self.recs[q].style) < new { self.recs[q].index } else { self.recs[q].parent };
+                        }
+                    }
+                } else if !sep(self.recs[k - 1].index, self.recs[k].index) {
+                    let mut j = k;
+                    while j > 0 {
+                        let pi = indent(self.recs[j - 1].style);
+                        if pi == new {
+                            parent = self.recs[j - 1].parent;
+                            break;
+                        }
+                        j -= 1;
+                        if pi < new {
+                            parent = self.recs[j].index;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.recs[k].parent = parent;
+        self.followers(k, old_parent, &sep);
+        let mut w = Walk { recs: &self.recs, changes: Changes::new() };
+        if parent != old_parent && !explicit(w.effective(k)) {
+            w.rederive(k);
+        }
+        w.propagate(k, true);
+        if new < old && old_parent != -1 {
+            // Lower bound with no equality test (0x140a5bfb0).
+            let q = self.recs.partition_point(|r| r.index < old_parent);
+            if q < self.recs.len() {
+                w.rederive(q);
+                w.propagate(q, true);
+            }
+        }
+        w.changes.list
+    }
 }
 
 /// The paragraph style a text::Para reads as (FUN_140917460 then FUN_140a92600).
@@ -505,6 +734,137 @@ mod tests {
             // The 40 x 40 box prims paints at (R.left + I, R.top - 2) lies inside.
             assert!(link.contains((x + i, y - 2.0)) && link.contains((x + i + 40.0, y + 38.0)));
             assert_eq!(link.activate(), crate::links::Activation::ToggleCheckbox(if k == 0 { 0 } else { 40 }));
+        }
+    }
+
+    /// An editor holding `text` with these paragraph styles set in order, nothing pushed.
+    fn editor(text: &str, styles: &[(usize, ParagraphStyle)]) -> crate::textedit::Editor {
+        let mut ed = crate::textedit::Editor::open_page(None, true, &[7; 16]).unwrap();
+        assert!(ed.ensure_root());
+        ed.insert(0, text, (false, false)).unwrap();
+        for &(p, st) in styles {
+            ed.set_paragraph_style(p, p, st).unwrap();
+        }
+        ed.take_nested();
+        ed.flush_pending();
+        ed
+    }
+
+    fn pushed_states(u: &[crate::textedit::Upkeep]) -> Vec<Vec<u32>> {
+        use crate::textedit::{Action, Upkeep};
+        u.iter()
+            .map(|x| match x {
+                Upkeep::Push(Action::Paragraph { changes }) | Upkeep::Fold(Some(Action::Paragraph { changes })) => changes.iter().map(|c| state(c.2)).collect(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_removal_that_re_parents_rederives_the_new_parent_at_once() {
+        // "P" checked by the user, a plain "x", then "c" at indent 1, cut off from P by "x".
+        let mut ed = editor("P\nx\nc", &[(0, cb(0, 1)), (4, cb(1, 0))]);
+        assert_eq!(ed.checkboxes.recs.iter().map(|r| r.parent).collect::<Vec<_>>(), [-1, -1]);
+        // Removing "\nx" puts c right under P: its parent changes, so P is rederived (c is
+        // unchecked, so P is no longer checked) and that batch is pushed during the remove.
+        ed.remove(1, 3).unwrap();
+        assert_eq!(ed.paragraphs(), [(0, cb(0, 0)), (2, cb(1, 0))]);
+        assert_eq!(pushed_states(&ed.take_nested()), [vec![0]]);
+        // A removal that merges c's paragraph into P's drops c's record with no walk.
+        let mut ed = editor("P\nc", &[(0, cb(0, 1)), (2, cb(1, 3))]);
+        ed.remove(1, 2).unwrap();
+        assert_eq!(ed.checkboxes.recs.len(), 1);
+        assert!(ed.take_nested().is_empty());
+    }
+
+    #[test]
+    fn a_style_change_adds_or_drops_a_record_and_pushes_its_walk() {
+        // A plain paragraph made a checkbox under a checked parent: the parent derives
+        // unchecked from it at once.
+        let mut ed = editor("P\nc", &[(0, cb(0, 1))]);
+        ed.set_paragraph_style(2, 2, cb(1, 0)).unwrap();
+        assert_eq!(pushed_states(&ed.take_nested()), [vec![0]]);
+        assert_eq!(ed.paragraphs(), [(0, cb(0, 0)), (2, cb(1, 0))]);
+        // A checked child of a partial parent stops being a checkbox: the walk from the old
+        // parent rederives it from what is left (one unchecked child).
+        let mut ed = editor("P\nc\nd", &[(0, cb(0, 2)), (2, cb(1, 1)), (4, cb(1, 0))]);
+        ed.set_paragraph_style(2, 2, ParagraphStyle::PARAGRAPH).unwrap();
+        assert_eq!(pushed_states(&ed.take_nested()), [vec![0]]);
+        assert_eq!(ed.checkboxes.recs.iter().map(|r| (r.index, r.parent)).collect::<Vec<_>>(), [(0, -1), (4, 0)]);
+    }
+
+    #[test]
+    fn an_indent_change_fills_the_pending_map() {
+        // c moves under the checked P: P derives unchecked, but through the pending map.
+        let mut ed = editor("P\nc", &[(0, cb(0, 1)), (2, cb(0, 0))]);
+        ed.indent(2, 2).unwrap();
+        assert!(ed.take_nested().is_empty());
+        let f = ed.flush_pending();
+        assert_eq!(pushed_states(&f.into_iter().collect::<Vec<_>>()), [vec![0]]);
+        assert!(ed.flush_pending().is_none(), "the map is emptied");
+        assert_eq!(ed.checkboxes.recs.iter().map(|r| (r.index, r.parent)).collect::<Vec<_>>(), [(0, -1), (2, 0)]);
+    }
+
+    #[test]
+    fn undo_and_redo_update_the_records_but_push_nothing() {
+        let mut ed = editor("P\nc", &[(0, cb(0, 1))]);
+        let mut a = ed.set_paragraph_style(2, 2, cb(1, 0)).unwrap();
+        let mut b = match ed.take_nested().pop() {
+            Some(crate::textedit::Upkeep::Push(b)) => b,
+            x => panic!("{x:?}"),
+        };
+        ed.undo(&mut a);
+        ed.undo(&mut b);
+        assert!(ed.take_nested().is_empty() && ed.flush_pending().is_none());
+        assert_eq!(ed.paragraphs(), [(0, cb(0, 1)), (2, ParagraphStyle::PLAIN)]);
+        assert_eq!(ed.checkboxes.recs.len(), 1);
+        ed.redo(&mut b);
+        ed.redo(&mut a);
+        assert!(ed.take_nested().is_empty());
+        assert_eq!(ed.checkboxes.recs.iter().map(|r| (r.index, state(r.style))).collect::<Vec<_>>(), [(0, 0), (2, 0)]);
+    }
+
+    /// The incremental records keep the indexes and styles a rebuild from the text gives
+    /// (their parents may differ: FUN_140a5b950 and FUN_140a5be30 re-parent locally).
+    #[test]
+    fn incremental_records_follow_the_text() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut ed = editor("a", &[]);
+        for _ in 0..400 {
+            let len = ed.len();
+            match rnd(5) {
+                0 | 1 => {
+                    let t: String = (0..1 + rnd(4)).map(|_| ['a', 'b', '\n'][rnd(3)]).collect();
+                    ed.insert(rnd(len + 1), &t, (false, false));
+                }
+                2 if len > 0 => {
+                    let a = rnd(len);
+                    ed.remove(a, a + 1 + rnd(3));
+                }
+                3 => {
+                    let p = ed.paragraphs();
+                    let (at, _) = p[rnd(p.len())];
+                    let st = if rnd(4) == 0 { ParagraphStyle::PARAGRAPH } else { cb(rnd(3) as u32, [0, 1][rnd(2)]) };
+                    ed.set_paragraph_style(at, at, st);
+                }
+                _ => {
+                    let r = ed.checkboxes.recs.clone();
+                    if !r.is_empty() {
+                        ed.toggle_checkbox(r[rnd(r.len())].index);
+                    }
+                }
+            }
+            ed.take_nested();
+            ed.flush_pending();
+            let want: Vec<(i32, ParagraphStyle)> = records(&ed.paragraphs()).iter().map(|r| (r.index, r.style)).collect();
+            let got: Vec<(i32, ParagraphStyle)> = ed.checkboxes.recs.iter().map(|r| (r.index, r.style)).collect();
+            assert_eq!(got, want);
         }
     }
 

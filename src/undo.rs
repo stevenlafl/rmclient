@@ -126,6 +126,11 @@ impl<T: 'static> Stack<T> {
         }
     }
 
+    /// FUN_1408f3920(stack, n) itself: the top `n` entries (all of them when fewer) become one.
+    pub fn fold_top(&mut self, n: usize) {
+        self.fold(self.undo.len().saturating_sub(n));
+    }
+
     /// stack::undo. False when there is nothing to undo ("stack::undo, not available!").
     pub fn undo(&mut self, target: &mut T) -> bool {
         let Some(mut a) = self.undo.pop() else {
