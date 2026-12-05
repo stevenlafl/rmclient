@@ -4,8 +4,8 @@
 //! confirmation, 11.2's page edits (add, duplicate, cut, copy, paste, delete, drag and drop;
 //! the shell runs them through crate::pageedit), 11.3 header and action bar, 11.4 context
 //! menu, 11.5 grid sizing and Ctrl+wheel, 11.6 cards with their tag chips, Tag on the
-//! selection and the TagFilter over the grid with its empty state. Not built: the drag image
-//! and the auto-scroll strips (ISSUES.md, Page overview).
+//! selection and the TagFilter over the grid with its empty state, 11.7's drag image and
+//! 11.8's auto-scroll strips.
 
 use super::covers::Covers;
 use super::pal;
@@ -142,6 +142,13 @@ pub struct PageOverview {
     pub confirm_delete: bool,
     /// The drop marker while a page drag hovers a card: the index droppedAt would get.
     drop_at: Option<usize>,
+    /// Whether the grid can scroll up and down (the AutoScrollDropAreas' visibility), the
+    /// scroll they ask for next frame, and when the last drag frame ran.
+    room: (bool, bool),
+    auto_scroll: f32,
+    /// A page drag is in flight (PageDragItem dragNote > -1).
+    dragging: bool,
+    drag_frame_at: f64,
     /// TagFilter.selectedTags (its _tagMap's set names, in the order they were set). A fresh
     /// overview starts with none: TagFilter.onVisibleChanged resets it on every show and hide.
     pub tags_selected: Vec<String>,
@@ -179,6 +186,10 @@ impl PageOverview {
             columns: 2,
             confirm_delete: false,
             drop_at: None,
+            room: (false, false),
+            auto_scroll: 0.0,
+            dragging: false,
+            drag_frame_at: 0.0,
             tags_selected: Vec::new(),
             tags_expanded: false,
         }
@@ -343,8 +354,24 @@ impl PageOverview {
         let mut dragging = false;
         let mut released = false;
         let mut drop_at = None;
-        let pointer = ui.input(|i| i.pointer.latest_pos());
-        egui::ScrollArea::vertical().auto_shrink(false).show(&mut child, |ui| {
+        let (pointer, now) = ui.input(|i| (i.pointer.latest_pos(), i.time));
+        // AutoScrollDropArea (main.md 11.8): cellHeight / 4 strips, each only while the grid
+        // can scroll that way, flick(0, +/-1250) every 25 ms (about 1250 px/s) while a page
+        // drag is in one; a strip holds the drag instead of the card under it.
+        // UX-FIX(client/desktop/document/PageGridView.qml:88-102): app declares the strips
+        // inside the GridView, so they sit in its content item and scroll with the pages: the
+        // top one only exists while the content's top is scrolled out of view, the bottom one
+        // while its bottom is (inferred from Flickable reparenting, not run), so neither can
+        // be reached; we put them at the grid's visible top and bottom edges because a drag
+        // should scroll a long document.
+        let strip = pointer.filter(|_| self.dragging).and_then(|p| strip_at(grid, p, ch, self.room));
+        let dt = (now - self.drag_frame_at).clamp(0.0, 0.1) as f32;
+        self.drag_frame_at = now;
+        let auto_scroll = std::mem::take(&mut self.auto_scroll);
+        let shown = egui::ScrollArea::vertical().auto_shrink(false).show(&mut child, |ui| {
+            if auto_scroll != 0.0 {
+                ui.scroll_with_delta(Vec2::new(0.0, auto_scroll));
+            }
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let left = ui.cursor().left();
             let top0 = ui.cursor().top();
@@ -367,21 +394,23 @@ impl PageOverview {
                 }
                 dragging |= resp.dragged();
                 released |= resp.drag_stopped();
-                // The drop target: the left half marks a drop before the card; on the
-                // document's last page the right half marks one after it.
+                let selected = self.selection.contains(&page);
+                // The drop target (PageGridItemBase.qml:16, 147-165): the whole card drops
+                // before it (dropLeft, marked only on an unselected card); on the document's
+                // last page the right half drops after it, also only when unselected.
                 if let Some(pos) = pointer
                     && cellr.contains(pos)
+                    && strip.is_none()
                 {
-                    drop_at = if pos.x < cellr.center().x { Some(page) } else if page + 1 == count { Some(count) } else { None };
+                    drop_at = Some(drop_index(cellr, pos, page, count, selected));
                 }
-                let selected = self.selection.contains(&page);
                 let tex = entry.and_then(|e| covers.page_held(ui.ctx(), e, page, held));
                 let faded = (self.drop_at.is_some() || dragging) && selected;
                 let covered = self.selection.is_empty() && cut.contains(&page);
                 let page_tags = tags.per_page.get(page).map_or(&[][..], Vec::as_slice);
                 card(ui, cellr, page, page == self.current, selected, portrait, tex.as_ref(), faded, covered, page_tags);
                 let marker = match self.drop_at {
-                    Some(d) if d == page => Some(cellr.left()),
+                    Some(d) if d == page && !selected => Some(cellr.left()),
                     Some(d) if d == count && page + 1 == count => Some(cellr.right() - 3.0),
                     _ => None,
                 };
@@ -399,8 +428,16 @@ impl PageOverview {
             }
             bg.context_menu(|ui| menu(ui, &mut out, &self.selection, en));
         });
+        let max = (shown.content_size.y - shown.inner_rect.height()).max(0.0);
+        self.room = (shown.state.clamped_offset().y > 0.5, shown.state.clamped_offset().y < max - 0.5);
+        // The dragged card may have scrolled out of view (and out of the loop): the drag
+        // follows the button.
+        let down = ui.input(|i| i.pointer.primary_down());
+        let dragging = dragging || (self.dragging && down);
+        let released = released || (self.dragging && !down);
         // A drag starting on an unselected page selects it first.
         if let Some(page) = drag_start {
+            self.dragging = true;
             if !self.selection.contains(&page) {
                 self.selection = vec![page];
                 self.first = Some(page);
@@ -409,12 +446,21 @@ impl PageOverview {
         } else if dragging {
             self.drop_at = drop_at;
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let Some(dir) = strip {
+                self.auto_scroll = dir * 1250.0 * dt;
+            }
+            if let Some(p) = pointer {
+                drag_image(ui, p, cw, ch, self.selection.len());
+            }
+            ui.ctx().request_repaint();
         }
         if released {
-            if let Some(i) = self.drop_at.take().or(drop_at) {
+            // Released on a strip: no card holds the drag, so nothing happens.
+            if let Some(i) = if strip.is_some() { None } else { self.drop_at.take().or(drop_at) } {
                 out.push(Out::Drop(i));
             }
             self.drop_at = None;
+            self.dragging = false;
         }
         if let Some((page, m)) = clicked {
             self.click(page, m);
@@ -647,6 +693,54 @@ fn menu(ui: &mut egui::Ui, out: &mut Vec<Out>, selection: &[usize], en: Enabled)
 
 /// PageGridItem.qml visuals.
 #[allow(clippy::too_many_arguments)]
+/// The AutoScrollDropArea under `p`: +1 (scroll up) in the top cellHeight / 4 of the grid
+/// while it can scroll up, -1 in the bottom one while it can scroll down.
+fn strip_at(grid: Rect, p: Pos2, ch: f32, room: (bool, bool)) -> Option<f32> {
+    if !grid.contains(p) {
+        None
+    } else if p.y < grid.top() + ch / 4.0 && room.0 {
+        Some(1.0)
+    } else if p.y > grid.bottom() - ch / 4.0 && room.1 {
+        Some(-1.0)
+    } else {
+        None
+    }
+}
+
+/// droppedAt's index for a drop at `pos` on the card of `page` (PageGridItemBase.qml:16,
+/// 147-165): the card's index (dropLeft over the whole card), or after it (dropRight) on the
+/// right half of the document's last page while that card is not selected.
+fn drop_index(cell: Rect, pos: Pos2, page: usize, count: usize, selected: bool) -> usize {
+    if !selected && page + 1 == count && pos.x > cell.center().x { count } else { page }
+}
+
+/// PageDragItem's image (main.md 11.7; DragIconImageProvider FUN_1405fa6f0,
+/// docs/traces/library.md 13): `w` = cellWidth + baseMargin, `h` = round(w x 1872/1404), the
+/// hot spot at the PageDragItem's centre (cellWidth / 2, cellHeight / 2). A sheet at (1, 15),
+/// (w - 30) x (h - 30), pen rgbF(.13, .13, .13, .8) and brush white 0.8; for more than one
+/// page a second sheet at (5, 20) on top and a 30 px dark circle at (w - 40, 5) with the
+/// count in white. `n` is max(1, pageSelection.count).
+fn drag_image(ui: &egui::Ui, pointer: Pos2, cw: f32, ch: f32, n: usize) {
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("page-drag")));
+    let w = cw + MARGIN;
+    let h = (w * ASPECT).round();
+    let o = pointer - Vec2::new(cw / 2.0, ch / 2.0);
+    let dark = Color32::from_rgba_unmultiplied(33, 33, 33, 204);
+    let white = Color32::from_rgba_unmultiplied(255, 255, 255, 204);
+    let sheet = |x: f32, y: f32| {
+        let r = Rect::from_min_size(o + Vec2::new(x, y), Vec2::new(w - 30.0, h - 30.0));
+        painter.rect(r, 0.0, white, Stroke::new(1.0, dark), egui::StrokeKind::Middle);
+    };
+    sheet(1.0, 15.0);
+    let n = n.max(1);
+    if n > 1 {
+        sheet(5.0, 20.0);
+        let c = o + Vec2::new(w - 40.0 + 15.0, 5.0 + 15.0);
+        painter.circle_filled(c, 15.0, dark);
+        painter.text(c, Align2::CENTER_CENTER, n.to_string(), FontId::proportional(13.0), Color32::WHITE);
+    }
+}
+
 fn card(ui: &egui::Ui, cell: Rect, page: usize, current: bool, selected: bool, portrait: bool, tex: Option<&egui::TextureHandle>, faded: bool, covered: bool, tags: &[String]) {
     // While dragged and selected the card is at 30% opacity.
     let mut p = ui.painter().clone();
@@ -768,6 +862,25 @@ mod tests {
         assert_eq!(o.selection, [2, 1, 0]);
         // A reopened overview starts with no filter (TagFilter.onVisibleChanged: reset()).
         assert!(PageOverview::open(0).tags_selected.is_empty());
+    }
+
+    #[test]
+    fn page_drops_and_strips_follow_page_grid_item_base() {
+        let cell = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(200.0, 300.0));
+        let (left, right) = (Pos2::new(50.0, 100.0), Pos2::new(150.0, 100.0));
+        assert_eq!(drop_index(cell, left, 2, 5, false), 2);
+        assert_eq!(drop_index(cell, right, 2, 5, false), 2, "the whole card drops before it");
+        assert_eq!(drop_index(cell, right, 4, 5, false), 5, "the last page's right half: after it");
+        assert_eq!(drop_index(cell, right, 4, 5, true), 4, "not while it is selected (dropLeft is false)");
+        assert_eq!(drop_index(cell, left, 4, 5, false), 4);
+        let grid = Rect::from_min_max(Pos2::new(0.0, 100.0), Pos2::new(1000.0, 900.0));
+        // cellHeight 320: 80 px strips.
+        assert_eq!(strip_at(grid, Pos2::new(500.0, 170.0), 320.0, (true, true)), Some(1.0));
+        assert_eq!(strip_at(grid, Pos2::new(500.0, 190.0), 320.0, (true, true)), None);
+        assert_eq!(strip_at(grid, Pos2::new(500.0, 830.0), 320.0, (true, true)), Some(-1.0));
+        assert_eq!(strip_at(grid, Pos2::new(500.0, 170.0), 320.0, (false, true)), None, "at the beginning: no top strip");
+        assert_eq!(strip_at(grid, Pos2::new(500.0, 830.0), 320.0, (true, false)), None, "at the end: no bottom strip");
+        assert_eq!(strip_at(grid, Pos2::new(500.0, 50.0), 320.0, (true, true)), None, "above the grid");
     }
 
     #[test]
