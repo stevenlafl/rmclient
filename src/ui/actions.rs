@@ -264,7 +264,7 @@ const fn p(text: &'static str, visible: bool, enabled: bool) -> Props {
 pub fn props(a: A, c: &Ctx) -> Props {
     use A::*;
     // PageOverview.handleAction (main.md 11.1). pageActionsEnabled: visible, no delete
-    // confirmation and Screen Share off. Tag is not built and stays disabled.
+    // confirmation and Screen Share off.
     if c.page_overview {
         let o = c.overview;
         let on = o.on && !c.screen_share_on;
@@ -274,7 +274,8 @@ pub fn props(a: A, c: &Ctx) -> Props {
             Duplicate | Cut | Copy | Delete => return Props { enabled: on && o.edit, ..props_default(a, c) },
             Paste => return Props { enabled: on && o.paste, ..props_default(a, c) },
             ConvertPageToText => return Props { enabled: on && o.convert, ..props_default(a, c) },
-            Tag | OpenWindow => {
+            Tag => return Props { enabled: on && o.tag, ..props_default(a, c) },
+            OpenWindow => {
                 return Props { enabled: false, ..props_default(a, c) };
             }
             _ => {}
@@ -517,7 +518,7 @@ mod tests {
         for a in [A::Export, A::SelectAll, A::ZoomIn, A::ZoomOut, A::ZoomReset, A::CreateNew] {
             assert!(props(a, &c).enabled, "{a:?} is on in the overview");
         }
-        // With nothing selected the edits are off; Tag is not built.
+        // With nothing selected the edits and Tag are off.
         for a in [A::Duplicate, A::Cut, A::Copy, A::Paste, A::Delete, A::Tag] {
             assert!(!props(a, &c).enabled, "{a:?} is off with no selection");
         }
@@ -525,7 +526,9 @@ mod tests {
         for a in [A::Duplicate, A::Cut, A::Copy, A::Delete] {
             assert!(props(a, &c).enabled, "{a:?} follows canEditPageMap and the selection");
         }
-        assert!(!props(A::Tag, &c).enabled);
+        assert!(!props(A::Tag, &c).enabled, "Tag has its own condition");
+        c.overview.tag = true;
+        assert!(props(A::Tag, &c).enabled, "tagAction: canEditDocuments and a selection");
         // Convert follows canEditDocuments and onlyNotePagesSelected.
         assert!(!props(A::ConvertPageToText, &c).enabled);
         c.overview.convert = true;

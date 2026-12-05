@@ -45,6 +45,18 @@ pub struct Library {
     drop_targets: Vec<(String, egui::Rect)>,
     /// The folder under the drag and when it was entered (dragOpenTimer).
     drag_hover: Option<(String, f64)>,
+    /// The grid's area this frame, which DocumentDropOverlay fills (ContentEntries.qml:77-83),
+    /// and whether the grid can scroll up and down (the auto-scroll strips' visibility).
+    grid_rect: Option<egui::Rect>,
+    grid_room: (bool, bool),
+    /// The scroll the auto-scroll strips ask the grid for next frame, in points.
+    auto_scroll: f32,
+    /// When the last drag frame ran, for the strips' speed.
+    drag_frame_at: f64,
+    /// BlinkAnimation on a folder tile: the folder and when its blink ends.
+    blink: Option<(String, f64)>,
+    /// dragOpenTimer fired: the target opens when the blink [1] ends (250 ms).
+    open_after_blink: Option<(String, f64)>,
     /// Scroll the focused tile into view next frame.
     scroll_focus: bool,
     pub search_visible: bool,
@@ -103,6 +115,12 @@ impl Default for Library {
             drag: None,
             drop_targets: Vec::new(),
             drag_hover: None,
+            grid_rect: None,
+            grid_room: (false, false),
+            auto_scroll: 0.0,
+            drag_frame_at: 0.0,
+            blink: None,
+            open_after_blink: None,
             scroll_focus: false,
             search_visible: false,
             syncing: false,
@@ -717,6 +735,11 @@ impl Library {
                 }
             });
             let (folders, files) = self.view(entries);
+            // The overlay fills the grid's area, there (empty) in an empty folder too.
+            self.grid_rect = Some(ui.available_rect_before_wrap());
+            if folders.is_empty() && files.is_empty() {
+                self.grid_room = (false, false);
+            }
             if !folders.is_empty() || !files.is_empty() {
                 self.grid(ui, c, entries, &folders, &files, &mut out);
             } else if let Some((title, desc)) = self.empty_view() {
@@ -732,7 +755,7 @@ impl Library {
                 });
             }
         });
-        self.drag_frame(ui, &mut out);
+        self.drag_frame(ui, entries, &mut out);
         out
     }
 }
@@ -781,8 +804,18 @@ impl Library {
         let mut clicked: Option<(String, bool, bool)> = None;
         let mut right: Option<String> = None;
         let mut enter: Option<Entry> = None;
-        let selection = self.selection.clone();
+        let mut selection = self.selection.clone();
+        // A blinking folder shows as selected (ContentEntriesGridItem folderSelected:
+        // selected || blink, inferred from BlinkAnimation's target property).
+        let now = ui.input(|i| i.time);
+        if let Some((id, until)) = &self.blink {
+            if now < *until {
+                selection.push(id.clone());
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+            }
+        }
         let renaming = self.rename_id.clone();
+        let auto_scroll = std::mem::take(&mut self.auto_scroll);
         let statuses: std::collections::HashMap<String, TileStatus> = files.iter().map(|e| (e.id.clone(), self.tile_status(&e.id))).collect();
         let (rename_text, rename_focus) = (&mut self.rename_text, &mut self.rename_focus);
         let mut rename_done: Option<(String, String)> = None;
@@ -793,7 +826,10 @@ impl Library {
         if std::mem::take(&mut self.scroll_top) {
             area = area.vertical_scroll_offset(0.0);
         }
-        area.show(ui, |ui| {
+        let shown = area.show(ui, |ui| {
+            if auto_scroll != 0.0 {
+                ui.scroll_with_delta(Vec2::new(0.0, auto_scroll));
+            }
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let left = ui.cursor().left() + margin;
             let mut row = |ui: &mut egui::Ui, items: &[&Entry], cols: f32, w: f32, h: f32, folder: bool| {
@@ -870,6 +906,9 @@ impl Library {
             }
             row(ui, files, columns, tile_w, tile_h, false);
         });
+        // atYBeginning and atYEnd, for the strips.
+        let max = (shown.content_size.y - shown.inner_rect.height()).max(0.0);
+        self.grid_room = (shown.state.clamped_offset().y > 0.5, shown.state.clamped_offset().y < max - 0.5);
         // Folder tiles clipped by the scroll area are only targets where visible.
         let clip = ui.clip_rect();
         self.drop_targets.extend(folder_rects.into_iter().filter_map(|(id, r)| {
@@ -925,32 +964,131 @@ impl Library {
         }
     }
 
-    /// The drag in flight: the count under the pointer, the hovered target darkened, a folder
-    /// opened after 1500 ms of hovering (autoOpenDelay), and the drop on release. Dropping a
-    /// folder onto itself is refused (DropManager.qml:31-34, docs/traces/library.md 1).
-    fn drag_frame(&mut self, ui: &egui::Ui, out: &mut Vec<Out>) {
-        let Some(ids) = self.drag.clone() else { return };
+    /// The drag in flight (DropManager, main.md 8 and 9.8): the count under the pointer, the
+    /// target under it, DocumentDropOverlay over the grid while any drop area holds the drag,
+    /// the auto-scroll strips, the auto-open, and the drop on release. Dropping a folder onto
+    /// itself is refused (DropManager.qml:31-34, docs/traces/library.md 1): the dragged ids are
+    /// never targets, so no dropData is set over them.
+    ///
+    /// Targets: folder tiles, breadcrumbs (not the current folder's own) and the sidebar's
+    /// Trash first, then the overlay itself (the current folder). A strip takes the drag from
+    /// the overlay (its DropArea is the overlay's child): dropData is cleared, so the overlay
+    /// hides and a drop there does nothing. Inferred: that folder tiles take the drag before
+    /// the overlay, which is declared after the grid (ContentEntries.qml:77) and so stacks
+    /// above it; rmclient keeps the tiles as targets, as they were before the overlay.
+    fn drag_frame(&mut self, ui: &egui::Ui, all: &[Entry], out: &mut Vec<Out>) {
         let (pos, down, now) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.time));
-        let target = pos.and_then(|p| self.drop_targets.iter().find(|(id, r)| r.contains(p) && !ids.contains(id)).cloned());
+        // BlinkAnimation's action: the target opens once the blink [1] has shown (250 ms),
+        // whether or not the drag is still over it (only dragOpenTimer stops on exit).
+        if let Some((t, at)) = self.open_after_blink.clone() {
+            if now >= at {
+                self.open_after_blink = None;
+                // ContentEntriesGridItem trigger: openEntry; PathItem trigger: clicked(index).
+                self.navigate_to(&t);
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(at - now));
+            }
+        }
+        let dt = (now - self.drag_frame_at).clamp(0.0, 0.1) as f32;
+        self.drag_frame_at = now;
+        let hovered_files = ui.input(|i| i.raw.hovered_files.iter().map(|f| f.path.clone().unwrap_or_default()).collect::<Vec<_>>());
+        let Some(ids) = self.drag.clone() else {
+            // An external drag from the file manager: winit reports it only on Windows, macOS
+            // and X11 (not Wayland, winit 0.30), and without a position, so the overlay takes
+            // it as over the grid.
+            if !hovered_files.is_empty()
+                && let Some(g) = self.grid_rect
+            {
+                let target = if self.in_trash() { None } else { Some(self.dir.clone()) };
+                let name = self.target_name(all, &self.dir);
+                let supported = hovered_files.iter().all(|p| crate::library::edit::is_supported_format(p));
+                drop_overlay(ui, g, &overlay_texts(supported, false, false, target.as_deref(), &name));
+            }
+            return;
+        };
+        let parent = all.iter().find(|e| Some(&e.id) == ids.first()).map(|e| e.parent.clone()).unwrap_or_default();
+        // AutoScroll strips: 25 px (navigatorContentAutoScrollHeight) at the top and bottom of
+        // the overlay, each only while the grid can scroll that way.
+        let strip = match (pos, self.grid_rect) {
+            (Some(p), Some(g)) if g.contains(p) && p.y < g.top() + 25.0 && self.grid_room.0 => Some(1.0),
+            (Some(p), Some(g)) if g.contains(p) && p.y > g.bottom() - 25.0 && self.grid_room.1 => Some(-1.0),
+            _ => None,
+        };
+        enum Target {
+            Area(String, egui::Rect),
+            Overlay(String),
+        }
+        let target = if strip.is_some() {
+            None
+        } else if let Some((t, r)) = pos.and_then(|p| self.drop_targets.iter().find(|(id, r)| r.contains(p) && !ids.contains(id)).cloned()) {
+            Some(Target::Area(t, r))
+        } else if let (Some(p), Some(g)) = (pos, self.grid_rect)
+            && g.contains(p)
+            && !self.in_trash()
+        {
+            // Everything except an internal drag in the Trash (DocumentDropOverlay `active`).
+            Some(Target::Overlay(self.dir.clone()))
+        } else {
+            None
+        };
         if !down {
             self.drag = None;
             self.drag_hover = None;
-            if let Some((t, _)) = target {
-                out.push(Out::Move(ids, t));
+            match target {
+                Some(Target::Area(t, _)) => {
+                    // handleDropped: selection.clear(), then the move; a folder tile blinks
+                    // [1, 0] (ContentEntriesGridItem.qml:133). A breadcrumb's blink sets a
+                    // property nothing reads (PathItem.qml:46, 105), so it shows nothing.
+                    self.selection.clear();
+                    if self.is_folder_tile(&t) {
+                        self.blink = Some((t.clone(), now + 0.25));
+                    }
+                    if t != parent {
+                        out.push(Out::Move(ids, t));
+                    }
+                }
+                Some(Target::Overlay(t)) => {
+                    // The current folder: a move when the drag came from elsewhere (a folder
+                    // opened on hover), else importFromUrls with the drag's urls, none.
+                    self.selection.clear();
+                    if t != parent {
+                        out.push(Out::Move(ids, t));
+                    }
+                }
+                None => {}
             }
             return;
         }
+        if let Some(dir) = strip {
+            // scrollTimer: view.flick(0, +/-1250) every 25 ms, so about 1250 px/s.
+            self.auto_scroll = dir * 1250.0 * dt;
+        }
+        // The overlay, under the target's highlight and the badge.
+        if let Some(g) = self.grid_rect
+            && let Some(t) = &target
+        {
+            let (id, own) = match t {
+                Target::Area(id, _) => (id.clone(), false),
+                Target::Overlay(id) => (id.clone(), true),
+            };
+            let name = self.target_name(all, &id);
+            let same = own && id == parent;
+            drop_overlay(ui, g, &overlay_texts(true, true, same, Some(&id), &name));
+        }
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("drag")));
-        if let Some((t, r)) = &target {
+        if let Some(Target::Area(t, r)) = &target {
             painter.rect_filled(*r, 2.0, pal().dark.gamma_multiply(0.4));
-            // Only folder tiles open on hover; breadcrumbs are the folders above.
-            let folder = !t.is_empty() && t != TRASH_ID && self.path.iter().all(|(p, _)| p != t);
+            // dragOpenTimer (autoOpenDelay 1500 ms) on folder tiles and breadcrumbs, then the
+            // blink [1] and the trigger.
+            let opens = t != TRASH_ID && (self.is_folder_tile(t) || t.is_empty() || self.path.iter().any(|(p, _)| p == t));
             match &self.drag_hover {
                 Some((h, since)) if h == t => {
-                    if folder && now - since >= 1.5 {
-                        let t = t.clone();
+                    if opens && now - since >= 1.5 && self.open_after_blink.is_none() {
                         self.drag_hover = None;
-                        self.navigate_to(&t);
+                        if self.is_folder_tile(t) {
+                            self.blink = Some((t.clone(), now + 0.25));
+                        }
+                        self.open_after_blink = Some((t.clone(), now + 0.25));
                     }
                 }
                 _ => self.drag_hover = Some((t.clone(), now)),
@@ -968,6 +1106,20 @@ impl Library {
             painter.text(cell.center(), egui::Align2::CENTER_CENTER, self.selection.len().max(1).to_string(), egui::FontId::proportional(13.0), Color32::WHITE);
         }
         ui.ctx().request_repaint();
+    }
+
+    /// A folder tile among the drop targets (not a breadcrumb, the root or the Trash).
+    fn is_folder_tile(&self, id: &str) -> bool {
+        !id.is_empty() && id != TRASH_ID && self.path.iter().all(|(p, _)| p != id)
+    }
+
+    /// The targetName a drop area passes: a folder's visibleName; the root's
+    /// currentDirectoryName() falls back to filterTitle(AllEntries), "My files".
+    fn target_name(&self, all: &[Entry], id: &str) -> String {
+        if id == TRASH_ID {
+            return "Trash".into();
+        }
+        all.iter().find(|e| e.id == id).map_or_else(|| "My files".into(), |e| e.name.clone())
     }
 
     /// TagsView.qml (main.md 9.10): tabs, the TagFilter pills, then tagged folders (All tab
@@ -1543,6 +1695,13 @@ fn tag_icon(p: &egui::Painter, c: egui::Pos2, color: Color32) {
 /// a "+N" pill at the bottom right for the rest.
 fn thumbnail_tags(ui: &egui::Ui, cover: egui::Rect, tags: &[(String, i64)]) {
     let max = if cover.width() > 100.0 { 3 } else { 0 };
+    let names: Vec<&str> = tags.iter().map(|t| t.0.as_str()).collect();
+    thumbnail_tag_pills(ui, cover, &names, max);
+}
+
+/// ThumbnailTags with `max` pills (maxItems) over `cover`; the page overview's cards set 3
+/// (PageGridItem.qml:97-103).
+pub(super) fn thumbnail_tag_pills(ui: &egui::Ui, cover: egui::Rect, tags: &[&str], max: usize) {
     let shown = &tags[..tags.len().min(max)];
     let hidden = tags.len() - shown.len();
     let p = ui.painter();
@@ -1551,7 +1710,7 @@ fn thumbnail_tags(ui: &egui::Ui, cover: egui::Rect, tags: &[(String, i64)]) {
     let hidden_w = h * 1.3;
     let mut bottom = cover.bottom() - 10.0;
     // The Grid flows top to bottom and is anchored at the bottom: the first tag is the top one.
-    for (i, (t, _)) in shown.iter().enumerate().rev() {
+    for (i, t) in shown.iter().enumerate().rev() {
         let mut maxw = cover.width() - 20.0 + 5.0;
         if hidden > 0 && i == 2 {
             maxw -= hidden_w;
@@ -1743,6 +1902,95 @@ fn sidebar_item(ui: &mut egui::Ui, icon: &str, label: &str, highlighted: bool, w
     resp.clicked()
 }
 
+/// DocumentDropOverlay's icon (DocumentDropOverlay.qml update()).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropIcon {
+    Warning,
+    Move,
+    Trash,
+    Upload,
+}
+
+/// DocumentDropOverlay's texts (update(), main.md 9.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OverlayTexts {
+    icon: DropIcon,
+    main: String,
+    secondary: &'static str,
+    /// canceltext, shown while the format is supported.
+    cancel: bool,
+}
+
+/// update(): `supported` is dropManager.supportedFormat(), `internal` a drag from the grid
+/// (dragData), `same` inSameFolder (the overlay holds an internal drag whose parent is the
+/// current folder), `target` and `name` dropData's targetId and targetName.
+fn overlay_texts(supported: bool, internal: bool, same: bool, target: Option<&str>, name: &str) -> OverlayTexts {
+    const FORMATS: &str = "PDF, EPUB, and RMDOC files are supported";
+    if !supported {
+        return OverlayTexts { icon: DropIcon::Warning, main: "File format is not supported".into(), secondary: FORMATS, cancel: false };
+    }
+    if internal {
+        let icon = if target == Some(TRASH_ID) { DropIcon::Trash } else { DropIcon::Move };
+        let main = if same { "Drop into a folder to move".into() } else { format!("Drop to move file to {name}") };
+        return OverlayTexts { icon, main, secondary: "", cancel: true };
+    }
+    // `dropData.targetId` is falsy for the root ("") and in the Trash (undefined).
+    let main = match target {
+        Some(t) if !t.is_empty() => format!("Drop file to upload to {name}"),
+        _ => "Drop file to upload to your reMarkable".into(),
+    };
+    OverlayTexts { icon: DropIcon::Upload, main, secondary: FORMATS, cancel: true }
+}
+
+/// The overlay over the grid: DropAreaBackground (Colors.dark) at 0.88, a 32 px icon
+/// 2 x contentMargin above the main text (Title Large, 28 px, centred in the area and wrapped
+/// to its width less 50), the secondary text baseMargin below it (fontSizeLarge), and the
+/// cancel text 2 x contentMargin above the bottom (fontSizeMedium), all in Colors.light. The
+/// 100 ms opacity fade is not drawn.
+fn drop_overlay(ui: &egui::Ui, r: egui::Rect, t: &OverlayTexts) {
+    use egui::{Align2, FontId, Stroke, pos2};
+    let pal = pal();
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("drop-overlay")));
+    painter.rect_filled(r, 0.0, pal.dark.gamma_multiply(0.88));
+    let mut job = egui::text::LayoutJob::simple(t.main.clone(), FontId::proportional(28.0), pal.light, (r.width() - 50.0).max(10.0));
+    job.halign = egui::Align::Center;
+    let galley = painter.layout_job(job);
+    let main = egui::Rect::from_center_size(r.center(), galley.size());
+    painter.galley(pos2(r.center().x, main.top()), galley, pal.light);
+    let c = pos2(r.center().x, main.top() - 32.0 - 16.0);
+    let st = Stroke::new(2.0, pal.light);
+    match t.icon {
+        DropIcon::Warning => {
+            painter.circle_stroke(c, 14.0, st);
+            painter.line_segment([c + Vec2::new(0.0, -7.0), c + Vec2::new(0.0, 3.0)], st);
+            painter.circle_filled(c + Vec2::new(0.0, 8.0), 1.5, pal.light);
+        }
+        DropIcon::Move => {
+            painter.line_segment([c + Vec2::new(-12.0, 0.0), c + Vec2::new(12.0, 0.0)], st);
+            painter.line_segment([c + Vec2::new(5.0, -7.0), c + Vec2::new(12.0, 0.0)], st);
+            painter.line_segment([c + Vec2::new(5.0, 7.0), c + Vec2::new(12.0, 0.0)], st);
+        }
+        DropIcon::Trash => {
+            painter.rect_stroke(egui::Rect::from_min_max(c + Vec2::new(-9.0, -8.0), c + Vec2::new(9.0, 13.0)), 1.0, st, egui::StrokeKind::Middle);
+            painter.line_segment([c + Vec2::new(-13.0, -8.0), c + Vec2::new(13.0, -8.0)], st);
+            painter.line_segment([c + Vec2::new(-4.0, -13.0), c + Vec2::new(4.0, -13.0)], st);
+        }
+        DropIcon::Upload => {
+            painter.circle_stroke(c + Vec2::new(-4.0, 0.0), 8.0, st);
+            painter.circle_stroke(c + Vec2::new(6.0, 2.0), 7.0, st);
+            painter.line_segment([c + Vec2::new(0.0, -3.0), c + Vec2::new(0.0, 12.0)], st);
+            painter.line_segment([c + Vec2::new(-4.0, 1.0), c + Vec2::new(0.0, -3.0)], st);
+            painter.line_segment([c + Vec2::new(4.0, 1.0), c + Vec2::new(0.0, -3.0)], st);
+        }
+    }
+    if !t.secondary.is_empty() {
+        painter.text(pos2(r.center().x, main.bottom() + 8.0), Align2::CENTER_TOP, t.secondary, FontId::proportional(16.0), pal.light);
+    }
+    if t.cancel {
+        painter.text(pos2(r.center().x, r.bottom() - 32.0), Align2::CENTER_BOTTOM, "Drag files out of window to cancel", FontId::proportional(14.0), pal.light);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1791,6 +2039,113 @@ mod tests {
         l.set_top_level(Filter::Documents, TRASH_ID);
         l.start_drag("c".into());
         assert_eq!(l.drag, None, "nor the Trash");
+    }
+
+    #[test]
+    fn the_drop_overlay_says_what_a_drop_will_do() {
+        let t = |s, i, same, target: Option<&str>, name: &str| {
+            let o = overlay_texts(s, i, same, target, name);
+            (o.icon, o.main, o.secondary, o.cancel)
+        };
+        let formats = "PDF, EPUB, and RMDOC files are supported";
+        assert_eq!(t(false, false, false, Some("f"), "F"), (DropIcon::Warning, "File format is not supported".into(), formats, false));
+        assert_eq!(t(true, true, true, Some(""), "My files"), (DropIcon::Move, "Drop into a folder to move".into(), "", true));
+        assert_eq!(t(true, true, false, Some("f"), "Drafts"), (DropIcon::Move, "Drop to move file to Drafts".into(), "", true));
+        assert_eq!(t(true, true, false, Some(TRASH_ID), "Trash"), (DropIcon::Trash, "Drop to move file to Trash".into(), "", true));
+        assert_eq!(t(true, false, false, Some(""), "My files"), (DropIcon::Upload, "Drop file to upload to your reMarkable".into(), formats, true));
+        assert_eq!(t(true, false, false, None, "My files"), (DropIcon::Upload, "Drop file to upload to your reMarkable".into(), formats, true), "in the Trash");
+        assert_eq!(t(true, false, false, Some("f"), "Drafts"), (DropIcon::Upload, "Drop file to upload to Drafts".into(), formats, true));
+    }
+
+    /// One frame of drag_frame with the pointer at `at` and the button `down`.
+    fn drag_step(ctx: &egui::Context, l: &mut Library, all: &[Entry], time: f64, at: egui::Pos2, down: bool) -> Vec<Out> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 800.0))),
+            time: Some(time),
+            events: vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        ctx.run_ui(input, |ui| l.drag_frame(ui, all, &mut out)).textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn drags_open_folders_blink_scroll_and_drop_into_the_current_folder() {
+        use crate::library::{FileType, Kind};
+        let e = |id: &str, name: &str, kind, parent: &str| Entry {
+            id: id.into(), name: name.into(), kind, file_type: FileType::Notebook, parent: parent.into(), pinned: false,
+            page_count: 1, last_opened_page: 0, current_page: 0, last_modified: 0, created: 0, last_opened: 0, size_bytes: 0, tags: Vec::new(), page_tags: Vec::new(), page_ids: Vec::new(), index_thumbnails: true, cover_page_number: -1, locked_by_password: false,
+        };
+        let all = vec![e("f", "Drafts", Kind::Collection, ""), e("a", "Note", Kind::Document, "")];
+        let ctx = egui::Context::default();
+        let folder = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), Vec2::new(200.0, 60.0));
+        let start = |l: &mut Library| {
+            l.selection = vec!["a".into()];
+            l.drag = Some(vec!["a".into()]);
+            l.grid_rect = Some(egui::Rect::from_min_max(egui::pos2(0.0, 50.0), egui::pos2(1000.0, 800.0)));
+            l.drop_targets = vec![("f".into(), folder)];
+        };
+        let empty = egui::pos2(600.0, 400.0);
+
+        // Dropped where it came from: selection cleared, no move.
+        let mut l = Library::default();
+        start(&mut l);
+        assert!(drag_step(&ctx, &mut l, &all, 0.0, empty, true).is_empty());
+        assert!(drag_step(&ctx, &mut l, &all, 0.1, empty, false).is_empty(), "the same folder: importFromUrls with no urls");
+        assert!(l.drag.is_none() && l.selection.is_empty());
+
+        // Onto a folder tile: the move, and the folder blinks [1, 0] for 250 ms.
+        let mut l = Library::default();
+        start(&mut l);
+        drag_step(&ctx, &mut l, &all, 0.0, folder.center(), true);
+        let out = drag_step(&ctx, &mut l, &all, 0.2, folder.center(), false);
+        assert!(matches!(&out[..], [Out::Move(ids, t)] if ids == &["a"] && t == "f"));
+        assert!(matches!(&l.blink, Some((f, t)) if f == "f" && (t - 0.45).abs() < 1e-9));
+
+        // Hovered 1500 ms (autoOpenDelay): the blink [1], then the folder opens 250 ms later;
+        // a drop on its empty grid moves into it.
+        let mut l = Library::default();
+        start(&mut l);
+        drag_step(&ctx, &mut l, &all, 0.0, folder.center(), true);
+        drag_step(&ctx, &mut l, &all, 1.4, folder.center(), true);
+        assert!(l.open_after_blink.is_none());
+        drag_step(&ctx, &mut l, &all, 1.5, folder.center(), true);
+        assert_eq!((l.blink.clone(), l.open_after_blink.clone()), (Some(("f".into(), 1.75)), Some(("f".into(), 1.75))));
+        drag_step(&ctx, &mut l, &all, 1.6, empty, true);
+        assert_eq!(l.dir, "", "not before the blink ends");
+        drag_step(&ctx, &mut l, &all, 1.8, empty, true);
+        assert_eq!(l.dir, "f");
+        l.drop_targets.clear();
+        let out = drag_step(&ctx, &mut l, &all, 1.9, empty, false);
+        assert!(matches!(&out[..], [Out::Move(ids, t)] if ids == &["a"] && t == "f"), "{out:?}");
+
+        // Leaving the folder before 1500 ms restarts the timer.
+        let mut l = Library::default();
+        start(&mut l);
+        drag_step(&ctx, &mut l, &all, 0.0, folder.center(), true);
+        drag_step(&ctx, &mut l, &all, 1.0, empty, true);
+        drag_step(&ctx, &mut l, &all, 1.2, folder.center(), true);
+        drag_step(&ctx, &mut l, &all, 2.0, folder.center(), true);
+        assert!(l.open_after_blink.is_none());
+
+        // The strips: 25 px at the grid's edges while it can scroll that way; a drop on one
+        // does nothing.
+        let mut l = Library::default();
+        start(&mut l);
+        drag_step(&ctx, &mut l, &all, 0.0, egui::pos2(600.0, 60.0), true);
+        drag_step(&ctx, &mut l, &all, 0.05, egui::pos2(600.0, 60.0), true);
+        assert_eq!(l.auto_scroll, 0.0, "at the beginning: no top strip");
+        l.grid_room = (true, true);
+        drag_step(&ctx, &mut l, &all, 0.1, egui::pos2(600.0, 60.0), true);
+        assert!((l.auto_scroll - 62.5).abs() < 0.01, "1250 px/s up: {}", l.auto_scroll);
+        drag_step(&ctx, &mut l, &all, 0.15, egui::pos2(600.0, 790.0), true);
+        assert!(l.auto_scroll < 0.0);
+        assert!(drag_step(&ctx, &mut l, &all, 0.2, egui::pos2(600.0, 790.0), false).is_empty());
+        assert_eq!(l.selection, ["a"], "no drop area held it");
     }
 
     #[test]

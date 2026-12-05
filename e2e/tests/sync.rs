@@ -1955,3 +1955,46 @@ async fn text_typed_in_text_mode_syncs_as_root_text() {
     let items = ed.to_root().text.unwrap().items.unwrap().items;
     assert!(items.iter().all(|i| i.id.unwrap().author == 2), "{items:?}");
 }
+
+/// The page overview's Tag (PageOverview tagPopup.onAccepted -> setPageTags): the page tag goes
+/// up with the document's `.content` and another desktop reads it back on the same page, which
+/// is what its TagFilter and the card's tags show (library.rs tags_for_page).
+#[tokio::test]
+async fn page_tags_from_the_overview_sync() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-PTAG", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-ptag", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("pagetags-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (mut a, mut b) = (syncer("a"), syncer("b"));
+    let author = [7u8; 16];
+    let doc = "44444444-4444-4444-8444-444444444444";
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), br#"{"fileType":"notebook","formatVersion":1,"pageCount":2,"pages":["p1","p2"]}"#.to_vec()),
+            (format!("{doc}.metadata"), meta("Notes", "DocumentType", "")),
+            (format!("{doc}/p1.rm"), rmclient::pageedit::blank_page(&author, "Layer 1")),
+            (format!("{doc}/p2.rm"), rmclient::pageedit::blank_page(&author, "Layer 1")),
+        ],
+    );
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    b.run(&user).await.unwrap();
+    rmclient::library::edit::set_page_tags(&a.library, doc, &[1], &["Work".into()], &[]).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.files_uploaded, 2, "the .content and .metadata: {o:?}");
+    let o = b.run(&user).await.unwrap();
+    assert!(o.conflicts.is_empty(), "{o:?}");
+    let e = rmclient::library::load(&b.library).into_iter().find(|e| e.id == doc).unwrap();
+    assert_eq!(rmclient::library::tags_for_page(&e, 1), ["Work"]);
+    assert!(rmclient::library::tags_for_page(&e, 0).is_empty());
+    assert_eq!(rmclient::library::document_page_tag_labels(&e), ["Work"]);
+    let c: Value = serde_json::from_slice(&read(&b.library, &format!("{doc}.content"))).unwrap();
+    assert_eq!(c["pageTags"][0]["pageId"], "p2");
+}

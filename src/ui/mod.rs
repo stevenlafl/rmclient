@@ -11,6 +11,7 @@ mod covers;
 mod document;
 mod hwc;
 mod icons;
+mod imports;
 mod library;
 mod login;
 mod menu;
@@ -74,6 +75,9 @@ enum Dialog {
     ConfirmDelete(&'static str),
     /// TagSelectionPopup from the Tag action (Navigator.qml onTag).
     Tags,
+    /// The page overview's TagSelectionPopup (PageOverview.tagAction), for the document and
+    /// pages in `page_tag_target` (tagPopup.pages).
+    PageTags,
     /// unableToViewDialog with the document's loadErrorDescription (main.qml:417-422,
     /// dialogs.md 3.9).
     UnableToView(crate::docload::LoadErrorType),
@@ -98,6 +102,13 @@ struct PasswordDialog {
     show: bool,
     invalid: bool,
     fresh: bool,
+}
+
+/// The page overview's TagFilter pills and the cards' tags from the library entry of the open
+/// document (QmlDocumentWrapper.tagLabels(false, []) and tagsForPage, library.rs).
+fn overview_tags(entry: Option<&crate::library::Entry>, count: usize) -> overview::PageTags {
+    let Some(e) = entry else { return overview::PageTags::default() };
+    overview::PageTags { labels: crate::library::document_page_tag_labels(e), per_page: (0..count).map(|i| crate::library::tags_for_page(e, i)).collect() }
 }
 
 /// ExportUtils.getPageSelectionString: "Page " and the 1-based pages, runs of consecutive pages
@@ -401,6 +412,10 @@ pub struct App {
     /// NamingDialog's coverPageNumber (NewNotebook): -1 or 0.
     naming_cover: i64,
     tag_popup: sheets::TagPopup,
+    /// DocumentImporter's queue and ImportProgress (ui/imports.rs).
+    importer: imports::Importer,
+    /// The page overview's Tag: the document id and the pages the popup tags.
+    page_tag_target: (String, Vec<usize>),
     /// Files picked in FileImportDialog, delivered from its thread.
     picked: Arc<Mutex<Option<Vec<std::path::PathBuf>>>>,
     /// The profile's data folder, where "open with" hands files over (openwith.rs), and when
@@ -527,6 +542,8 @@ impl App {
             naming_fresh: false,
             naming_cover: -1,
             tag_popup: sheets::TagPopup::default(),
+            importer: Default::default(),
+            page_tag_target: Default::default(),
             document: None,
             auto_open: std::env::var("RMCLIENT_OPEN_DOCUMENT").ok(),
             picked: Arc::default(),
@@ -868,41 +885,86 @@ impl App {
     }
 
     /// DropManager.handleDropped for an external drop on the grid: importFromUrls into the
-    /// current folder, only when every file is supported (supportedFormat).
+    /// current folder, only when every file is supported (supportedFormat). In the Trash the
+    /// overlay passes no target (DocumentDropOverlay.qml onEntered, "Drops in Trash should
+    /// land in root"), so the files go to the root.
     fn take_drop(&mut self, ctx: &egui::Context) {
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).filter(|p| !p.as_os_str().is_empty()).collect());
-        if dropped.is_empty() || !self.logged_in || self.library.in_trash() {
+        if dropped.is_empty() || !self.logged_in {
             return;
         }
         if dropped.iter().all(|p| crate::library::edit::is_supported_format(p)) {
-            self.import(dropped);
+            let parent = if self.library.in_trash() { String::new() } else { self.library.dir.clone() };
+            self.import_into(dropped, parent);
         } else {
             log::info!("drop refused: unsupported file in {dropped:?}");
         }
     }
 
+    /// importFromUrls (FUN_1404a0b30): each unsupported file logs "unsupported file type: {}"
+    /// and is skipped, each supported one goes to the import queue with no options (`source`
+    /// "") into the current folder. Drops call import_into with their target; tests call this.
+    #[cfg(test)]
     fn import(&mut self, files: Vec<std::path::PathBuf>) {
         let parent = self.library.dir.clone();
-        let mut failed = Vec::new();
-        self.edit("importFromUrls", |d, _| {
-            // import_files skips unsupported files without a result.
-            let supported = files.iter().filter(|f| crate::library::edit::is_supported_format(f));
-            for (f, r) in supported.zip(crate::library::edit::import_files(d, &files, &parent)) {
-                if let Err(e) = r {
-                    failed.push((f.clone(), format!("{e:#}")));
-                }
+        self.import_into(files, parent);
+    }
+
+    fn import_into(&mut self, files: Vec<std::path::PathBuf>, parent: String) {
+        if !self.import_allowed() {
+            return;
+        }
+        for f in files {
+            if !crate::library::edit::is_supported_format(&f) {
+                log::warn!("unsupported file type: {}", f.display());
+                continue;
             }
-            Ok(())
-        });
+            self.importer.enqueue(imports::Job { file: f, parent: parent.clone(), source: "", dropped: true }, self.ui_time);
+        }
+    }
+
+    /// The edit gate for imports, which run on the queue's thread.
+    fn import_allowed(&mut self) -> bool {
+        if self.library_dir.is_none() {
+            return false;
+        }
+        if !self.writable {
+            // Not the app's behaviour: rmclient's own gate until cloud writes are turned on.
+            log::warn!("import: refused, cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            self.toast = Some(("Editing is off until cloud writes are turned on".into(), 0.0));
+            self.toast_pending = true;
+            return false;
+        }
+        true
+    }
+
+    /// The import queue once per frame: ImportProgress' timers, the next job, and a drained
+    /// queue's documents handed to the library together (Library::onImported for each), which
+    /// reloads it and asks for an entry sync. `block` runs the queue dry (tests).
+    fn poll_imports(&mut self, ctx: &egui::Context, now: f64, block: bool) {
+        let Some(dir) = self.library_dir.clone() else { return };
+        let drained = self.importer.poll(&dir, now, block);
+        if let Some(t) = self.importer.progress.tick(now) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((t - now).max(0.0)));
+        }
+        if self.importer.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let Some(d) = drained else { return };
+        if !d.imported.is_empty() {
+            self.edit("imported", |_, _| Ok(()));
+        }
         // UX-FIX(FUN_1404a0710, ImportProgress.qml:76): app tells the user nothing when an
         // import fails (a log line, and DocumentImporter.failed only drops the item from
         // ImportProgress, docs/traces/library.md 11); we show a toast in the app's toast style
-        // naming the file, because a silent failure looks like a lost file.
-        for (_, e) in &failed {
-            log::warn!("import failed: {e}");
+        // naming the file, because a silent failure looks like a lost file. Drops only; a
+        // failed pick or "open with" is logged.
+        let failed: Vec<&imports::Job> = d.failed.iter().map(|f| &f.0).filter(|j| j.dropped).collect();
+        for (j, e) in &d.failed {
+            log::warn!("import failed: {}: {e}", j.file.display());
         }
-        if let Some((f, _)) = failed.first() {
-            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(j) = failed.first() {
+            let name = j.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let text = if failed.len() == 1 { format!("Unable to import {name}") } else { format!("Unable to import {name} and {} more", failed.len() - 1) };
             self.toast = Some((text, 0.0));
             self.toast_pending = true;
@@ -958,17 +1020,12 @@ impl App {
     /// "com.remarkable.windows" (library.rs edit::document_accepted). The app waits for the
     /// library to be ready; rmclient's is loaded before the first frame.
     fn document_accepted(&mut self, files: Vec<std::path::PathBuf>, parent: String) {
-        let mut failed = Vec::new();
-        self.edit("documentAccepted", |d, _| {
-            for r in crate::library::edit::document_accepted(d, &files, &parent) {
-                if let Err(e) = r {
-                    failed.push(format!("{e:#}"));
-                }
-            }
-            Ok(())
-        });
-        for e in &failed {
-            log::warn!("import failed: {e}");
+        if !self.import_allowed() {
+            return;
+        }
+        for f in files {
+            let job = imports::Job { file: f, parent: parent.clone(), source: crate::library::edit::SOURCE_WINDOWS, dropped: false };
+            self.importer.enqueue(job, self.ui_time);
         }
     }
 
@@ -1398,6 +1455,7 @@ impl App {
             A::Cut if c.page_overview => self.page_clip_set(overview::ClipAction::Cut),
             A::Copy if c.page_overview => self.page_clip_set(overview::ClipAction::Copy),
             A::Delete if c.page_overview => self.page_delete_asked(),
+            A::Tag if c.page_overview => self.page_tag(),
             A::Paste if c.page_overview => {
                 let index = self.document.as_ref().map_or(0, |d| {
                     let ov = d.overview.as_ref().unwrap();
@@ -1413,9 +1471,12 @@ impl App {
                     A::ZoomOut => _ = self.library.set_zoom(z - 1.0),
                     A::ZoomReset => _ = self.library.set_zoom(1.0),
                     _ => {
+                        let tags = self.overview_tags();
                         if let Some(d) = self.document.as_mut() {
                             let n = d.doc.pages.len();
-                            d.overview.as_mut().unwrap().select_all(n);
+                            let ov = d.overview.as_mut().unwrap();
+                            let model = ov.model(n, &tags);
+                            ov.select_all(&model);
                         }
                     }
                 }
@@ -1890,6 +1951,11 @@ impl App {
             // WinSparkle's window is its own top-level window over the app.
             self.updater.draw(ui);
             self.paint_toast(ui);
+            // ImportProgress (main.qml:448-458): z 1 after the notifications, from the sidebar's
+            // edge while the navigator shows (navigatorVisible: no wizard, dialog or document).
+            let navigator = self.logged_in && self.dialog.is_none() && self.document.is_none() && !self.settings.open();
+            let left = if navigator { self.library.sidebar_width } else { 0.0 };
+            imports::draw(ui, left, &self.importer.progress);
         });
     }
 
@@ -2415,9 +2481,10 @@ impl App {
             Some(c) if c.action == overview::ClipAction::Cut && c.doc == doc.id => c.pages.clone(),
             _ => Vec::new(),
         };
+        let tags = overview_tags(entry, count);
         let held = &doc.doc.pending;
         let Some(ov) = doc.overview.as_mut() else { return };
-        let outs = ov.ui(ui, &doc.name, count, portrait, entry, self.library.covers.get_mut(), held, zoom, can_edit, en, &cut);
+        let outs = ov.ui(ui, &doc.name, count, portrait, entry, self.library.covers.get_mut(), held, zoom, can_edit, en, &cut, &tags);
         self.library.set_grid_avail(ov.avail);
         for o in outs {
             let Some(doc) = self.document.as_mut() else { return };
@@ -2448,6 +2515,7 @@ impl App {
                 overview::Out::DeleteAsked => self.page_delete_asked(),
                 overview::Out::Delete(pages) => self.page_delete(pages),
                 overview::Out::Convert(pages) => self.start_convert(now, pages),
+                overview::Out::Tag => self.page_tag(),
                 overview::Out::Drop(index) => {
                     // movePageAction, then moveTo(index, false).
                     self.page_clip_set(overview::ClipAction::Move);
@@ -2482,7 +2550,30 @@ impl App {
             paste: on && can_edit && paste,
             drag: on && can_edit && ft != crate::library::FileType::Ebook,
             convert: on && can_edit && only_notes,
+            tag: on && can_edit && !ov.selection.is_empty(),
         }
+    }
+
+    /// The open document's tags for its page overview (`overview_tags`).
+    fn overview_tags(&self) -> overview::PageTags {
+        let Some(d) = self.document.as_ref() else { return overview::PageTags::default() };
+        overview_tags(self.entries.iter().find(|e| e.id == d.id), d.doc.pages.len())
+    }
+
+    /// PageOverview.tagAction (main.md 11.1): the popup gets Library.tagLabels() and each
+    /// selected page's tagsForPage as one entry's tags (addTagsForEntry), and remembers the
+    /// pages.
+    fn page_tag(&mut self) {
+        let Some(d) = self.document.as_ref() else { return };
+        let Some(ov) = d.overview.as_ref() else { return };
+        if ov.selection.is_empty() {
+            return;
+        }
+        let entry = self.entries.iter().find(|e| e.id == d.id);
+        let per_page: Vec<Vec<String>> = ov.selection.iter().map(|&p| entry.map(|e| crate::library::tags_for_page(e, p)).unwrap_or_default()).collect();
+        self.page_tag_target = (d.id.clone(), ov.selection.clone());
+        self.tag_popup = sheets::TagPopup::show(&crate::library::tag_labels(&self.entries), &per_page);
+        self.dialog = Some(Dialog::PageTags);
     }
 
     fn page_toast(&mut self, text: &str) {
@@ -3254,6 +3345,45 @@ impl App {
                     None => false,
                 }
             }
+            // PageOverview's tagPopup.onAccepted: if modified, setEntryTags for every id in
+            // DocumentSelection (the library's selection, which opening a document leaves as
+            // it was), setPageTags(document.id, pages, selected, partial), then clear the
+            // page selection. The filter is left as it is.
+            Dialog::PageTags => {
+                let all = crate::library::tag_labels(&self.entries);
+                let (doc, pages) = self.page_tag_target.clone();
+                match sheets::tag_popup(ui, &mut self.tag_popup, &all) {
+                    // Escape reaches PageOverview.onEscape, whose page selection clear hides the
+                    // ActionBar's Tag button the popup points to, and that cancels it
+                    // (TagSelectionPopup.qml:153-159; inferred, as in the library).
+                    Some(false) => {
+                        if let Some(ov) = self.document.as_mut().and_then(|d| d.overview.as_mut()) {
+                            ov.selection.clear();
+                        }
+                        true
+                    }
+                    Some(true) => {
+                        if self.tag_popup.modified {
+                            let ids = self.library.selection.clone();
+                            let (tags, keep) = (self.tag_popup.selected.clone(), self.tag_popup.partial.clone());
+                            self.edit("setPageTags", |d, _| {
+                                for id in &ids {
+                                    crate::library::edit::set_entry_tags(d, id, &tags, &keep)?;
+                                }
+                                if !pages.is_empty() {
+                                    crate::library::edit::set_page_tags(d, &doc, &pages, &tags, &keep)?;
+                                }
+                                Ok(())
+                            });
+                            if let Some(ov) = self.document.as_mut().and_then(|d| d.overview.as_mut()) {
+                                ov.selection.clear();
+                            }
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            }
             Dialog::ConfirmDelete(title) => {
                 let line = if self.library.selection.len() > 1 {
                     "The items will be deleted permanently across all your synced devices."
@@ -3480,6 +3610,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.take_imports(ctx, now);
+        self.poll_imports(ctx, now, false);
 
         while let Ok(e) = self.events.try_recv() {
             self.event(ctx, e);
@@ -4731,6 +4862,7 @@ mod tests {
         app.import(vec![base.join("dropped.pdf")]);
         std::fs::write(base.join(crate::openwith::FILE_IMPORTED), format!("{};", base.join("opened.pdf").display())).unwrap();
         app.take_imports(&ctx, 0.0);
+        app.poll_imports(&ctx, 0.0, true);
         assert_eq!(meta(&app, "picked"), (edit::SOURCE_WINDOWS.to_owned(), f.clone()));
         assert!(app.library.selection.is_empty(), "the dialog's accept clears the selection");
         assert_eq!(meta(&app, "dropped"), (String::new(), f.clone()));
@@ -4921,6 +5053,84 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
+    /// The page overview's Tag and TagFilter (main.md 11.1): the filter narrows the grid and
+    /// Select all, Tag opens the popup on the selected pages, and its accept writes setPageTags
+    /// (and setEntryTags for the library selection, DocumentSelection) and clears the pages.
+    #[test]
+    fn the_page_overview_tags_pages_and_filters_them() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e7";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (ktx, mut krx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-ovtags-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 3, "pages": ["A", "B", "C"],
+            "pageTags": [{"name": "Work", "pageId": "B", "timestamp": 5}, {"name": "Old", "pageId": "C", "timestamp": 2}]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{D}.pagedata")), "Blank\nBlank\nBlank\n").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_sync_kick(Arc::new(Mutex::new(Some(ktx))));
+        app.open_document(&ctx, D, None);
+        app.document.as_mut().unwrap().overview = Some(overview::PageOverview::open(0));
+        let tags = app.overview_tags();
+        assert_eq!(tags.labels, ["Work", "Old"], "newest first");
+        assert_eq!(tags.per_page, [vec![], vec!["Work".to_string()], vec!["Old".to_string()]]);
+        fn ov(app: &mut App) -> &mut overview::PageOverview {
+            app.document.as_mut().unwrap().overview.as_mut().unwrap()
+        }
+        // Select all takes the filtered model only.
+        ov(&mut app).tags_selected = vec!["Work".into()];
+        app.run(&ctx, A::SelectAll);
+        assert_eq!(ov(&mut app).selection, [1]);
+        // Tag needs canEditDocuments.
+        app.run(&ctx, A::Tag);
+        assert!(app.dialog.is_none(), "canEditDocuments is off");
+        app.client_edit = true;
+        app.run(&ctx, A::Tag);
+        assert_eq!(app.dialog, Some(Dialog::PageTags));
+        assert_eq!(app.tag_popup.selected, ["Work"], "the page's tags are fully selected");
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        let esc = || egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        // Escape cancels and clears the page selection.
+        app.tag_popup.toggle("Z");
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![esc()]);
+        assert!(app.dialog.is_none() && ov(&mut app).selection.is_empty());
+        std::iter::from_fn(|| krx.try_recv().ok()).count();
+        // Accept (a click outside the card): B gets New and keeps Work; the library selection
+        // (DocumentSelection) gets the same tags as entry tags.
+        ov(&mut app).selection = vec![1];
+        app.library.selection = vec![D.to_string()];
+        app.run(&ctx, A::Tag);
+        app.tag_popup.input = "New".into();
+        assert!(app.tag_popup.create(&[]));
+        let at = Pos2::new(1250.0, 860.0);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        frame(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        assert!(app.dialog.is_none() && ov(&mut app).selection.is_empty());
+        assert_eq!(ov(&mut app).tags_selected, ["Work"], "the filter stays");
+        let e = app.entries.iter().find(|e| e.id == D).unwrap().clone();
+        assert_eq!(crate::library::tags_for_page(&e, 1), ["New", "Work"]);
+        assert_eq!(crate::library::tags_for_page(&e, 2), ["Old"]);
+        let mut entry_tags: Vec<&str> = e.tags.iter().map(|t| t.0.as_str()).collect();
+        entry_tags.sort();
+        assert_eq!(entry_tags, ["New", "Work"]);
+        assert!(std::iter::from_fn(|| krx.try_recv().ok()).any(|r| r.entries.contains(&D.to_string())), "an entry sync");
+        // A filter that matches nothing draws the empty state; the grid has no cards.
+        ov(&mut app).tags_selected = vec!["Old".into(), "Work".into()];
+        frame(&mut app, vec![]);
+        let tags = app.overview_tags();
+        assert!(ov(&mut app).model(3, &tags).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The page overview's missing thumbnail for a page the view holds unstored is drawn from
     /// that scene (missingThumbnailRequested runs on the document's worker), not from disk.
     #[test]
@@ -5006,6 +5216,8 @@ mod tests {
         std::fs::write(base.join("a.pdf"), b"%PDF").unwrap();
         std::fs::write(base.join("a.txt"), b"x").unwrap();
         app.import(vec![bundle, base.join("a.txt"), base.join("a.pdf")]);
+        assert!(app.entries.is_empty() || !app.entries.iter().any(|e| e.name == "From bundle"), "the queue runs off the UI thread");
+        app.poll_imports(&egui::Context::default(), 0.0, true);
         let e = app.entries.iter().find(|e| e.name == "From bundle").expect("imported");
         assert_eq!(e.parent, f);
         assert_eq!(app.entries.len(), 2, "the .txt and the unreadable PDF add nothing");
@@ -5056,7 +5268,19 @@ mod tests {
             ..Default::default()
         };
         ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest())).textures_delta.clear();
+        app.poll_imports(&ctx, 0.0, true);
         assert_eq!(app.entries.len(), before + 1);
+        // In the Trash a drop lands in the root (the overlay passes no target).
+        app.library.navigate_to(crate::library::TRASH_ID);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))),
+            dropped_files: vec![std::sync::Arc::new(Dropped(base.join("From bundle.rmdoc")))],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest())).textures_delta.clear();
+        app.poll_imports(&ctx, 0.0, true);
+        assert_eq!(app.entries.len(), before + 2);
+        assert!(app.entries.iter().filter(|e| e.name.starts_with("From bundle") && e.parent.is_empty()).count() >= 1, "into the root");
         std::fs::remove_dir_all(&base).ok();
     }
 

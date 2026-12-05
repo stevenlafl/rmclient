@@ -273,6 +273,36 @@ pub fn tag_labels(all: &[Entry]) -> Vec<String> {
     v.into_iter().map(|(_, n)| n.to_owned()).collect()
 }
 
+/// QmlDocumentWrapper.tagLabels(false, []) (moc method 36, FUN_140669330 -> the page-tag store
+/// at Document +0x478, FUN_1406a6f70 -> FUN_1406a73a0): with includeDocumentTags false only
+/// the document's page tags go into the same name map as Library.tagLabels (FUN_1406a4090,
+/// newest timestamp per name), removeIrrelevantTags (FUN_1406a7e00) does nothing for an empty
+/// selection, and FUN_1406a8200 sorts through FUN_1406a3e40 / FUN_1406a2410, the comparator
+/// `tag_labels` follows: (timestamp, name) descending. A tag on a page id no longer in the
+/// page list still counts, as the store keeps it. What PageOverview.open and TagFilter's
+/// onPageTagsChanged load into the overview's tag filter (main.md 11.1).
+pub fn document_page_tag_labels(e: &Entry) -> Vec<String> {
+    let mut newest: BTreeMap<&str, i64> = BTreeMap::new();
+    for (_, n, ts) in &e.page_tags {
+        let t = newest.entry(n).or_insert(*ts);
+        *t = (*t).max(*ts);
+    }
+    let mut v: Vec<(i64, &str)> = newest.into_iter().map(|(n, ts)| (ts, n)).collect();
+    v.sort_by(|a, b| b.cmp(a));
+    v.into_iter().map(|(_, n)| n.to_owned()).collect()
+}
+
+/// QmlDocumentWrapper.tagsForPage(page) (moc method 39, FUN_140669410 -> FUN_1406a82e0): the
+/// page number becomes the page id (the store's +0x38 function), FUN_1406a4510 looks that id's
+/// tag map up and FUN_1406a7c80 takes its names in map order, name ascending
+/// (std::less<tag::Name>, as taggedPages reads the same maps; inferred from that). Empty for a
+/// page with no tags or an index past the end.
+pub fn tags_for_page(e: &Entry, page: usize) -> Vec<String> {
+    let Some(pid) = e.page_ids.get(page) else { return Vec::new() };
+    let names: std::collections::BTreeSet<&str> = e.page_tags.iter().filter(|t| &t.0 == pid).map(|t| t.1.as_str()).collect();
+    names.into_iter().map(str::to_owned).collect()
+}
+
 /// A LibraryNavigator with the Tags bit, ignoreParent from the root and filterTags (library.md
 /// 2.8): entries passing `f` that carry every tag in `tags`, newest lastModified first (the
 /// timestamp TagsView sorts by; entryIdsWithExtraInfo FUN_140bbc670 reports lastModified).
@@ -1239,7 +1269,7 @@ pub mod edit {
     /// the path asked is the library folder is inferred), then importBundle for a `.rmdoc` and
     /// FUN_14049e600 with the suffix's renderer otherwise. `source` is what present options
     /// write ("" when the caller passes none).
-    fn import_job(dir: &Path, f: &Path, parent: &str, source: &str) -> Result<String> {
+    pub fn import_job(dir: &Path, f: &Path, parent: &str, source: &str) -> Result<String> {
         if !crate::pageedit::enough_space(dir) {
             log::warn!("Not enough free space to download");
             return Err(anyhow::anyhow!("Not enough free space to download"));
@@ -2215,6 +2245,16 @@ mod tests {
         assert_eq!(ids(tagged(&all, filter::TAGS | filter::DOCUMENTS, &[])), ["d"]);
         assert_eq!(ids(tagged(&all, filter::TAGS | filter::DOCUMENTS, &["Work".into(), "Todo".into()])), Vec::<String>::new(), "AND: the document lacks Todo");
         assert_eq!(ids(tagged(&all, filter::TAGS | filter::COLLECTIONS, &[])), ["f"]);
+        // The document's own tagLabels(false, []): page tags only (not its entry tag "Work" at
+        // 1, which would lose to the page tag's 7 anyway), the gone page's included, newest
+        // first. tagsForPage by index, names ascending.
+        let mut d = all[0].clone();
+        d.page_tags.push(("p1".into(), "Alpha".into(), 3));
+        d.tags = vec![("Entry".into(), 100)];
+        assert_eq!(document_page_tag_labels(&d), ["Todo", "Work", "Alpha"]);
+        assert_eq!(tags_for_page(&d, 1), ["Todo", "Work"]);
+        assert_eq!(tags_for_page(&d, 0), ["Alpha"]);
+        assert!(tags_for_page(&d, 2).is_empty());
     }
 
     #[test]
