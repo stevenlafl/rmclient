@@ -1,7 +1,8 @@
-//! The Linux rm_recover end to end, entirely faked: a sysfs tree (RM_RECOVER_SYSFS), a uuu
-//! shell script that logs its arguments and flips the fake device to Linux mode on
-//! `FB: acmd reset`, and a local HTTP bucket (RM_RECOVER_BUCKET). Nothing reads real USB or the
-//! real bucket, and nothing reaches Steven's tablet.
+//! rm_recover end to end, entirely faked, on every OS: a sysfs-style device tree
+//! (RM_RECOVER_SYSFS), a uuu shell script that logs its arguments and flips the fake device to
+//! Linux mode on `FB: acmd reset` (run through Git's sh on Windows: rmclient::testutil), and a
+//! local HTTP bucket (RM_RECOVER_BUCKET). Nothing reads real USB or the real bucket, and
+//! nothing reaches Steven's tablet.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -68,11 +69,20 @@ fn serve(dir: PathBuf, agents: PathBuf) -> String {
 /// spawned under the read lock.
 static SPAWN: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-fn put_exec(p: &Path, b: &[u8]) {
+fn put_exec(dir: &Path, name: &str, script: &str) -> PathBuf {
     let _w = SPAWN.write().unwrap_or_else(|e| e.into_inner());
-    put(p, b);
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    rmclient::testutil::fake_program(dir, name, script)
+}
+
+/// Where rm_recover's temp dir (std::env::temp_dir, so its artifacts folder) goes: TMPDIR on
+/// Unix, TMP (then TEMP) on Windows.
+fn temp_env(c: &mut Command, tmp: &Path) {
+    c.env("TMPDIR", tmp).env("TMP", tmp).env("TEMP", tmp);
+}
+
+/// The error std gives for the same failed call on this OS, as rm_recover's Debug prints it.
+fn os_error(r: std::io::Result<impl Sized>) -> String {
+    format!("{:?}", r.err().expect("the call fails"))
 }
 
 fn put(p: &Path, b: &[u8]) {
@@ -99,15 +109,14 @@ fn rig(tag: &str) -> Rig {
     }
     let tmp = root.join("tmp");
     let log = root.join("uuu.log");
-    let uuu = root.join("uuu");
-    put_exec(
-        &uuu,
-        format!(
+    let uuu = put_exec(
+        &root,
+        "uuu",
+        &format!(
             "#!/bin/sh\necho \"$*\" >> '{log}'\necho progress\necho note >&2\ncase \"$*\" in\n  *\"$FAIL_ON\"*) [ -n \"$FAIL_ON\" ] && exit 3;;\nesac\ncase \"$*\" in\n  *\"acmd reset\"*) echo 1040 > '{pid}';;\nesac\nexit 0\n",
             log = log.display(),
-            pid = sysfs.join("3-1.4/idProduct").display()
-        )
-        .as_bytes(),
+            pid = sysfs.join("3-1.4").join("idProduct").display()
+        ),
     );
     Rig { bucket: serve(b, root.join("agents.log")), root, sysfs, tmp, uuu, log }
 }
@@ -128,16 +137,10 @@ impl Rig {
     /// Exit status, stdout and stderr.
     fn run_full(&self, args: &[&str], fail_on: &str) -> (bool, String, String) {
         let _r = SPAWN.read().unwrap_or_else(|e| e.into_inner());
-        let o = Command::new(env!("CARGO_BIN_EXE_rm_recover"))
-            .args(args)
-            .env("RM_RECOVER_SYSFS", &self.sysfs)
-            .env("RM_RECOVER_BUCKET", &self.bucket)
-            .env("RM_RECOVER_SECOND_MS", "1")
-            .env("TMPDIR", &self.tmp)
-            .env("FAIL_ON", fail_on)
-            .current_dir(&self.root)
-            .output()
-            .unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_rm_recover"));
+        c.args(args).env("RM_RECOVER_SYSFS", &self.sysfs).env("RM_RECOVER_BUCKET", &self.bucket).env("RM_RECOVER_SECOND_MS", "1").env("FAIL_ON", fail_on).current_dir(&self.root);
+        temp_env(&mut c, &self.tmp);
+        let o = c.output().unwrap();
         (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
     }
 
@@ -161,15 +164,16 @@ fn restore_runs_the_tatsu_family_sequence_and_waits_for_restart() {
     let data = r.tmp.join("reMarkable/data");
     let n = "remarkable-production-image-3.28.0.172-chiappa-public";
     let (img, imx, s) = (data.join(format!("{n}.ext4.verity.gz")), data.join(format!("{n}-imx-boot")), data.join("uuu-scripts"));
-    let (img, imx, s) = (img.display(), imx.display(), s.display());
+    let (fb, rootfs) = (s.join("flash-imxbootx-fb.uuu"), s.join("flash-rootfs.uuu"));
+    let (img, imx, fb, rootfs) = (img.display(), imx.display(), fb.display(), rootfs.display());
     assert_eq!(
         r.calls(),
         [
             format!("-m 3:14 SDPS: boot -scanterm -f {imx} -scanlimited 0x800000"),
-            format!("-m 3:14 -b {s}/flash-imxbootx-fb.uuu {imx} bootloader"),
-            format!("-m 3:14 -b {s}/flash-imxbootx-fb.uuu {imx} bootloader_b"),
-            format!("-m 3:14 -dm -b {s}/flash-rootfs.uuu root_a {img}/* -raw2sparse"),
-            format!("-m 3:14 -dm -b {s}/flash-rootfs.uuu root_b {img}/* -raw2sparse"),
+            format!("-m 3:14 -b {fb} {imx} bootloader"),
+            format!("-m 3:14 -b {fb} {imx} bootloader_b"),
+            format!("-m 3:14 -dm -b {rootfs} root_a {img}/* -raw2sparse"),
+            format!("-m 3:14 -dm -b {rootfs} root_b {img}/* -raw2sparse"),
             "-m 3:14 FB: oem lock-reset".to_string(),
             "-m 3:14 FB: acmd reset".to_string(),
         ]
@@ -315,19 +319,34 @@ async fn the_recovery_page_reads_this_tool() {
     use rmclient::recovery::{Event, Outcome, State, run};
     let r = rig("page");
     device(&r.sysfs, "3-1.4", "2edd", "0140");
-    let tool = r.root.join("rm_recover");
-    put_exec(
-        &tool,
-        format!(
+    #[cfg(unix)]
+    let tool = put_exec(
+        &r.root,
+        "rm_recover",
+        &format!(
             "#!/bin/sh\nexport RM_RECOVER_SYSFS='{}' RM_RECOVER_BUCKET='{}' RM_RECOVER_SECOND_MS=1 TMPDIR='{}'\nexec '{}' --uuu '{}' --delay 0 \"$@\"\n",
             r.sysfs.display(),
             r.bucket,
             r.tmp.display(),
             env!("CARGO_BIN_EXE_rm_recover"),
             r.uuu.display()
-        )
-        .as_bytes(),
+        ),
     );
+    // The same wrapper as a batch file.
+    #[cfg(windows)]
+    let tool = {
+        let p = r.root.join("rm_recover.cmd");
+        let t = r.tmp.display();
+        let body = format!(
+            "@set RM_RECOVER_SYSFS={}\r\n@set RM_RECOVER_BUCKET={}\r\n@set RM_RECOVER_SECOND_MS=1\r\n@set TMP={t}\r\n@set TEMP={t}\r\n@\"{}\" --uuu \"{}\" --delay 0 %*\r\n",
+            r.sysfs.display(),
+            r.bucket,
+            env!("CARGO_BIN_EXE_rm_recover"),
+            r.uuu.display()
+        );
+        put(&p, body.as_bytes());
+        p
+    };
     let mut s = State::default();
     for (discover, command) in [(true, "discover-device"), (false, "restore")] {
         s.start(discover);
@@ -360,9 +379,10 @@ fn uuu_comes_from_the_exes_own_version() {
             .map(|v| v["level"].as_str().unwrap().to_string())
     };
     // The status is not checked, so the fetch fails here on the missing length (Other).
-    let b = r.root.join("bucket").join(format!("host/1.14.1/{}-unknown-linux-gnu-public/bin/uuu", std::env::consts::ARCH));
+    let host = rmclient::recover::store::host();
+    let b = r.root.join("bucket").join(format!("host/1.14.1/{}-public/bin/{}", host.triple, host.uuu));
     put(&b, b"");
-    let mode = b.with_file_name("uuu.mode");
+    let mode = b.with_file_name(format!("{}.mode", host.uuu));
     put(&mode, b"nolength");
     let (ok, out, err) = r.run_full(&["--trace-json", "--delay", "0", "restore"], "");
     assert!(!ok && err == "Error: Download(Other)\n", "{err}");
@@ -374,8 +394,14 @@ fn uuu_comes_from_the_exes_own_version() {
     assert_eq!(level(&out).as_deref(), Some("ERROR"), "{out}");
     std::fs::remove_file(&mode).unwrap();
     put(&b, &std::fs::read(&r.uuu).unwrap());
-    let (_, out) = r.run(&["--delay", "0", "restore"], "");
-    assert!(!r.calls().is_empty(), "the fetched uuu ran: {out}");
+    let (_, out, err) = r.run_full(&["--delay", "0", "restore"], "");
+    if cfg!(windows) {
+        // The fake is a batch file, which Windows will not start as uuu.exe; that it was
+        // fetched and started shows in the failure to start it (ERROR_BAD_EXE_FORMAT).
+        assert!(err.contains("Flash(IO(") && err.contains("code: 193"), "{err}\n{out}");
+    } else {
+        assert!(!r.calls().is_empty(), "the fetched uuu ran: {out}");
+    }
 }
 
 /// Each failing step of the download builds the exe's variant (docs/app/recovery-flash.md
@@ -411,7 +437,7 @@ fn download_failures_print_the_exes_variant() {
     let target = r.tmp.join("reMarkable/data").join(format!("{n}-imx-boot"));
     std::fs::create_dir_all(&target).unwrap();
     let (ok, out, err) = r.run_full(&args, "");
-    assert!(!ok && err == "Error: Download(Io(Os { code: 21, kind: IsADirectory, message: \"Is a directory\" }))\n", "{err}");
+    assert!(!ok && err == format!("Error: Download(Io({}))\n", os_error(std::fs::File::create(&target))), "{err}");
     assert!(after(&out, &format!("\rDownloaded: 4 bytes to {}", target.display())), "{out}");
     std::fs::remove_dir(&target).unwrap();
 
@@ -456,17 +482,14 @@ fn an_unwritable_scripts_folder_panics() {
     let r = rig("noscripts");
     put(&r.tmp.join("reMarkable/data/uuu-scripts"), b"");
     let _r = SPAWN.read().unwrap_or_else(|e| e.into_inner());
-    let o = Command::new(env!("CARGO_BIN_EXE_rm_recover"))
-        .args(["--delay", "0", "restore"])
-        .env("RM_RECOVER_SYSFS", &r.sysfs)
-        .env("RM_RECOVER_BUCKET", &r.bucket)
-        .env("TMPDIR", &r.tmp)
-        .current_dir(&r.root)
-        .output()
-        .unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_rm_recover"));
+    c.args(["--delay", "0", "restore"]).env("RM_RECOVER_SYSFS", &r.sysfs).env("RM_RECOVER_BUCKET", &r.bucket).current_dir(&r.root);
+    temp_env(&mut c, &r.tmp);
+    let o = c.output().unwrap();
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(101), "{err}");
-    assert!(err.contains("called `Result::unwrap()` on an `Err` value: Os { code: 17, kind: AlreadyExists"), "{err}");
+    let want = os_error(std::fs::create_dir(r.tmp.join("reMarkable/data/uuu-scripts")));
+    assert!(err.contains(&format!("called `Result::unwrap()` on an `Err` value: {want}")) && want.contains("AlreadyExists"), "{err}");
 }
 
 /// A check-version answer that is not a version: ErrorParsingMarker carrying it (0x1403082ff).
