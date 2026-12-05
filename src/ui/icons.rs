@@ -18,3 +18,12 @@ pub fn ark(ctx: &egui::Context, icon: &str, size: f32, colour: Color32) -> Optio
     ctx.memory_mut(|m| m.data.insert_temp(id, t.clone()));
     t
 }
+
+/// `icon` drawn `size` points square, centred on `at`, in `colour`; nothing without the
+/// app's resources.
+pub fn paint(ui: &egui::Ui, icon: &str, at: egui::Pos2, size: f32, colour: Color32) {
+    if let Some(t) = ark(ui.ctx(), icon, size, colour) {
+        let r = egui::Rect::from_center_size(at, egui::Vec2::splat(size));
+        ui.painter().image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    }
+}
