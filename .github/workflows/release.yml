@@ -1,14 +1,15 @@
 name: Build & Release (Tagged Version)
 
 # A v* tag builds rmclient for Linux x64, Windows x64 and macOS (arm64 and x64) and publishes
-# one GitHub release with the four packages and the Sparkle appcast the built-in updater reads
+# one GitHub release with their packages and the Sparkle appcast the built-in updater reads
 # (client/src/update.rs). Unsigned: no code signing or notarization.
 #
 # - build: one job per platform runs client/scripts/build-release.sh and uploads the binaries
 #   (and on Windows OpenSSL's DLLs and licence).
 # - package-linux, package-windows, package-macos: client/scripts/package.sh packs each
 #   platform's binaries with pdfium and the notices, starts them from the packed layout, and
-#   uploads the package.
+#   uploads the packages: the archive the updater installs, plus a per-user installer on
+#   Windows and a drag-to-Applications DMG on macOS.
 # - release: client/scripts/appcast.sh writes one appcast item per package; on a tag the
 #   release is published.
 # Run by hand (workflow_dispatch) it does everything but publish: the packages and appcast are
@@ -120,6 +121,8 @@ jobs:
       with:
         name: bin-windows-x64
         path: bin
+    - name: Install NSIS
+      run: command -v makensis || [[ -x "/c/Program Files (x86)/NSIS/makensis.exe" ]] || choco install nsis -y --no-progress
     - name: Package
       run: |
         version=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
@@ -219,6 +222,8 @@ jobs:
         files: |
           dist/rmclient-*.tar.gz
           dist/rmclient-*.zip
+          dist/rmclient-*.dmg
+          dist/rmclient-*-setup.exe
           dist/appcast.xml
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

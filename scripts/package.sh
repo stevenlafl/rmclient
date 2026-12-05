@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
-# Packs this machine's release package of rmclient, the file the updater (src/update.rs install)
-# downloads and puts in place:
+# Packs this machine's release packages of rmclient. The archive is what the updater
+# (src/update.rs install) downloads and puts in place, and the appcast lists:
 # - Linux:   rmclient-<version>-linux-<arch>.tar.gz: rmclient, rm_recover, libpdfium.so and the
 #            notices, with no folder.
 # - Windows: rmclient-<version>-windows-<arch>.zip: rmclient.exe, rm_recover.exe, pdfium.dll,
 #            OpenSSL's libssl-3-x64.dll and libcrypto-3-x64.dll (datachannel links them, as
-#            reMarkable.exe ships them) and the notices, with no folder.
+#            reMarkable.exe ships them), the Visual C++ runtime DLLs (vcruntime140.dll,
+#            vcruntime140_1.dll, msvcp140.dll, from Visual Studio's redist folder, which
+#            Microsoft lets apps ship beside themselves, so a machine without the VC++
+#            Redistributable runs it) and the notices, with no folder. Beside it
+#            rmclient-<version>-windows-<arch>-setup.exe, a per-user NSIS installer of the same
+#            files (scripts/windows-installer.nsi; needs makensis).
 # - macOS:   rmclient-<version>-macos-<arch>.zip: rmclient.app, with rmclient, rm_recover and
 #            libpdfium.dylib in Contents/MacOS (beside the executable, where src/pdf.rs and the
-#            Recovery page look) and the notices in Contents/Resources. Unsigned beyond the
-#            linker's own ad-hoc signature; no notarization.
+#            Recovery page look) and the notices in Contents/Resources. Beside it
+#            rmclient-<version>-macos-<arch>.dmg, the same app with an Applications link to
+#            drag it to. Unsigned beyond the linker's own ad-hoc signature; no notarization.
 # rm_recover's uuu scripts are built into it (src/recover/uuu, under NXP's BSD-3-Clause notice
 # there, shipped as NOTICE).
 #
@@ -22,7 +28,7 @@
 # needs is found there, and on macOS lists what each links (otool -L).
 # Fails if <version> is not the version in Cargo.toml.
 set -euo pipefail
-[[ $# -eq 3 ]] || { sed -n '2,24p' "$0" >&2; exit 2; }
+[[ $# -eq 3 ]] || { sed -n '2,31p' "$0" >&2; exit 2; }
 version=$1 repo=$2 out=$3
 here=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -89,10 +95,34 @@ case $os in
     cp "$pdfium/LICENSE" "$stage/PDFIUM-LICENSE"
     cp "$lic" "$stage/OPENSSL-LICENSE"
     cp "$here/src/recover/uuu/NOTICE" "$stage/NOTICE"
+    crt=(vcruntime140.dll vcruntime140_1.dll msvcp140.dll)
+    if [[ ! -f $bin/${crt[0]} ]]; then
+      vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -property installationPath)
+      redist=$(ls -d "$(cygpath -u "$vs")"/VC/Redist/MSVC/*/x64/Microsoft.VC14*.CRT | sort -V | tail -1)
+    else
+      redist=$bin
+    fi
+    for f in "${crt[@]}"; do cp "$redist/$f" "$stage/"; done
+    # What each packed file imports, for the log: every DLL that is not Windows' own must be
+    # in the package.
+    if command -v llvm-objdump >/dev/null; then
+      for f in "$stage"/*.exe "$stage"/*.dll; do
+        echo "$(basename "$f"): $(llvm-objdump -p "$f" | sed -n 's/^ *DLL Name: //p' | tr '\n' ' ')"
+      done
+    fi
     # Only the system's folders on PATH, so the DLLs must come from beside the executables.
     PATH="/c/Windows/System32:/c/Windows" check "$stage"
+    files=(rmclient.exe rm_recover.exe pdfium.dll libssl-3-x64.dll libcrypto-3-x64.dll "${crt[@]}" PDFIUM-LICENSE OPENSSL-LICENSE NOTICE)
     # Windows' own bsdtar writes a zip when the name ends in .zip (-a).
-    (cd "$stage" && /c/Windows/System32/tar.exe -a -c -f "$(cygpath -w "$out/$name")" rmclient.exe rm_recover.exe pdfium.dll libssl-3-x64.dll libcrypto-3-x64.dll PDFIUM-LICENSE OPENSSL-LICENSE NOTICE)
+    (cd "$stage" && /c/Windows/System32/tar.exe -a -c -f "$(cygpath -w "$out/$name")" "${files[@]}")
+    makensis=$(command -v makensis || echo "/c/Program Files (x86)/NSIS/makensis.exe")
+    [[ -x $makensis ]] || { echo "no makensis (NSIS 3) for the installer" >&2; exit 1; }
+    setup="rmclient-$version-windows-$arch-setup.exe"
+    list=$(mktemp -d)
+    for f in "${files[@]}"; do printf 'Delete "$INSTDIR\\%s"\r\n' "$f"; done > "$list/files.nsh"
+    "$makensis" -V2 "-DVERSION=$version" "-DSRC=$(cygpath -w "$stage")" "-DFILES=$(cygpath -w "$list/files.nsh")" "-DOUTFILE=$(cygpath -w "$out/$setup")" "$(cygpath -w "$here/scripts/windows-installer.nsi")"
+    rm -r -- "${list:?}"
+    echo "wrote $out/$setup ($(wc -c < "$out/$setup" | tr -d ' ') bytes)"
     ;;
   macos)
     name="rmclient-$version-macos-$arch.zip"
@@ -124,6 +154,10 @@ PLIST
     for f in rmclient rm_recover libpdfium.dylib; do otool -L "$app/Contents/MacOS/$f"; done
     check "$app/Contents/MacOS"
     ditto -c -k --keepParent "$app" "$out/$name"
+    dmg="rmclient-$version-macos-$arch.dmg"
+    ln -s /Applications "$stage/Applications"
+    hdiutil create -quiet -volname rmclient -srcfolder "$stage" -ov -format UDZO "$out/$dmg"
+    echo "wrote $out/$dmg ($(wc -c < "$out/$dmg" | tr -d ' ') bytes)"
     ;;
 esac
 echo "wrote $out/$name ($(wc -c < "$out/$name" | tr -d ' ') bytes)"
