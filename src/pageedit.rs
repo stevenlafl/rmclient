@@ -950,7 +950,16 @@ pub const DEFAULT_PAPER: Paper = crate::scene::DEFAULT_PAPER;
 
 /// Settings.paperSize's presets are whole numbers (store.rs PAPER_SIZES); the app passes the
 /// QSizeF through to FUN_1408aa520 as it is (FUN_140492d60 -> FUN_140690dc0 -> FUN_14068d6e0).
+///
+/// UX-FIX(FUN_14038bce0): the app stamps the Paper Pro Move preset as 954 x 1696, the Move's
+/// screen in pixels, which the Move shows scaled down by 0.86; we stamp what the Move itself
+/// writes for its pages, its devicescreen paperSize width x (227 / dpi) by height x (227 / dpi)
+/// at 264 dpi (xochitl FUN_00a183f0 case 5, traces/new-notebook.md 3), so a notebook made
+/// here opens full size there. The other presets are stamped as the app does.
 pub fn preset_paper(p: (u32, u32)) -> Paper {
+    if p == (954, 1696) {
+        return (954.0 * (227.0 / 264.0), 1696.0 * (227.0 / 264.0));
+    }
     (p.0 as f64, p.1 as f64)
 }
 
@@ -1057,6 +1066,18 @@ pub const X500: [u8; 16] = [0x6b, 0xa7, 0xb8, 0x14, 0x9d, 0xad, 0x11, 0xd1, 0x80
 
 #[cfg(test)]
 mod tests {
+    /// The Move preset gives the bytes a page made on the Move holds (SceneInfo fields 7 and 8:
+    /// 74d145175da28940 d964934d36c99640, field 5 rounded to 820 x 1458); the others are the
+    /// app's.
+    #[test]
+    fn the_move_preset_is_stamped_as_the_move_writes_it() {
+        let (w, h) = super::preset_paper((954, 1696));
+        assert_eq!([w.to_le_bytes(), h.to_le_bytes()].concat(), [0x74, 0xd1, 0x45, 0x17, 0x5d, 0xa2, 0x89, 0x40, 0xd9, 0x64, 0x93, 0x4d, 0x36, 0xc9, 0x96, 0x40]);
+        assert_eq!((w.round(), h.round()), (820.0, 1458.0));
+        assert_eq!(super::preset_paper((1404, 1872)), (1404.0, 1872.0));
+        assert_eq!(super::preset_paper((1620, 2160)), (1620.0, 2160.0));
+    }
+
     use super::*;
 
     /// cleanupIntermediateFiles: the four kinds go from the root only, an orphan `.failure`

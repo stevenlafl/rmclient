@@ -5978,13 +5978,15 @@ mod tests {
         let c: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.content"))).unwrap()).unwrap();
         assert_eq!(c["cPages"]["lastOpened"]["value"], page.as_str());
         assert_eq!(uploads(&mut krx), 1, "every close requests one upload");
-        // A stored Settings.paperSize other than 1404 x 1872 stamps the first page.
+        // A stored Settings.paperSize other than 1404 x 1872 stamps the first page; the Move
+        // preset as the Move writes it (UX-FIX in pageedit::preset_paper).
         app.paper = (954, 1696);
         app.create_notebook(&ctx, "Small", "", -1);
         let d = app.document.as_ref().unwrap();
         let bytes = d.doc.pending[&d.doc.pages[0].0].clone();
         let (w, h) = crate::scene::Scene::from_file(&crate::lines::File::read(&bytes).unwrap()).paper();
-        assert_eq!((w.round(), h.round()), (954.0, 1696.0));
+        assert_eq!((w, h), crate::pageedit::preset_paper((954, 1696)));
+        assert_eq!((w.round(), h.round()), (820.0, 1458.0));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6031,7 +6033,7 @@ mod tests {
         assert_eq!((m["visibleName"].as_str(), m["parent"].as_str(), m["lastOpenedPage"].as_i64()), (Some("Quick sheets"), Some(""), Some(0)));
         let d = app.document.as_ref().unwrap();
         let (w, h) = crate::scene::Scene::from_file(&crate::lines::File::read(&d.doc.pending[&page]).unwrap()).paper();
-        assert_eq!((w.round(), h.round(), d.stores.as_slice()), (954.0, 1696.0, std::slice::from_ref(&page)));
+        assert_eq!((w.round(), h.round(), d.stores.as_slice()), (820.0, 1458.0, std::slice::from_ref(&page)));
         let due = d.stores_due.unwrap();
         app.document_timers(&ctx, due);
         assert!(dir.join(&id).join(format!("{page}.rm")).is_file());
@@ -6046,7 +6048,7 @@ mod tests {
         let added = d.doc.pages[1].0.clone();
         assert!(d.doc.pending.contains_key(&added) && d.stores.contains(&added));
         let (w, h) = crate::scene::Scene::from_file(&crate::lines::File::read(&d.doc.pending[&added]).unwrap()).paper();
-        assert_eq!((w.round(), h.round()), (954.0, 1696.0), "the last page's paper size");
+        assert_eq!((w, h), crate::pageedit::preset_paper((954, 1696)), "the last page's paper size, unrounded");
         assert!(!dir.join(&id).join(format!("{added}.rm")).exists());
         assert_eq!(uploads(&mut krx), 2, "the add, then the Blank task");
         assert_eq!(read(&format!("{id}.metadata"))["lastOpenedPage"].as_i64(), Some(1));
