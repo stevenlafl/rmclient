@@ -394,6 +394,8 @@ impl Library {
             let e = now[id];
             let (new, hidden) = (metadata_new(dir, id), e.parent == "trash");
             self.seen.insert(id.to_owned());
+            // UX-FIX(FUN_1404d36b0): the app adds a custom template once; we retry one that
+            // did not load, as below.
             // The app runs addCustomTemplate once, when the library inserts the entry
             // (FUN_1404d36b0, from Metadata::postload FUN_1404d3a60 and the insert slot at
             // 0x1404d4566), after its files are in place. rmclient reads the library from disk,
