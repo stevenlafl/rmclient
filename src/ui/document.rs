@@ -895,6 +895,7 @@ impl DocumentView {
         if fresh {
             self.text.cursor = 0;
             self.text.anchor = 0;
+            self.text.focused = false;
         }
         self.text.sync();
         self.text.ed.is_some()
@@ -1875,7 +1876,18 @@ impl DocumentView {
     /// editingText (the formatting menu's visibility) stays as it was; the cursor still
     /// scrolls into view (onTextCursorPositionChanged).
     pub fn text_action(&mut self, k: textmode::Key, now: f64, out: &mut Vec<Out>) {
-        if !self.text.active || !self.text_editor() {
+        if !self.text.active {
+            // selectText (FUN_140447900 -> FUN_140434a60 -> FUN_1409541f0) does not look at
+            // cursorActive: outside text mode SelectAll selects the whole root text when the
+            // controller's cursor item is the root text (FUN_14094b190), a selection Copy and
+            // Cut then act on. The other triggers need text mode.
+            if matches!(k, textmode::Key::SelectAll) && self.text_editor() && self.text.focused {
+                let e = self.text.key(k, now);
+                self.text_edited(e, now, out);
+            }
+            return;
+        }
+        if !self.text_editor() {
             return;
         }
         let editing = self.text.editing;
@@ -1900,12 +1912,12 @@ impl DocumentView {
 
     /// sceneController.hasTextSelection.
     pub fn text_selection(&self) -> bool {
-        self.text.active && self.text.has_selection()
+        (self.text.active || self.text.focused) && self.text.has_selection()
     }
 
     /// copySelectedText: the text mode selection's clipboard content.
     pub fn copy_text(&mut self) -> Option<crate::textedit::ClipText> {
-        if !self.text.active || !self.text_editor() {
+        if !(self.text.active || self.text.focused) || !self.text_editor() {
             return None;
         }
         self.text.copy()
@@ -1913,7 +1925,7 @@ impl DocumentView {
 
     /// cutSelectedText: the content, and the selection removed (one undo step).
     pub fn cut_text(&mut self, now: f64, out: &mut Vec<Out>) -> Option<crate::textedit::ClipText> {
-        if !self.text.active || !self.text_editor() {
+        if !(self.text.active || self.text.focused) || !self.text_editor() {
             return None;
         }
         let (c, e) = self.text.cut(now);

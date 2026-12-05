@@ -63,6 +63,11 @@ pub struct TextMode {
     pub page: Option<String>,
     pub ed: Option<Editor>,
     view: Option<(text::Doc, Option<text::Layout>)>,
+    /// The text controller's cursor item is the page's root text (scene +0x380 controller
+    /// +0x18 == the root text's ID): set by focusRootDocument, kept through exitEditMode
+    /// (clearSelectedText and setCursorVisible(false) leave the item, FUN_14094bce0,
+    /// FUN_140954590), lost with the page.
+    pub focused: bool,
     /// The cursor position and the selection anchor (textCursorIndex, textCursorAnchorIndex).
     pub cursor: usize,
     pub anchor: usize,
@@ -155,9 +160,15 @@ impl TextMode {
     pub fn ensure_root(&mut self) -> Edit {
         let Some(ed) = self.ed.as_mut() else { return Edit::None };
         let created = ed.ensure_root();
-        let focus = ed.focus_position();
-        self.cursor = focus;
-        self.anchor = focus;
+        // FUN_14042c700: with no point, nothing happens when the cursor's item is already the
+        // root text, so text mode entered again keeps the cursor (and a selection made
+        // outside text mode by selectText).
+        if created || !self.focused {
+            let focus = ed.focus_position();
+            self.cursor = focus;
+            self.anchor = focus;
+        }
+        self.focused = true;
         self.refresh();
         if created { Edit::Held } else { Edit::None }
     }
