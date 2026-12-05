@@ -2389,6 +2389,86 @@ async fn a_tool_line_from_the_tablet_is_stored_deleted_and_joined() {
     std::fs::remove_dir_all(&tmp).ok();
 }
 
+/// A page held on a desktop (migration 1:1, as a new desktop page) takes in a synced file whose
+/// migration counter is higher: the integrator resets the held tree and root text before reading
+/// the file and adopts its Conversion (FUN_140a7a4d0, selection.md 4), so the store a second
+/// desktop gets is the tablet's tree with the tablet's Conversion. With the counters the other
+/// way round the file is not read and the held layer is what syncs.
+#[tokio::test]
+async fn a_higher_migration_replaces_the_held_page() {
+    use rmclient::lines::{BlockBody, File, Id};
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-CONV", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-conv", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("conversion-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (mut a, mut b) = (syncer("a"), syncer("b"));
+    let author = [7u8; 16];
+    let paper = rmclient::pageedit::DEFAULT_PAPER;
+    let conv = |bytes: &[u8], counter: u64, migrated: u8| {
+        let mut f = File::read(bytes).unwrap();
+        for x in &mut f.blocks {
+            if let BlockBody::Conversion(c) = &mut x.body {
+                (c.id, c.field3) = (Some(Id { author: 1, counter }), Some(migrated));
+            }
+        }
+        f.write()
+    };
+    let labels = |bytes: &[u8]| -> Vec<String> {
+        File::read(bytes).unwrap().blocks.iter().filter_map(|x| match &x.body {
+            BlockBody::TreeNode(n) => n.label.as_ref().and_then(|l| l.value.as_ref()).map(|v| v.v.text()),
+            _ => None,
+        }).filter(|l| !l.is_empty()).collect()
+    };
+    let counter = |bytes: &[u8]| File::read(bytes).unwrap().blocks.iter().find_map(|x| match &x.body {
+        BlockBody::Conversion(c) => c.id.map(|i| i.counter),
+        _ => None,
+    });
+    for (doc, theirs, wins) in [("77777777-7777-4777-8777-777777777771", 2, true), ("77777777-7777-4777-8777-777777777772", 0, false)] {
+        // Counter 0 on the file side would read as "Other migration id empty"; the held page
+        // at 2 against a file at 1 is the losing case.
+        let (ours_c, ours_m, theirs_c) = if wins { (1, 0, theirs) } else { (2, 1, 1) };
+        let page = conv(&rmclient::pageedit::blank_scene_layout(&[3u8; 16], "Tablet", paper, 1), theirs_c, 1);
+        let mut docs = BTreeMap::new();
+        docs.insert(
+            doc.to_owned(),
+            vec![
+                (format!("{doc}.content"), br#"{"fileType":"notebook","formatVersion":1,"pageCount":1,"pages":["p1"]}"#.to_vec()),
+                (format!("{doc}.metadata"), meta("Migration", "DocumentType", "")),
+                (format!("{doc}/p1.rm"), page.clone()),
+            ],
+        );
+        w.publish(&docs).await;
+        a.run(&user).await.unwrap();
+        let rm = format!("{doc}/p1.rm");
+        let file = read(&a.library, &rm);
+        let held = conv(&rmclient::pageedit::blank_scene_layout(&author, "Mine", paper, 1), ours_c, ours_m);
+        let merged = rmclient::lines::merge::read_into(&held, &file).unwrap();
+        let dir = a.library.clone();
+        let lib = rmclient::pageedit::Library { dir: &dir, author };
+        let stored = rmclient::pageedit::store_lines(&lib, doc, &[("p1".into(), merged.clone())]).unwrap();
+        assert!(stored.refused.is_empty());
+        let o = a.run(&user).await.unwrap();
+        assert!(o.files_uploaded >= 1 && o.hash_mismatches.is_empty() && o.conflicts.is_empty(), "{o:?}");
+        let o = b.run(&user).await.unwrap();
+        assert!(o.conflicts.is_empty(), "{o:?}");
+        let got = read(&b.library, &rm);
+        assert_eq!(got, rmclient::lines::store::store_bytes(&merged).unwrap());
+        if wins {
+            assert_eq!(labels(&got), ["Tablet"], "the held layer went with the tree");
+            assert_eq!(counter(&got), Some(theirs_c), "the tablet's Conversion adopted");
+        } else {
+            assert_eq!(labels(&got), ["Mine"], "the file was not read");
+            assert_eq!(counter(&got), Some(ours_c));
+        }
+    }
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
 /// The layers foldout's edits on a page the tablet wrote (Normal_A_stroke_2_layers_v3.3.2, two
 /// layers): a new layer, renamed, the bottom one hidden, the new one moved down, then the
 /// second one merged into the first. The held scene is stored and synced; a second desktop

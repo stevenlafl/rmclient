@@ -50,7 +50,8 @@ impl Integrate {
 /// 48-bit counter decides, then the "less" of FUN_140a26050(a, b): when the two on-device bytes
 /// differ, a's on-device byte (disassembly 0x140a26054-0x140a26090: `movzx eax, [rcx+0x10]`,
 /// `jne` to the `ret`), else a's author UUID below b's (FUN_140a977d0). A field the block left out
-/// takes lines::store's start value (ID 0:0, not on device, migrated).
+/// takes lines::store's start value (ID 0:0, not on device, migrated); inferred, since what
+/// the file reader leaves in a MigrationInfo for a missing field was not read.
 pub fn conversion_rule(ours: &Conversion, theirs: &Conversion, uuid: &dyn Fn(u16) -> [u8; 16]) -> Integrate {
     let id = |c: &Conversion| c.id.unwrap_or_default();
     let ctr = |c: &Conversion| id(c).counter & 0xffff_ffff_ffff;
@@ -108,8 +109,11 @@ pub fn read_into(ours: &[u8], theirs: &[u8]) -> Result<Vec<u8>> {
     let theirs_conv = conv(&b);
     let rule = conversion_rule(&conv(&a).unwrap_or(start.clone()), theirs_conv.as_ref().unwrap_or(&start), &uuids);
     if rule.nothing() {
-        log::info!("reading a page into a held scene: the held page's migration wins, the file is not read");
-        return Ok(ours.to_vec());
+        // The reader logs "Nothing to integrate - abort" and returns its success value (1,
+        // _global.c 1715484-1715488). Its header read (FUN_140a02290) has already put the
+        // file's authors into the scene's table, so they stay.
+        log::info!("Nothing to integrate - abort");
+        return Ok(a.write());
     }
     // Scene +0x340 ("untouched since reset") also resets the tree; a held page has pushed an
     // action, which clears it (selection.md 4), so only +0xc applies here. FUN_1408dfa80 drops
@@ -599,10 +603,44 @@ mod tests {
             _ => None,
         });
         assert_eq!(conv.map(|i| i.counter), Some(3), "the held page takes the file's Conversion");
-        // A file at a lower counter is not read.
+        // A file at a lower counter is not read; its authors still join the table.
         let file = set(&tablet, Id { author: tab, counter: 1 }, 1);
         let mine = set(&blank_page(&me), Id { author: 1, counter: 2 }, 1);
-        assert_eq!(read_into(&mine, &file).unwrap(), mine);
+        let got = File::read(&read_into(&mine, &file).unwrap()).unwrap();
+        let tab_uuid = File::read(&tablet).unwrap().authors().next().unwrap().uuid;
+        assert!(got.authors().any(|a| a.uuid == tab_uuid));
+        let strip = |f: &File| f.blocks.iter().filter(|x| !matches!(x.body, BlockBody::Authors(_))).cloned().collect::<Vec<_>>();
+        assert_eq!(strip(&got), strip(&File::read(&mine).unwrap()));
+    }
+
+    /// The held page's root text: dropped when the file wins (+0xb), kept when only its tree is
+    /// reset (both counters 1, ours migrated, theirs on device: less(theirs, ours)).
+    #[test]
+    fn root_text_goes_only_when_the_file_wins() {
+        let set = |b: &[u8], id: Id, device: u8, migrated: u8| {
+            let mut f = File::read(b).unwrap();
+            for x in &mut f.blocks {
+                if let BlockBody::Conversion(c) = &mut x.body {
+                    (c.id, c.is_device, c.field3) = (Some(id), Some(device), Some(migrated));
+                }
+            }
+            f.write()
+        };
+        let has_text = |b: &[u8]| File::read(b).unwrap().blocks.iter().any(|x| matches!(x.body, BlockBody::RootText(_)));
+        let held = fixture("Normal_A_stroke_2_layers_v3.3.2.rm");
+        let file = fixture("Color_and_tool_v3.14.4.rm");
+        assert!(has_text(&held) && !has_text(&file));
+        let a1 = File::read(&held).unwrap().authors().next().unwrap().index;
+        let b1 = File::read(&file).unwrap().authors().next().unwrap().index;
+        let theirs_n = lines(&File::read(&file).unwrap()).len();
+        // The file wins: tree and root text go.
+        let got = read_into(&set(&held, Id { author: a1, counter: 2 }, 0, 1), &set(&file, Id { author: b1, counter: 3 }, 0, 1)).unwrap();
+        assert!(!has_text(&got));
+        assert_eq!(lines(&File::read(&got).unwrap()).len(), theirs_n);
+        // Only the tree resets: the root text stays, the held lines go.
+        let got = read_into(&set(&held, Id { author: a1, counter: 1 }, 0, 1), &set(&file, Id { author: b1, counter: 1 }, 1, 0)).unwrap();
+        assert!(has_text(&got));
+        assert_eq!(lines(&File::read(&got).unwrap()).len(), theirs_n);
     }
 
     fn blank_page(me: &[u8; 16]) -> Vec<u8> {
