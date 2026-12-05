@@ -26,6 +26,7 @@ pub mod scene;
 pub mod sync;
 pub mod text;
 pub mod thumbs;
+pub mod toc;
 pub mod sync_report;
 pub mod template;
 pub mod ui;

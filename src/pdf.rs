@@ -64,6 +64,73 @@ pub fn pdfium() -> Result<&'static Pdfium> {
         .map_err(|e| anyhow!("{e}"))
 }
 
+/// PdfRenderer::chapters (FUN_140589cb0, in-process path) through the outline walker
+/// FUN_14071f050 and its callback FUN_140588140 (docs/traces/toc.md 2.6, 2.7): every
+/// bookmark in pre-order, document order, with its depth (0 at the top). Observed: the title is
+/// FPDFBookmark_GetTitle's UTF-16 bytes halved, less the terminator, floored at 0, through
+/// QString::fromUtf16 (lenient on lone surrogates, as String::from_utf16_lossy); the page is
+/// FPDFDest_GetDestPageIndex of FPDFBookmark_GetDest with no NULL check, so a bookmark without
+/// a destination is kept (page -1, inferred from pdfium); nothing is filtered or trimmed; href
+/// is empty. Not built: the out-of-process path (+0x1d8), whose IPC encoding was not traced.
+pub fn chapters(bytes: &[u8], password: Option<&str>) -> Result<Vec<crate::toc::Chapter>> {
+    let b = pdfium()?.bindings();
+    let mut out = Vec::new();
+    // SAFETY: the document is closed before returning; bookmark handles live as long as it.
+    unsafe {
+        let doc = {
+            let _guard = load_lock();
+            let doc = b.FPDF_LoadMemDocument(bytes, password);
+            if doc.is_null() {
+                return Err(match b.FPDF_GetLastError() {
+                    4 => anyhow!("incorrect password"),
+                    e => anyhow!("unknown error {e}"),
+                });
+            }
+            doc
+        };
+        // UX-FIX(FUN_14071f050): app walks /First and /Next with no visited set, so an outline
+        // with a loop may hang its worker (unverified: pdfium may break the loop itself); we
+        // skip a bookmark already reported, which leaves every outline without a loop
+        // unchanged. Nothing reaches the cloud or the tablet.
+        let mut seen = std::collections::HashSet::new();
+        let mut stack: Vec<(pdfium_render::prelude::FPDF_BOOKMARK, i32)> = Vec::new();
+        let mut node = std::ptr::null_mut();
+        let mut depth = -1;
+        loop {
+            if let Some((n, d)) = stack.pop() {
+                (node, depth) = (n, d);
+                if !seen.insert(node as usize) {
+                    if stack.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                let dest = b.FPDFBookmark_GetDest(doc, node);
+                let page = b.FPDFDest_GetDestPageIndex(doc, dest);
+                let n = b.FPDFBookmark_GetTitle(node, std::ptr::null_mut(), 0) as usize;
+                let mut buf = vec![0u16; n / 2];
+                if n > 0 {
+                    b.FPDFBookmark_GetTitle(node, buf.as_mut_ptr().cast(), (n & !1) as _);
+                }
+                buf.truncate((n / 2).saturating_sub(1));
+                out.push(crate::toc::Chapter { title: String::from_utf16_lossy(&buf), href: String::new(), page, level: depth });
+            }
+            let mut kids = Vec::new();
+            let mut k = b.FPDFBookmark_GetFirstChild(doc, node);
+            while !k.is_null() && !seen.contains(&(k as usize)) && !kids.contains(&k) {
+                kids.push(k);
+                k = b.FPDFBookmark_GetNextSibling(doc, k);
+            }
+            stack.extend(kids.into_iter().rev().map(|k| (k, depth + 1)));
+            if stack.is_empty() {
+                break;
+            }
+        }
+        b.FPDF_CloseDocument(doc);
+    }
+    Ok(out)
+}
+
 /// What PdfRenderer::initialize learns at import (docs/traces/import.md section 5).
 #[derive(Debug, PartialEq)]
 pub struct ImportInfo {
@@ -279,6 +346,47 @@ pub(crate) mod tests {
         let px = |x: u32, y: u32| &r.rgba[((y * r.width + x) * 4) as usize..][..4];
         assert_eq!(px(10, 190), [0, 0, 0, 255], "square drawn at the bottom left");
         assert_eq!(px(90, 10), [255, 255, 255, 255], "rest of the page white");
+    }
+
+    /// An outline of three bookmarks: "One" (page 2) with child "Kid" (no destination) and
+    /// "Two" (page 0, an empty title), plus a /Next loop back to "One".
+    pub(crate) fn outlined_pdf(looped: bool) -> Vec<u8> {
+        let next2 = if looped { "/Next 5 0 R" } else { "" };
+        let objs = [
+            "<</Type/Catalog/Pages 2 0 R/Outlines 4 0 R>>".to_owned(),
+            "<</Type/Pages/Kids[3 0 R 8 0 R 9 0 R]/Count 3>>".to_owned(),
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 200]>>".to_owned(),
+            "<</Type/Outlines/First 5 0 R/Last 6 0 R/Count 2>>".to_owned(),
+            "<</Title(One)/Parent 4 0 R/Next 6 0 R/First 7 0 R/Last 7 0 R/Count 1/Dest[9 0 R/Fit]>>".to_owned(),
+            format!("<</Title()/Parent 4 0 R/Prev 5 0 R/Dest[3 0 R/Fit]{next2}>>"),
+            "<</Title<FEFF004B00690064>/Parent 5 0 R>>".to_owned(),
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 200]>>".to_owned(),
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 200]>>".to_owned(),
+        ];
+        let mut b = b"%PDF-1.4\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(b.len());
+            b.extend(format!("{} 0 obj{o}endobj\n", i + 1).bytes());
+        }
+        let x = b.len();
+        b.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).bytes());
+        for o in offs {
+            b.extend(format!("{o:010} 00000 n \n").bytes());
+        }
+        b.extend(format!("trailer<</Root 1 0 R/Size {}>>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).bytes());
+        b
+    }
+
+    #[test]
+    fn bookmarks_come_out_in_pre_order_with_their_depth() {
+        pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        let ch = |t: &str, page, level| crate::toc::Chapter { title: t.into(), href: String::new(), page, level };
+        let want = vec![ch("One", 2, 0), ch("Kid", -1, 1), ch("", 0, 0)];
+        assert_eq!(chapters(&outlined_pdf(false), None).unwrap(), want);
+        // A loop ends instead of hanging; the list is the same.
+        assert_eq!(chapters(&outlined_pdf(true), None).unwrap(), want);
+        assert!(chapters(&square_pdf(), None).unwrap().is_empty());
     }
 
     #[test]
