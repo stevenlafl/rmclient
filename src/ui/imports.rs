@@ -71,13 +71,17 @@ impl Importer {
     /// `block` waits for the running job (tests).
     pub fn poll(&mut self, dir: &std::path::Path, now: f64, block: bool) -> Option<Drained> {
         if let Some((job, rx)) = &self.running {
-            let r = if block { rx.recv().ok() } else { rx.try_recv().ok() };
-            let r = match r {
-                Some(r) => Some(r),
-                // The thread died without an answer (a panic): a failure, as the app's
-                // QFuture with no result is (FUN_1404a0710 tests the result pointer).
-                None if block || matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) => Some(Err("the import thread ended".into())),
-                None => None,
+            // A thread that died without an answer (a panic) is a failure, as the app's
+            // QFuture with no result is (FUN_1404a0710 tests the result pointer).
+            let ended = || Err("the import thread ended".to_string());
+            let r = if block {
+                Some(rx.recv().unwrap_or_else(|_| ended()))
+            } else {
+                match rx.try_recv() {
+                    Ok(r) => Some(r),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => Some(ended()),
+                }
             };
             if let Some(r) = r {
                 let job = job.clone();
@@ -306,6 +310,21 @@ mod tests {
         assert_eq!(d.failed.iter().map(|f| f.0.file.file_name().unwrap().to_str().unwrap()).collect::<Vec<_>>(), ["x.txt", "y.txt"]);
         assert!(!q.busy());
         assert!(q.poll(&dir, 0.0, false).is_none());
+        // Polled once a frame, as the app does: every result arrives once, none is taken for
+        // a dead thread.
+        for f in ["p.txt", "q.txt", "r.txt"] {
+            q.enqueue(job(f), 0.0);
+        }
+        let start = std::time::Instant::now();
+        let d = loop {
+            if let Some(d) = q.poll(&dir, 0.0, false) {
+                break d;
+            }
+            assert!(start.elapsed().as_secs() < 30, "the queue drains");
+            std::thread::yield_now();
+        };
+        assert_eq!(d.failed.len(), 3);
+        assert!(d.failed.iter().all(|(_, e)| e.contains("Failed to import document")), "{:?}", d.failed);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

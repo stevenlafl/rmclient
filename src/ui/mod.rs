@@ -852,14 +852,17 @@ impl App {
     }
 
     /// DropManager.handleDropped for an external drop on the grid: importFromUrls into the
-    /// current folder, only when every file is supported (supportedFormat).
+    /// current folder, only when every file is supported (supportedFormat). In the Trash the
+    /// overlay passes no target (DocumentDropOverlay.qml onEntered, "Drops in Trash should
+    /// land in root"), so the files go to the root.
     fn take_drop(&mut self, ctx: &egui::Context) {
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_owned()).filter(|p| !p.as_os_str().is_empty()).collect());
-        if dropped.is_empty() || !self.logged_in || self.library.in_trash() {
+        if dropped.is_empty() || !self.logged_in {
             return;
         }
         if dropped.iter().all(|p| crate::library::edit::is_supported_format(p)) {
-            self.import(dropped);
+            let parent = if self.library.in_trash() { String::new() } else { self.library.dir.clone() };
+            self.import_into(dropped, parent);
         } else {
             log::info!("drop refused: unsupported file in {dropped:?}");
         }
@@ -869,10 +872,14 @@ impl App {
     /// and is skipped, each supported one goes to the import queue with no options (`source`
     /// "") into the current folder.
     fn import(&mut self, files: Vec<std::path::PathBuf>) {
+        let parent = self.library.dir.clone();
+        self.import_into(files, parent);
+    }
+
+    fn import_into(&mut self, files: Vec<std::path::PathBuf>, parent: String) {
         if !self.import_allowed() {
             return;
         }
-        let parent = self.library.dir.clone();
         for f in files {
             if !crate::library::edit::is_supported_format(&f) {
                 log::warn!("unsupported file type: {}", f.display());
@@ -4625,6 +4632,17 @@ mod tests {
         ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest())).textures_delta.clear();
         app.poll_imports(&ctx, 0.0, true);
         assert_eq!(app.entries.len(), before + 1);
+        // In the Trash a drop lands in the root (the overlay passes no target).
+        app.library.navigate_to(crate::library::TRASH_ID);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))),
+            dropped_files: vec![std::sync::Arc::new(Dropped(base.join("From bundle.rmdoc")))],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest())).textures_delta.clear();
+        app.poll_imports(&ctx, 0.0, true);
+        assert_eq!(app.entries.len(), before + 2);
+        assert!(app.entries.iter().filter(|e| e.name.starts_with("From bundle") && e.parent.is_empty()).count() >= 1, "into the root");
         std::fs::remove_dir_all(&base).ok();
     }
 
