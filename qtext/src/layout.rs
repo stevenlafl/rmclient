@@ -29,7 +29,7 @@ pub enum Unsupported {
     Font(fontdb::Unsupported),
     Shape(shape::Unsupported),
     Itemize(crate::itemize::Unsupported),
-    /// A tab, an inline object or a list item's checkbox marker, at this block.
+    /// A tab or an inline object this port does not lay out, at this block.
     Feature(usize, &'static str),
 }
 
@@ -86,6 +86,8 @@ pub struct ListMarker {
     pub text_width: i32,
     pub ascent: Fixed,
     pub items: Vec<crate::line::Item>,
+    /// QTextBlockFormat::marker(): 0 none, 1 unchecked, 2 checked (`<li class="checked">`).
+    pub checkbox: i32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1992,15 +1994,13 @@ fn list_marker(doc: &Document, index: usize, b: &Block, db: &mut FontDb) -> Resu
     if !(ls::UPPER_ROMAN..=ls::DISC).contains(&style) {
         return Ok(None);
     }
-    if b.format.int(prop::BLOCK_MARKER) != 0 {
-        return Err(Unsupported::Feature(index, "checkbox list marker"));
-    }
     let engine = db.block_font(doc, &b.char_format).map_err(Unsupported::Font)?;
     let e = db.engine(engine);
     let height = e.ascent().to_int() + e.descent().to_int();
     let line_spacing = e.leading().to_int() + height;
     let space = e.advance(e.glyph_index(0x20)).to_int();
-    let mut marker = ListMarker { style, height, line_spacing, space, text_width: 0, ascent: Fixed::ZERO, items: Vec::new() };
+    let checkbox = b.format.int(prop::BLOCK_MARKER);
+    let mut marker = ListMarker { style, height, line_spacing, space, text_width: 0, ascent: Fixed::ZERO, items: Vec::new(), checkbox };
     if style <= ls::DECIMAL {
         let object = b.format.int(prop::OBJECT_INDEX);
         let item = doc.blocks[..index].iter().filter(|o| o.format.has(prop::OBJECT_INDEX) && o.format.int(prop::OBJECT_INDEX) == object).count() as i32 + 1;

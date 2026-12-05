@@ -562,9 +562,10 @@ impl DocumentView {
     /// documentViewport.isLoading (DocumentViewport.qml:202-206): no page error, and the page
     /// not ready, the first tile set awaited, tiles pending outside a gesture, or the
     /// controller working. rmclient loads and draws a page within the frame, so only a page
-    /// whose draw is still pending counts.
+    /// whose draw is still pending counts, and a book whose renderer is initializing (its page
+    /// cannot be ready before).
     pub fn is_loading(&self) -> bool {
-        self.load_error.is_none() && self.tex.is_none() && self.loaded.is_some()
+        self.load_error.is_none() && ((self.tex.is_none() && self.loaded.is_some()) || self.initializing())
     }
 
     /// LoadingIndicator (DocumentView.qml:818-822): centred in the sheet, running while the

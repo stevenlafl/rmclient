@@ -2285,8 +2285,12 @@ impl App {
         // onLoadErrorChanged hides the sheet and main.qml shows unableToViewDialog, while the
         // Unconditional load behind it still runs, removes the marker and clears the error.
         // The next open then works. (Queue order of the two jobs inferred: same job type.)
+        // A load that would initialize an EPUB's renderer runs on the view's thread instead
+        // (DocumentView::open), and its error comes back through document_timers.
         let (ft, pw) = (e.file_type, password.as_deref());
-        if let Err(crate::docload::Failure::Error(t)) = crate::docload::ensure(&dir, id, ft, pw, crate::docload::LoadType::NotIfPreviouslyFailed) {
+        if !crate::docload::initializes(&dir, id, ft, crate::docload::LoadType::NotIfPreviouslyFailed)
+            && let Err(crate::docload::Failure::Error(t)) = crate::docload::ensure(&dir, id, ft, pw, crate::docload::LoadType::NotIfPreviouslyFailed)
+        {
             if let Err(e) = crate::docload::ensure(&dir, id, ft, pw, crate::docload::LoadType::Unconditional) {
                 log::debug!("renderer of {id}: {e:#}");
             }
@@ -3080,6 +3084,13 @@ impl App {
 
     /// The open document's store set timer and DocumentLockManager's upload timer.
     fn document_timers(&mut self, ctx: &egui::Context, now: f64) {
+        // The renderer's thread ended: a documentError from the first load hides the view and
+        // shows unableToViewDialog (DocumentView's onLoadErrorChanged, main.qml), as the open
+        // does when that load fails at once.
+        if let Some(Some(t)) = self.document.as_mut().and_then(|d| d.poll_init()) {
+            self.hide_document(ctx);
+            self.dialog = Some(Dialog::UnableToView(t));
+        }
         if self.document.as_ref().and_then(|d| d.stores_due).is_some_and(|t| now >= t) {
             let stored = self.flush_stores();
             self.stored_while_open(stored, now);
@@ -4046,6 +4057,10 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.release_document();
         self.release_children();
+        // The workers' destruction interrupts any renderer still initializing and waits for it.
+        if let Some(dir) = &self.library_dir {
+            crate::docload::shut_down(dir);
+        }
     }
 
     /// Runs before every pass and also while the main window is hidden.
@@ -6136,6 +6151,40 @@ mod tests {
         }
         assert_eq!(load_error(&dir, C), Some(LoadErrorType::Unspecified));
         assert!(!dir.join(format!("{C}.pdf.temp")).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A book whose renderer has to initialize opens at once and initializes on the view's
+    /// thread, loading meanwhile; when that first load fails, the view goes and
+    /// unableToViewDialog shows its error, as when the load fails before the view opens.
+    #[test]
+    fn a_book_initializes_off_the_ui_thread() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e4";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-initthread-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = serde_json::json!({"fileType": "epub", "formatVersion": 1, "pageCount": 1, "pages": ["p"], "redirectionPageMap": [0]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{D}.epub")), b"not a zip").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        assert!(crate::docload::initializes(&dir, D, crate::library::FileType::Ebook, crate::docload::LoadType::NotIfPreviouslyFailed));
+        app.open_document(&ctx, D, None);
+        assert!(app.document.is_some());
+        assert!(app.dialog.is_none());
+        let t0 = std::time::Instant::now();
+        while app.document.as_ref().is_some_and(|d| d.initializing()) {
+            assert!(app.document.as_ref().unwrap().is_loading());
+            assert!(t0.elapsed() < std::time::Duration::from_secs(30));
+            std::thread::yield_now();
+        }
+        app.document_timers(&ctx, 0.0);
+        assert!(app.document.is_none());
+        assert_eq!(app.dialog, Some(Dialog::UnableToView(crate::docload::LoadErrorType::Unspecified)));
+        assert!(!dir.join(format!("{D}.pdf.temp")).exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

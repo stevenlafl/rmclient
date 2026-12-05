@@ -227,9 +227,16 @@ pub fn rebuild(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>) -> Re
     rebuild_with(book, base_db, &mut |_| {})
 }
 
+/// rebuild with the context's abort flag (+0x110): tested before each spine item, after the
+/// progress signal, and the loop stops there (`break`, 0x1406eaa8b); the index holds the items
+/// laid out so far.
+pub fn rebuild_until(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, abort: &std::sync::atomic::AtomicBool) -> Result<Index> {
+    lay_out(book, base_db, true, &mut |_| {}, &|| abort.load(std::sync::atomic::Ordering::SeqCst))
+}
+
 /// rebuild, showing `observe` every spine item once it is laid out (or refused).
 pub fn rebuild_with(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, observe: &mut dyn FnMut(&Chapter)) -> Result<Index> {
-    lay_out(book, base_db, true, observe)
+    lay_out(book, base_db, true, observe, &|| false)
 }
 
 /// The layout a drawn page comes from (docs/traces/epub.md section 4): the worker's renderer
@@ -241,10 +248,10 @@ pub fn rebuild_with(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, 
 /// is what that layout would paginate to; the app keeps the import's, so drawing uses its page
 /// boundaries with this layout's content.
 pub fn display_with(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, observe: &mut dyn FnMut(&Chapter)) -> Result<Index> {
-    lay_out(book, base_db, false, observe)
+    lay_out(book, base_db, false, observe, &|| false)
 }
 
-fn lay_out(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, book_css: bool, observe: &mut dyn FnMut(&Chapter)) -> Result<Index> {
+fn lay_out(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, book_css: bool, observe: &mut dyn FnMut(&Chapter), abort: &dyn Fn() -> bool) -> Result<Index> {
     let settings = qtext::app::Settings {
         direction: language_direction(book.metadata.get("language").map_or("", String::as_str)),
         ..Default::default()
@@ -269,6 +276,9 @@ fn lay_out(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, book_css:
     };
     let (mut first_block, mut first_page) = (0, 0);
     for idref in &book.spine {
+        if abort() {
+            break;
+        }
         let href = book.manifest.get(idref).map(|i| i.href.clone()).unwrap_or_default();
         let Some(c) = chapter(book, &href, &settings, &styles, page, base_db, &mut db)? else { continue };
         let (doc, layout) = (c.doc, c.layout);
