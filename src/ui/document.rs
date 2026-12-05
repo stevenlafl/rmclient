@@ -90,6 +90,9 @@ pub struct DocumentView {
     centred: bool,
     loaded: Option<(usize, scene::Page)>,
     load_error: Option<String>,
+    /// The book's renderer initializing off the UI thread (open): the thread's result is the
+    /// first load's documentError, if any. Until it ends the page is not loaded.
+    init: Option<std::thread::JoinHandle<Option<crate::docload::LoadErrorType>>>,
     /// The Page::StatusCode a refused store left on each page (storeLinesForPageUnprotected
     /// FUN_140570230): its scene stays held, PageErrorOverlay shows over it, and the store set
     /// passes it by ("page {} not ready after update") until the page is loaded again.
@@ -185,9 +188,32 @@ impl DocumentView {
         // 0x140457d9b), loadDocument(Unconditional). It passes a crash marker and a recorded
         // load error, so opening is how the user gets a PotentiallyUnstable book back. A failed
         // initialize shows on the page (the viewer's page render meets it again).
-        if let Err(e) = crate::docload::ensure(dir, id, doc.file_type(), doc.password.as_deref(), crate::docload::LoadType::Unconditional) {
-            log::debug!("renderer of {id}: {e:#}");
-        }
+        // An EPUB whose renderer has to initialize (a rebuild when it has no index, seconds)
+        // does it on a thread, as the app's DocumentWorker runs every load: first the
+        // pageSelection's NotIfPreviouslyFailed load the open queued ahead (App::open_unlocked
+        // leaves it to this thread), whose documentError the thread returns, then this
+        // Unconditional one. Meanwhile the page is not loaded, so the viewport is loading
+        // (is_loading) and the LoadingIndicator runs, as documentViewport.isLoading shows it
+        // while the page is not ready (DocumentViewport.qml:202-206, DocumentView.qml:818-822).
+        let ft = doc.file_type();
+        let init = if crate::docload::initializes(dir, id, ft, crate::docload::LoadType::NotIfPreviouslyFailed) {
+            let (dir, id, password) = (dir.to_path_buf(), id.to_string(), doc.password.clone());
+            Some(std::thread::spawn(move || {
+                let first = match crate::docload::ensure(&dir, &id, ft, password.as_deref(), crate::docload::LoadType::NotIfPreviouslyFailed) {
+                    Err(crate::docload::Failure::Error(t)) => Some(t),
+                    _ => None,
+                };
+                if let Err(e) = crate::docload::ensure(&dir, &id, ft, password.as_deref(), crate::docload::LoadType::Unconditional) {
+                    log::debug!("renderer of {id}: {e:#}");
+                }
+                first
+            }))
+        } else {
+            if let Err(e) = crate::docload::ensure(dir, id, ft, doc.password.as_deref(), crate::docload::LoadType::Unconditional) {
+                log::debug!("renderer of {id}: {e:#}");
+            }
+            None
+        };
         let mut v = DocumentView {
             id: id.into(),
             name: name.into(),
@@ -206,6 +232,7 @@ impl DocumentView {
             centred: false,
             loaded: None,
             load_error: None,
+            init,
             page_status: Default::default(),
             user_id: String::new(),
             invalid_password: false,
@@ -376,7 +403,27 @@ impl DocumentView {
         self.centred = false;
     }
 
+    /// Whether the renderer is still initializing on its thread.
+    pub fn initializing(&self) -> bool {
+        self.init.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    /// The renderer's thread once it has ended: Some(the first load's documentError), once.
+    pub fn poll_init(&mut self) -> Option<Option<crate::docload::LoadErrorType>> {
+        if self.init.as_ref().is_none_or(|h| !h.is_finished()) {
+            return None;
+        }
+        let h = self.init.take()?;
+        self.loaded = None;
+        self.tex = None;
+        Some(h.join().unwrap_or(None))
+    }
+
     fn page(&mut self) -> Option<&scene::Page> {
+        if self.initializing() {
+            return None;
+        }
+        self.poll_init();
         if self.loaded.as_ref().is_none_or(|(i, _)| *i != self.current) {
             let (page, err) = self.doc.page(self.current);
             // A password failure is not a load error: the Document locks itself instead

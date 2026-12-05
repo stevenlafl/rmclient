@@ -11,7 +11,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use crate::library::FileType;
 
@@ -84,6 +85,10 @@ pub enum Failure {
     /// The PDF needs a password this load did not have: the renderer's invalidPassword flag
     /// skips the error report, so nothing is recorded (pdf-password.md 2).
     InvalidPassword,
+    /// The worker was interrupted while the renderer initialized (shut_down): the renderer's
+    /// cancel flag (+0xa8, tested at 0x140561113) skips the error report, so nothing is
+    /// recorded.
+    Interrupted,
 }
 
 impl std::fmt::Display for Failure {
@@ -92,6 +97,7 @@ impl std::fmt::Display for Failure {
             Failure::PreviouslyFailed => write!(f, "no document renderer: the document failed to load before"),
             Failure::Error(t) => write!(f, "no document renderer: load error {t:?}"),
             Failure::InvalidPassword => write!(f, "no document renderer: incorrect password"),
+            Failure::Interrupted => write!(f, "no document renderer: interrupted"),
         }
     }
 }
@@ -111,6 +117,45 @@ static PDF_READY: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::def
 /// The worker's lock around renderer construction ("failed to acquire lock during renderer
 /// construction"). One for the process, so no load ever sees another's marker.
 static ENSURE: Mutex<()> = Mutex::new(());
+
+/// The interruption flag of each EPUB renderer initialize running now, by `<dir>/<id>`, and
+/// the libraries shutting down. The flag is the worker's (DocumentWorker +0x4b0):
+/// createRenderer (FUN_140557c40) points the renderer's +0xa8 at it and initialize the
+/// context's +0x110, which rebuildIndex tests before each spine item. The worker raises it
+/// (FUN_1408e5db0, "Interruption of %s requested") when it is destroyed (FUN_1405500f0), when
+/// the Document drops it (FUN_14065f350: the Document's destructor, the library's purgeEntry
+/// and FUN_1404ca160) and on setEpubLayout; not when the view closes, so a rebuild goes on
+/// after the book is closed. rmclient raises it at shutdown only (shut_down).
+static RUNNING: LazyLock<(Mutex<(HashMap<PathBuf, Arc<AtomicBool>>, HashSet<PathBuf>)>, Condvar)> = LazyLock::new(Default::default);
+
+/// The app's workers interrupted as they are destroyed at shutdown: every running EPUB
+/// initialize stops at its next spine item and returns, so its crash marker goes (guard), and
+/// any that would start now is refused before it writes one. Returns once none runs. Kept per
+/// library so one process can hold several (the tests).
+pub fn shut_down(dir: &Path) {
+    let (lock, cv) = &*RUNNING;
+    let mut running = lock.lock().unwrap_or_else(|e| e.into_inner());
+    running.1.insert(dir.to_path_buf());
+    for (k, flag) in &running.0 {
+        if k.starts_with(dir) {
+            log::debug!("Interruption of {} requested", k.display());
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+    while running.0.keys().any(|k| k.starts_with(dir)) {
+        running = cv.wait(running).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Whether an `ensure` of this load would initialize an EPUB's renderer: the book has none
+/// yet, no `<id>.pdf`, and the load is not refused first (a recorded error or a crash marker on
+/// a NotIfPreviouslyFailed load). That is the one load that takes seconds (a rebuild).
+pub fn initializes(dir: &Path, id: &str, ft: FileType, load: LoadType) -> bool {
+    ft == FileType::Ebook
+        && !pdf_path(dir, id, "").is_file()
+        && !crate::epub::pages::has_renderer(dir, id)
+        && !(load == LoadType::NotIfPreviouslyFailed && (load_error(dir, id).is_some() || pdf_path(dir, id, ".temp").exists()))
+}
 
 fn key(dir: &Path, id: &str) -> PathBuf {
     dir.join(id)
@@ -183,8 +228,8 @@ pub fn guard<T>(dir: &Path, id: &str, load: LoadType, init: impl FnOnce() -> T) 
 ///   nothing recorded. Any other failure drops the renderer, sets the failed flag and emits
 ///   errorOccurred, then documentError (0x14056113d-0x140561232): MissingPdf (3) when the
 ///   fileType is "pdf" and `<id>.pdf` does not exist, else Unspecified (15). So
-///   NotIfPreviouslyFailed loads are refused until an Unconditional load succeeds. The
-///   renderer's cancel flag, which skips the report, is never set on this path in rmclient.
+///   NotIfPreviouslyFailed loads are refused until an Unconditional load succeeds. An EPUB
+///   initialize the worker's interruption stopped (shut_down) is not reported: Interrupted.
 pub fn ensure(dir: &Path, id: &str, ft: FileType, password: Option<&str>, load: LoadType) -> Result<(), Failure> {
     let epub = ft == FileType::Ebook;
     if !epub && ft != FileType::Pdf {
@@ -220,6 +265,7 @@ pub fn ensure(dir: &Path, id: &str, ft: FileType, password: Option<&str>, load: 
     if load == LoadType::NotIfPreviouslyFailed && load_error(dir, id).is_some() {
         return Err(Failure::PreviouslyFailed);
     }
+    let flag = Arc::new(AtomicBool::new(false));
     let init = || -> anyhow::Result<()> {
         if by_pdf {
             if epub {
@@ -232,11 +278,28 @@ pub fn ensure(dir: &Path, id: &str, ft: FileType, password: Option<&str>, load: 
             PDF_READY.lock().unwrap_or_else(|e| e.into_inner()).insert(key(dir, id));
             Ok(())
         } else {
-            crate::epub::pages::initialize(dir, id)
+            crate::epub::pages::initialize(dir, id, &flag)
         }
     };
+    // The EPUB renderer's interruption flag, registered before the guard writes its marker so
+    // a shutdown either waits for this initialize or refuses it first.
+    let (lock, cv) = &*RUNNING;
+    let k = key(dir, id);
+    let track = epub && !by_pdf;
+    if track {
+        let mut running = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if running.1.contains(dir) {
+            return Err(Failure::Interrupted);
+        }
+        running.0.insert(k.clone(), flag.clone());
+    }
     let r = if epub {
-        match guard(dir, id, load, init) {
+        let r = guard(dir, id, load, init);
+        if track {
+            lock.lock().unwrap_or_else(|e| e.into_inner()).0.remove(&k);
+            cv.notify_all();
+        }
+        match r {
             Err(t) => {
                 set_load_error(dir, id, Some(t));
                 return Err(Failure::Error(t));
@@ -252,6 +315,7 @@ pub fn ensure(dir: &Path, id: &str, ft: FileType, password: Option<&str>, load: 
             Ok(())
         }
         Err(e) if matches!(e.downcast_ref::<Failure>(), Some(Failure::InvalidPassword)) => Err(Failure::InvalidPassword),
+        Err(e) if matches!(e.downcast_ref::<Failure>(), Some(Failure::Interrupted)) => Err(Failure::Interrupted),
         Err(e) => {
             log::warn!("document renderer initialize failed for {id}: {e:#}");
             let t = if ft == FileType::Pdf && !pdf.exists() { LoadErrorType::MissingPdf } else { LoadErrorType::Unspecified };

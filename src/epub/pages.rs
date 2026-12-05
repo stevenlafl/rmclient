@@ -81,9 +81,9 @@ pub(crate) fn has_renderer(dir: &Path, id: &str) -> bool {
 }
 
 /// Makes document `id`'s EPubRenderer (initialize, slot 0x80). Called by docload::ensure only,
-/// inside the guard.
-pub(crate) fn initialize(dir: &Path, id: &str) -> Result<()> {
-    let r = Arc::new(Mutex::new(Renderer::initialize(dir, id)?));
+/// inside the guard, with the worker's interruption flag (docload's RUNNING).
+pub(crate) fn initialize(dir: &Path, id: &str, abort: &std::sync::atomic::AtomicBool) -> Result<()> {
+    let r = Arc::new(Mutex::new(Renderer::initialize(dir, id, abort)?));
     RENDERERS.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.join(id), r);
     Ok(())
 }
@@ -95,7 +95,7 @@ impl Renderer {
     /// the book's stylesheets and fonts, so its pages are drawn with them; one that reused the
     /// index draws without (epub.md section 4). A book that came through sync has no index
     /// (sync leaves `.epubindex` out), so its renderer rebuilds.
-    fn initialize(dir: &Path, id: &str) -> Result<Renderer> {
+    fn initialize(dir: &Path, id: &str, abort: &std::sync::atomic::AtomicBool) -> Result<Renderer> {
         let page = matcher::Page::DESKTOP;
         let bytes = std::fs::read(dir.join(format!("{id}.epub"))).with_context(|| format!("{id}.epub"))?;
         let book = book::Book::open(book::Archive::from_zip(&bytes)?).map_err(|e| anyhow!("The document was not loaded: {e}"))?;
@@ -110,14 +110,25 @@ impl Renderer {
             }
             Some(_) => {
                 log::debug!(" -> incompatible index..");
-                (rebuild::rebuild(&book, &*fonts.make)?, true)
+                (rebuild::rebuild_until(&book, &*fonts.make, abort)?, true)
             }
             None => {
                 log::debug!(" -> failed to load index, must be recreated..");
-                (rebuild::rebuild(&book, &*fonts.make)?, true)
+                (rebuild::rebuild_until(&book, &*fonts.make, abort)?, true)
             }
         };
-        crate::sync::write_atomic(&path, &index.write())?;
+        let aborted = abort.load(std::sync::atomic::Ordering::SeqCst);
+        // UX-FIX(FUN_14058eb90): the app writes the index before it tests the abort flag, so a
+        // rebuild interrupted part way leaves an index of the spine items laid out so far, which
+        // the next initialize reuses (its text settings match), and the book stays short; we do
+        // not write an index the interruption cut short.
+        if !(aborted && rebuilt) {
+            crate::sync::write_atomic(&path, &index.write())?;
+        }
+        if aborted {
+            log::debug!("Aborted during init!");
+            return Err(anyhow::Error::new(crate::docload::Failure::Interrupted));
+        }
         let ctx = rebuild::EpubContext::new(&book, fonts.boxed(), rebuilt)?;
         fonts.report(id, &book_name(&book, id));
         Ok(Renderer { book, index, ctx, loaded: None, fonts })
@@ -239,6 +250,40 @@ mod tests {
         assert!(r.families.iter().any(|(f, font)| f == &["Courier New"] && font == "Liberation Mono"), "{r:?}");
         assert_eq!(r.glyphs.get(&0x2713).map(String::as_str), Some("DejaVu Sans"));
         assert!(!fonts.windows_fonts);
+    }
+
+    /// An img whose src is a `data:` URL is drawn from loadResource's bytes (FUN_140713cc0, the
+    /// base64 after `;base64,`), here a 2 x 2 red PNG that FUN_140710b40 sizes to 315.278 x
+    /// 157.639 (100 x 50 times 227/72), eleven to a page. Skipped without the app's fonts.
+    #[test]
+    fn a_data_url_image_is_drawn() {
+        use base64::Engine;
+        let Some(qrc) = crate::text::resources_dir() else { return };
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let src = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png));
+        let b = book(&format!("<p><img src=\"{src}\" width=\"100\" height=\"50\"/></p>"));
+        let fonts = Fonts::new(qrc, None);
+        let mut ctx = rebuild::EpubContext::new(&b, fonts.boxed(), false).unwrap();
+        let d = ctx.fragment(&b, "a.xhtml").unwrap().unwrap();
+        let images = |name: &str| rebuild::chapter_image(&b, "a.xhtml", name, &d.svgs);
+        let pm = draw::page(&d.doc, &d.layout, &ctx.db, 0, &images).unwrap();
+        let red = pm.pixels().iter().filter(|p| p.red() == 255 && p.green() == 0 && p.blue() == 0).count();
+        assert_eq!(red, 11 * 315 * 158);
+    }
+
+    /// rebuildIndex stops at the first spine item it finds the abort flag set on, so an index
+    /// rebuilt under an interruption holds only what came before. Skipped without the app's
+    /// fonts.
+    #[test]
+    fn an_interrupted_rebuild_stops_before_the_next_spine_item() {
+        let Some(qrc) = crate::text::resources_dir() else { return };
+        let b = book("<p>Text.</p>");
+        let fonts = Fonts::new(qrc, None);
+        let set = std::sync::atomic::AtomicBool::new(true);
+        assert!(rebuild::rebuild_until(&b, &*fonts.make, &set).unwrap().fragments.is_empty());
+        let clear = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(rebuild::rebuild_until(&b, &*fonts.make, &clear).unwrap().fragments.len(), 1);
     }
 
     /// (c) With the Windows fonts folder (scripts/windows-fonts.sh) the embedded fonts change
