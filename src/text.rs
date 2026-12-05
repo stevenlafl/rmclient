@@ -1003,9 +1003,10 @@ impl Doc {
 
 impl Doc {
     /// Each block's first unit, paragraph format and block rect top-left in scene units:
-    /// FUN_140939f10 translates the layout's blockBoundingRect by the text origin, and the
-    /// rect's top-left is the block layout's position (documentMargin, the first line's top),
-    /// the R the list markers are painted from (prims).
+    /// FUN_140939f10 translates the layout's blockBoundingRect by the text origin. Inferred
+    /// (from Qt's QTextDocumentLayout, not the decompile): that rect's top-left is the block
+    /// layout's position (documentMargin, the first line's top), the R the list markers are
+    /// painted from (prims).
     pub fn block_origins(&self, lay: &Layout) -> Vec<(usize, Option<Para>, (f64, f64))> {
         let (x0, y0) = self.origin();
         lay.blocks
