@@ -7457,7 +7457,8 @@ mod tests {
                 egui::Shape::Rect(r) if r.fill == egui::Color32::BLACK => Some(r.rect.intersect(cs.clip_rect)),
                 _ => None,
             })
-            .filter(|r| r.width() > 0.0 && r.height() > 0.0)
+            // Caret-thin only: the format bar's inverted buttons are black-filled too.
+            .filter(|r| r.width() > 0.0 && r.width() < 8.0 && r.height() > 0.0)
             .collect()
     }
 
