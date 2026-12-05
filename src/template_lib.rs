@@ -64,7 +64,7 @@ pub struct Library {
     pub entries: Vec<Entry>,
     /// Templates +0x70: custom template id to its document.
     customs: HashMap<String, CustomDoc>,
-    /// Library entries addCustomTemplate has already seen (it runs once per library insert).
+    /// TemplateType entries in the last library load (to find the ones that are gone).
     seen: HashSet<String>,
 }
 
@@ -176,11 +176,20 @@ impl Library {
         utf16_cmp(&a.name, &b.name).is_lt()
     }
 
-    /// The insert position: the upper bound of the binary search appendTemplate and
-    /// addCustomTemplate run.
+    /// The insert position: the lower bound of the binary search appendTemplate and
+    /// addCustomTemplate run (it moves right while the comparator puts the middle entry first).
     fn insert_sorted(&mut self, e: Entry) {
-        let i = self.entries.partition_point(|x| !self.before(&e, x));
+        let i = self.entries.partition_point(|x| self.before(x, &e));
         self.entries.insert(i, e);
+    }
+
+    /// std::sort FUN_1406b60c0 under the comparator. The app's introsort is not stable; this
+    /// is, which differs only for entries the comparator holds equal (same name, landscape
+    /// and filename, which the replace rule keeps out).
+    fn resort(&mut self) {
+        let mut v = std::mem::take(&mut self.entries);
+        v.sort_by(|a, b| if self.before(a, b) { std::cmp::Ordering::Less } else if self.before(b, a) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal });
+        self.entries = v;
     }
 
     /// appendTemplate FUN_1406c3550(json, path): false when refused.
@@ -216,8 +225,12 @@ impl Library {
             }
         }
         match hit {
-            // Overwritten in place; the vector is not re-sorted.
-            Some(i) => self.entries[i] = e,
+            // Overwritten in place, then the vector is sorted again (FUN_1406b60c0, call
+            // at 0x1406c3894), since the new name may sort elsewhere.
+            Some(i) => {
+                self.entries[i] = e;
+                self.resort();
+            }
             None => self.insert_sorted(e),
         }
         true
@@ -380,10 +393,17 @@ impl Library {
         for id in ids {
             let e = now[id];
             let (new, hidden) = (metadata_new(dir, id), e.parent == "trash");
-            if self.seen.insert(id.to_owned()) {
-                self.add_custom(dir, id, e.last_modified, new, hidden);
-            } else if self.customs.contains_key(id) {
+            self.seen.insert(id.to_owned());
+            // The app runs addCustomTemplate once, when the library inserts the entry
+            // (FUN_1404d36b0, from Metadata::postload FUN_1404d3a60 and the insert slot at
+            // 0x1404d4566), after its files are in place. rmclient reads the library from disk,
+            // possibly mid-sync, so an entry whose template did not load is tried again at the
+            // next load (inferred equivalent; it logs "Template properties are invalid" each
+            // time until its `.template` is valid).
+            if self.customs.contains_key(id) {
                 self.update_custom(id, new, hidden);
+            } else {
+                self.add_custom(dir, id, e.last_modified, new, hidden);
             }
         }
     }
@@ -434,11 +454,8 @@ impl Library {
             }
         }
         if changed {
-            // FUN_1406b60c0 after a change: the vector is re-sorted (inferred: the call takes
-            // the vector and the map, as the sort does).
-            let mut v = std::mem::take(&mut self.entries);
-            v.sort_by(|a, b| if self.before(a, b) { std::cmp::Ordering::Less } else if self.before(b, a) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal });
-            self.entries = v;
+            // std::sort FUN_1406b60c0 after a change, as in appendTemplate.
+            self.resort();
         }
     }
 
@@ -728,6 +745,21 @@ mod tests {
         std::fs::write(custom2.join("a.zip"), template_zip(r#"{"name":"T Lines","iconCode":"z","categories":["X"],"landscape":true}"#, false)).unwrap();
         let l = Library::new(Some(qrc(&d)), custom2, import2);
         assert_eq!(l.entries.iter().filter(|e| e.filename == "T Lines").count(), 2);
+        // The replaced entry takes the zip's name and is sorted again: "Zed" was last, its
+        // replacement "A Zed" comes right after Blank.
+        let q = d.join("q2");
+        std::fs::create_dir_all(&q).unwrap();
+        std::fs::write(q.join("templates.json"), br#"{"templates": [
+            {"name": "Blank", "filename": "Blank", "iconCode": "b", "categories": ["X"]},
+            {"name": "Lines", "filename": "T Lines", "iconCode": "a", "categories": ["X"]},
+            {"name": "Zed", "filename": "A Zed", "iconCode": "c", "categories": ["X"]}
+        ]}"#).unwrap();
+        let (custom3, import3) = (d.join("v/custom"), d.join("v/import"));
+        std::fs::create_dir_all(&custom3).unwrap();
+        std::fs::write(custom3.join("a.zip"), template_zip(r#"{"name":"A Zed","iconCode":"z","categories":["X"]}"#, false)).unwrap();
+        let l = Library::new(Some(q), custom3, import3);
+        let got: Vec<&str> = l.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(got, ["Blank", "A Zed", "Lines"]);
     }
 
     #[test]
@@ -773,10 +805,10 @@ mod tests {
         let r = l.resolve("aaaa:p").unwrap();
         assert_eq!(r, Resolved { landscape: false, source: Source::Custom { id: "aaaa".into(), file: lib.join("aaaa.template") } });
         assert!(l.resolve("aaaa:l").is_none() && l.resolve("cccc:p").is_none());
-        // An entry seen once is not tried again, even once its template is valid.
-        std::fs::write(lib.join("cccc.template"), TPL).unwrap();
+        // An entry whose template did not load is tried again at the next load.
+        std::fs::write(lib.join("cccc.template"), TPL.replace("Ruled", "Later")).unwrap();
         l.sync_custom(&lib, &[a.clone(), b.clone(), c.clone()]);
-        assert!(l.resolve("cccc:p").is_none());
+        assert!(l.resolve("cccc:p").is_some());
         // Gone from the library: removed.
         l.sync_custom(&lib, &[a]);
         assert!(l.resolve("bbbb:p").is_none() && l.resolve("aaaa:p").is_some());
