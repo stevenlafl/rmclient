@@ -161,7 +161,7 @@ fn restore_runs_the_tatsu_family_sequence_and_waits_for_restart() {
     let uuu = r.uuu.to_string_lossy().into_owned();
     let (ok, out) = r.run(&["--trace-json", "--delay", "0", "--uuu", &uuu, "restore"], "bootloader_b");
     assert!(ok, "{out}");
-    let data = r.tmp.join("reMarkable/data");
+    let data = r.tmp.join("reMarkable").join("data");
     let n = "remarkable-production-image-3.28.0.172-chiappa-public";
     let (img, imx, s) = (data.join(format!("{n}.ext4.verity.gz")), data.join(format!("{n}-imx-boot")), data.join("uuu-scripts"));
     let (fb, rootfs) = (s.join("flash-imxbootx-fb.uuu"), s.join("flash-rootfs.uuu"));
@@ -229,7 +229,7 @@ fn reset_downloads_the_disk_image_and_a_failed_step_stops_the_run() {
     assert_eq!(calls.len(), 4, "{calls:?}");
     assert!(calls[3].contains("-bmap -b") && calls[3].contains(".wic.zst/* -raw2sparse"));
     let n = "remarkable-production-image-3.28.0.172-chiappa-public";
-    let bmap = r.tmp.join(format!("reMarkable/data/{n}.wic.bmap"));
+    let bmap = r.tmp.join("reMarkable").join("data").join(format!("{n}.wic.bmap"));
     assert!(out.contains(&format!("bmap-download, Ok({bmap:?})\n")), "{out}");
     assert!(json_lines(&out).iter().any(|e| e["level"] == "ERROR"));
     assert!(!out.contains("Device has restarted"));
@@ -248,7 +248,7 @@ fn a_failed_block_map_is_printed_and_dropped() {
     let uuu = r.uuu.to_string_lossy().into_owned();
     let (ok, out) = r.run(&["--trace-json", "--delay", "0", "--uuu", &uuu, "reset"], "flash-all-sdps");
     assert!(!ok, "{out}");
-    let data = r.tmp.join("reMarkable/data");
+    let data = r.tmp.join("reMarkable").join("data");
     let print = out.find("bmap-download, Err(Stream)\n").expect(&out);
     let last = out.find(&format!("Downloaded: 5 bytes to {}", data.join(format!("{n}.wic.bmap")).display())).expect(&out);
     let boot = out.find(&format!("Downloaded: 4 bytes to {}", data.join(format!("{n}-imx-boot")).display())).expect(&out);
@@ -306,7 +306,7 @@ fn discovery_refuses_what_is_not_one_device_in_boot_rom_mode() {
     let (ok, out) = r.run(&["artifacts", "--clear"], "");
     let lines: Vec<&str> = out.lines().collect();
     assert!(ok && lines.len() == 2 && lines[0].starts_with("Artifacts dir: ") && lines[1] == "Removed 2 things.", "{out}");
-    assert_eq!(std::fs::read_dir(r.tmp.join("reMarkable/data")).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(r.tmp.join("reMarkable").join("data")).unwrap().count(), 0);
     let (_, out) = r.run(&["check-version"], "");
     assert!(out.contains("Latest release: \tVersion { major: 1, minor: 14, patch: 2 }\n\t\tthis version has changes based on a version older than the latest release"), "{out}");
 }
@@ -397,8 +397,11 @@ fn uuu_comes_from_the_exes_own_version() {
     let (_, out, err) = r.run_full(&["--delay", "0", "restore"], "");
     if cfg!(windows) {
         // The fake is a batch file, which Windows will not start as uuu.exe; that it was
-        // fetched and started shows in the failure to start it (ERROR_BAD_EXE_FORMAT).
-        assert!(err.contains("Flash(IO(") && err.contains("code: 193"), "{err}\n{out}");
+        // fetched and started shows in the failure to start it, with the error Windows gives
+        // for that file (193 or 216, by Windows version).
+        let fetched = r.tmp.join("reMarkable").join("data").join("uuu.exe");
+        let code = std::process::Command::new(&fetched).spawn().unwrap_err().raw_os_error().unwrap();
+        assert!(err.contains("Flash(IO(") && err.contains(&format!("code: {code}")), "{err}\n{out}");
     } else {
         assert!(!r.calls().is_empty(), "the fetched uuu ran: {out}");
     }
@@ -422,7 +425,7 @@ fn download_failures_print_the_exes_variant() {
     assert!(!ok && err == "Error: Download(Stream)\n", "{err}");
     // The progress task still prints its final line once the sender is dropped, with the total,
     // after the ERROR event (as observed under Wine).
-    let last = format!("\rDownloaded: 7 bytes to {}", r.tmp.join("reMarkable/data").join(format!("{n}.ext4.verity.gz")).display());
+    let last = format!("\rDownloaded: 7 bytes to {}", r.tmp.join("reMarkable").join("data").join(format!("{n}.ext4.verity.gz")).display());
     let after = |out: &str, last: &str| out.find("Dowload module error").is_some_and(|e| out.find(last).is_some_and(|l| l > e));
     assert!(after(&out, &last), "{out}");
 
@@ -434,7 +437,7 @@ fn download_failures_print_the_exes_variant() {
     std::fs::remove_file(obj(".ext4.verity.gz.mode")).unwrap();
 
     // A folder where the target goes: creating the file fails, Io.
-    let target = r.tmp.join("reMarkable/data").join(format!("{n}-imx-boot"));
+    let target = r.tmp.join("reMarkable").join("data").join(format!("{n}-imx-boot"));
     std::fs::create_dir_all(&target).unwrap();
     let (ok, out, err) = r.run_full(&args, "");
     assert!(!ok && err == format!("Error: Download(Io({}))\n", os_error(std::fs::File::create(&target))), "{err}");
