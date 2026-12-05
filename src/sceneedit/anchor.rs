@@ -229,9 +229,17 @@ impl PageScene {
     }
 
     /// Each node's parent by its latest move (layers::parents).
-    pub(super) fn parents_now(&self) -> std::collections::HashMap<Id, Id> {
+    pub(crate) fn parents_now(&self) -> std::collections::HashMap<Id, Id> {
         let f = lines::File { version_field: *b"6          ", blocks: self.rest.clone(), leftovers: Vec::new(), truncated_tail: Vec::new() };
         crate::layers::parents(&f)
+    }
+
+    /// A tree node's anchor and its own threshold (+0x190).
+    pub(crate) fn node_anchor(&self, node: Id) -> Option<(crate::scene::Anchor, Option<f32>)> {
+        self.rest.iter().find_map(|b| match &b.body {
+            BlockBody::TreeNode(n) if n.id == Some(node) => crate::scene::anchor_of(n).map(|a| (a, node_threshold(n))),
+            _ => None,
+        })
     }
 
     /// The leaves under group node `node` drawn at `off` (ItemIterator FUN_140a32750: groups
@@ -275,17 +283,19 @@ impl PageScene {
         let mut out = Vec::new();
         for grp in groups {
             let items: Vec<Node> = grp.items.iter().map(|&i| requests[i].clone()).collect();
-            out.extend(self.anchor(items, layer, t, steps));
+            out.extend(self.anchor(items, layer, false, t, steps));
         }
         out
     }
 
-    /// FUN_14096ca70(manager, cluster, layer, mode 0): mode 2 (Vertical, threshold) when an
-    /// item is over 178.74 both ways; else bidirectional with threshold 0 when an item meets
-    /// the text's lines (FUN_1409741d0). Pending blank lines below the text are never held
-    /// here (inferred: rmclient's text mode commits them as it ends).
-    fn anchor(&mut self, items: Vec<Node>, layer: Id, t: &Text, steps: &mut Vec<Step>) -> Vec<Selected> {
-        let big = items.iter().filter_map(super::item_rect).any(|r| r.2 > BIG && r.3 > BIG);
+    /// FUN_14096ca70(manager, cluster, layer, mode, 0): `vertical` is mode 2 (the text-mode
+    /// picture paste, FUN_140951040); mode 0 (`vertical` false) becomes 2 when an item is over
+    /// 178.74 both ways. Mode 2 anchors Vertical with the manager's threshold (bl 0 at
+    /// 0x14096cd23); otherwise bidirectional with threshold 0 when an item meets the text's
+    /// lines (FUN_1409741d0). The items need not be in the layer: they are requests, added to
+    /// the group FUN_140977bf0 picks.
+    pub(super) fn anchor(&mut self, items: Vec<Node>, layer: Id, vertical: bool, t: &Text, steps: &mut Vec<Step>) -> Vec<Selected> {
+        let big = vertical || items.iter().filter_map(super::item_rect).any(|r| r.2 > BIG && r.3 > BIG);
         let bl = !big && items.iter().any(|n| text_hit(t, n));
         let threshold = if bl { 0.0 } else { f64::from(THRESHOLD) };
         let (ov_items, ov_groups, rest) = self.overlaps(layer, &items, threshold, bl, t);

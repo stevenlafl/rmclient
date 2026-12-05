@@ -1762,7 +1762,7 @@ impl DocumentView {
         self.reclaim_text();
         let Some(ed) = self.editor() else { return false };
         let Some(layer) = ed.scene.current_layer() else { return false };
-        let Some((acts, add, cursor)) = ed.scene.insert_image_in_text(layer, &p, pos) else {
+        let Some(crate::sceneedit::TextImage { acts, steps, cursor, .. }) = ed.scene.insert_image_in_text(layer, &p, pos) else {
             self.text_editor();
             return false;
         };
@@ -1770,7 +1770,9 @@ impl DocumentView {
         for a in acts {
             ed.stack.push(Box::new(crate::sceneedit::TextEdit::new(a)), &mut ed.scene);
         }
-        ed.stack.push(Box::new(add), &mut ed.scene);
+        for a in steps {
+            ed.stack.push(a, &mut ed.scene);
+        }
         ed.stack.fold(m);
         self.stored();
         out.push(Out::PageEdited(self.current));
