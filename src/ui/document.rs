@@ -1,7 +1,8 @@
 //! The document view: DocumentView.qml and DocumentViewport.qml (docs/app/main.md 10.1, 10.2),
-//! drawing pages with crate::scene. This slice shows pages and moves between them; text mode,
-//! the selection tool, layers, search, conversion, the page overview and ChildWindows are not
-//! built (ISSUES.md, Document view).
+//! drawing pages with crate::scene. This slice shows pages, moves between them and has the
+//! selection tool (ui::selection, docs/traces/selection.md) with the page's undo stack
+//! (crate::undo); text mode, layers, search and ChildWindows are not built (ISSUES.md,
+//! Document view).
 
 use crate::ink::{Canvas, Xform};
 use crate::scene;
@@ -29,6 +30,21 @@ pub enum Out {
     Convert,
     /// newPageButton: actions.createNewAction.trigger() (DocumentView.qml:725-735).
     AddPage,
+    /// One of the selection's contextual buttons: the action it triggers (onCut, onCopy,
+    /// onConvert, onDeleteSelection, DocumentViewport.qml 1295-1298).
+    Act(super::actions::A),
+}
+
+/// The current page's scene held for editing, with its action stack (scene +0x368). One per
+/// page view: goToPageId destroys the SceneController, and with no other cache token the
+/// Scene and its history go with it (inferred, docs/traces/selection.md 4).
+struct Editor {
+    page: String,
+    /// The bytes it was loaded from or last wrote, to notice another writer (a sync's merge,
+    /// a conversion) replacing the page.
+    bytes: Vec<u8>,
+    scene: crate::sceneedit::PageScene,
+    stack: crate::undo::Stack<crate::sceneedit::PageScene>,
 }
 
 pub struct DocumentView {
@@ -70,6 +86,29 @@ pub struct DocumentView {
     viewport: Rect,
     /// The PageOverview sheet while it is visible.
     pub overview: Option<super::overview::PageOverview>,
+    /// DocumentView.selectionMode.
+    pub selection_mode: bool,
+    /// selectionMouse and the SceneSelectionHandler.
+    pub tool: super::selection::Tool,
+    editor: Option<Editor>,
+    /// This computer's author UUID (setAuthor on the page's scene).
+    pub author: [u8; 16],
+    /// Pages whose scene an edit changed since the shell last asked (the stack's changed()
+    /// signal, onModifiedPageId), by page id.
+    edited: Vec<String>,
+    /// The view mapping as of the last frame.
+    view: Option<super::selection::View>,
+    /// Per page, a hash of the page file the held scene already contains (the file an edit
+    /// started from, or the one a store wrote), so only a file a sync replaced is read into a
+    /// held page (the app's dirty mark).
+    pub file_base: std::collections::HashMap<String, u64>,
+}
+
+pub fn file_hash(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish()
 }
 
 impl DocumentView {
@@ -110,6 +149,13 @@ impl DocumentView {
             bottom_bar: 0.0,
             viewport: Rect::NOTHING,
             overview: None,
+            selection_mode: false,
+            tool: Default::default(),
+            editor: None,
+            author: [0; 16],
+            edited: Vec::new(),
+            view: None,
+            file_base: Default::default(),
         };
         // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
         // then not a page and setLastOpenedPage clamps on close.
@@ -122,6 +168,8 @@ impl DocumentView {
     /// The page list again after a page edit, with `current` as the current page; the
     /// loaded scene and texture are dropped so the page is drawn from disk.
     pub fn reload(&mut self, current: usize) {
+        // The held scene and its history stay while the page and its bytes do (editor()).
+        self.end_item_selection();
         let password = self.doc.password.take();
         let mut pending = std::mem::take(&mut self.doc.pending);
         self.doc = scene::Doc::open(&self.doc.dir.clone(), &self.id);
@@ -145,6 +193,7 @@ impl DocumentView {
     /// held for the next store. Inferred: that the current page keeps its index
     /// (docs/traces/document-open.md 6).
     pub fn sync_updated(&mut self, pages: &[String]) {
+        self.end_item_selection();
         for p in pages {
             self.read_file_into_held(p);
         }
@@ -163,6 +212,9 @@ impl DocumentView {
     pub fn read_file_into_held(&mut self, page: &str) -> bool {
         let Some(held) = self.doc.pending.get(page) else { return false };
         let Ok(file) = std::fs::read(self.doc.dir.join(&self.id).join(format!("{page}.rm"))) else { return false };
+        if self.file_base.get(page) == Some(&file_hash(&file)) {
+            return false;
+        }
         match crate::lines::merge::read_into(held, &file) {
             Ok(merged) => {
                 log::info!("clearDirtyAndUpdateIfNeeded - Dirty doc: {} page: {page}: reloaded lines with success", self.id);
@@ -187,6 +239,10 @@ impl DocumentView {
         if n >= self.doc.pages.len() || n == self.current {
             return;
         }
+        // The page change ends the selection (onUpdatingChanged) and drops the page's scene
+        // and its history.
+        self.end_item_selection();
+        self.editor = None;
         // goToPageId builds a fresh scene view; the scale factor and centre stay.
         self.current = n;
         self.label_until = now + PAGE_LABEL_MS;
@@ -266,7 +322,16 @@ impl DocumentView {
         self.input(ui, &resp, view, scale, now, &mut out);
         let scale = vs * self.scale_factor;
         self.clamp(view, scale, r);
+        self.view = Some(super::selection::View { rect: view, center: self.center, scale });
         self.paint(ui, view, scale);
+        // The selection tool button shows only with canEditDocuments.
+        if self.selection_mode && !can_edit {
+            self.selection_mode = false;
+            self.end_item_selection();
+        }
+        if self.selection_mode {
+            self.selection_frame(ui, &resp, &mut out, can_edit);
+        }
         if let Some(e) = self.load_error.clone() {
             self.error_overlay(ui, view, &e);
         }
@@ -357,7 +422,8 @@ impl DocumentView {
             let b = Rect::from_min_size(Pos2::new(x - 40.0, r.min.y + 4.0), Vec2::new(40.0, 40.0));
             x -= 44.0;
             let resp = ui.interact(b, ui.scope_id().with(("doc-btn", tip)), Sense::click()).on_hover_text(tip);
-            if resp.hovered() {
+            // selectionToolButton's "selected" state.
+            if resp.hovered() || (tip == "Selection tool" && self.selection_mode) {
                 ui.painter().rect_filled(b, 4.0, pal().toolbar_gray);
             }
             ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), pal().ink);
@@ -366,6 +432,14 @@ impl DocumentView {
                     "Page overview" => Out::Overview,
                     "Convert to text" => Out::Convert,
                     "Add page" => Out::AddPage,
+                    "Selection tool" => {
+                        // selectionMode = !selectionMode; off ends the selection.
+                        self.selection_mode = !self.selection_mode;
+                        if !self.selection_mode {
+                            self.end_item_selection();
+                        }
+                        continue;
+                    }
                     _ => Out::NotBuilt(tip),
                 });
             }
@@ -411,7 +485,8 @@ impl DocumentView {
                 }
             }
         }
-        if resp.dragged() {
+        // mainMouse is disabled in selection mode; selectionMouse takes the drags.
+        if resp.dragged() && !self.selection_mode {
             let d = resp.drag_delta();
             self.center.0 -= d.x as f64 / scale;
             self.center.1 -= d.y as f64 / scale;
@@ -427,18 +502,34 @@ impl DocumentView {
         if pgdn {
             self.center.1 += h;
         }
-        // Up/Down scroll 25 px (50 x scale).
-        if up {
-            self.center.1 -= 25.0 / scale;
-        }
-        if down {
-            self.center.1 += 25.0 / scale;
-        }
-        if left && self.current > 0 {
-            self.go_to_page(self.current - 1, now);
-        }
-        if right {
-            self.go_to_page(self.current + 1, now);
+        // Up/Down scroll 25 px (50 x scale); with a selection shown the arrows move it by
+        // that much instead (moveSelectedItems, DocumentViewport.qml 1401-1425).
+        let step = 50.0 * 0.5;
+        if self.selection_mode && let Some(h) = self.tool.handler.as_mut() {
+            let (dx, dy) = match (up, down, left, right) {
+                (true, _, _, _) => (0.0, -step),
+                (_, true, _, _) => (0.0, step),
+                (_, _, true, _) => (-step, 0.0),
+                (_, _, _, true) => (step, 0.0),
+                _ => (0.0, 0.0),
+            };
+            if (dx, dy) != (0.0, 0.0) {
+                h.move_by(dx, dy);
+                self.refresh_preview();
+            }
+        } else {
+            if up {
+                self.center.1 -= 25.0 / scale;
+            }
+            if down {
+                self.center.1 += 25.0 / scale;
+            }
+            if left && self.current > 0 {
+                self.go_to_page(self.current - 1, now);
+            }
+            if right {
+                self.go_to_page(self.current + 1, now);
+            }
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             out.push(Out::Close);
@@ -530,5 +621,298 @@ impl DocumentView {
         if wide {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((self.label_until - now).max(0.0)));
         }
+    }
+}
+
+/// The selection tool and the undo stack (docs/traces/selection.md).
+impl DocumentView {
+    /// The current page's bytes as the worker would load them: held in memory, else the file,
+    /// else a new page's blank scene (APPROX: loadLines on a missing file builds the scene the
+    /// app's initPage makes; rmclient takes its blank page with one layer).
+    fn page_bytes(&self, pid: &str) -> Vec<u8> {
+        if let Some(b) = self.doc.pending.get(pid) {
+            return b.clone();
+        }
+        std::fs::read(self.doc.dir.join(&self.id).join(format!("{pid}.rm")))
+            .unwrap_or_else(|_| crate::pageedit::blank_page_sized(&self.author, "Layer 1", crate::pageedit::DEFAULT_PAPER))
+    }
+
+    /// The current page's editable scene, loaded (or loaded again when another writer replaced
+    /// the page, which drops its history) on first use.
+    fn editor(&mut self) -> Option<&mut Editor> {
+        let pid = self.doc.pages.get(self.current)?.0.clone();
+        let bytes = self.page_bytes(&pid);
+        if self.editor.as_ref().is_none_or(|e| e.page != pid || e.bytes != bytes) {
+            if let Ok(file) = std::fs::read(self.doc.dir.join(&self.id).join(format!("{pid}.rm"))) {
+                self.file_base.insert(pid.clone(), file_hash(&file));
+            }
+            match crate::sceneedit::PageScene::load(&bytes, &self.author) {
+                Ok(scene) => self.editor = Some(Editor { page: pid, bytes, scene, stack: crate::undo::Stack::new() }),
+                Err(e) => {
+                    // A legacy page is edited after its migration, which rmclient does not
+                    // write back (lines_legacy).
+                    log::warn!("page {pid} cannot be edited: {e:#}");
+                    self.editor = None;
+                }
+            }
+        }
+        self.editor.as_mut()
+    }
+
+    /// The stack's changed(): the edited scene is held for the store set and drawn again.
+    fn stored(&mut self) {
+        let Some(e) = self.editor.as_mut() else { return };
+        let bytes = e.scene.write();
+        e.bytes = bytes.clone();
+        let pid = e.page.clone();
+        self.doc.pending.insert(pid.clone(), bytes);
+        if !self.edited.contains(&pid) {
+            self.edited.push(pid);
+        }
+        self.loaded = None;
+        self.tex = None;
+    }
+
+    /// The pages edited since last asked, as indexes (onModifiedPageId).
+    pub fn take_edited(&mut self) -> Vec<usize> {
+        let ids = std::mem::take(&mut self.edited);
+        ids.iter().filter_map(|id| self.doc.pages.iter().position(|(p, _)| p == id)).collect()
+    }
+
+    pub fn selection_visible(&self) -> bool {
+        self.tool.handler.is_some()
+    }
+
+    /// SceneController.undoAvailable / redoAvailable for the current page.
+    pub fn undo_available(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.stack.undo_available() && self.doc.pages.get(self.current).is_some_and(|(p, _)| *p == e.page))
+    }
+
+    pub fn redo_available(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.stack.redo_available() && self.doc.pages.get(self.current).is_some_and(|(p, _)| *p == e.page))
+    }
+
+    /// undoAvailableChanged: the availability when it changed since last asked.
+    pub fn take_undo_changed(&mut self) -> Option<bool> {
+        self.editor.as_mut().and_then(|e| e.stack.take_changed()).map(|(u, _)| u)
+    }
+
+    /// selectionMouse's frame and what it asks for.
+    fn selection_frame(&mut self, ui: &mut egui::Ui, resp: &egui::Response, out: &mut Vec<Out>, can_edit: bool) {
+        let Some(v) = self.view else { return };
+        let note = self.note_page();
+        for o in self.tool.ui(ui, resp, &v, note, can_edit) {
+            use super::selection::Out as S;
+            match o {
+                S::SelectRect { rect, toggle } => self.add_selection_rect(rect, toggle),
+                // endItemSelection, then selectImageAtPoint (not built: rmclient keeps image
+                // items raw, so there is no image to select).
+                S::ClickOutside => self.end_item_selection(),
+                S::Pending => self.refresh_preview(),
+                S::Cut => out.push(Out::Act(super::actions::A::Cut)),
+                S::Copy => out.push(Out::Act(super::actions::A::Copy)),
+                S::Convert => out.push(Out::Act(super::actions::A::ConvertSelectionToText)),
+                S::Delete => out.push(Out::Act(super::actions::A::DeleteSelection)),
+            }
+        }
+    }
+
+    /// addSelectionRect(rect, InitalSelection or ToggleSelection) on the current layer, then
+    /// areaSelected: a valid rect opens the handler, an empty one ends the selection.
+    pub(super) fn add_selection_rect(&mut self, rect: (i64, i64, i64, i64), toggle: bool) {
+        // A pending edit is committed first, so the toggle sees the moved items.
+        self.apply_pending();
+        let prev = self.tool.handler.as_ref().map(|h| h.sel.clone()).unwrap_or_default();
+        let Some(e) = self.editor() else { return };
+        let Some(layer) = e.scene.current_layer() else { return };
+        let sel = e.scene.select_area(layer, rect, toggle, if toggle { &prev } else { &[] });
+        self.open_selection(sel, false);
+    }
+
+    /// onAreaSelected: SceneSelectionHandler.open with the selection's rect, or
+    /// endItemSelection for an empty one ("invalid selection").
+    fn open_selection(&mut self, sel: Vec<crate::sceneedit::Selected>, from_paste: bool) {
+        let rect = self.editor.as_ref().and_then(|e| e.scene.bounds(&sel)).filter(|r| r.2 > 0.0 && r.3 > 0.0);
+        match rect {
+            Some(rect) if !sel.is_empty() => {
+                log::debug!("selected {} items", sel.iter().map(|s| s.ids.len()).sum::<usize>());
+                self.tool.handler = Some(super::selection::Handler {
+                    sel,
+                    rect,
+                    pending: super::selection::IDENTITY,
+                    from_paste,
+                    // SelectionAnalyzer: any item of type 3 (rmclient selects lines only).
+                    contains_stroke: true,
+                });
+            }
+            _ => {
+                log::info!("invalid selection, area=[0x0], selection-tool={}", if self.selection_mode { "yes" } else { "no" });
+                self.tool.handler = None;
+            }
+        }
+    }
+
+    /// applyPendingEdit (FUN_1409b48a0): a moved, scaled or rotated selection is written to
+    /// the scene as one undo step, and the handler keeps the new copies selected.
+    fn apply_pending(&mut self) {
+        let Some(h) = self.tool.handler.clone() else { return };
+        if h.pending == super::selection::IDENTITY {
+            return;
+        }
+        let Some(e) = self.editor() else { return };
+        let Some((action, sel)) = e.scene.commit_transform(&h.sel, h.pending) else { return };
+        // After a paste, the paste and its first commit are one step (FUN_1408f3920 merging
+        // into a SceneMacroAction).
+        if h.from_paste {
+            e.stack.push_and_merge(Box::new(action), &mut e.scene);
+        } else {
+            e.stack.push(Box::new(action), &mut e.scene);
+        }
+        let rect = e.scene.bounds(&sel).unwrap_or(h.rect);
+        self.tool.handler = Some(super::selection::Handler { sel, rect, pending: super::selection::IDENTITY, from_paste: false, ..h });
+        self.stored();
+    }
+
+    /// endItemSelection (DocumentViewport.qml 832-837): applyPendingEdit, then close.
+    pub fn end_item_selection(&mut self) {
+        if self.tool.handler.is_some() {
+            self.apply_pending();
+            self.tool.handler = None;
+            self.loaded = None;
+            self.tex = None;
+        }
+    }
+
+    /// The selection preview: the page drawn with the selected items under the pending edit.
+    fn refresh_preview(&mut self) {
+        let Some(h) = self.tool.handler.clone() else { return };
+        self.loaded = None;
+        self.tex = None;
+        if h.pending == super::selection::IDENTITY {
+            return;
+        }
+        let Some(e) = self.editor.as_ref() else { return };
+        let mut copy = e.scene.clone();
+        let pid = e.page.clone();
+        for s in &h.sel {
+            if let Some(seq) = copy.seqs.get_mut(&s.parent) {
+                for n in seq.iter_mut().filter(|n| s.ids.contains(&n.id)) {
+                    if let Some(crate::lines::Sub { v: crate::lines::ItemValue::Line(l), .. }) = &mut n.value {
+                        crate::sceneedit::transform_line(l, h.pending);
+                    }
+                }
+            }
+        }
+        let Ok(f) = copy.file() else { return };
+        let mut sc = scene::Scene::from_file(&f);
+        sc.images.dir = Some(crate::images::resource_dir(&self.doc.dir, &self.id, &pid));
+        if self.page().is_some()
+            && let Some((_, p)) = self.loaded.as_mut()
+        {
+            p.scene = Some(sc);
+        }
+    }
+
+    /// Undo (DocumentViewport.qml 524-533): with a selection shown, endItemSelection first,
+    /// then the stack's undo. Inferred: SceneController::undo returns early while its "has
+    /// items to edit" flag is still set (FUN_140449f00), which a queued clear may leave set
+    /// at that moment, so the app can drop that Ctrl+Z; rmclient always undoes.
+    pub fn undo(&mut self) {
+        if self.selection_mode {
+            self.end_item_selection();
+        }
+        let Some(e) = self.editor() else { return };
+        if e.stack.undo(&mut e.scene) {
+            self.stored();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        let Some(e) = self.editor() else { return };
+        if e.stack.redo(&mut e.scene) {
+            self.stored();
+        }
+    }
+
+    /// deleteSelectedItems(currentLayer), then endItemSelection.
+    pub fn delete_selection(&mut self) {
+        let Some(h) = self.tool.handler.take() else { return };
+        if let Some(e) = self.editor()
+            && let Some(action) = e.scene.delete_selected(&h.sel)
+        {
+            e.stack.push(Box::new(action), &mut e.scene);
+            self.stored();
+        }
+        self.loaded = None;
+        self.tex = None;
+    }
+
+    /// SceneView.defaultScale: the view's fit zoom (handwriting-selection.md 1.3; APPROX, taken
+    /// as viewportScale).
+    pub fn default_scale(&mut self) -> f64 {
+        let size = self.viewport.size();
+        if size.x <= 0.0 { 1.0 } else { self.viewport_scale(size) }
+    }
+
+    /// cloneSelectedItems(currentLayer, defaultScale): the selection's copies, scaled by
+    /// defaultScale and then put through the pending edit (handwriting-selection.md 1.3).
+    pub fn clone_selection(&mut self) -> Vec<crate::sceneedit::Node> {
+        let s = self.default_scale();
+        let Some(h) = self.tool.handler.clone() else { return Vec::new() };
+        let Some(e) = self.editor() else { return Vec::new() };
+        let mut items = e.scene.clone_selected(&h.sel, 1.0);
+        let m = super::selection::then(&[s, 0.0, 0.0, s, 0.0, 0.0], &h.pending);
+        if !(crate::sceneedit::fuzzy_one(s) && h.pending == super::selection::IDENTITY) {
+            for it in &mut items {
+                if let Some(crate::lines::Sub { v: crate::lines::ItemValue::Line(l), .. }) = &mut it.value {
+                    crate::sceneedit::transform_line(l, m);
+                }
+            }
+        }
+        items
+    }
+
+    /// pasteLines (DocumentViewport.qml 693-724): the selection ends, selection mode turns on,
+    /// and the items go in centred on the pointer (getSelectionPastePos keeps them on the
+    /// page) or on the view's centre, at 1 / defaultScale (and narrower when wider than the
+    /// page), selected.
+    pub fn paste_items(&mut self, items: &[crate::sceneedit::Node], pointer: Option<Pos2>) {
+        self.end_item_selection();
+        if items.is_empty() {
+            return;
+        }
+        self.selection_mode = true;
+        let Some(v) = self.view else { return };
+        let bounds = self.page().map(|p| p.rect()).unwrap_or((-702.0, 0.0, 1404.0, 1872.0));
+        let mid = v.to_scene(v.rect.center());
+        let mut pos = match pointer.filter(|p| v.rect.contains(*p)) {
+            Some(p) => crate::sceneedit::paste_pos(items, bounds, v.to_scene(p), false),
+            None => mid,
+        };
+        let mut scale = 1.0 / self.default_scale();
+        let w = crate::sceneedit::items_rect(items).map_or(0.0, |r| r.2);
+        if w > bounds.2 {
+            scale *= bounds.2 / w;
+            pos.0 = mid.0;
+        }
+        let Some(e) = self.editor() else { return };
+        let Some(layer) = e.scene.current_layer() else { return };
+        let Some((action, sel)) = e.scene.paste(layer, items, scale, pos) else { return };
+        e.stack.push(Box::new(action), &mut e.scene);
+        self.stored();
+        self.open_selection(sel, true);
+    }
+
+    /// The strokes a selection conversion sends (startSelectionToolJob with the clones): the
+    /// page job's line filter over cloneSelectedItems' copies (handwriting-selection.md 1.2).
+    pub fn selection_strokes(&mut self) -> Vec<crate::hwc::Stroke> {
+        let items = self.clone_selection();
+        items
+            .iter()
+            .filter_map(|n| match n.value.as_ref().map(|v| &v.v) {
+                Some(crate::lines::ItemValue::Line(l)) => crate::hwc::line_stroke(l),
+                _ => None,
+            })
+            .collect()
     }
 }

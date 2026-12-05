@@ -37,6 +37,10 @@ pub struct HwcBar {
     pub new_page: Option<usize>,
     /// The finished text's icon (finishedModel.textBlock.icon, qrc:/ark/icons/hwc).
     icon: Option<Option<egui::TextureHandle>>,
+    /// hwcSelection (DocumentView.qml 917-970) rather than hwcFullPage: the selection job.
+    pub selection: bool,
+    /// hwcFullPage.doneAndUndoStackCleared.
+    pub undo_cleared: bool,
 }
 
 /// HandwritingLanguageModel.languageWithRegion (FUN_140399e40): nine codes have a region name,
@@ -76,7 +80,7 @@ const ICON: u32 = 24;
 
 impl HwcBar {
     pub fn new(doc: &str, pages: Vec<usize>, lang: &str, tasks: usize, now: f64) -> HwcBar {
-        HwcBar { doc: doc.into(), pages, lang: lang.into(), tasks, started: now, state: State::Processing, finished_at: None, new_page: None, icon: None }
+        HwcBar { doc: doc.into(), pages, lang: lang.into(), tasks, started: now, state: State::Processing, finished_at: None, new_page: None, icon: None, selection: false, undo_cleared: false }
     }
 
     pub fn finish(&mut self, state: State, now: f64) {
@@ -107,14 +111,16 @@ impl HwcBar {
         let fg = pal().light;
         let (text, button) = match self.state {
             State::Processing => (format!("Converting to text ({})", language_with_region(&self.lang)), "Cancel"),
+            State::Done(_) if self.selection => ("Converted text was pasted".to_string(), "Undo"),
             State::Done(_) => ("Converted text added as new page".to_string(), "Undo"),
             State::Error(e) => (error_message(e).to_string(), "Close"),
         };
         let mut tx = r.min.x + 24.0;
         if matches!(self.state, State::Done(_)) {
             let fgc = fg.to_array();
+            let selection = self.selection;
             let icon = self.icon.get_or_insert_with(|| {
-                let pm = crate::images::ark_icon("hwc", ICON, fgc)?;
+                let pm = crate::images::ark_icon(if selection { "paste" } else { "hwc" }, ICON, fgc)?;
                 let img = egui::ColorImage::from_rgba_premultiplied([ICON as usize, ICON as usize], pm.data());
                 Some(ui.ctx().load_texture("hwc-icon", img, egui::TextureOptions::LINEAR))
             });
