@@ -1152,7 +1152,7 @@ mod tests {
     #[test]
     fn a_new_scene_is_stored_as_the_traced_page() {
         let a = [0x11u8; 16];
-        for (paper, mode) in [(DEFAULT_PAPER, 1), (DEFAULT_PAPER, 0), (DEFAULT_PAPER, 2), ((954.0, 1696.0), 1)] {
+        for (paper, mode) in [(DEFAULT_PAPER, 1), (DEFAULT_PAPER, 0), (DEFAULT_PAPER, 2), ((954.0, 1696.0), 1), ((954.0 * (227.0 / 264.0), 1696.0 * (227.0 / 264.0)), 1)] {
             let held = blank_scene_layout(&a, "Layer 1", paper, mode);
             let stored = crate::lines::store::store_bytes(&held).unwrap();
             assert_eq!(stored, blank_page_layout(&a, "Layer 1", paper, mode), "{paper:?} {mode}");
@@ -1372,13 +1372,15 @@ mod tests {
         let mut b = [0u8; 16];
         b.copy_from_slice(&hex::decode(w).unwrap());
         let tablet = (f64::from_le_bytes(b[..8].try_into().unwrap()), f64::from_le_bytes(b[8..].try_into().unwrap()));
-        assert_eq!(tablet, (954.0 * 227.0 / 264.0, 1696.0 * 227.0 / 264.0));
+        assert_eq!(tablet, (954.0 * (227.0 / 264.0), 1696.0 * (227.0 / 264.0)));
         std::fs::write(t.0.join("D").join("C.rm"), blank_page_sized(&[0x22; 16], "Layer 1", tablet)).unwrap();
         let a = add(&lib, "D", 3, 2, &Held::new()).unwrap();
         let hx = hex::encode(&a.bytes);
         assert!(hx.contains(&format!("5c08000000{}{}", hex::encode(820u32.to_le_bytes()), hex::encode(1458u32.to_le_bytes()))), "field 5 rounded");
         assert!(hx.contains(&format!("7c10000000{w}")), "field 7");
         assert!(hx.contains(&format!("8c01180000001f000e2c10000000{w}")), "field 8, stamped at 0:14");
+        let stored = hex::encode(crate::lines::store::store_bytes(&a.bytes).unwrap());
+        assert!(stored.contains(&format!("7c10000000{w}")) && stored.contains(&format!("8c01180000001f000e2c10000000{w}")), "the store keeps the doubles");
         let page = Open::new(&lib, "D").unwrap().edit.live()[3].to_string();
         let held: Held = [(page, a.bytes.clone())].into();
         let next = add(&lib, "D", 4, 3, &held).unwrap();

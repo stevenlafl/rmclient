@@ -5775,7 +5775,7 @@ mod tests {
         // bytes of a real page), unrounded as doAddPage copies it.
         const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d5";
         let move_paper = (f64::from_le_bytes(*b"\x74\xd1\x45\x17\x5d\xa2\x89\x40"), f64::from_le_bytes(*b"\xd9\x64\x93\x4d\x36\xc9\x96\x40"));
-        assert_eq!(move_paper, (954.0 * 227.0 / 264.0, 1696.0 * 227.0 / 264.0));
+        assert_eq!(move_paper, (954.0 * (227.0 / 264.0), 1696.0 * (227.0 / 264.0)));
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let (_, rx) = std::sync::mpsc::channel();
         let ctx = egui::Context::default();
