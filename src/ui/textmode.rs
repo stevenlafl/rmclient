@@ -456,7 +456,7 @@ impl TextMode {
     fn tab(&mut self, back: bool, units: &[u16], now: f64) -> Edit {
         let Some(ed) = self.ed.as_mut() else { return Edit::None };
         let (a, b) = (self.cursor.min(self.anchor), self.cursor.max(self.anchor));
-        if ed.indents(self.cursor) {
+        if ed.indents_selection(self.cursor, a, b) {
             let r = if back { ed.unindent(a, b) } else { ed.indent(a, b) };
             return self.one(r, now);
         }
@@ -1129,6 +1129,79 @@ mod tests {
         assert_eq!((text(&t), style(&t)), ("T\t\nx".to_string(), ParagraphStyle::PARAGRAPH));
         t.key(Key::Backspace, 0.0);
         assert_eq!(text(&t), "T\tx");
+    }
+
+    /// Tab on a list item that starts with tabs folds them into the indent: tabs - 1, the tabs
+    /// removed in the same action (FUN_140a452d0, FUN_1408b6510); one undo restores both.
+    #[test]
+    fn tab_folds_leading_tabs() {
+        let mut t = on();
+        typed(&mut t, "T\n[] x");
+        t.cursor = 2;
+        t.anchor = 2;
+        t.type_text("\t\t", 0.0);
+        assert_eq!(text(&t), "T\n\t\tx");
+        t.pushed.clear();
+        t.key(Key::Tab { back: false }, 0.0);
+        assert_eq!(text(&t), "T\nx");
+        assert_eq!(style(&t), ParagraphStyle { kind: 3, props: 0x011 });
+        assert!(matches!(&t.pushed[..], [Push::Fold(v)] if matches!(&v[..], [Action::Group(g)] if matches!(&g[..], [Action::Remove { .. }, Action::Paragraph { .. }]))));
+        let mut s = crate::undo::Stack::new();
+        let steps = std::mem::take(&mut t.pushed);
+        let mut ed = t.ed.take().unwrap();
+        replay(&mut s, &mut ed, steps);
+        s.undo(&mut ed);
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "T\n\t\tx");
+        assert_eq!(ed.paragraphs()[1].1, ParagraphStyle::CHECKBOX);
+        s.redo(&mut ed);
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "T\nx");
+    }
+
+    /// A list style set over a paragraph that starts with tabs folds them too
+    /// (FUN_140a451a0); a list over a list with IndentHandling 0 keeps its indent instead.
+    #[test]
+    fn list_style_folds_leading_tabs() {
+        let mut t = on();
+        typed(&mut t, "T\n\t\t\tx");
+        t.key(Key::SetStyle(ParagraphStyle::BULLET), 0.0);
+        assert_eq!(text(&t), "T\nx");
+        assert_eq!(style(&t), ParagraphStyle { kind: 3, props: 2 });
+    }
+
+    /// Tab over a selection from a block start through its last non-space character indents
+    /// a kind 2 paragraph (FUN_140955000); Shift+Tab on a Paragraph at indent 0 then takes one
+    /// leading tab.
+    #[test]
+    fn tab_with_a_selection_indents_paragraphs() {
+        let sub = |t: &mut TextMode| t.key(Key::SetStyle(ParagraphStyle::SUBHEADING), 0.0);
+        let mut t = on();
+        typed(&mut t, "T\nabc  ");
+        sub(&mut t);
+        t.anchor = 2;
+        t.cursor = 5;
+        t.key(Key::Tab { back: false }, 0.0);
+        assert_eq!(text(&t), "T\nabc  ");
+        assert_eq!(style(&t), ParagraphStyle { kind: 2, props: 0x103 });
+        // Short of the last non-space character it types a tab over the selection.
+        let mut t = on();
+        typed(&mut t, "T\nabc");
+        sub(&mut t);
+        t.anchor = 2;
+        t.cursor = 4;
+        t.key(Key::Tab { back: false }, 0.0);
+        assert_eq!(text(&t), "T\n\tc");
+        // A Paragraph (from Backspace at a checkbox's start) that starts with a tab.
+        let mut t = on();
+        typed(&mut t, "T\n[] \tab");
+        t.cursor = 2;
+        t.anchor = 2;
+        t.key(Key::Backspace, 0.0);
+        assert_eq!(style(&t), ParagraphStyle::PARAGRAPH);
+        t.anchor = 2;
+        t.cursor = 5;
+        t.key(Key::Tab { back: true }, 0.0);
+        assert_eq!(text(&t), "T\nab");
+        assert_eq!(style(&t), ParagraphStyle::PARAGRAPH);
     }
 
     /// Typing over a selection replaces it, as one undo step, with the cursor after the text;

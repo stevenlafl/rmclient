@@ -586,6 +586,14 @@ impl ParagraphStyle {
         }
     }
 
+    /// FUN_1408b6230: the indent set to `n`, at most 2 for a list (props bits 0-3) and 3
+    /// otherwise (bits 8-11).
+    pub fn with_indent(self, n: u32) -> ParagraphStyle {
+        let n = n.min(if self.is_list() { 2 } else { 3 });
+        let shift = if self.is_list() { 0 } else { 8 };
+        ParagraphStyle { kind: self.kind, props: (self.props & !(0xf << shift)) | n << shift }
+    }
+
     /// FUN_1408b5690: both lists of the same list kind.
     fn same_list(self, other: ParagraphStyle) -> bool {
         self.is_list() && other.is_list() && self.list_kind() == other.list_kind()
@@ -878,39 +886,64 @@ impl Editor {
         (cur, ts)
     }
 
-    /// SceneTextParagraphFormatAction over the paragraphs [a, b] touches: init keeps the
-    /// paragraphs whose style differs (with IndentHandling 0, a list over a list keeps the old
-    /// indent), redo ticks and writes each. None when nothing differs (init fails).
+    /// SceneTextParagraphFormatAction over the paragraphs [a, b] touches (style function
+    /// FUN_140a451a0): a list style over a list keeps the old indent with IndentHandling 0;
+    /// otherwise a list style folds the paragraph's leading tabs, which go, into indent
+    /// tabs - 1 (FUN_1408b6510, clamped). Other styles are set as they are.
     fn paragraph_action(&mut self, a: usize, b: usize, style: ParagraphStyle, keep_indent: bool) -> Option<Action> {
-        self.paragraph_action_with(a, b, |old| {
-            let mut new = style;
-            if keep_indent && old.is_list() && new.is_list() {
-                new.props = (new.props & !0xf) | old.indent();
+        self.paragraph_action_with(a, b, |old, tabs| {
+            if !style.is_list() {
+                return (style, 0);
             }
-            new
+            if keep_indent && old.is_list() {
+                return (style.with_indent(old.indent()), 0);
+            }
+            if tabs > 0 {
+                return (style.with_indent(tabs as u32 - 1), tabs);
+            }
+            (style, 0)
         })
     }
 
-    /// The paragraph action with each paragraph's new style computed from its own old one.
-    fn paragraph_action_with(&mut self, a: usize, b: usize, f: impl Fn(ParagraphStyle) -> ParagraphStyle) -> Option<Action> {
+    /// The tab characters a paragraph starts with (FUN_140a44e70).
+    fn leading_tabs(&self, units: &[u16], p: usize) -> usize {
+        units[p..].iter().take_while(|&&u| u == u16::from(b'\t')).count()
+    }
+
+    /// The paragraph action's init (FUN_140a456c0) and first redo (FUN_140a47630): `f` gives
+    /// each paragraph's style from its old one and its leading tab count, and how many of
+    /// those tabs go. Init keeps the paragraphs whose style differs ("style already set"
+    /// otherwise) and a SceneTextRemoveAction per tab removal, made last paragraph first; it
+    /// fails (None) when there is neither. Redo runs the removals in that order, then ticks and
+    /// writes each style; undo (a Group's reverse) restores the styles, then the tabs.
+    fn paragraph_action_with(&mut self, a: usize, b: usize, f: impl Fn(ParagraphStyle, usize) -> (ParagraphStyle, usize)) -> Option<Action> {
+        let units = self.units();
         let mut changes = Vec::new();
+        let mut tabs = Vec::new();
         for p in self.paragraph_starts(a, b) {
             let key = self.para_key(p);
             let old = self.style_of(key);
-            let new = f(old);
+            let (new, n) = f(old, self.leading_tabs(&units, p));
+            if n > 0 {
+                tabs.push((p, n));
+            }
             if old != new {
                 changes.push((key, new));
             }
         }
-        if changes.is_empty() {
+        if changes.is_empty() && tabs.is_empty() {
             return None;
         }
-        let mut out = Vec::new();
-        for (key, new) in changes {
-            let (old, ts) = self.set_style(key, new);
-            out.push((key, old, new, ts));
+        let mut acts: Vec<Action> = tabs.iter().rev().filter_map(|&(p, n)| self.remove(p, p + n)).collect();
+        if !changes.is_empty() {
+            let mut out = Vec::new();
+            for (key, new) in changes {
+                let (old, ts) = self.set_style(key, new);
+                out.push((key, old, new, ts));
+            }
+            acts.push(Action::Paragraph { changes: out });
         }
-        Some(Action::Paragraph { changes: out })
+        if acts.len() == 1 { acts.pop() } else { Some(Action::Group(acts)) }
     }
 
     /// cycleParagraphStyle (FUN_14043ca20): on a list of the same list kind the indent cycles
@@ -1221,18 +1254,35 @@ impl Editor {
         self.paragraph_action(a, b, style, false)
     }
 
-    /// Whether Tab indents (FUN_140955000 via FUN_1408b5f90): a list, or a text style with an
-    /// indent. APPROX: the selection case (a selection from a paragraph start to its last
-    /// non-space character also indents) is not built.
+    /// FUN_1408b5f90, the first test of FUN_140955000: a list, or a text style with an indent.
     pub fn indents(&self, pos: usize) -> bool {
         let s = self.paragraph_style_at(pos);
         s.is_list() || (s.kind == 2 && (s.props >> 8) & 0xf > 0)
     }
 
-    /// SceneTextParagraphIndentAction's style (FUN_140a452d0): indent + 1, at most 2 for a list
-    /// and 3 otherwise; or indent - 1, and a paragraph already at indent 0 becomes Paragraph
-    /// (FUN_1408b5aa0). Its write is inferred to be the paragraph action's (one tick and the
-    /// map entry). The leading tabs it folds into the indent are not built.
+    /// FUN_140955000 in full: indents(cursor), or a kind 2 paragraph at the cursor with a
+    /// selection [lo, hi) that starts its block (FUN_140932790) and reaches that block's last
+    /// non-space character (FUN_14093a450, QChar::isSpace from the end).
+    pub fn indents_selection(&self, cursor: usize, lo: usize, hi: usize) -> bool {
+        if self.indents(cursor) {
+            return true;
+        }
+        if self.paragraph_style_at(cursor).kind != 2 || lo == hi {
+            return false;
+        }
+        let units = self.units();
+        let start = units[..lo].iter().rposition(|&u| u == u16::from(b'\n')).map_or(0, |i| i + 1);
+        if start != lo {
+            return false;
+        }
+        let end = units[lo..].iter().position(|&u| u == u16::from(b'\n')).map_or(units.len(), |i| lo + i);
+        let text = &units[lo..end];
+        let kept = text.len() - text.iter().rev().take_while(|&&u| char::from_u32(u32::from(u)).is_some_and(char::is_whitespace)).count();
+        lo + kept <= hi
+    }
+
+    /// FUN_1408b5c00 and FUN_1408b5aa0: indent + 1, at most 2 for a list and 3 otherwise; or
+    /// indent - 1, and a paragraph already at indent 0 becomes Paragraph.
     fn indented(s: ParagraphStyle, up: bool) -> ParagraphStyle {
         let (shift, max) = if s.is_list() { (0, 2) } else { (8, 3) };
         let cur = (s.props >> shift) & 0xf;
@@ -1247,14 +1297,29 @@ impl Editor {
     }
 
     /// indentParagraph on the paragraphs [a, b] touches, each from its own style
-    /// (SceneTextParagraphIndentAction's per-paragraph FUN_140a452d0).
+    /// (SceneTextParagraphIndentAction, style function FUN_140a452d0): a style that takes an
+    /// indent (kind 2 or a list, FUN_1408b5e00) goes one level in, or, with leading tabs, to
+    /// indent tabs - 1 with the tabs removed (FUN_1408b6510); others stay.
     pub fn indent(&mut self, a: usize, b: usize) -> Option<Action> {
-        self.paragraph_action_with(a, b, |s| Self::indented(s, true))
+        self.paragraph_action_with(a, b, |s, tabs| {
+            if !(s.kind == 2 || s.is_list()) {
+                return (s, 0);
+            }
+            let up = Self::indented(s, true);
+            if tabs > 0 { (up.with_indent(tabs as u32 - 1), tabs) } else { (up, 0) }
+        })
     }
 
-    /// unindentParagraph.
+    /// unindentParagraph: one level out (FUN_1408b5aa0); when that leaves the style as it was
+    /// and the paragraph starts with a tab, that one tab goes (FUN_140a40900).
     pub fn unindent(&mut self, a: usize, b: usize) -> Option<Action> {
-        self.paragraph_action_with(a, b, |s| Self::indented(s, false))
+        self.paragraph_action_with(a, b, |s, tabs| {
+            if !(s.kind == 2 || s.is_list()) {
+                return (s, 0);
+            }
+            let down = Self::indented(s, false);
+            (down, usize::from(down == s && tabs > 0))
+        })
     }
 
     /// FUN_1408b5aa0 for Enter in an empty list item: one level out, or Paragraph at 0.
@@ -2246,7 +2311,11 @@ impl Editor {
         self.on_inserted(pos, 1);
         log::debug!("Adding inline image {key} at idx {pos}");
         self.cursor_hint = Some(pos + 1);
-        Some(Action::InlineImage { pos, id, key: key.to_owned() })
+        // Inferred: the checkbox manager's pushes from this insert join it in one entry (no key
+        // handler stages this action), so none is left over for the next edit.
+        let mut acts = Vec::new();
+        self.stage(&mut acts, Some(Action::InlineImage { pos, id, key: key.to_owned() }));
+        if acts.len() == 1 { acts.pop() } else { Some(Action::Group(acts)) }
     }
 
     /// FUN_140aba250, a range format's undo and later redo: the markers it added are deleted
@@ -2833,6 +2902,17 @@ mod tests {
         assert_eq!(clipboard_html(&[p(ParagraphStyle::TITLE, "T")]), "<html><meta charset=\"utf-8\" /><h1 style=\" font-weight:300;\">T</h1></html>");
         let checked = ParagraphStyle { kind: 3, props: 0x111 };
         assert_eq!(clipboard_html(&[p(checked, "x")]), "<html><meta charset=\"utf-8\" /><input type='checkbox' checked style='margin-left: 5.5em;'><s>&nbsp;x</s></input><br/></html>");
+    }
+
+    /// A paste of checkbox paragraphs, the conversion paste's path, stages the manager's
+    /// pushes into its own actions: nothing is left for the next key to pick up.
+    #[test]
+    fn paste_leaves_no_checkbox_upkeep_behind() {
+        let mut ed = fresh();
+        let (acts, _) = ed.paste(0, 0, &[(ParagraphStyle::CHECKBOX, "a".into()), (ParagraphStyle::CHECKBOX, "b".into())]);
+        assert!(!acts.is_empty());
+        assert!(ed.take_nested().is_empty());
+        assert!(ed.flush_pending().is_none());
     }
 
     /// The paste on a fresh Title root (handwriting-selection.md 6): per paragraph its style
