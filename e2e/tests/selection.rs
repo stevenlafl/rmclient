@@ -132,7 +132,9 @@ async fn a_deleted_stroke_syncs_as_a_tombstone_and_its_undo_as_a_new_item() {
         id.author == target.author && id.counter <= target.counter && target.counter < id.counter + n
     };
     let tomb = got.blocks.iter().find(|bl| matches!(&bl.body, BlockBody::Item(i) if i.value.is_none() && holds(i)));
-    assert!(tomb.is_some_and(|t| t.tag == rmclient::lines::tag::TOMBSTONE_ITEM), "the stroke is a tombstone");
+    // A deleted line keeps its block type (0x05 with no value) unless a run before it took it in.
+    let heads = |bl: &rmclient::lines::Block| matches!(&bl.body, BlockBody::Item(i) if i.id == Some(target));
+    assert!(tomb.is_some_and(|t| !heads(t) || t.tag == rmclient::lines::tag::LINE_ITEM), "the stroke is deleted, as a line block");
     assert!(got.authors().any(|x| x.uuid == author), "our author joined the table");
     let after = live_lines(&b.library, &rm);
     assert_eq!(after.len(), before.len() - 1);

@@ -405,8 +405,14 @@ fn node_items(f: &File, nodes: &[(&Block, &TreeNode)], uuid: &dyn Fn(u16) -> [u8
                         left,
                         deleted_length: if deleted { Some(s.len as u32) } else { i.deleted_length },
                         value: if deleted { None } else { i.value.clone() },
+                        extra: if s.off > 0 { Vec::new() } else { i.extra.clone() },
                         ..i.clone()
                     };
+                    // A split's second half is a new node with no value object (FUN_1408d0ee0
+                    // leaves +0x18 empty), so it goes out as a tombstone.
+                    if s.off > 0 {
+                        return NodeItem { tag: tag::TOMBSTONE_ITEM, version: 1, min_version: 1, item };
+                    }
                     NodeItem { tag: b.tag, version: b.version, min_version: b.min_version, item }
                 })
                 .collect()

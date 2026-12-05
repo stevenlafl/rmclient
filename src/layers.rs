@@ -437,10 +437,11 @@ impl Page {
         });
     }
 
-    /// FUN_1408ce450 on a live entry: deleted length 1 and no value (written as a tombstone,
-    /// tag 0x08, FUN_140a076f0), then joined with a deleted next entry and into a deleted
-    /// previous one when the runs chain (FUN_1408c3e60: same author, the next counter follows
-    /// on, its left is this run's last ID, same right). No tick.
+    /// FUN_1408ce450 on a live entry: deleted length 1, the value object kept, so the writer
+    /// (kind from the object, FUN_140a076f0) puts it out as its own block type with no value
+    /// (sceneedit.rs Node::to_block; a version 1 line as 2), then joined with a deleted next
+    /// entry and into a deleted previous one when the runs chain (FUN_1408c3e60: same author,
+    /// the next counter follows on, its left is this run's last ID, same right). No tick.
     fn delete_item(&mut self, parent: Id, k: usize) {
         if !live(item(&self.file, k)) {
             return;
@@ -451,9 +452,9 @@ impl Page {
         let seq: Vec<usize> = sequence(&self.file, parent).into_iter().filter(|x| !self.dead.contains(x)).collect();
         {
             let b = &mut self.file.blocks[k];
-            b.tag = lines::tag::TOMBSTONE_ITEM;
-            b.version = 1;
-            b.min_version = 1;
+            if b.tag == lines::tag::LINE_ITEM && b.version == 1 {
+                b.version = 2;
+            }
             let i = item_mut(&mut self.file, k);
             i.deleted_length = Some(1);
             i.value = None;
