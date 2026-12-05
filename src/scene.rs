@@ -41,6 +41,9 @@ pub struct Scene {
 pub struct RootText {
     pub prims: Vec<crate::template::Prim>,
     pub bounds: Option<(f64, f64, f64, f64)>,
+    /// The checkbox manager's links (scene +0x378, crate::checkbox::links), which
+    /// Scene::linkAt falls back to after the document's own links.
+    pub checkboxes: Vec<crate::links::SceneLink>,
 }
 
 /// A tree node's anchor: ID, type, and origin_x when its LWW has a timestamp.
@@ -179,7 +182,7 @@ impl Scene {
             && let Some(lay) = doc.layout()
         {
             if !doc.is_empty() {
-                text = Some(RootText { prims: doc.prims(&lay), bounds: doc.bounds(&lay) });
+                text = Some(RootText { prims: doc.prims(&lay), bounds: doc.bounds(&lay), checkboxes: crate::checkbox::links(&doc, &lay) });
             }
             // A failed integrate leaves the anchor manager disconnected: every anchored group
             // stays at (0, 0) for this load.

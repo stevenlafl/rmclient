@@ -15,8 +15,7 @@
 //!   returns an empty vector (vtable 0x140ca12f8 + 0xa0 = 0x140ca1398). A book has no links in
 //!   the app, internal anchors and external URLs alike, even when drawn from `<id>.pdf`.
 //! - Typed text: Scene::linkAt (FUN_1408a7ac0) falls back to the root text's links (scene
-//!   +0x378, FUN_140987930), which is where `rmcheckbox://` links come from. Not built here
-//!   (text mode).
+//!   +0x378, FUN_140987930), which is where `rmcheckbox://` links come from (crate::checkbox).
 
 use anyhow::{anyhow, Result};
 use pdfium_render::prelude::*;

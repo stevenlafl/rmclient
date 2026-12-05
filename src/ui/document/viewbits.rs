@@ -260,9 +260,26 @@ impl DocumentView {
         &self.bits.links.as_ref().unwrap().1
     }
 
+    /// Scene::linkAt (FUN_1408a7ac0): the document's links first, then the checkbox
+    /// manager's (FUN_140987930) when the scene has a root text with checkboxes.
     fn bits_link_at(&mut self, view: Rect, scale: f64, p: Pos2) -> Option<SceneLink> {
         let s = self.to_scene(view, scale, p);
-        links::link_at(self.bits_links(), s).cloned()
+        if let Some(l) = links::link_at(self.bits_links(), s) {
+            return Some(l.clone());
+        }
+        links::link_at(&self.bits_checkbox_links(), s).cloned()
+    }
+
+    /// The checkbox manager's links on the current page: from the editor text mode holds for
+    /// it (its layout follows every edit), else from the page as loaded.
+    fn bits_checkbox_links(&mut self) -> Vec<SceneLink> {
+        let pid = self.doc.pages.get(self.current).map(|p| p.0.clone());
+        if pid.is_some() && self.text.page == pid
+            && let Some(v) = self.text.checkbox_links()
+        {
+            return v;
+        }
+        self.page().and_then(|p| p.scene.as_ref()).and_then(|s| s.text.as_ref()).map(|t| t.checkboxes.clone()).unwrap_or_default()
     }
 
     /// pageBoundsContainsPos: inside the page as ShadowOverlay bounds it (note pages twice as
@@ -277,7 +294,7 @@ impl DocumentView {
     }
 
     /// Pinch, links, the cursor shape and the context menu, after the view's own input.
-    pub(super) fn bits_input(&mut self, ui: &mut egui::Ui, resp: &egui::Response, view: Rect, _scale: f64, now: f64, out: &mut Vec<Out>) {
+    pub(super) fn bits_input(&mut self, ui: &mut egui::Ui, resp: &egui::Response, view: Rect, _scale: f64, now: f64, can_edit: bool, out: &mut Vec<Out>) {
         self.bits_pinch(ui, resp, view, now);
         let scale = self.viewport_scale(view.size()) * self.scale_factor;
         let (pressed, released, pos) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
@@ -296,7 +313,7 @@ impl DocumentView {
                 if let Some(p) = pos.filter(|p| view.contains(*p))
                     && let Some(l) = self.bits_link_at(view, scale, p).filter(|l| l.valid() && l.index() == self.bits.link_pressed)
                 {
-                    self.bits_activate(&l, now, out);
+                    self.bits_activate(&l, now, can_edit, out);
                 }
                 self.bits.link_pressed = -1;
             }
@@ -337,7 +354,7 @@ impl DocumentView {
     }
 
     /// SceneLinkHandler in DocumentView.qml:272-290.
-    fn bits_activate(&mut self, l: &SceneLink, now: f64, out: &mut Vec<Out>) {
+    fn bits_activate(&mut self, l: &SceneLink, now: f64, can_edit: bool, out: &mut Vec<Out>) {
         match l.activate() {
             Activation::OpenUrl(u) => out.push(Out::OpenUrl(u)),
             // onGoToPage: nothing for the current page, else setCurrentPage, which warns
@@ -347,9 +364,16 @@ impl DocumentView {
                 log::warn!("invalid page index {i}");
             }
             Activation::GoToPage(i) => self.go_to_page(i as usize, now),
-            // onToggleCheckbox: toggleCheckboxByIndex when canEditDocuments. Checkbox links come
-            // from typed text, which this view does not lay out for clicks yet.
-            Activation::ToggleCheckbox(i) => log::info!("document view: checkbox {i} toggling is not built"),
+            // onToggleCheckbox: toggleCheckboxByIndex when canEditDocuments, on the scene's
+            // stack like a text edit. APPROX: only note pages have a text editor here, so a
+            // checkbox in a PDF page's typed text does not toggle.
+            Activation::ToggleCheckbox(i) if can_edit => {
+                if self.text_editor() {
+                    let e = self.text.toggle_checkbox(i);
+                    self.text_edited(e, now, out);
+                }
+            }
+            Activation::ToggleCheckbox(_) => {}
             Activation::Nothing => {}
         }
     }

@@ -453,7 +453,7 @@ impl DocumentView {
             self.scroll_into_view(ui, view, scale, r);
         }
         self.input(ui, &resp, view, scale, now, can_edit, r, &mut out);
-        self.bits_input(ui, &resp, view, scale, now, &mut out);
+        self.bits_input(ui, &resp, view, scale, now, can_edit, &mut out);
         let scale = vs * self.scale_factor;
         self.clamp(view, scale, r);
         self.view = Some(super::selection::View { rect: view, center: self.center, scale });

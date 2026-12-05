@@ -489,16 +489,18 @@ impl ParagraphStyle {
         (self.props >> 8) & 7
     }
 
-    /// FUN_140a93100: the old code the writer puts in field 1.
+    /// FUN_140a93100: the old code the writer puts in field 1. Only state 1 counts as checked
+    /// there: a derived-checked (3) or partial (2) checkbox writes the unchecked code, and its
+    /// state goes in fields 2 and 3. A text level above 3 writes 1, as level 0 does.
     fn old_code(self) -> u8 {
         match self.kind {
             2 => match self.props & 0xff {
-                0 => 1,
                 1 => 2,
-                _ => 3,
+                2 | 3 => 3,
+                _ => 1,
             },
             3 => {
-                let checked = self.state() == 1 || self.state() == 3;
+                let checked = self.state() == 1;
                 let ind = self.indent() > 0;
                 match self.list_kind() {
                     1 => 6 + u8::from(checked) + 2 * u8::from(ind),
@@ -1685,6 +1687,48 @@ impl Editor {
         }
         *removed = std::mem::take(added);
         *added = back;
+    }
+}
+
+impl Editor {
+    /// Every paragraph's start position and style, in text order (FUN_1409327f0(text, 0) and
+    /// FUN_14093a330 per block, as the checkbox manager's FUN_140986bc0 walks them).
+    pub fn paragraphs(&self) -> Vec<(usize, ParagraphStyle)> {
+        self.paragraph_starts(0, self.len()).into_iter().map(|p| (p, self.paragraph_style_at(p))).collect()
+    }
+
+    /// SceneTextBatchParagraphFormatAction (constructor FUN_140a415d0, init FUN_140a45540, redo
+    /// FUN_140a46f10 = FUN_140a442c0): `changes` are (paragraph start, style) in the change
+    /// map's list order. The constructor keys each by FUN_140aacb80 and keeps it only when the
+    /// style differs from the one stored there (FUN_140a92930); redo then takes one tick per
+    /// kept change, in that order, and writes it. None when nothing is kept (init fails, so
+    /// stack::push drops it).
+    pub fn batch_paragraph_action(&mut self, changes: &[(usize, ParagraphStyle)]) -> Option<Action> {
+        let kept: Vec<(Id, ParagraphStyle)> = changes
+            .iter()
+            .map(|&(p, s)| (self.para_key(p.min(self.len())), s))
+            .filter(|&(k, s)| self.style_of(k) != s)
+            .collect();
+        if kept.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (key, new) in kept {
+            let (old, ts) = self.set_style(key, new);
+            out.push((key, old, new, ts));
+        }
+        Some(Action::Paragraph { changes: out })
+    }
+
+    /// toggleCheckboxByIndex(index) on the scene thread (FUN_140988a80): the checkbox manager's
+    /// records rebuilt from the text, the record at `index` (a paragraph start) toggled and
+    /// propagated (crate::checkbox), and the changes as one batch paragraph action, pushed as
+    /// one undo step. None for an index no checkbox starts at.
+    pub fn toggle_checkbox(&mut self, index: i32) -> Option<Action> {
+        let records = crate::checkbox::records(&self.paragraphs());
+        let changes = crate::checkbox::toggle(&records, index);
+        let changes: Vec<(usize, ParagraphStyle)> = changes.into_iter().map(|(i, s)| (i as usize, s)).collect();
+        self.batch_paragraph_action(&changes)
     }
 }
 
