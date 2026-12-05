@@ -870,6 +870,13 @@ fn copy_tree(s: &Path, t: &Path) -> Result<()> {
 /// another document: never redir. Returns the target's new current page and the source ids
 /// copied.
 pub fn copy(lib: &Library, src: &str, indexes: &[usize], dst: &str, position: usize, current: usize) -> Result<(usize, Vec<String>)> {
+    // UX-FIX(FUN_140490bb0, docs/traces/page-edits.md 3.4): the app asks QStorageInfo about the
+    // target's documentFilePrefix `<root>/<id>` (FUN_140681750), the target's page folder; on
+    // Windows a path that does not exist gives an invalid QStorageInfo (qstorageinfo_win.cpp
+    // canonicalPath), read as no space, so a copy into a document that has no page folder yet
+    // (a fresh PDF or EPUB import) is refused as "Running low on disk space". rmclient asks
+    // about the library folder, the same volume, so the copy goes ahead; the files written are
+    // those the app writes for a target that has the folder.
     if !enough_space(lib.dir) {
         bail!("Running low on disk space, not copying..");
     }
