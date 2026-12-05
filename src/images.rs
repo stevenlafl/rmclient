@@ -10,7 +10,7 @@ use anyhow::{Result, bail, ensure};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use tiny_skia::{FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pattern, Pixmap, PixmapMut, Rect, SpreadMode, Stroke, Transform};
+use tiny_skia::{FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pattern, Pixmap, PixmapMut, Rect, SpreadMode, Stroke, Transform};
 
 /// An item's placement: the unit square (-0.5, -0.5, 1, 1) under this transform, Qt's
 /// QTransform m11, m12, m21, m22, dx, dy (x' = m11 x + m21 y + dx, y' = m12 x + m22 y + dy).
@@ -229,116 +229,27 @@ pub fn decode(path: &std::path::Path) -> Result<Pixmap> {
 /// function-local static in FUN_1409a8d90 does. None without the app's resources.
 fn missing_icon() -> Option<&'static Pixmap> {
     static ICON: OnceLock<Option<Pixmap>> = OnceLock::new();
-    ICON.get_or_init(|| {
-        let svg = std::fs::read_to_string(crate::text::resources_dir()?.join("images/missing_image.svg")).ok()?;
-        let d = svg.split(" d=\"").nth(1)?.split('"').next()?;
-        let path = svg_path(d)?;
-        let mut pm = Pixmap::new(48, 48)?;
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(0, 0, 0, 255);
-        paint.anti_alias = true;
-        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-        Some(pm)
-    })
-    .as_ref()
+    ICON.get_or_init(|| crate::qsvg::image(&std::fs::read(crate::text::resources_dir()?.join("images/missing_image.svg")).ok()?)).as_ref()
 }
 
-/// An `:/ark/icons/<name>` icon (filled paths with absolute commands, nonzero or `evenodd`)
-/// drawn `px` square in `rgba`, its width x height kept in proportion and centred, as an Image
-/// with PreserveAspectFit draws it (cog is 49 x 48). None without the app's resources or for
-/// another shape.
+/// An `:/ark/icons/<name>` icon drawn `px` square in `rgba`: the SVG through crate::qsvg at its
+/// defaultSize scaled to fit and centred, as an Image with PreserveAspectFit draws it (cog is
+/// 49 x 48), then every pixel given `rgba` at its own coverage (the icons are one colour, which
+/// the theme replaces). None without the app's resources or for an SVG qsvg refuses.
 pub fn ark_icon(name: &str, px: u32, rgba: [u8; 4]) -> Option<Pixmap> {
-    let svg = std::fs::read_to_string(crate::text::resources_dir()?.join("ark/icons").join(name)).ok()?;
-    let attr = |tag: &str, key: &str| -> Option<f32> { tag.split(&format!(" {key}=\"")).nth(1)?.split('"').next()?.parse().ok() };
-    let head = svg.split('>').next()?;
-    let (w, h) = (attr(head, "width").unwrap_or(48.0), attr(head, "height").unwrap_or(48.0));
+    let svg = crate::qsvg::load_file(&crate::text::resources_dir()?.join("ark/icons").join(name))?;
+    let (w, h) = svg.default_size();
+    let (w, h) = (f64::from(w.max(1)), f64::from(h.max(1)));
     let mut pm = Pixmap::new(px, px)?;
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
-    paint.anti_alias = true;
-    let s = px as f32 / w.max(h);
-    let t = Transform::from_row(s, 0.0, 0.0, s, (px as f32 - w * s) / 2.0, (px as f32 - h * s) / 2.0);
-    for el in svg.split("<path").skip(1) {
-        let el = el.split('>').next()?;
-        let path = svg_path(el.split(" d=\"").nth(1)?.split('"').next()?)?;
-        let rule = if el.contains("fill-rule=\"evenodd\"") { FillRule::EvenOdd } else { FillRule::Winding };
-        pm.fill_path(&path, &paint, rule, t, None);
+    let s = f64::from(px) / w.max(h);
+    let target = ((f64::from(px) - w * s) / 2.0, (f64::from(px) - h * s) / 2.0, w * s, h * s);
+    svg.render(&mut pm.as_mut(), Transform::identity(), Some(target));
+    for p in pm.pixels_mut() {
+        let a = (u16::from(p.alpha()) * u16::from(rgba[3]) + 127) / 255;
+        let c = |v: u8| ((u16::from(v) * a + 127) / 255) as u8;
+        *p = tiny_skia::PremultipliedColorU8::from_rgba(c(rgba[0]), c(rgba[1]), c(rgba[2]), a as u8)?;
     }
     Some(pm)
-}
-
-/// SVG path data with absolute M, L, H, V, C and Z (all missing_image.svg uses).
-fn svg_path(d: &str) -> Option<tiny_skia::Path> {
-    let mut pb = PathBuilder::new();
-    let mut toks = Vec::new();
-    let mut num = String::new();
-    let flush = |num: &mut String, toks: &mut Vec<Result<f32, char>>| {
-        if !num.is_empty() {
-            toks.push(Ok(num.parse().unwrap_or(0.0)));
-            num.clear();
-        }
-    };
-    for c in d.chars() {
-        match c {
-            'A'..='Z' | 'a'..='z' => {
-                flush(&mut num, &mut toks);
-                toks.push(Err(c));
-            }
-            '-' if !num.is_empty() && !num.ends_with('e') => {
-                flush(&mut num, &mut toks);
-                num.push(c);
-            }
-            '.' if num.contains('.') => {
-                flush(&mut num, &mut toks);
-                num.push(c);
-            }
-            ' ' | ',' | '\n' | '\t' => flush(&mut num, &mut toks),
-            _ => num.push(c),
-        }
-    }
-    flush(&mut num, &mut toks);
-    let (mut cmd, mut i, mut cur) = ('M', 0, (0.0f32, 0.0f32));
-    let n = |i: &mut usize| -> Option<f32> {
-        let v = toks.get(*i)?.ok()?;
-        *i += 1;
-        Some(v)
-    };
-    while i < toks.len() {
-        if let Err(c) = toks[i] {
-            cmd = c;
-            i += 1;
-            if c == 'Z' || c == 'z' {
-                pb.close();
-                continue;
-            }
-        }
-        match cmd {
-            'M' => {
-                cur = (n(&mut i)?, n(&mut i)?);
-                pb.move_to(cur.0, cur.1);
-                cmd = 'L';
-            }
-            'L' => {
-                cur = (n(&mut i)?, n(&mut i)?);
-                pb.line_to(cur.0, cur.1);
-            }
-            'H' => {
-                cur.0 = n(&mut i)?;
-                pb.line_to(cur.0, cur.1);
-            }
-            'V' => {
-                cur.1 = n(&mut i)?;
-                pb.line_to(cur.0, cur.1);
-            }
-            'C' => {
-                let (a, b, c, d, e, f) = (n(&mut i)?, n(&mut i)?, n(&mut i)?, n(&mut i)?, n(&mut i)?, n(&mut i)?);
-                pb.cubic_to(a, b, c, d, e, f);
-                cur = (e, f);
-            }
-            _ => return None,
-        }
-    }
-    pb.finish()
 }
 
 /// The writer's vertices (FUN_1409a9720) for a w x h picture centred at `c` and turned `deg`
@@ -732,13 +643,6 @@ mod tests {
         // The cosmetic pen centred on x = 10 covers the pixel column 9.5..10.5 in halves.
         assert_ne!(c.px[110 * 240 + 10] & 0xffffff, 0xffffff);
         assert_eq!(c.px[110 * 240 + 40] & 0xffffff, 0xffffff, "inside stays clear away from the icon");
-    }
-
-    #[test]
-    fn svg_path_parses_the_icon_commands() {
-        let p = svg_path("M44.9785 42.8574L42.8574 44.9785L3 5.12109ZM6 12.3594V26.083H14C1 2 3 4 5 6Z").unwrap();
-        let b = p.bounds();
-        assert_eq!((b.left(), b.top()), (1.0, 2.0));
     }
 
     #[test]

@@ -25,25 +25,19 @@ fn main() -> anyhow::Result<()> {
             let stem = out.join(format!("{chapter}-{}", i + 1));
             let path = stem.with_extension("svg");
             std::fs::write(&path, bytes).expect("write svg");
-            let result = match svg::image_size(bytes, image_box) {
-                Err(e) => format!("size: {e}"),
-                Ok((w, h)) => {
-                    let r = match svg::render(bytes, (w, h)) {
-                        Ok(img) => {
-                            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-                            for p in img.pixels() {
-                                ppm.extend_from_slice(&p.0[..3]);
-                            }
-                            std::fs::write(stem.with_extension("ppm"), ppm).expect("write ppm");
-                            "ok".to_string()
-                        }
-                        Err(e) => e.to_string(),
-                    };
-                    println!("{}\t{w}\t{h}\t{r}", path.display());
-                    continue;
+            let (w, h) = svg::image_size(bytes, image_box);
+            let r = match svg::render(bytes, (w, h)) {
+                Ok(img) => {
+                    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    for p in img.pixels() {
+                        ppm.extend_from_slice(&p.0[..3]);
+                    }
+                    std::fs::write(stem.with_extension("ppm"), ppm).expect("write ppm");
+                    "ok".to_string()
                 }
+                Err(e) => e.to_string(),
             };
-            println!("{}\t\t\t{result}", path.display());
+            println!("{}\t{w}\t{h}\t{r}", path.display());
         }
     });
     Ok(())

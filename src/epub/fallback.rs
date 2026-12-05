@@ -34,6 +34,26 @@ macro_rules! font {
     };
 }
 
+/// Every embedded font file, for the SVG renderer's font database (crate::qsvg).
+pub fn files() -> [&'static [u8]; 14] {
+    [
+        font!("LiberationSerif-Regular.ttf"),
+        font!("LiberationSerif-Bold.ttf"),
+        font!("LiberationSerif-Italic.ttf"),
+        font!("LiberationSerif-BoldItalic.ttf"),
+        font!("LiberationSans-Regular.ttf"),
+        font!("LiberationSans-Bold.ttf"),
+        font!("LiberationSans-Italic.ttf"),
+        font!("LiberationSans-BoldItalic.ttf"),
+        font!("LiberationMono-Regular.ttf"),
+        font!("LiberationMono-Bold.ttf"),
+        font!("LiberationMono-Italic.ttf"),
+        font!("LiberationMono-BoldItalic.ttf"),
+        font!("DejaVuSans.ttf"),
+        font!("DejaVuSans-Bold.ttf"),
+    ]
+}
+
 /// The free fonts, set up as the module comment says.
 pub fn embedded() -> std::io::Result<FreeFonts> {
     let mut f = FreeFonts::default();

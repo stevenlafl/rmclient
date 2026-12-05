@@ -7,165 +7,13 @@
 //! content bounds a root without a usable viewBox or size falls back to, the use-cycle check
 //! that invalidates a document, and gzip-compressed data.
 
+//! The image FUN_140711990 makes of an inline SVG cut-out (docs/traces/epub-svg-toc.md 1.6):
+//! `QSvgRenderer(bytes).viewBox().size()` scaled into the image box with KeepAspectRatio, or the
+//! box itself when that size is not valid, then the SVG drawn into an unfilled RGB16 image of
+//! that size. The renderer is crate::qsvg (QtSvg's validity, viewBox and content bounds).
+
+use crate::qsvg::{parse_length, to_double, to_pixels};
 use qtext::xml::{attribute_value, TokenType, XmlStreamReader};
-
-/// QSvgUtils::toDouble(const QChar *&): the longest number at the start of `s`, and how much
-/// of it was read.
-fn to_double(s: &[u16]) -> (f64, usize) {
-    let digit = |c: Option<&u16>| c.is_some_and(|&c| (b'0' as u16..=b'9' as u16).contains(&c));
-    let mut i = 0;
-    let mut t = String::new();
-    if s.first() == Some(&(b'-' as u16)) {
-        t.push('-');
-        i += 1;
-    } else if s.first() == Some(&(b'+' as u16)) {
-        i += 1;
-    }
-    const MAX: usize = 255;
-    while digit(s.get(i)) && t.len() < MAX {
-        t.push(s[i] as u8 as char);
-        i += 1;
-    }
-    if s.get(i) == Some(&(b'.' as u16)) && t.len() < MAX {
-        t.push('.');
-        i += 1;
-    }
-    while digit(s.get(i)) && t.len() < MAX {
-        t.push(s[i] as u8 as char);
-        i += 1;
-    }
-    let mut exponent = false;
-    if matches!(s.get(i), Some(&c) if c == b'e' as u16 || c == b'E' as u16) && t.len() < MAX {
-        exponent = true;
-        t.push('e');
-        i += 1;
-        if matches!(s.get(i), Some(&c) if c == b'-' as u16 || c == b'+' as u16) && t.len() < MAX {
-            t.push(s[i] as u8 as char);
-            i += 1;
-        }
-        while digit(s.get(i)) && t.len() < MAX {
-            t.push(s[i] as u8 as char);
-            i += 1;
-        }
-    }
-    let v = if !exponent && t.len() < 10 {
-        // The int path: digits accumulated in an int, then divided by 10^decimals.
-        let (neg, body) = t.strip_prefix('-').map_or((false, t.as_str()), |b| (true, b));
-        let (mut ival, mut div) = (0i32, 1i32);
-        let mut frac = false;
-        for c in body.chars() {
-            if c == '.' {
-                frac = true;
-                continue;
-            }
-            ival = ival.wrapping_mul(10).wrapping_add(c as i32 - '0' as i32);
-            if frac {
-                div = div.wrapping_mul(10);
-            }
-        }
-        let v = if frac { ival as f64 / div as f64 } else { ival as f64 };
-        if neg { -v } else { v }
-    } else {
-        // QByteArray::toDouble, 0 when it does not parse; then 0 unless a normal float.
-        let v: f64 = t.parse().unwrap_or(0.0);
-        if (v as f32).is_normal() { v } else { 0.0 }
-    };
-    (v, i)
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Unit {
-    Percent,
-    Px,
-    Pc,
-    Pt,
-    Mm,
-    Cm,
-    In,
-    Other,
-}
-
-fn trimmed(s: &[u16]) -> &[u16] {
-    let ws = |c: &u16| char::from_u32(*c as u32).is_some_and(super::dom::qt_is_space);
-    let start = s.iter().position(|c| !ws(c)).unwrap_or(s.len());
-    let end = s.iter().rposition(|c| !ws(c)).map_or(start, |e| e + 1);
-    &s[start..end]
-}
-
-/// QSvgUtils::parseLength.
-fn parse_length(s: &[u16]) -> (f64, Unit) {
-    let n = trimmed(s);
-    if n.is_empty() {
-        return (0.0, Unit::Other);
-    }
-    let ends = |suffix: &str| {
-        let suf: Vec<u16> = suffix.encode_utf16().collect();
-        n.ends_with(&suf)
-    };
-    let (n, unit) = if ends("%") {
-        (&n[..n.len() - 1], Unit::Percent)
-    } else {
-        let unit = [("px", Unit::Px), ("pc", Unit::Pc), ("pt", Unit::Pt), ("mm", Unit::Mm), ("cm", Unit::Cm), ("in", Unit::In)].into_iter().find(|(s, _)| ends(s));
-        match unit {
-            Some((_, u)) => (&n[..n.len() - 2], u),
-            None => (n, Unit::Px),
-        }
-    };
-    (to_double(n).0, unit)
-}
-
-/// QSvgUtils::convertToPixels.
-fn to_pixels(v: f64, unit: Unit) -> f64 {
-    match unit {
-        Unit::Pt => v * 1.25,
-        Unit::Mm => v * 3.543307,
-        Unit::Cm => v * 35.43307,
-        Unit::In => v * 90.0,
-        _ => v,
-    }
-}
-
-/// splitWithDelimiter: split on runs of `[,\s]` (QRegularExpression's \s without UCP: ASCII
-/// whitespace), empty parts skipped.
-fn split_delimited(s: &[u16]) -> Vec<&[u16]> {
-    s.split(|&c| c == b',' as u16 || matches!(c, 0x9..=0xd | 0x20)).filter(|p| !p.is_empty()).collect()
-}
-
-/// createSvgNode's viewBox: the attribute's four numbers, else (0, 0, width, height) when both
-/// are non-zero, else None (an implicit viewBox). The pt test reads the unit last parsed (the
-/// height's when it has one), since both parses share the variable.
-fn root_view_box(width: &[u16], height: &[u16], view_box: &[u16]) -> Option<(f64, f64, f64, f64)> {
-    let mut unit = Unit::Px;
-    let mut w = 0.0;
-    if !width.is_empty() {
-        let (v, u) = parse_length(width);
-        unit = u;
-        w = if u != Unit::Pt { to_pixels(v, u) } else { v };
-    }
-    let mut h = 0.0;
-    if !height.is_empty() {
-        let (v, u) = parse_length(height);
-        unit = u;
-        h = if u != Unit::Pt { to_pixels(v, u) } else { v };
-    }
-    let parts = if view_box.is_empty() { Vec::new() } else { split_delimited(view_box) };
-    if parts.len() == 4 {
-        let n: Vec<f64> = parts.iter().map(|p| parse_length(trimmed(p)).0).collect();
-        return Some((n[0], n[1], n[2], n[3]));
-    }
-    if w != 0.0 && h != 0.0 {
-        if unit == Unit::Pt {
-            w = to_pixels(w, Unit::Pt);
-            h = to_pixels(h, Unit::Pt);
-        }
-        return Some((0.0, 0.0, w, h));
-    }
-    None
-}
-
-fn q_round(d: f64) -> i32 {
-    qtext::css::qstring::q_round(d)
-}
 
 /// QSize::scaled(box, Qt::KeepAspectRatio), qsize.cpp:190.
 fn scaled(s: (i32, i32), b: (i32, i32)) -> (i32, i32) {
@@ -177,112 +25,19 @@ fn scaled(s: (i32, i32), b: (i32, i32)) -> (i32, i32) {
 }
 
 /// The image size FUN_140711990 gives the cached SVG `bytes` in the image box `b`
-/// (1154 x 1857 on desktop). Err for a root whose viewBox would come from its content.
-pub fn image_size(bytes: &[u8], b: (i32, i32)) -> Result<(i32, i32), &'static str> {
-    let Some(vb) = view_box(bytes)? else { return Ok(b) };
-    // QRectF::toRect (qrect.h:888), then size().
-    let (x, y, w, h) = vb;
-    let s = (q_round(w + (x - q_round(x) as f64) / 2.0), q_round(h + (y - q_round(y) as f64) / 2.0));
-    Ok(if s.0 >= 0 && s.1 >= 0 { scaled(s, b) } else { b })
-}
-
-/// QSvgRenderer::viewBoxF: Ok(None) for an invalid renderer (QRect()), Ok(Some) for an explicit
-/// viewBox, Err when it would be the content's bounds.
-fn view_box(bytes: &[u8]) -> Result<Option<(f64, f64, f64, f64)>, &'static str> {
-    match root_attributes(bytes)? {
-        None => Ok(None),
-        Some([w, h, vb]) => match root_view_box(&w, &h, &vb) {
-            // setViewBox: a null rectangle (0 x 0) is implicit, so the content's bounds.
-            Some((_, _, w, h)) if w == 0.0 && h == 0.0 => Err("SVG viewBox from its content's bounds"),
-            Some(vb) => Ok(Some(vb)),
-            None => Err("SVG viewBox from its content's bounds"),
-        },
-    }
+/// (1154 x 1857 on desktop). An invalid renderer's viewBox() is QRect(), 0 x 0, which scaled
+/// leaves as the box.
+pub fn image_size(bytes: &[u8], b: (i32, i32)) -> (i32, i32) {
+    let Some(svg) = crate::qsvg::load(bytes) else { return b };
+    let (_, _, w, h) = svg.view_box();
+    if w >= 0 && h >= 0 { scaled((w, h), b) } else { b }
 }
 
 /// QSvgRenderer::defaultSize, the Size the qsvg image plugin answers for an `<img>` that is an
 /// SVG file (QSvgIOHandler::option, qsvgiohandler.cpp): QSize() (-1, -1) for data the renderer
-/// cannot load; else QSvgTinyDocument::size() (qsvgtinydocument_p.h:124): the root's width and
-/// height as createSvgNode stored them (`int(width)`, in pixels except a pt length, which is
-/// kept in points; qsvghandler.cpp:3494-3508) when both are positive, a percentage taking that
-/// share of the viewBox; otherwise the viewBox's size rounded. Err when that viewBox would be
-/// the content's bounds (not ported).
-pub fn default_size(bytes: &[u8]) -> Result<(i32, i32), &'static str> {
-    let Some([w, h, vb]) = root_attributes(bytes)? else { return Ok((-1, -1)) };
-    // setWidth / setHeight: (value, percent); QSize() is (-1, -1) for one not set.
-    let stored = |s: &[u16]| {
-        if s.is_empty() {
-            return (-1, false);
-        }
-        let (v, u) = parse_length(s);
-        let px = if u != Unit::Pt { to_pixels(v, u) } else { v };
-        (px as i32, u == Unit::Percent)
-    };
-    let ((sw, pw), (sh, ph)) = (stored(&w), stored(&h));
-    let view = || -> Result<(f64, f64), &'static str> {
-        match root_view_box(&w, &h, &vb) {
-            Some((_, _, vw, vh)) if !(vw == 0.0 && vh == 0.0) => Ok((vw, vh)),
-            _ => Err("SVG viewBox from its content's bounds"),
-        }
-    };
-    if sw <= 0 || sh <= 0 {
-        let (vw, vh) = view()?;
-        return Ok((q_round(vw), q_round(vh)));
-    }
-    if pw || ph {
-        let (vw, vh) = view()?;
-        let width = if pw { q_round(0.01 * sw as f64 * vw) } else { sw };
-        let height = if ph { q_round(0.01 * sh as f64 * vh) } else { sh };
-        return Ok((width, height));
-    }
-    Ok((sw, sh))
-}
-
-/// The root `svg` element's width, height and viewBox attributes (empty when absent) when
-/// QSvgRenderer would load the data, None when it would not.
-fn root_attributes(bytes: &[u8]) -> Result<Option<[Vec<u16>; 3]>, &'static str> {
-    if bytes.starts_with(b"\x1f\x8b") {
-        return Err("gzip-compressed SVG");
-    }
-    let mut r = XmlStreamReader::new(bytes);
-    r.set_namespace_processing(false);
-    let mut root: Option<[Vec<u16>; 3]> = None;
-    // QSvgHandler::m_skipNodes, reduced to what the parse result depends on.
-    let mut skip: Vec<bool> = Vec::new();
-    let mut remaining = 2048;
-    let mut done = false;
-    while !r.at_end() && !done {
-        match r.read_next() {
-            TokenType::StartElement => {
-                let name = String::from_utf16_lossy(r.name().unwrap_or(&[]));
-                if remaining == 0 || (root.is_none() && name != "svg") {
-                    return Ok(None);
-                }
-                remaining -= 1;
-                if root.is_none() {
-                    let a = r.attributes();
-                    let get = |n: &str| attribute_value(&a, n).unwrap_or(&[]).to_vec();
-                    root = Some([get("width"), get("height"), get("viewBox")]);
-                    skip.push(false);
-                } else {
-                    // A nested svg is skipped (Doc); an element inside a skipped one too.
-                    skip.push(name == "svg" || skip.last() == Some(&true));
-                }
-            }
-            TokenType::EndElement => {
-                let name = String::from_utf16_lossy(r.name().unwrap_or(&[]));
-                let doc_skip = skip.last() == Some(&true);
-                skip.pop();
-                remaining += 1;
-                done = name == "svg" && !doc_skip;
-            }
-            _ => {}
-        }
-    }
-    if r.has_error() {
-        return Ok(None);
-    }
-    Ok(root)
+/// cannot load, else QSvgTinyDocument::size() (crate::qsvg::Svg::default_size).
+pub fn default_size(bytes: &[u8]) -> (i32, i32) {
+    crate::qsvg::load(bytes).map_or((-1, -1), |s| s.default_size())
 }
 
 /// FUN_140711990's image of the cut-out SVG `bytes` at size `s`: `QImage(s, Format_RGB16)`,
@@ -308,15 +63,49 @@ fn root_attributes(bytes: &[u8]) -> Result<Option<[Vec<u16>; 3]>, &'static str> 
 /// by truncation and read back with qConvertRgb16To32's bit replication. APPROX: the decoded
 /// pixels are the image crate's, not Qt's libjpeg and libpng plugins'.
 pub fn render(bytes: &[u8], s: (i32, i32)) -> Result<image::RgbaImage, &'static str> {
+    if (s.0 as i64) * (s.1 as i64) * 2 < 1 << 20 {
+        return Err("an unfilled image small enough to come from reused heap");
+    }
+    match render_images(bytes, s) {
+        Ok(img) => Ok(img),
+        Err(why) => {
+            log::debug!("inline SVG through the shared renderer: {why}");
+            Ok(render_any(bytes, s))
+        }
+    }
+}
+
+/// Any other cut-out: crate::qsvg draws it over the device rect onto a transparent image, which
+/// is then laid on the black (zeroed) RGB16 image and stored as RGB16 by truncation.
+/// APPROX: Qt's raster engine blends each primitive into RGB16 as it goes; this blends in 8-bit
+/// RGBA and stores once.
+fn render_any(bytes: &[u8], s: (i32, i32)) -> image::RgbaImage {
+    let mut img = image::RgbaImage::from_pixel(s.0 as u32, s.1 as u32, image::Rgba([0, 0, 0, 255]));
+    let Some(svg) = crate::qsvg::load(bytes) else { return img };
+    let Some(mut pm) = tiny_skia::Pixmap::new(s.0 as u32, s.1 as u32) else { return img };
+    svg.render(&mut pm.as_mut(), tiny_skia::Transform::identity(), None);
+    for (o, p) in img.pixels_mut().zip(pm.pixels()) {
+        // Source over black: the premultiplied colour, then RGB16's 5-6-5 truncation widened.
+        let (r5, g6, b5) = (u32::from(p.red()) >> 3, u32::from(p.green()) >> 2, u32::from(p.blue()) >> 3);
+        *o = image::Rgba([((r5 << 3) | (r5 >> 2)) as u8, ((g6 << 2) | (g6 >> 4)) as u8, ((b5 << 3) | (b5 >> 2)) as u8, 255]);
+    }
+    img
+}
+
+/// The exact port for cut-outs whose only drawn children are images (every cover page in the
+/// test books), as render's comment says; Err for anything else.
+fn render_images(bytes: &[u8], s: (i32, i32)) -> Result<image::RgbaImage, &'static str> {
     use base64::Engine;
     if bytes.starts_with(b"\x1f\x8b") {
         return Err("gzip-compressed SVG");
     }
-    if (s.0 as i64) * (s.1 as i64) * 2 < 1 << 20 {
-        return Err("an unfilled image small enough to come from reused heap");
-    }
     let mut out = vec![0u16; s.0 as usize * s.1 as usize];
-    let vb = view_box(bytes)?;
+    let vb = crate::qsvg::load(bytes).map(|v| (v.view_box_f(), v.view_box_f().2 == 0.0 && v.view_box_f().3 == 0.0));
+    let vb = match vb {
+        Some((_, true)) => return Err("an empty viewBox"),
+        Some((v, false)) => Some(v),
+        None => None,
+    };
     let mut images: Vec<((f64, f64, f64, f64), image::RgbaImage)> = Vec::new();
     if let Some(vb) = vb {
         let mut r = XmlStreamReader::new(bytes);
@@ -504,43 +293,36 @@ mod tests {
         // A missing file inlines as an empty data URL: nothing drawn, black.
         let empty = r#"<svg viewBox="0 0 2 1"><image width="2" height="1" xlink:href="data:image/jpeg;base64,"/></svg>"#;
         assert_eq!(render(empty.as_bytes(), (1024, 512)).unwrap().get_pixel(5, 5).0, [0, 0, 0, 255]);
-        assert!(render(br#"<svg viewBox="0 0 2 1"><rect width="1" height="1"/></svg>"#, (1024, 512)).is_err());
+        // Anything else goes through the shared renderer: the rect fills the left half.
+        let r = render(br##"<svg viewBox="0 0 2 1"><rect width="1" height="1" fill="#f00"/></svg>"##, (1024, 512)).unwrap();
+        assert_eq!((r.get_pixel(100, 100).0, r.get_pixel(900, 100).0), ([255, 0, 0, 255], [0, 0, 0, 255]));
         assert!(render(br#"<svg viewBox="0 0 2 1"/>"#, (100, 100)).is_err(), "small enough for reused heap");
     }
 
     #[test]
     fn trace_examples() {
         let s = |svg: &str| image_size(svg.as_bytes(), BOX);
-        assert_eq!(s(r#"<svg viewBox="0 0 100 50"><rect/></svg>"#), Ok((1154, 577)));
-        assert_eq!(s(r#"<svg viewBox="0 0 50 100"/>"#), Ok((928, 1857)));
-        assert_eq!(s(r#"<svg width="200" height="100"/>"#), Ok((1154, 577)));
-        assert_eq!(s(r#"<svg viewBox="0 0 10.6 10.4"/>"#), Ok((1154, 1049)));
-        assert_eq!(s(r#"<svg viewBox="0,0, 2000 3000"/>"#), Ok((1154, 1731)));
-        assert_eq!(s(r#"<svg viewBox="0 0 100 50"><rect></svg>"#), Ok(BOX), "not well-formed");
-        assert_eq!(s(r#"<svg viewBox="0 0 0 50"/>"#), Ok(BOX));
+        assert_eq!(s(r#"<svg viewBox="0 0 100 50"><rect/></svg>"#), (1154, 577));
+        assert_eq!(s(r#"<svg viewBox="0 0 50 100"/>"#), (928, 1857));
+        assert_eq!(s(r#"<svg width="200" height="100"/>"#), (1154, 577));
+        assert_eq!(s(r#"<svg viewBox="0 0 10.6 10.4"/>"#), (1154, 1049));
+        assert_eq!(s(r#"<svg viewBox="0,0, 2000 3000"/>"#), (1154, 1731));
+        assert_eq!(s(r#"<svg viewBox="0 0 100 50"><rect></svg>"#), BOX, "not well-formed");
+        assert_eq!(s(r#"<svg viewBox="0 0 0 50"/>"#), BOX);
         // name() is the local part even without namespace processing, so a prefixed root counts.
-        assert_eq!(s(r#"<svg:svg xmlns:svg="x" viewBox="0 0 1 1"/>"#), Ok((1154, 1154)));
-        assert_eq!(s(r#"<html viewBox="0 0 1 1"/>"#), Ok(BOX), "root must be named svg");
-        assert!(s(r#"<svg viewBox="0 0 0 0"><rect width="5" height="5"/></svg>"#).is_err());
-        assert!(s(r#"<svg width="10"><rect/></svg>"#).is_err());
-        // pt reads the shared unit, the height's: width in pt with height in px is taken raw.
-        assert_eq!(root_view_box(&u("8pt"), &u("10"), &[]), Some((0.0, 0.0, 8.0, 10.0)));
-        assert_eq!(root_view_box(&u("8pt"), &u("10pt"), &[]), Some((0.0, 0.0, 10.0, 12.5)));
-        assert_eq!(root_view_box(&u("1in"), &u("50%"), &[]), Some((0.0, 0.0, 90.0, 50.0)));
+        assert_eq!(s(r#"<svg:svg xmlns:svg="x" viewBox="0 0 1 1"/>"#), (1154, 1154));
+        assert_eq!(s(r#"<html viewBox="0 0 1 1"/>"#), BOX, "root must be named svg");
+        // A null viewBox and no size: the content's bounds.
+        assert_eq!(s(r#"<svg viewBox="0 0 0 0"><rect width="5" height="10"/></svg>"#), (928, 1857));
+        assert_eq!(s(r#"<svg width="10"><rect/></svg>"#), BOX, "no content: a 0 x 0 viewBox");
         // Trailing data after the root's end is not read.
-        assert_eq!(s(r#"<svg viewBox="0 0 100 50"/><junk"#), Ok((1154, 577)));
-    }
-
-    fn u(s: &str) -> Vec<u16> {
-        s.encode_utf16().collect()
+        assert_eq!(s(r#"<svg viewBox="0 0 100 50"/><junk"#), (1154, 577));
+        assert_eq!(default_size(br#"<svg width="30" height="40"/>"#), (30, 40));
+        assert_eq!(default_size(b"<svg"), (-1, -1));
     }
 
     #[test]
     fn numbers() {
-        assert_eq!(to_double(&u("12.5px")), (12.5, 4));
-        assert_eq!(to_double(&u("-.5")), (-0.5, 3));
-        assert_eq!(to_double(&u("1e3")), (1000.0, 3));
-        assert_eq!(to_double(&u("abc")), (0.0, 0));
         assert_eq!(scaled((0, 5), BOX), BOX);
     }
 }

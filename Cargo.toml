@@ -55,6 +55,10 @@ skrifa = "0.49"
 libc = "0.2"
 sha1 = "0.10"
 pcre2 = "0.2"
+# The shared SVG renderer (src/qsvg.rs): templates, EPUB images, covers and the app's icons.
+# 0.46 is the last release on tiny-skia 0.11. No system fonts: SVG text gets the app's fonts and
+# the embedded free ones.
+resvg = { version = "0.46.0", default-features = false, features = ["text", "raster-images"] }
 # The Qt 6.10.3 port for EPUB pages (LGPL-3.0-only, its own crate: docs/epub-port.md section 5).
 qtext = { path = "qtext" }
 
