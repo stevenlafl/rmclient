@@ -1,0 +1,140 @@
+//! A document's table of contents as the app's document worker builds it: LibraryController
+//! loadTableOfContents (method 15, FUN_1404e0320) -> LoadToCTask FUN_14068eb50 ->
+//! requestLoadTableOfContents FUN_14056c7d0 (job 8) -> doLoadTableOfContents FUN_14055e090,
+//! which asks the renderer for chapters() (vtable +0xa8), remaps each page through the
+//! document's PageMap and emits tableOfContentsUpdated(QList<DocumentChapter>)
+//! (docs/traces/toc.md, observed unless marked).
+//!
+//! The desktop QML never calls loadTableOfContents or listens to the signal, so the app shows no
+//! table of contents (observed: no QML hit). This module is the data side only; a view would
+//! call `load` off the UI thread, as the worker runs it, and list the chapters.
+
+use std::path::Path;
+
+/// DocumentChapter (0x38 bytes): title, href (empty for a PDF), page (0-based) and level (0 at
+/// the top).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chapter {
+    pub title: String,
+    pub href: String,
+    pub page: i32,
+    pub level: i32,
+}
+
+/// doLoadTableOfContents for `<dir>/<id>`. initWorker's NotIfPreviouslyFailed load and
+/// ensureDocumentRendererAvailable come first (docload::ensure), and a failure gives an empty
+/// list. Then the worker's renderer's chapters(): a PdfRenderer for a PDF, and for an EPUB with
+/// `<id>.pdf` beside it (the renderer is chosen by that file, FUN_140560130), pdf::chapters; an
+/// EPUB's own renderer, `epub_index_chapters` of its `.epubindex` (inferred: its chapters() body
+/// was not read); a notebook's DummyDocumentRenderer, an empty list (FUN_1405335a0 copies a list
+/// nothing fills, inferred). For "pdf" and "epub" only (FUN_140563770), the pages are remapped.
+/// `epub_page` is the EPUB renderer's page size, which the index must match.
+pub fn load(dir: &Path, id: &str, password: Option<&str>, epub_page: (f64, f64)) -> Vec<Chapter> {
+    let content = std::fs::read(dir.join(format!("{id}.content"))).unwrap_or_default();
+    let kind = serde_json::from_slice::<serde_json::Value>(&content).ok().and_then(|v| v.get("fileType")?.as_str().map(str::to_owned));
+    let epub = kind.as_deref() == Some("epub");
+    if crate::docload::ensure(dir, id, epub, crate::docload::LoadType::NotIfPreviouslyFailed).is_err() {
+        return Vec::new();
+    }
+    let pdf = dir.join(format!("{id}.pdf"));
+    let raw = match kind.as_deref() {
+        Some("pdf") => pdf_chapters(&pdf, id, password),
+        Some("epub") if pdf.is_file() => pdf_chapters(&pdf, id, password),
+        Some("epub") => std::fs::read(dir.join(format!("{id}.epubindex"))).map(|b| epub_index_chapters(&b, epub_page)).unwrap_or_default(),
+        _ => return Vec::new(),
+    };
+    let pagedata = std::fs::read_to_string(dir.join(format!("{id}.pagedata"))).unwrap_or_default();
+    remap(raw, &crate::content::pages(&content, &pagedata))
+}
+
+fn pdf_chapters(path: &Path, id: &str, password: Option<&str>) -> Vec<Chapter> {
+    let Ok(b) = std::fs::read(path) else { return Vec::new() };
+    crate::pdf::chapters(&b, password).unwrap_or_else(|e| {
+        log::warn!("{id}: {e:#}");
+        Vec::new()
+    })
+}
+
+/// The `.epubindex` table of contents (epub::index TocEntry, the same title, href, page and
+/// level), in its stored order; a null title or href reads as empty. An index that does not load
+/// (a page size mismatch included) gives none.
+pub fn epub_index_chapters(b: &[u8], page_size: (f64, f64)) -> Vec<Chapter> {
+    crate::epub::index::Index::read(b, page_size)
+        .map(|i| i.toc.into_iter().map(|t| Chapter { title: t.title.unwrap_or_default(), href: t.href.unwrap_or_default(), page: t.page, level: t.level }).collect())
+        .unwrap_or_default()
+}
+
+/// The page remap in doLoadTableOfContents (_global.c:932259-932275), observed: each chapter's
+/// page is looked up in an int-to-int map from the document (FUN_140543090) and replaced when
+/// found with a value >= 0, else kept. Inferred, the map was not traced: it takes a source page
+/// (`redir`) to its index among the live pages, so a page moved, or shifted by an inserted
+/// page, is followed, and a deleted source page keeps its raw number. `pages` is
+/// content::pages.
+pub fn remap(mut chapters: Vec<Chapter>, pages: &[(String, Option<i64>)]) -> Vec<Chapter> {
+    let mut map = std::collections::HashMap::new();
+    for (i, (_, redir)) in pages.iter().enumerate() {
+        if let Some(r) = redir.and_then(|r| i32::try_from(r).ok()) {
+            map.entry(r).or_insert(i as i32);
+        }
+    }
+    for c in &mut chapters {
+        if let Some(&p) = map.get(&c.page).filter(|p| **p >= 0) {
+            c.page = p;
+        }
+    }
+    chapters
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::epub::index::{Index, TocEntry};
+
+    #[test]
+    fn pages_follow_the_redirection() {
+        let ch = |page| Chapter { title: String::new(), href: String::new(), page, level: 0 };
+        // An inserted page first, then source pages 1 and 0 swapped; source 2 deleted.
+        let pages = [("n".to_owned(), None), ("b".to_owned(), Some(1)), ("a".to_owned(), Some(0))];
+        let got: Vec<i32> = remap(vec![ch(0), ch(1), ch(2), ch(-1)], &pages).iter().map(|c| c.page).collect();
+        assert_eq!(got, [2, 1, 2, -1]);
+    }
+
+    #[test]
+    fn an_epub_index_gives_its_entries_in_order() {
+        let i = Index {
+            page_size: (1404.0, 1872.0),
+            text_scale: 1.0,
+            margins: 125.0,
+            line_height: 100.0,
+            alignment: 8,
+            font_name: None,
+            toc: vec![
+                TocEntry { title: Some("One".into()), href: Some("OEBPS/ch1.xhtml".into()), page: 0, level: 0 },
+                TocEntry { title: None, href: Some("OEBPS/ch1.xhtml#b".into()), page: 3, level: 1 },
+            ],
+            fragments: Vec::new(),
+        };
+        let ch = |t: &str, h: &str, page, level| Chapter { title: t.into(), href: h.into(), page, level };
+        assert_eq!(epub_index_chapters(&i.write(), (1404.0, 1872.0)), [ch("One", "OEBPS/ch1.xhtml", 0, 0), ch("", "OEBPS/ch1.xhtml#b", 3, 1)]);
+        assert!(epub_index_chapters(&i.write(), (1000.0, 1872.0)).is_empty());
+    }
+
+    #[test]
+    fn a_notebook_has_none_and_a_pdf_is_remapped() {
+        let d = std::env::temp_dir().join(format!("rmclient-toc-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("N.content"), br#"{"fileType": "notebook"}"#).unwrap();
+        assert!(load(&d, "N", None, (1404.0, 1872.0)).is_empty());
+        assert!(load(&d, "missing", None, (1404.0, 1872.0)).is_empty());
+        if crate::pdf::pdfium().is_ok() {
+            // pdf.rs's outlined PDF: "One" on source page 2, shown first after the pages moved.
+            std::fs::write(d.join("P.pdf"), crate::pdf::tests::outlined_pdf(false)).unwrap();
+            let page = |id: &str, idx: &str, redir: i64| format!(r#"{{"id": "{id}", "idx": {{"timestamp": "1:2", "value": "{idx}"}}, "redir": {{"timestamp": "1:2", "value": {redir}}}}}"#);
+            let content = format!(r#"{{"fileType": "pdf", "formatVersion": 2, "cPages": {{"pages": [{}, {}, {}]}}}}"#, page("c", "ba", 2), page("a", "bb", 0), page("b", "bc", 1));
+            std::fs::write(d.join("P.content"), content).unwrap();
+            let got: Vec<(String, i32)> = load(&d, "P", None, (1404.0, 1872.0)).into_iter().map(|c| (c.title, c.page)).collect();
+            assert_eq!(got, [("One".into(), 0), ("Kid".into(), -1), (String::new(), 1)]);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

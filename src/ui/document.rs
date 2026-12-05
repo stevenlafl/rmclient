@@ -991,6 +991,18 @@ impl DocumentView {
         self.editor.as_mut()
     }
 
+    /// A held page went to disk as `written` (the app's writer, not the held bytes): it leaves
+    /// memory, and the file is what the view's scene already holds, so neither the dirty check
+    /// nor the editor takes it for another writer's. The app's scene and its history outlive
+    /// the store.
+    pub fn page_stored(&mut self, page: &str, written: &[u8]) {
+        self.doc.pending.remove(page);
+        self.file_base.insert(page.to_string(), file_hash(written));
+        if let Some(e) = self.editor.as_mut().filter(|e| e.page == page) {
+            e.bytes = written.to_vec();
+        }
+    }
+
     /// The stack's changed(): the edited scene is held for the store set and drawn again.
     fn stored(&mut self) {
         let Some(e) = self.editor.as_mut() else { return };

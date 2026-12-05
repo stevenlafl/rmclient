@@ -10,7 +10,8 @@
 //! Here the scene is the held page's bytes (`ours`) and the file is `theirs`. Inferred where the
 //! app's code was not read: a deleted item in the file deletes the scene's live copy
 //! (FUN_1408cf5b0), and an LWW field takes the value with the later timestamp, author UUID
-//! breaking a tie. Not built: two root texts (FUN_140ab1160): the held one stays and the file's
+//! breaking a tie. PageStats follow the reader's rule (taken while the scene's loads is 0, else
+//! one more merge). Not built: two root texts (FUN_140ab1160): the held one stays and the file's
 //! is logged and left out.
 
 use super::*;
@@ -86,9 +87,20 @@ pub fn read_into(ours: &[u8], theirs: &[u8]) -> Result<Vec<u8>> {
                     new_items.push(Block { body: BlockBody::RootText(t), ..blk });
                 }
             }
-            // The author table was merged above; the scene keeps its own migration info and
-            // page stats. A block this build does not read cannot have its IDs mapped.
-            BlockBody::Authors(_) | BlockBody::Conversion(_) | BlockBody::PageStats(_) => {}
+            // The scene reader's PageStats rule (FUN_140a02fb0, case 10): while the scene's
+            // loads is 0 (a page made here and not stored yet) it takes the file's stats, else
+            // it counts a merge (lines::store applies the same rule when writing).
+            BlockBody::PageStats(p) => match a.blocks.iter_mut().find_map(|x| match &mut x.body {
+                BlockBody::PageStats(o) => Some(o),
+                _ => None,
+            }) {
+                Some(o) if o.fields[0].unwrap_or(0) == 0 => *o = p,
+                Some(o) => o.fields[1] = Some(o.fields[1].unwrap_or(0).wrapping_add(1)),
+                None => new_nodes.push(Block { body: BlockBody::PageStats(p), ..blk }),
+            },
+            // The author table was merged above; the scene keeps its own migration info. A
+            // block this build does not read cannot have its IDs mapped.
+            BlockBody::Authors(_) | BlockBody::Conversion(_) => {}
             BlockBody::Raw(_) => log::warn!("reading a page into a held scene: block tag {:#x} not read, left out", blk.tag),
         }
     }
@@ -257,7 +269,7 @@ mod tests {
     #[test]
     fn a_file_read_into_a_held_page_adds_its_strokes() {
         let me = [7u8; 16];
-        let held = crate::pageedit::blank_page_layout(&me, "Layer 1", crate::pageedit::DEFAULT_PAPER, 1);
+        let held = crate::pageedit::blank_scene_layout(&me, "Layer 1", crate::pageedit::DEFAULT_PAPER, 1);
         let tablet = fixture("Color_and_tool_v3.14.4.rm");
         let t = File::read(&tablet).unwrap();
         let merged = File::read(&read_into(&held, &tablet).unwrap()).unwrap();
@@ -274,6 +286,31 @@ mod tests {
         // Reading the same file again adds nothing.
         let again = File::read(&read_into(&merged.write(), &tablet).unwrap()).unwrap();
         assert_eq!(lines(&again).len(), theirs.len());
+    }
+
+    /// PageStats as the scene reader takes them: a page made here and not stored (loads 0)
+    /// takes the file's stats, so the store writes the file's loads plus one; a scene that has
+    /// loads counts the file as one merge.
+    #[test]
+    fn page_stats_follow_the_reader() {
+        let me = [7u8; 16];
+        let held = crate::pageedit::blank_scene_layout(&me, "Layer 1", crate::pageedit::DEFAULT_PAPER, 1);
+        let mut t = File::read(&fixture("Color_and_tool_v3.14.4.rm")).unwrap();
+        for b in &mut t.blocks {
+            if let BlockBody::PageStats(p) = &mut b.body {
+                p.fields = [Some(3), Some(2), Some(0), Some(0), Some(0)];
+            }
+        }
+        let stats = |b: &[u8]| {
+            File::read(b).unwrap().blocks.iter().find_map(|x| match &x.body {
+                BlockBody::PageStats(p) => Some(p.fields),
+                _ => None,
+            })
+        };
+        let merged = read_into(&held, &t.write()).unwrap();
+        assert_eq!(stats(&super::super::store::store_bytes(&merged).unwrap()).unwrap()[..2], [Some(4), Some(2)]);
+        let again = read_into(&merged, &t.write()).unwrap();
+        assert_eq!(stats(&again).unwrap()[..2], [Some(3), Some(3)]);
     }
 
     /// A deleted item in the file deletes the held scene's live copy.

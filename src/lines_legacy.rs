@@ -760,6 +760,207 @@ impl Pen {
     }
 }
 
+/// The scene a page holds once a legacy `.rm` is loaded and initPage has run, in the held form
+/// pageedit::store_lines writes through lines::store: scene_file's migration, then setAuthor
+/// (FUN_1408a54e0 -> FUN_140a260a0, called by initPage FUN_140562980 with the legacy flag 0
+/// after migratePage, formats.md row 4): `author` takes index 1 of the author table and the
+/// Conversion block becomes migration ID 1:1, `on_device`, migrated 1. The scene reset
+/// (FUN_1408a5060) inside the legacy reader runs after loadLinesForPageUnprotected stamps
+/// preferredLayout, so SceneInfo keeps the Scene constructor's registers (preferredLayout -1 at
+/// 0:0); the store writer fills them in.
+///
+/// When it reaches disk: neither migratePage nor loadLinesForPageUnprotected adds the page to
+/// the store set ("cleared dirty flag for page {}-{} during load", G:935990-936030), so the
+/// version 6 file is written by the page's first store after an edit, and an unedited legacy
+/// page stays legacy on disk (observed: no store request on the load path; the store set is
+/// filled only by deferPage, document-open.md 4). Inferred: migrateFromOrientation leaves the
+/// paper size register alone (not traced).
+pub fn migrated_scene(page: &Page, size: (f64, f64), extra: &Extras, author: &[u8; 16], on_device: bool) -> Result<crate::lines::File> {
+    let mut f = scene_file(page, size, extra)?;
+    set_author(&mut f, author, on_device, true);
+    f.blocks.retain(|b| !matches!(b.body, crate::lines::BlockBody::SceneInfo(_)));
+    Ok(f)
+}
+
+/// setAuthor's writes on a fresh scene: our author at index 1 and Conversion 1:1, `on_device`,
+/// `legacy` (FUN_140a260a0).
+fn set_author(f: &mut crate::lines::File, author: &[u8; 16], on_device: bool, legacy: bool) {
+    use crate::lines::{BlockBody, Id};
+    for b in &mut f.blocks {
+        match &mut b.body {
+            BlockBody::Authors(a) => {
+                for e in &mut a.entries {
+                    e.uuid = *author;
+                }
+            }
+            BlockBody::Conversion(c) => {
+                c.id = Some(Id { author: 1, counter: 1 });
+                c.is_device = Some(u8::from(on_device));
+                c.field3 = Some(u8::from(legacy));
+            }
+            BlockBody::PageStats(p) => p.fields[0] = Some(0),
+            _ => {}
+        }
+    }
+}
+
+/// One page of a whole-document notebook as FUN_140bc6700 builds it: a fresh scene
+/// (FUN_140573830: layer 1 node 0:11, label at 0:12, group 0:13, author table empty, the
+/// constructor's SceneInfo), each layer past the first a new layer (FUN_1408dfdb0: a node, then
+/// its group item), each kept line appended with the next clock ID from 0:14 (FUN_1408c2cd0
+/// drops the same tools as for a page) and the new line constructor's last change ID 0:1
+/// (FUN_1405b59d0). No reset, no migration and no setAuthor, so the points stay where the file
+/// has them and Conversion is the scene's start value: ID 0:0, not on device, migrated 1
+/// (lines-format.md, Whole-document notebooks). The held form: loads 0.
+pub fn notebook_page_file(layers: &[Vec<Line>]) -> Result<crate::lines::File> {
+    use crate::lines::{Block, BlockBody, Group, Id, Item, ItemValue, Line as L, MoveParent, Sub, TreeMove, TreeNode};
+    let mut f = crate::lines::File::read(&crate::pageedit::blank_scene_layout(&[0; 16], "Layer 1", crate::pageedit::DEFAULT_PAPER, 1))?;
+    for b in &mut f.blocks {
+        match &mut b.body {
+            BlockBody::Authors(a) => a.entries.clear(),
+            BlockBody::Conversion(c) => {
+                c.id = Some(Id::default());
+                c.is_device = Some(0);
+                c.field3 = Some(1);
+            }
+            _ => {}
+        }
+    }
+    f.blocks.retain(|b| !matches!(b.body, BlockBody::SceneInfo(_)));
+    let block = |tag: u8, version: u8, min_version: u8, body: BlockBody| Block { tag, version, min_version, extra_header: Vec::new(), body };
+    let mut clock = 13u64;
+    let mut tick = || {
+        clock += 1;
+        Id { author: 0, counter: clock }
+    };
+    let root = Id { author: 0, counter: 1 };
+    let mut last_group = Id { author: 0, counter: 13 };
+    for (n, lines) in layers.iter().enumerate() {
+        let layer = if n == 0 {
+            Id { author: 0, counter: 11 }
+        } else {
+            let node = tick();
+            f.blocks.push(block(0x01, 1, 1, BlockBody::TreeMove(TreeMove { tree_id: Some(node), node_id: Some(Id::default()), is_update: Some(1), parent: Some(MoveParent { id: Some(root), extra: vec![] }), extra: vec![] })));
+            f.blocks.push(block(0x02, 2, 1, BlockBody::TreeNode(TreeNode { id: Some(node), label: None, visible: None, anchor_old: None, anchor_type_old: None, anchor_threshold_old: None, anchor_id: None, anchor_type: None, anchor_threshold: None, anchor_origin_x: None, extra: vec![] })));
+            let g = tick();
+            let item = Item { parent: Some(root), id: Some(g), left: Some(last_group), right: Some(Id::default()), deleted_length: None, value: Some(Sub { v: ItemValue::Group(Group { node_id: Some(node) }), extra: vec![] }), extra: vec![] };
+            f.blocks.push(block(0x04, 1, 1, BlockBody::Item(item)));
+            last_group = g;
+            node
+        };
+        let mut left = Id::default();
+        for l in lines.iter().filter(|l| l.kept()) {
+            let id = tick();
+            let line = L {
+                tool: Some(l.tool),
+                color: Some(l.color),
+                thickness_scale: Some(l.thickness_scale),
+                starting_length: Some(l.starting_length),
+                points: Some(Sub { v: Points::V2(l.points.clone()), extra: vec![] }),
+                last_change_id: Some(Id { author: 0, counter: 1 }),
+                move_id: None,
+                argb: (l.color == 9).then_some(0xff000000),
+                source_id: None,
+            };
+            let item = Item { parent: Some(layer), id: Some(id), left: Some(left), right: Some(Id::default()), deleted_length: None, value: Some(Sub { v: ItemValue::Line(line), extra: vec![] }), extra: vec![] };
+            f.blocks.push(block(0x05, 2, 2, BlockBody::Item(item)));
+            left = id;
+        }
+    }
+    Ok(f)
+}
+
+/// What the legacy notebook step of Document::loadAuxiliaryData did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotebookConversion {
+    /// No `<id>.lines`: nothing to do.
+    None,
+    /// Converted into `<id>/<n>.rm` from the file named.
+    Converted(&'static str),
+    /// Load error 1, LegacyLinesConversionFailed: this run's conversion failed (and
+    /// `convertLegacyFailed` was written), or an earlier one had.
+    Failed,
+}
+
+/// The legacy notebook step of Document::loadAuxiliaryData (formats.md row 10), run by every
+/// entry load (library::load_entry_writes): with `convertLegacyFailed` set in `.metadata` it
+/// logs "{} has already failed converting legacy lines before - skipping" and fails; with no
+/// `<id>.lines` it does nothing; otherwise FUN_140bc6280 tries `<id>.lines`, `.lines.tmp` and
+/// `.lines.backup` in turn through convertLines (FUN_140bc7e50), and when all fail sets
+/// `convertLegacyFailed` (FUN_14084d3f0) and writes `.metadata` at once (FUN_140684920).
+///
+/// convertLines, observed: an earlier `<id>.tmp/` is removed ("Have already tried to convert
+/// lines files, removing earlier attempt"); FUN_140bc6700 reads the file and stores each page
+/// through storePage's writer as `<id>.tmp/<page index>.rm` (`"%1/%2.rm"` with the 0-based
+/// index, QString::arg(qlonglong) at 0x140bc77f0); an existing `<id>/` is removed ("Have new
+/// lines dir, deleting so we can convert again"), `<id>.tmp` is renamed to `<id>` ("Moved
+/// converted lines to correct path"), then the three legacy files are removed. Not built: the
+/// `.lock` file convertLines takes on the source (100 tries), which guards against the app's
+/// own threads. The `.content` is not touched here; which page IDs such an old document's
+/// PageMap gives the index-named files was not traced.
+pub fn convert_notebook(dir: &std::path::Path, id: &str) -> NotebookConversion {
+    let meta_path = dir.join(format!("{id}.metadata"));
+    let mut meta: serde_json::Map<String, serde_json::Value> = std::fs::read(&meta_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // MetadataFile reads the flag with toBool(false) (FUN_14084cf70).
+    if meta.get("convertLegacyFailed").and_then(|v| v.as_bool()) == Some(true) {
+        log::info!("{id} has already failed converting legacy lines before - skipping");
+        return NotebookConversion::Failed;
+    }
+    if !dir.join(format!("{id}.lines")).is_file() {
+        return NotebookConversion::None;
+    }
+    log::info!("We have the old lines file, attempting to load legacy lines");
+    for (ext, done) in [(".lines", "Converted normal legacy line file"), (".lines.tmp", "Converted temp legacy line file"), (".lines.backup", "Converted backup legacy line file")] {
+        match convert_lines(dir, id, ext) {
+            Ok(()) => {
+                log::info!("{done}");
+                return NotebookConversion::Converted(ext);
+            }
+            Err(e) => log::warn!("{id}{ext}: {e:#}"),
+        }
+    }
+    log::warn!("Unable to load legacy lines");
+    // FUN_14084d720 writes the key only when set, and only for a document.
+    meta.insert("convertLegacyFailed".into(), serde_json::Value::Bool(true));
+    if let Err(e) = crate::library::edit::write_json(&meta_path, &meta) {
+        log::warn!("{e:#}");
+    }
+    NotebookConversion::Failed
+}
+
+fn convert_lines(dir: &std::path::Path, id: &str, ext: &str) -> Result<()> {
+    let src = dir.join(format!("{id}{ext}"));
+    ensure!(src.is_file(), "{} does not exist, can't convert", src.display());
+    let tmp = dir.join(format!("{id}.tmp"));
+    if tmp.exists() {
+        log::info!("Have already tried to convert lines files, removing earlier attempt");
+        std::fs::remove_dir_all(&tmp).context("Unable to remove earlier attempt at converting lines files")?;
+    }
+    let nb = read_notebook(&std::fs::read(&src)?).context("Failed to read legacy lines")?;
+    std::fs::create_dir_all(&tmp).context("Failed to create output folder path")?;
+    for (i, layers) in nb.pages.iter().enumerate() {
+        let f = notebook_page_file(layers)?;
+        let bytes = crate::lines::store::write(&f).context("Failed to store new lines file")?;
+        std::fs::write(tmp.join(format!("{i}.rm")), bytes).context("Failed to store new lines file")?;
+    }
+    let out = dir.join(id);
+    if out.exists() {
+        log::info!("Have new lines dir, deleting so we can convert again");
+        std::fs::remove_dir_all(&out).context("Failed to remove the new lines dir")?;
+    }
+    std::fs::rename(&tmp, &out).context("Failed to move new lines temporary directory to proper path")?;
+    log::info!("Moved converted lines to correct path");
+    for e in [".lines", ".lines.tmp", ".lines.backup"] {
+        let p = dir.join(format!("{id}{e}"));
+        if p.exists()
+            && let Err(err) = std::fs::remove_file(&p)
+        {
+            log::warn!("Failed to remove legacy lines file: {}: {err}", p.display());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,5 +1210,122 @@ mod tests {
         let mut big = NOTEBOOK_V2.to_vec();
         big.extend(5001i32.to_le_bytes());
         assert!(read_notebook(&big).is_err());
+    }
+
+    /// A version 2 notebook of two pages: page 0 has two layers (a ballpoint line, an
+    /// EraseSection line the scene drops, and a fineliner in layer 2), page 1 one empty layer.
+    fn two_page_notebook() -> Vec<u8> {
+        let mut b = NOTEBOOK_V2.to_vec();
+        let line = |b: &mut Vec<u8>, tool: i32| {
+            b.extend(tool.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(2.0f64.to_le_bytes());
+            b.extend(1i32.to_le_bytes());
+            for f in [1.0f32, 2.0, 1.0, std::f32::consts::PI, 3.0, 0.5] {
+                b.extend(f.to_le_bytes());
+            }
+        };
+        b.extend(2i32.to_le_bytes());
+        b.extend(2i32.to_le_bytes());
+        b.extend(2i32.to_le_bytes());
+        line(&mut b, 2);
+        line(&mut b, 8);
+        b.extend(1i32.to_le_bytes());
+        line(&mut b, 4);
+        b.extend(1i32.to_le_bytes());
+        b.extend(0i32.to_le_bytes());
+        b
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("rmclient-legacy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// convertLines: `<id>/<index>.rm` per page, written by the app's writer from a scene with
+    /// no authors, Conversion 0:0 / 0 / 1, lines from 0:14 with last change ID 0:1, points
+    /// unmoved; an earlier `<id>/` replaced, the three legacy files removed.
+    #[test]
+    fn a_whole_notebook_becomes_index_named_pages() {
+        let d = scratch("convert");
+        let id = "D";
+        std::fs::write(d.join("D.metadata"), br#"{"type": "DocumentType", "visibleName": "N"}"#).unwrap();
+        std::fs::write(d.join("D.lines"), two_page_notebook()).unwrap();
+        std::fs::write(d.join("D.lines.backup"), b"old").unwrap();
+        std::fs::create_dir_all(d.join("D")).unwrap();
+        std::fs::write(d.join("D/stale.rm"), b"x").unwrap();
+        assert_eq!(convert_notebook(&d, id), NotebookConversion::Converted(".lines"));
+        assert!(!d.join("D.lines").exists() && !d.join("D.lines.backup").exists() && !d.join("D.tmp").exists());
+        assert!(!d.join("D/stale.rm").exists());
+        let p0 = std::fs::read(d.join("D/0.rm")).unwrap();
+        assert!(d.join("D/1.rm").is_file() && !d.join("D/2.rm").exists());
+        let hx = hex::encode(&p0);
+        // Uuid2Index: one 0 byte; Conversion 1f0000 2100 3101; PageStats loads 1.
+        assert!(hx.starts_with(&format!("{}{}", hex::encode(b"reMarkable .lines file, version=6          "), "0100000000010109 00 0700000000010100 1f0000 2100 3101".replace(' ', ""))), "{hx}");
+        let f = crate::lines::File::read(&p0).unwrap();
+        let lines: Vec<_> = f
+            .items()
+            .filter_map(|(_, i)| match &i.value.as_ref()?.v {
+                crate::lines::ItemValue::Line(l) => Some((i.parent.unwrap().counter, i.id.unwrap().counter, l.tool, l.last_change_id, l.points.as_ref().unwrap().v.v2()[0].x)),
+                _ => None,
+            })
+            .collect();
+        let one = Some(crate::lines::Id { author: 0, counter: 1 });
+        // Line 0:14 in layer 0:11; layer 2 is node 0:15 with group 0:16, its line 0:17.
+        assert_eq!(lines, [(11, 14, Some(2), one, 1.0), (15, 17, Some(4), one, 1.0)]);
+        // Storing it again only adds a load.
+        let again = crate::lines::store::store_bytes(&p0).unwrap();
+        assert_eq!(again.len(), p0.len());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Every source fails: `convertLegacyFailed` goes into `.metadata` (sorted Indented JSON)
+    /// and later loads skip the conversion with load error 1, the files left alone.
+    #[test]
+    fn a_failed_conversion_is_remembered() {
+        let d = scratch("failed");
+        std::fs::write(d.join("D.metadata"), br#"{"type": "DocumentType", "visibleName": "N"}"#).unwrap();
+        std::fs::write(d.join("D.lines"), b"not a notebook").unwrap();
+        std::fs::write(d.join("D.lines.tmp"), NOTEBOOK_V2).unwrap();
+        assert_eq!(convert_notebook(&d, "D"), NotebookConversion::Failed);
+        let m: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("D.metadata")).unwrap()).unwrap();
+        assert_eq!(m["convertLegacyFailed"], true);
+        assert!(d.join("D.lines").exists() && !d.join("D").exists());
+        std::fs::write(d.join("D.lines"), two_page_notebook()).unwrap();
+        assert_eq!(convert_notebook(&d, "D"), NotebookConversion::Failed);
+        assert!(!d.join("D").exists());
+        // No `.lines` and no flag: nothing.
+        std::fs::write(d.join("E.metadata"), b"{}").unwrap();
+        assert_eq!(convert_notebook(&d, "E"), NotebookConversion::None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A legacy page's scene after initPage, stored: our author at index 1, Conversion 1:1 not on
+    /// device, migrated; the Scene constructor's SceneInfo (preferredLayout -1 at 0:0); lines at
+    /// version 2, 2 with the migration's M as last change ID; loads 1.
+    #[test]
+    fn a_migrated_page_is_stored_as_version_6() {
+        let mut b = header(5);
+        b.extend(1i32.to_le_bytes());
+        b.extend(1i32.to_le_bytes());
+        line(&mut b, 5, 2, 2);
+        let page = read(&b).unwrap();
+        let author = [0x44; 16];
+        let f = migrated_scene(&page, notebook_size(false), &Extras::default(), &author, false).unwrap();
+        let out = crate::lines::store::write(&f).unwrap();
+        let hx = hex::encode(&out);
+        let head = format!("{}{}{}", "1900000000010109 01 0c13000000 10", hex::encode(author), "0100 0700000000010100 1f0101 2100 3101 190000000000010a 1401000000".replace(' ', ""));
+        assert!(hx.starts_with(&format!("{}{}", hex::encode(b"reMarkable .lines file, version=6          "), head.replace(' ', ""))), "{hx}");
+        // preferredLayout -1 at 0:0, as a sign-extended varint.
+        assert!(hx.contains("9c01120000001f00002c0a000000ffffffffffffffffff01"), "{hx}");
+        let g = crate::lines::File::read(&out).unwrap();
+        let (b, l) = g.items().find_map(|(b, i)| match &i.value.as_ref()?.v {
+            crate::lines::ItemValue::Line(l) => Some((b, l.clone())),
+            _ => None,
+        }).unwrap();
+        assert_eq!((b.version, b.min_version), (2, 2));
+        assert_eq!(l.last_change_id, Some(crate::lines::Id { author: 0, counter: 15 }));
     }
 }

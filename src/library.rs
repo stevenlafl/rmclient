@@ -543,6 +543,12 @@ pub fn load_entry_writes(dir: &Path) {
                     log::error!("failed to create content metadata: {e:#}");
                 }
             }
+            // loadAuxiliaryData's legacy notebook step (formats.md row 10): a `<id>.lines`
+            // becomes `<id>/<n>.rm` pages, or `convertLegacyFailed` is set; a failure now or
+            // before is setLoadError(1) (FUN_140667ed0).
+            if crate::lines_legacy::convert_notebook(dir, &id) == crate::lines_legacy::NotebookConversion::Failed {
+                crate::docload::set_load_error(dir, &id, Some(crate::docload::LoadErrorType::LegacyLinesConversionFailed));
+            }
         }
         let failure = dir.join(format!("{id}.failure"));
         let (failed, conflict) = match cache.get(&id) {

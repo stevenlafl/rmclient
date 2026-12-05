@@ -1984,7 +1984,8 @@ impl App {
         }
         // requestOpenDocument (main.qml:147-169): a load error other than PotentiallyUnstable
         // shows unableToViewDialog with its description instead of opening, before the password
-        // check. rmclient records 5 and 15 (crate::docload); 5 opens, and 15 (a failed
+        // check. rmclient records 1, 5 and 15 (crate::docload; 1 from the legacy notebook step
+        // of the entry load, lines_legacy::convert_notebook); 5 opens, and 15 (a failed
         // initialize) keeps the book closed until the error goes with the process, as in the
         // app, where nothing else loads it Unconditional. A locked document shows the password
         // dialog first, on every open (the flag is never cleared, pdf-password.md 3).
@@ -2840,7 +2841,8 @@ impl App {
         let file = dir.join(id).join(format!("{page}.rm"));
         if !d.doc.pending.contains_key(&page) && !file.is_file() {
             let paper = paper.unwrap_or(crate::pageedit::DEFAULT_PAPER);
-            d.doc.pending.insert(page, crate::pageedit::blank_page_layout(&author, "Layer 1", paper, 1));
+            // The held scene (loads 0); the store writes it with loads 1 (lines::store).
+            d.doc.pending.insert(page, crate::pageedit::blank_scene_layout(&author, "Layer 1", paper, 1));
         } else if paper.is_some_and(|p| p != crate::pageedit::DEFAULT_PAPER) {
             // Not built: FUN_1408aa520 on a scene that already has content.
             log::warn!("setTemplateForPage: stamping paper size {paper:?} on a loaded page is not built");
@@ -2954,17 +2956,20 @@ impl App {
             return Vec::new();
         }
         let lib = crate::pageedit::Library { dir: &dir, author };
-        if let Err(e) = crate::pageedit::store_lines(&lib, &d.id, &pages) {
-            log::warn!("storeLines {}: {e:#}", d.id);
-            return Vec::new();
-        }
-        for (p, b) in &pages {
-            d.doc.pending.remove(p);
-            d.file_base.insert(p.clone(), document::file_hash(b));
+        let stored = match crate::pageedit::store_lines(&lib, &d.id, &pages) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("storeLines {}: {e:#}", d.id);
+                return Vec::new();
+            }
+        };
+        // A page the writer refused stays held, unstored.
+        for (p, b) in &stored {
+            d.page_stored(p, b);
         }
         self.entries = crate::library::load(&dir);
         self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
-        pages.into_iter().map(|(p, b)| (p, b.len() as u64)).collect()
+        stored.into_iter().map(|(p, b)| (p, b.len() as u64)).collect()
     }
 
     /// A store while the document is open: DocumentLockManager.linesStored keeps each page's

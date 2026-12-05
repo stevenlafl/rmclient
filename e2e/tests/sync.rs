@@ -1880,7 +1880,8 @@ async fn an_added_page_syncs_and_its_page_file_follows_the_store() {
     assert!(o.files_uploaded >= 1 && o.hash_mismatches.is_empty(), "{o:?}");
     let o = b.run(&user).await.unwrap();
     assert!(o.conflicts.is_empty(), "{o:?}");
-    assert_eq!(read(&b.library, &rm), added.bytes);
+    // Stored through the app's writer: the held scene with one more load (lines::store).
+    assert_eq!(read(&b.library, &rm), rmclient::lines::store::store_bytes(&added.bytes).unwrap());
     assert_eq!(live(&b.library), ["p1".to_string(), new.clone()]);
 
     // The page file went up only after the store, before that run's entry schema.
@@ -1997,4 +1998,68 @@ async fn page_tags_from_the_overview_sync() {
     assert_eq!(rmclient::library::document_page_tag_labels(&e), ["Work"]);
     let c: Value = serde_json::from_slice(&read(&b.library, &format!("{doc}.content"))).unwrap();
     assert_eq!(c["pageTags"][0]["pageId"], "p2");
+}
+
+/// loadAuxiliaryData's legacy notebook step on a document the tablet left as one `<id>.lines`
+/// (lines_legacy::convert_notebook): the entry load writes `<id>/<n>.rm` through the app's
+/// writer and removes the `.lines`, and the next sync uploads the pages. What sync then does
+/// with the server's `.lines` is rmclient's sync rule for a removed file, not traced for this
+/// case; the test pins that it does not come back and that the runs settle.
+#[tokio::test]
+async fn a_legacy_notebook_is_converted_on_load_and_synced() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-L", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-l", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("legacy-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let doc = "88888888-8888-4888-8888-888888888888";
+    // A version 2 notebook: two pages of one layer, one ballpoint line on the first.
+    let mut lines = rmclient::lines_legacy::NOTEBOOK_V2.to_vec();
+    for v in [2i32, 1, 1, 2, 0] {
+        lines.extend(v.to_le_bytes());
+    }
+    lines.extend(2.0f64.to_le_bytes());
+    lines.extend(1i32.to_le_bytes());
+    for f in [100.0f32, 200.0, 1.0, 0.0, 3.0, 0.5] {
+        lines.extend(f.to_le_bytes());
+    }
+    lines.extend(1i32.to_le_bytes());
+    lines.extend(0i32.to_le_bytes());
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()),
+            (format!("{doc}.metadata"), meta("Old", "DocumentType", "")),
+            (format!("{doc}.lines"), lines),
+        ],
+    );
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    let lib = a.library.clone();
+    assert!(lib.join(format!("{doc}.lines")).is_file());
+    rmclient::library::load_entry_writes(&lib);
+    assert!(!lib.join(format!("{doc}.lines")).exists());
+    let p0 = read(&lib, &format!("{doc}/0.rm"));
+    let p1 = read(&lib, &format!("{doc}/1.rm"));
+    assert!(p0.starts_with(b"reMarkable .lines file, version=6          ") && p1.len() < p0.len());
+    let o = a.run(&user).await.unwrap();
+    assert!(o.files_uploaded >= 2, "{o:?}");
+    assert!(!lib.join(format!("{doc}.lines")).exists(), "the legacy file came back: {o:?}");
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.files_fetched), (0, 0), "{o:?}");
+    // A second desktop sees the converted pages and no legacy file.
+    let mut b = Syncer { t: Transport::new(paired(&base, "desk-l2", "desktop-windows").await).unwrap(), library: tmp.join("library2"), tree_file: tmp.join("tree2.json"), reports: Default::default(), progress: Default::default() };
+    b.run(&user).await.unwrap();
+    assert_eq!(read(&b.library, &format!("{doc}/0.rm")), p0);
+    assert_eq!(read(&b.library, &format!("{doc}/1.rm")), p1);
+    assert!(!b.library.join(format!("{doc}.lines")).exists());
+    // Loading again does nothing more.
+    rmclient::library::load_entry_writes(&lib);
+    assert_eq!(read(&lib, &format!("{doc}/0.rm")), p0);
+    std::fs::remove_dir_all(&tmp).ok();
 }

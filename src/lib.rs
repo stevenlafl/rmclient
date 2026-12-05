@@ -32,6 +32,7 @@ pub mod sync;
 pub mod text;
 pub mod textedit;
 pub mod thumbs;
+pub mod toc;
 pub mod sync_report;
 pub mod template;
 pub mod ui;
