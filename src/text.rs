@@ -267,7 +267,7 @@ struct Style {
 /// paragraph code (FUN_140a92600); otherwise the style is (kind = field 2, props = field 3) and
 /// field 1 is ignored (root-text.md 2.3).
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Para {
+pub enum Para {
     Old(u8),
     New { kind: u8, props: u32 },
 }
@@ -355,7 +355,9 @@ struct LineL {
     x: f64,
     top: f64,
     ascent: f64,
-    /// The line's height (search's per-character rects).
+    /// The line's height (its pitch to the next line of the block).
+    /// One line's height without the paragraph's extra distance (search's per-character rects).
+    step: f64,
     h: f64,
 }
 
@@ -677,7 +679,7 @@ impl Doc {
             let lines = wrap_lines(text, &adv, wrap - indent)
                 .into_iter()
                 .map(|(ls, le)| {
-                    let l = LineL { ls, le, x: MARGIN + indent, top: y, ascent, h: raw };
+                    let l = LineL { ls, le, x: MARGIN + indent, top: y, ascent, h: lh, step: raw };
                     y += lh;
                     l
                 })
@@ -766,7 +768,7 @@ impl Doc {
             let blank = char::from_u32(u32::from(u)).is_some_and(char::is_whitespace);
             let w = if blank { 0.0 } else { bl.adv[j] };
             let top = y0 + l.top;
-            let r = (x, top, x + w, top + l.h);
+            let r = (x, top, x + w, top + l.step);
             match out.iter_mut().find(|(t, _)| *t == top) {
                 Some((_, a)) => *a = (a.0.min(r.0), a.1.min(r.1), a.2.max(r.2), a.3.max(r.3)),
                 None => out.push((top, r)),
@@ -774,6 +776,108 @@ impl Doc {
         }
         out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         out.into_iter().map(|(_, r)| (r.0, r.1, r.2 - r.0, r.3 - r.1)).collect()
+    }
+
+    /// The block holding position `i` (0 to the length): its index, first unit and end (the
+    /// unit index of its separator, or the length for the last block).
+    pub fn block_at(&self, i: usize) -> (usize, usize, usize) {
+        let b = self.blocks.partition_point(|&(s, _)| s <= i).max(1) - 1;
+        let end = self.blocks.get(b + 1).map(|n| n.0 - 1).unwrap_or(self.units.len());
+        (b, self.blocks[b].0, end)
+    }
+
+    /// The paragraph format of block `b` as the replay left it (None: no entry, plain).
+    pub fn para(&self, b: usize) -> Option<Para> {
+        self.blocks.get(b).and_then(|x| x.1)
+    }
+
+    /// The (bold, italic) state of unit `i`.
+    pub fn fmt(&self, i: usize) -> Option<(bool, bool)> {
+        self.fmt.get(i).copied()
+    }
+
+    /// The text cursor at position `i` (0 to the length), as QTextLayout::drawCursor places it:
+    /// x at cursorToX on the line holding `i`, that line's top and height, in scene units. A
+    /// position at a wrap point is at the start of the next line.
+    pub fn cursor_at(&self, lay: &Layout, i: usize) -> (f64, f64, f64) {
+        let (x0, y0) = self.origin();
+        let (b, start, _) = self.block_at(i.min(self.units.len()));
+        let Some(bl) = lay.blocks.get(b) else { return (x0 + MARGIN, y0 + MARGIN, 0.0) };
+        let j = i - start;
+        let n = bl.lines.iter().position(|l| j < l.le).unwrap_or(bl.lines.len() - 1);
+        let l = &bl.lines[n];
+        let x: f64 = bl.adv[l.ls.min(bl.adv.len())..j.min(bl.adv.len())].iter().sum();
+        (x0 + l.x + x, y0 + l.top, l.h)
+    }
+
+    /// The nearest cursor position to the scene point (x, y), as QTextDocumentLayout's hitTest
+    /// with FuzzyHit does: the line under y (the first or last line when above or below the
+    /// text), then the nearest character edge on it.
+    pub fn hit(&self, lay: &Layout, x: f64, y: f64) -> usize {
+        let (x0, y0) = self.origin();
+        let (lx, ly) = (x - x0, y - y0);
+        let mut pick: Option<(&BlockL, &LineL, bool)> = None;
+        'outer: for bl in &lay.blocks {
+            for (n, l) in bl.lines.iter().enumerate() {
+                let last = n + 1 == bl.lines.len();
+                pick = Some((bl, l, last));
+                if ly < l.top + l.h {
+                    break 'outer;
+                }
+            }
+        }
+        let Some((bl, l, last)) = pick else { return 0 };
+        // A wrapped line's end is the next line's start; it is reachable only on the last line.
+        let end = if last { l.le } else { l.le.saturating_sub(1).max(l.ls) };
+        let mut best = l.ls;
+        let mut edge = l.x;
+        let mut d = (lx - edge).abs();
+        for k in l.ls..end {
+            edge += bl.adv[k];
+            let dk = (lx - edge).abs();
+            if dk < d {
+                d = dk;
+                best = k + 1;
+            }
+        }
+        bl.start + best
+    }
+
+    /// The selection highlight for [a, b), one rectangle (x, y, w, h) per line it touches, in
+    /// scene units. A selected separator adds a space's width at the line end (Qt draws the
+    /// selected paragraph separator that way; APPROX: a fixed 10 px).
+    pub fn selection_rects(&self, lay: &Layout, a: usize, b: usize) -> Vec<(f64, f64, f64, f64)> {
+        let (x0, y0) = self.origin();
+        let mut out = Vec::new();
+        for (bi, bl) in lay.blocks.iter().enumerate() {
+            let end = lay.blocks.get(bi + 1).map(|n| n.start - 1).unwrap_or(self.units.len());
+            for (n, l) in bl.lines.iter().enumerate() {
+                let (ls, le) = (bl.start + l.ls, bl.start + l.le);
+                let last = n + 1 == bl.lines.len();
+                let (s, e) = (a.max(ls), b.min(le));
+                let sep = last && a <= end && b > end && end < self.units.len();
+                if s >= e && !sep {
+                    continue;
+                }
+                let xs: f64 = bl.adv[l.ls..s.max(ls).min(le) - bl.start].iter().sum();
+                let mut w: f64 = if s < e { bl.adv[s - bl.start..e - bl.start].iter().sum() } else { 0.0 };
+                if sep {
+                    w += 10.0;
+                }
+                out.push((x0 + l.x + xs, y0 + l.top, w, l.h));
+            }
+        }
+        out
+    }
+
+    /// The bounds of the paragraph holding `i` (textParagraphBounds): from the text's left
+    /// edge, the block's first line top to its last line bottom, the text width wide.
+    pub fn paragraph_rect(&self, lay: &Layout, i: usize) -> Option<(f64, f64, f64, f64)> {
+        let (x0, y0) = self.origin();
+        let (b, _, _) = self.block_at(i.min(self.units.len()));
+        let bl = lay.blocks.get(b)?;
+        let (f, l) = (bl.lines.first()?, bl.lines.last()?);
+        Some((x0 + MARGIN, y0 + f.top, self.text_width - 2.0 * MARGIN, l.top + l.h - f.top))
     }
 
     /// The text as FUN_14093bb80 paints it, in scene units: black glyph runs (Qt's layout
@@ -1255,6 +1359,32 @@ mod tests {
         assert!(runs.contains(&("\u{2022}", "reMarkableSans-Regular.ttf")), "{runs:?}");
         let b = t.bounds.unwrap();
         assert_eq!((b.0, b.1, b.2), (-468.0, 234.0, 468.0));
+    }
+
+    /// The text cursor and hit test agree: every position's cursor point hits that position,
+    /// and the selection of the whole text covers every line. Needs the app's fonts.
+    #[test]
+    fn cursor_points_hit_their_positions() {
+        if fonts().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Bold_Heading_Bullet_Normal.rm");
+        let f = lines::File::read(&std::fs::read(p).unwrap()).unwrap();
+        let rt = f.blocks.iter().find_map(|b| match &b.body {
+            lines::BlockBody::RootText(t) => Some(t.clone()),
+            _ => None,
+        });
+        let d = Doc::from_root(&rt.unwrap(), &|_| [0; 16]);
+        let lay = d.layout().expect("layout");
+        let n = d.units.len();
+        for i in 0..=n {
+            let (x, y, h) = d.cursor_at(&lay, i);
+            assert!(h > 0.0, "{i}");
+            assert_eq!(d.hit(&lay, x, y + h / 2.0), i, "position {i}");
+        }
+        let lines: usize = lay.blocks.iter().map(|b| b.lines.len()).sum();
+        assert_eq!(d.selection_rects(&lay, 0, n).len(), lines);
     }
 
     #[test]

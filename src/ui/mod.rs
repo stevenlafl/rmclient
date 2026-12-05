@@ -20,6 +20,7 @@ mod recovery;
 mod screenshare;
 mod searchbar;
 mod sheets;
+mod textmode;
 mod checker;
 mod update;
 mod whatsnew;
@@ -1904,6 +1905,7 @@ impl App {
         let had_error = crate::docload::load_error(&dir, id).is_some();
         let mut view = document::DocumentView::open(&dir, id, &e.name, last, now, password);
         view.user_id = self.user_id.clone();
+        view.author = self.author;
         self.document = Some(view);
         // The load cleared the error: the thumbnails it stopped are asked for again, as
         // PageThumbnail requests a missing one whenever it shows (rmclient's queue keeps
@@ -2042,6 +2044,14 @@ impl App {
                 self.quiet_edit("setLockedByPassword", |d| crate::library::edit::set_locked_by_password(d, &id));
             }
         }
+        // A text edit went through the scene's stack: its changed() defers the store first, so
+        // a close in the same frame flushes it.
+        let (edits, outs): (Vec<_>, Vec<_>) = outs.into_iter().partition(|o| matches!(o, document::Out::PageEdited(_)));
+        for o in edits {
+            if let document::Out::PageEdited(i) = o {
+                self.defer_page(i, now);
+            }
+        }
         let Some(doc) = self.document.as_mut() else { return };
         for o in outs {
             match o {
@@ -2065,6 +2075,7 @@ impl App {
                     self.run(&ui.ctx().clone(), A::CreateNew);
                     return self.hwc_bar_ui(ui, now);
                 }
+                document::Out::PageEdited(_) => {}
             }
         }
         self.hwc_bar_ui(ui, now);
@@ -2186,7 +2197,7 @@ impl App {
     /// its callback setCurrentPage(currentPage + 1). onPageMapChanged keeps currentPage on the
     /// viewed page's id first, which the insert after it does not move, so the view lands on
     /// the new page. The callback then turns selection mode back on if it was on, else text
-    /// mode; rmclient has neither (ISSUES.md, Document view). A refused add (page-edits.md 5)
+    /// mode (rmclient has no selection mode on this branch). A refused add (page-edits.md 5)
     /// never runs the callback, so the view stays.
     fn view_add_page(&mut self, ctx: &egui::Context) {
         let Some(d) = self.document.as_ref() else { return };
@@ -2208,7 +2219,23 @@ impl App {
             d.reload(cur);
             d.go_to_page(cur, now);
         }
-        log::info!("document view: text mode is not built; Add page leaves the view in its normal mode");
+        // HOOK(feat/selection): `if (inSelectionMode) selectionMode = true; else textMode =
+        // true;` rmclient has no selection mode on this branch, so text mode always.
+        self.enter_text_mode(now);
+    }
+
+    /// `documentView.textMode = true` on the open view, deferred like the app's until the page
+    /// is loaded (focusTextWhenActive): ensureRootDocument on the current page.
+    fn enter_text_mode(&mut self, now: f64) {
+        let mut out = Vec::new();
+        if let Some(d) = self.document.as_mut() {
+            d.set_text_mode(true, now, &mut out);
+        }
+        for o in out {
+            if let document::Out::PageEdited(i) = o {
+                self.defer_page(i, now);
+            }
+        }
     }
 
     /// ExportDialog.open(ids, pages) (dialogs.md 3.3): pages empty for whole documents. None
@@ -2503,7 +2530,7 @@ impl App {
     /// NamingDialog's createNewNotebook (docs/traces/new-notebook.md 1): createDocument with
     /// setOrientation and setCoverPageNumber (one store, one upload request, as the app's
     /// collapsed timer gives), then the view opens, then the template task on the first page.
-    /// `documentView.textMode = true` is not applied: rmclient has no text mode.
+    /// Then `documentView.textMode = true`.
     fn create_notebook(&mut self, ctx: &egui::Context, name: &str, parent: &str, cover: i64) {
         let author = self.author;
         let mut made = None;
@@ -2516,7 +2543,7 @@ impl App {
         self.open_document(ctx, &id, None);
         let paper = self.paper;
         self.template_task(ctx, &id, 0, "Blank", Some(paper));
-        log::info!("document view: text mode is not built; the new notebook opens in the normal view");
+        self.enter_text_mode(ctx.input(|i| i.time));
     }
 
     /// DocumentController.setTemplateForPage's task (SetPageTemplateTask, new-notebook.md 3 and
@@ -2632,7 +2659,8 @@ impl App {
             self.template_task(ctx, id, 0, &t, Some(paper));
         }
         self.template_task(ctx, id, last, "Blank", None);
-        log::info!("document view: text mode is not built; the quick sheet opens in the normal view");
+        // documentView.textMode = true (LibraryHelpers.qml:171-177).
+        self.enter_text_mode(ctx.input(|i| i.time));
     }
 
     /// doAddPage's new scene, held by the open view until the store set writes it.
@@ -2738,6 +2766,8 @@ impl App {
                 d.overview = None;
                 d.go_to_page(cur, now);
             }
+            // openPage's textMode = true (PageOverview.qml addNoteAction).
+            self.enter_text_mode(now);
         } else {
             self.set_page_after_edit(cur, Some(vec![cur]));
         }
@@ -3341,7 +3371,11 @@ impl eframe::App for App {
         // Action shortcuts belong to the main window (main.md 4.4). Text fields keep their keys.
         if self.main_focused && !ctx.egui_wants_keyboard_input() {
             let c = self.ctx();
-            if let Some(a) = ctx.input(|i| actions::match_shortcut(i, &c)) {
+            // In text mode the SceneView takes these keys first (SceneKeyHandler accepts them,
+            // docs/traces/text-mode.md C.1), so the shell's actions do not see them.
+            let text_mode = self.document.as_ref().is_some_and(|d| d.text.active && d.overview.is_none());
+            let scene_keys = |a: A| matches!(a, A::Delete | A::SelectAll | A::Bold | A::Italic | A::Title | A::Subheading | A::Subheading2 | A::Paragraph | A::Bulletpoint | A::NumberedList | A::Checkbox | A::Copy | A::Cut | A::Paste | A::Undo | A::Redo | A::ImportFiles);
+            if let Some(a) = ctx.input(|i| actions::match_shortcut(i, &c)).filter(|a| !(text_mode && scene_keys(*a))) {
                 self.run(&ctx, a);
             }
         }
@@ -3860,7 +3894,8 @@ mod tests {
         uploads(&mut krx);
         let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
         let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
-        for events in [vec![], vec![esc]] {
+        // The add left the view in text mode: the first Escape is exitEditMode, the second closes.
+        for events in [vec![], vec![esc.clone()], vec![esc]] {
             ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
         }
         assert!(app.document.is_none(), "closed");
@@ -3875,6 +3910,74 @@ mod tests {
         eframe::App::on_exit(&mut app);
         assert!(app.document.is_none() && rm(&p3).exists());
         assert_eq!(uploads(&mut krx), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Text mode on a note page (docs/traces/text-mode.md): entering it puts the Title root in
+    /// the held scene without deferring a store (createRootDocument is not pushed); typed text
+    /// is a pushed edit, so the store set writes the page with its root text.
+    #[test]
+    fn text_typed_in_text_mode_is_stored_with_the_page() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e7";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-textmode-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        let rm = dir.join(D).join("A.rm");
+        app.enter_text_mode(0.0);
+        let d = app.document.as_ref().unwrap();
+        assert!(d.text.active && d.doc.pending.contains_key("A"));
+        assert!(d.stores.is_empty() && !rm.exists(), "the Title root alone defers nothing");
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        for events in [vec![], vec![egui::Event::Text("Hi".into())]] {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        }
+        let d = app.document.as_ref().unwrap();
+        assert_eq!(d.stores, ["A".to_string()], "the insert defers the store");
+        app.document_timers(&ctx, 1000.0);
+        let f = crate::lines::File::read(&std::fs::read(&rm).unwrap()).unwrap();
+        let ed = crate::textedit::Editor::open_page(Some(&std::fs::read(&rm).unwrap()), false, &app.author).unwrap();
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "Hi");
+        assert_eq!(ed.paragraph_style_at(0), crate::textedit::ParagraphStyle::TITLE);
+        assert!(f.blocks.iter().any(|b| matches!(b.body, crate::lines::BlockBody::RootText(_))));
+        // Escape leaves text mode; the view stays open.
+        ctx.run_ui(egui::RawInput { screen_rect: screen, events: vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }], ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        let d = app.document.as_ref().unwrap();
+        assert!(!d.text.active, "exitEditMode");
+        // A left press inside the page turns text mode on (mainMouse onPressed).
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        let click = |at: Pos2| {
+            [
+                vec![egui::Event::PointerMoved(at)],
+                vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+                vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            ]
+        };
+        for events in click(Pos2::new(635.0, 400.0)) {
+            frame(&mut app, events);
+        }
+        assert!(app.document.as_ref().unwrap().text.active, "a press on the page");
+        // The header's T (seventh from the right: Search, Add page, Page overview, Layers,
+        // Convert, Selection, Text) toggles it off. Walk down its column as the "+" test does.
+        for y in (2..120).step_by(4) {
+            for events in click(Pos2::new(1270.0 - 8.0 - 6.0 * 44.0 - 20.0, y as f32)) {
+                frame(&mut app, events);
+            }
+            if !app.document.as_ref().unwrap().text.active {
+                break;
+            }
+        }
+        assert!(!app.document.as_ref().unwrap().text.active, "textEditButton toggles textMode");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4064,12 +4167,20 @@ mod tests {
         assert_eq!((d.stores.as_slice(), d.doc.pending.contains_key(&page)), (std::slice::from_ref(&page), true));
         let due = d.stores_due.expect("the store set's timer");
         app.document_timers(&ctx, due);
-        assert_eq!(std::fs::read(&rm).unwrap(), crate::pageedit::blank_page(&app.author, "Layer 1"));
+        // The blank page with the Title root text textMode's ensureRootDocument made.
+        let ed = crate::textedit::Editor::open_page(Some(&std::fs::read(&rm).unwrap()), false, &app.author).unwrap();
+        assert!(ed.has_root() && ed.is_empty());
+        assert_eq!(ed.paragraph_style_at(0), crate::textedit::ParagraphStyle::TITLE);
+        let blank = crate::lines::File::read(&crate::pageedit::blank_page(&app.author, "Layer 1")).unwrap();
+        let stored = crate::lines::File::read(&std::fs::read(&rm).unwrap()).unwrap();
+        let other = |f: &crate::lines::File| f.blocks.iter().filter(|b| !matches!(b.body, crate::lines::BlockBody::RootText(_) | crate::lines::BlockBody::PageStats(_))).cloned().collect::<Vec<_>>();
+        assert_eq!(other(&stored), other(&blank), "only the root text and its stats added");
         assert_eq!(uploads(&mut krx), 0, "a store while open waits for the lock manager");
         // Close: setLastOpenedPage writes 0 and names the page, requesting nothing; the lock
         // manager task's unlock requests the one upload.
         let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
-        for events in [vec![], vec![esc]] {
+        // The view opened in text mode: the first Escape is exitEditMode, the second closes.
+        for events in [vec![], vec![esc.clone()], vec![esc]] {
             ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
         }
         assert!(app.document.is_none(), "closed");

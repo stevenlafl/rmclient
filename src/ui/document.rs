@@ -1,13 +1,14 @@
 //! The document view: DocumentView.qml and DocumentViewport.qml (docs/app/main.md 10.1, 10.2),
-//! drawing pages with crate::scene. This slice shows pages and moves between them, and searches
-//! them (super::searchbar); text mode, the selection tool, layers and ChildWindows are not built
-//! (ISSUES.md, Document view).
+//! drawing pages with crate::scene. This slice shows pages and moves between them, searches
+//! them (super::searchbar) and types on note pages in text mode (ui/textmode.rs); the
+//! selection tool, layers and ChildWindows are not built (ISSUES.md, Document view).
 
 use crate::ink::{Canvas, Xform};
 use crate::scene;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use std::path::Path;
 use super::pal;
+use super::textmode::{self, TextMode};
 
 const TOP_PADDING: f32 = 10.0;
 const BOTTOM_PADDING: f32 = 100.0;
@@ -29,6 +30,9 @@ pub enum Out {
     Convert,
     /// newPageButton: actions.createNewAction.trigger() (DocumentView.qml:725-735).
     AddPage,
+    /// A text action went through page `index`'s scene action stack: the stack's changed()
+    /// defers the page's store and thumbnail (onModifiedPageId, FUN_140565180).
+    PageEdited(usize),
 }
 
 pub struct DocumentView {
@@ -78,6 +82,16 @@ pub struct DocumentView {
     scroll_to: Option<crate::search::Rect>,
     /// The highlights the page texture was drawn with.
     highlights: Vec<(crate::search::Rect, bool)>,
+    /// Text mode was editing last frame (onEditingTextChanged fires on the change).
+    text_was_editing: bool,
+    /// A press placed the text cursor and the button is still down (mainMouse dragging).
+    text_selecting: bool,
+    /// No widget had keyboard focus last frame (the viewport had the keys).
+    keys_free: bool,
+    /// Text mode (DocumentView textMode).
+    pub text: TextMode,
+    /// The library author (the scene's setAuthor UUID), for text edits.
+    pub author: [u8; 16],
 }
 
 impl DocumentView {
@@ -122,6 +136,11 @@ impl DocumentView {
             search_page: 0,
             scroll_to: None,
             highlights: Vec::new(),
+            text_was_editing: false,
+            text_selecting: false,
+            keys_free: true,
+            text: TextMode::default(),
+            author: [0; 16],
         };
         // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
         // then not a page and setLastOpenedPage clamps on close.
@@ -146,6 +165,7 @@ impl DocumentView {
         self.current = current.min(self.doc.pages.len().saturating_sub(1));
         self.loaded = None;
         self.tex = None;
+        // The editor stays: attach reopens it when the page's bytes changed (text_editor).
     }
 
     /// A sync's onEntryUpdate for this open document, `pages` being its updated page ids. The
@@ -201,7 +221,10 @@ impl DocumentView {
         if n >= self.doc.pages.len() || n == self.current {
             return;
         }
-        // goToPageId builds a fresh scene view; the scale factor and centre stay.
+        // goToPageId builds a fresh scene view and runs exitEditMode; the scale factor and
+        // centre stay.
+        self.text.exit();
+        self.text.forget();
         self.current = n;
         self.label_until = now + PAGE_LABEL_MS;
         self.centred = false;
@@ -263,6 +286,11 @@ impl DocumentView {
     /// Draws the sheet over `rect`.
     pub fn ui(&mut self, ui: &mut egui::Ui, now: f64, can_edit: bool) -> Vec<Out> {
         let mut out = Vec::new();
+        // Text mode belongs to the page it was entered on: a new current page (a reload after a
+        // delete or a move) gets goToPageId's exitEditMode.
+        if self.text.active && self.doc.pages.get(self.current).map(|p| p.0.as_str()) != self.text.page.as_deref() {
+            self.text.exit();
+        }
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, pal().surface);
         let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEADER_H));
@@ -270,6 +298,12 @@ impl DocumentView {
         let mut ev = if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) { self.search.toggle() } else { Vec::new() };
         ev.extend(self.search.keys(ui));
         self.header(ui, header, can_edit, &mut out, &mut ev);
+        // SearchResultsHeader onEditingTextChanged (58-63): a text edit starting hides the bar.
+        let editing = self.text.active && self.text.editing;
+        if editing && !self.text_was_editing && self.search.visible {
+            ev.extend(self.search.dismiss());
+        }
+        self.text_was_editing = editing;
         self.search_frame(ui, now, ev);
         let view = Rect::from_min_max(Pos2::new(rect.min.x, header.max.y), rect.max);
         self.viewport = view;
@@ -284,10 +318,11 @@ impl DocumentView {
         if let Some(r) = self.scroll_to.take() {
             self.scroll_into_view(ui, view, scale, r);
         }
-        self.input(ui, &resp, view, scale, now, &mut out);
+                self.input(ui, &resp, view, scale, now, can_edit, r, &mut out);
         let scale = vs * self.scale_factor;
         self.clamp(view, scale, r);
         self.paint(ui, view, scale);
+        self.text_overlay(ui, view, scale, now, &mut out);
         if let Some(e) = self.load_error.clone() {
             self.error_overlay(ui, view, &e);
         }
@@ -421,7 +456,8 @@ impl DocumentView {
             let b = Rect::from_min_size(Pos2::new(x - 40.0, r.min.y + 4.0), Vec2::new(40.0, 40.0));
             x -= 44.0;
             let resp = ui.interact(b, ui.scope_id().with(("doc-btn", tip)), Sense::click()).on_hover_text(tip);
-            if resp.hovered() {
+            // textEditButton.checked: textMode.
+            if resp.hovered() || (tip == "Text" && self.text.active) {
                 ui.painter().rect_filled(b, 4.0, pal().toolbar_gray);
             }
             ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), pal().ink);
@@ -436,6 +472,13 @@ impl DocumentView {
                     "Page overview" => Out::Overview,
                     "Convert to text" => Out::Convert,
                     "Add page" => Out::AddPage,
+                    "Text" => {
+                        // textEditButton: toggles textMode when editing is allowed on a note
+                        // page that is not loading.
+                        let on = !self.text.active;
+                        self.set_text_mode(on, ui.input(|i| i.time), out);
+                        continue;
+                    }
                     _ => Out::NotBuilt(tip),
                 });
             }
@@ -457,7 +500,8 @@ impl DocumentView {
         }
     }
 
-    fn input(&mut self, ui: &mut egui::Ui, resp: &egui::Response, view: Rect, scale: f64, now: f64, out: &mut Vec<Out>) {
+    #[allow(clippy::too_many_arguments)]
+    fn input(&mut self, ui: &mut egui::Ui, resp: &egui::Response, view: Rect, scale: f64, now: f64, can_edit: bool, r: (f64, f64, f64, f64), out: &mut Vec<Out>) {
         let (wheel, ctrl, keys) = ui.input(|i| {
             let k = |key| i.key_pressed(key);
             // Wheel in Windows angle units, 120 per notch (super::angle_delta_y); scroll()
@@ -496,13 +540,57 @@ impl DocumentView {
                 }
             }
         }
-        if resp.dragged() {
+        // mainMouse on a note page (DocumentViewport.qml:880-1060): a press inside the page with
+        // editing on turns text mode on and places the cursor; a drag selects; release counts
+        // double and triple clicks. Elsewhere a drag pans.
+        let editable = can_edit && self.note_page() && self.load_error.is_none();
+        let (pressed, released, shift, pointer) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.modifiers.shift, i.pointer.interact_pos()));
+        let on_page = |p: Pos2, me: &Self| {
+            let (x, y) = me.to_scene(view, scale, p);
+            // pageBoundsContainsPos: note pages count twice the paper's height.
+            x > r.0 && x < r.0 + r.2 && y > r.1 && y < r.1 + 2.0 * r.3
+        };
+        if editable && pressed && let Some(p) = pointer.filter(|p| resp.is_pointer_button_down_on() && view.contains(*p) && !self.text.over_menu(*p) && on_page(*p, self)) {
+            if !self.text.active {
+                self.set_text_mode(true, now, out);
+                // onStatusChanged's editingText = true hides the menu only on the deferred
+                // path; a click shows it.
+                self.text.editing = false;
+            }
+            if self.text_editor() {
+                let sp = self.to_scene(view, scale, p);
+                self.text.press(sp, p, shift, now);
+            }
+            self.text_selecting = true;
+        } else if self.text_selecting && resp.dragged() {
+            if let Some(p) = pointer {
+                let sp = self.to_scene(view, scale, p);
+                self.text.drag(sp, now);
+            }
+        } else if resp.dragged() {
             let d = resp.drag_delta();
             self.center.0 -= d.x as f64 / scale;
             self.center.1 -= d.y as f64 / scale;
         }
-        if !ui.memory(|m| m.focused().is_none()) {
+        if released && self.text_selecting {
+            self.text.release();
+            self.text_selecting = false;
+        }
+        // egui moves keyboard focus on Tab; in text mode Tab is the editor's (indent), so a
+        // focus that Tab just gave a widget, while the viewport had the keys, goes back.
+        if self.text.active && self.keys_free && ui.input(|i| i.key_pressed(Key::Tab)) {
+            ui.memory_mut(|m| {
+                if let Some(f) = m.focused() {
+                    m.surrender_focus(f);
+                }
+            });
+        }
+        self.keys_free = ui.memory(|m| m.focused().is_none());
+        if !self.keys_free {
             return;
+        }
+        if self.text.active {
+            return self.text_keys(ui, view, scale, now, out);
         }
         let h = view.height() as f64 / scale;
         let [pgup, pgdn, up, down, left, right] = keys;
@@ -519,6 +607,10 @@ impl DocumentView {
         if down {
             self.center.1 += 25.0 / scale;
         }
+        // Return/Enter turns text mode on on a note page with editing (Keys.onPressed).
+        if editable && ui.input(|i| i.key_pressed(Key::Enter)) {
+            self.set_text_mode(true, now, out);
+        }
         if left && self.current > 0 {
             self.go_to_page(self.current - 1, now);
         }
@@ -527,6 +619,124 @@ impl DocumentView {
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             out.push(Out::Close);
+        }
+    }
+
+    /// textMode = on or off (DocumentView textMode, DocumentViewport onCursorActiveChanged):
+    /// on a note page, ensureRootDocument (createRootDocument(Title) when the page has no root
+    /// text, then focusRootDocument); off, exitEditMode (the selection cleared).
+    pub fn set_text_mode(&mut self, on: bool, now: f64, out: &mut Vec<Out>) {
+        if !on {
+            self.text.exit();
+            return;
+        }
+        if !self.text_editor() {
+            return;
+        }
+        self.text.active = true;
+        // editingText = true hides the format menu on the initial show (onStatusChanged).
+        self.text.editing = true;
+        let e = self.text.ensure_root();
+        self.text_edited(e, now, out);
+    }
+
+    /// The editor on the current note page's scene as it is now (the held bytes, else the
+    /// page file). False when there is none (not a note page, or a page it cannot edit).
+    fn text_editor(&mut self) -> bool {
+        if !self.note_page() {
+            return false;
+        }
+        let Some(pid) = self.doc.pages.get(self.current).map(|p| p.0.clone()) else { return false };
+        let (bytes, held) = match self.doc.pending.get(&pid) {
+            Some(b) => (Some(b.clone()), true),
+            None => (std::fs::read(self.doc.dir.join(&self.id).join(format!("{pid}.rm"))).ok(), false),
+        };
+        self.text.attach(&pid, bytes.as_deref(), held, &self.author);
+        self.text.ed.is_some()
+    }
+
+    /// After a text edit: the scene is held in memory with the edit (its bytes in the
+    /// pending map), and a pushed action defers the page's store.
+    fn text_edited(&mut self, e: textmode::Edit, _now: f64, out: &mut Vec<Out>) {
+        let pushed = match e {
+            textmode::Edit::None => return,
+            textmode::Edit::Held => false,
+            textmode::Edit::Pushed => true,
+        };
+        let Some(pid) = self.text.page.clone() else { return };
+        if let Some(b) = self.text.page_bytes() {
+            self.doc.pending.insert(pid, b);
+            self.loaded = None;
+            self.tex = None;
+        }
+        if pushed {
+            out.push(Out::PageEdited(self.current));
+        }
+    }
+
+    /// The SceneView's keys in text mode: SceneKeyHandler actions to keyAction; PageUp and
+    /// PageDown scroll; Escape exitEditMode (DocumentView.qml:132-136).
+    fn text_keys(&mut self, ui: &mut egui::Ui, view: Rect, scale: f64, now: f64, out: &mut Vec<Out>) {
+        let keys = ui.input(textmode::keys);
+        if keys.is_empty() && !ui.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::PageUp) || i.key_pressed(Key::PageDown)) {
+            return;
+        }
+        if !self.text_editor() {
+            self.set_text_mode(false, now, out);
+            return;
+        }
+        let (pgup, pgdn, esc) = ui.input(|i| (i.key_pressed(Key::PageUp), i.key_pressed(Key::PageDown), i.key_pressed(Key::Escape)));
+        let h = view.height() as f64 / scale;
+        if pgup {
+            self.center.1 -= h;
+        }
+        if pgdn {
+            self.center.1 += h;
+        }
+        if esc {
+            self.set_text_mode(false, now, out);
+            return;
+        }
+        let mut moved = false;
+        for k in keys {
+            let e = self.text.key(k, now);
+            self.text_edited(e, now, out);
+            moved = true;
+        }
+        if moved {
+            self.follow_cursor(view, scale);
+        }
+    }
+
+    /// onTextCursorPositionChanged: keep the cursor 5% of the height from the top and bottom.
+    fn follow_cursor(&mut self, view: Rect, scale: f64) {
+        let Some((_, y, h)) = self.text.cursor_scene() else { return };
+        let half = view.height() as f64 / 2.0 / scale;
+        let edge = (view.height() as f64 * 0.05).round() / scale;
+        if y - edge < self.center.1 - half {
+            self.center.1 = y - edge + half;
+        } else if y + h + edge > self.center.1 + half {
+            self.center.1 = y + h + edge - half;
+        }
+    }
+
+    /// The cursor, selection and formatting menu over the page.
+    fn text_overlay(&mut self, ui: &mut egui::Ui, view: Rect, scale: f64, now: f64, out: &mut Vec<Out>) {
+        if !self.text.active {
+            return;
+        }
+        let (c, center) = (view.center(), self.center);
+        let to_view = move |x: f64, y: f64| Pos2::new(c.x + ((x - center.0) * scale) as f32, c.y + ((y - center.1) * scale) as f32);
+        let painter = ui.painter().with_clip_rect(view);
+        self.text.paint(&painter, &to_view, scale, now);
+        if let Some(style) = self.text.menu(ui, view, &to_view, scale)
+            && self.text_editor()
+        {
+            let e = self.text.paragraph_style(style, now);
+            self.text_edited(e, now, out);
+        }
+        if let Some(t) = self.text.next_blink(now) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(t));
         }
     }
 

@@ -27,6 +27,7 @@ pub mod scene;
 pub mod search;
 pub mod sync;
 pub mod text;
+pub mod textedit;
 pub mod thumbs;
 pub mod sync_report;
 pub mod template;

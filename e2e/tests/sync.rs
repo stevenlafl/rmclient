@@ -1892,3 +1892,66 @@ async fn an_added_page_syncs_and_its_page_file_follows_the_store() {
     assert_eq!(schemas.len(), 2, "one entry schema per run");
     assert!(schemas[0] < page && page < schemas[1]);
 }
+
+/// Text mode on a tablet's page: the desktop types into the page's root text (createRootDocument
+/// then its edits, docs/traces/text-mode.md), the store set writes the scene, and a second
+/// desktop reads back the same text, styles and CRDT items, with the tablet's items untouched
+/// and our author added after the tablet's.
+#[tokio::test]
+async fn text_typed_in_text_mode_syncs_as_root_text() {
+    use rmclient::textedit::{CharStyle, Editor, ParagraphStyle};
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-TEXT", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-text", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("textmode-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (mut a, mut b) = (syncer("a"), syncer("b"));
+    let (tablet, me) = ([5u8; 16], [7u8; 16]);
+    let doc = "44444444-4444-4444-8444-444444444444";
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), br#"{"fileType":"notebook","formatVersion":1,"pageCount":1,"pages":["p1"]}"#.to_vec()),
+            (format!("{doc}.metadata"), meta("Notes", "DocumentType", "")),
+            (format!("{doc}/p1.rm"), rmclient::pageedit::blank_page(&tablet, "Layer 1")),
+        ],
+    );
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    let rm = format!("{doc}/p1.rm");
+
+    // Text mode on: a Title root, then "Hi" typed, bold over "i", Enter, "x" as a bullet.
+    let mut ed = Editor::open_page(Some(&read(&a.library, &rm)), false, &me).unwrap();
+    assert!(ed.ensure_root());
+    ed.insert(0, "Hi", (false, false)).unwrap();
+    ed.toggle_char_style(1, 2, CharStyle::Bold).unwrap();
+    ed.insert(2, "\nx", (false, false)).unwrap();
+    ed.cycle_paragraph_style(4, 4, 4, ParagraphStyle::BULLET).unwrap();
+    let bytes = ed.write_page().unwrap();
+    let lib = rmclient::pageedit::Library { dir: &a.library, author: me };
+    rmclient::pageedit::store_lines(&lib, doc, &[("p1".to_string(), bytes.clone())]).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert!(o.files_uploaded >= 1 && o.hash_mismatches.is_empty(), "{o:?}");
+    let o = b.run(&user).await.unwrap();
+    assert!(o.conflicts.is_empty(), "{o:?}");
+
+    let got = read(&b.library, &rm);
+    let back = Editor::open_page(Some(&got), false, &me).unwrap();
+    assert_eq!(String::from_utf16_lossy(&back.units()), "Hi\nx");
+    assert_eq!(back.paragraph_style_at(0), ParagraphStyle::TITLE);
+    assert_eq!(back.paragraph_style_at(4), ParagraphStyle::BULLET);
+    assert_eq!((back.format_at(1), back.format_at(2)), ((false, false), (true, false)));
+    assert_eq!(back.to_root(), ed.to_root());
+    // The tablet stays author 1 and we join as 2: our items carry author 2.
+    let f = rmclient::lines::File::read(&got).unwrap();
+    let mut authors: Vec<(u16, [u8; 16])> = f.authors().map(|a| (a.index, a.uuid)).collect();
+    authors.sort();
+    assert_eq!(authors, vec![(1, tablet), (2, me)]);
+    let items = ed.to_root().text.unwrap().items.unwrap().items;
+    assert!(items.iter().all(|i| i.id.unwrap().author == 2), "{items:?}");
+}
