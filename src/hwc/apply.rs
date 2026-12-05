@@ -109,7 +109,7 @@ pub fn converted_page(author: &[u8; 16], label: &str, paper: (u32, u32), mode: i
     // (page-edits-open.md C), the desktop's author at index 1.
     let counter = if paper == crate::pageedit::DEFAULT_PAPER { 14 } else { 15 };
     let (rt, _, _) = root_text(blocks, Id { author: 1, counter }, width_for_mode(mode));
-    let doc = crate::text::Doc::from_root(&rt, &|_| *author);
+    let doc = crate::text::Doc::from_root(&rt, &|_| *author).with_layout(crate::text::scene_layout(&f));
     let chars = doc.char_count() + 1;
     let lines = match doc.layout() {
         Some(l) => l.line_count() as u32,

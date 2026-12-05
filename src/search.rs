@@ -120,7 +120,7 @@ fn note_page(doc: &scene::Doc, i: usize, term: &str) -> Vec<Hit> {
         return Vec::new();
     };
     let uuids: std::collections::HashMap<u16, [u8; 16]> = f.authors().map(|a| (a.index, a.uuid)).collect();
-    let text = crate::text::Doc::from_root(rt, &|a| uuids.get(&a).copied().unwrap_or([0; 16]));
+    let text = crate::text::Doc::from_root(rt, &|a| uuids.get(&a).copied().unwrap_or([0; 16])).with_layout(crate::text::scene_layout(&f));
     let lay = text.layout();
     let len = term.encode_utf16().count();
     text.find(term)

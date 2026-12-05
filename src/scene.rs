@@ -68,6 +68,24 @@ pub fn info_paper(s: &crate::lines::SceneInfo) -> Option<(f64, f64)> {
     s.paper_size.as_ref().filter(|p| p.v[0] as i32 >= 1 && p.v[1] as i32 >= 1).map(|p| (p.v[0] as f64, p.v[1] as f64))
 }
 
+/// The scene integrate FUN_1408cab80, on the file-load path only (FUN_140a79840 ->
+/// FUN_1408e1cf0): a line whose tool is 8, 9, 10, 11 or 22 (EraseSection, ClearPage, ZoomTool,
+/// SelectionTool, MaskedEraser) is integrated and then deleted at once (FUN_1408c5630 ->
+/// FUN_1408ce450, deleted length 1), so it is never drawn, bounded or hit (crdt-sequence.md 1,
+/// 0x1408cac34-0x1408cac5c). The app joins it with a deleted neighbour too; that only changes
+/// what a later store writes, which rmclient does from the file, not from this scene.
+fn tombstone_tool_lines(mut items: Vec<Item>) -> Vec<Item> {
+    for it in &mut items {
+        if it.deleted_length.unwrap_or(0) == 0
+            && let Some(ItemValue::Line(l)) = it.value.as_ref().map(|v| &v.v)
+            && matches!(l.tool, Some(8..=11 | 22))
+        {
+            it.deleted_length = Some(1);
+        }
+    }
+    items
+}
+
 impl Scene {
     pub fn from_file(f: &File) -> Scene {
         let mut visible = HashMap::new();
@@ -153,11 +171,11 @@ impl Scene {
         // all zeros (FUN_140a977d0).
         let uuids: HashMap<u16, [u8; 16]> = f.authors().map(|a| (a.index, a.uuid)).collect();
         let uuid = |a: u16| uuids.get(&a).copied().unwrap_or([0; 16]);
-        let children = by_parent.into_iter().map(|(p, items)| (p, crate::crdt::order(items, &uuid))).collect();
+        let children = by_parent.into_iter().map(|(p, items)| (p, tombstone_tool_lines(crate::crdt::order(items, &uuid)))).collect();
         let mut offsets = HashMap::new();
         let mut text = None;
         if let Some(rt) = root_text
-            && let Some(doc) = Some(crate::text::Doc::from_root(rt, &uuid))
+            && let Some(doc) = Some(crate::text::Doc::from_root(rt, &uuid).with_layout(crate::text::scene_layout(f)))
             && let Some(lay) = doc.layout()
         {
             if !doc.is_empty() {
@@ -334,7 +352,10 @@ impl Scene {
 }
 
 /// An image item's value and placement; one the reader refuses is logged and not drawn
-/// ("Failed to get image geometry with the error message:"; what the app then draws is open).
+/// ("Failed to get image geometry with the error message:"). The app keeps such an item with
+/// an empty rect and identity transform (FUN_140a00280 -> FUN_1409fde70), which meets no tile,
+/// so nothing is drawn there either (images.md, the status table; the empty-rect draw is
+/// inferred).
 pub fn image(bytes: &[u8]) -> Option<(crate::lines::ImageValue, crate::images::Geometry)> {
     let v = crate::lines::ImageValue::read(bytes).map_err(|e| log::warn!("image item: {e:#}")).ok()?;
     let g = crate::images::geometry(&v).map_err(|e| log::warn!("Failed to get image geometry with the error message: {e}")).ok()?;
@@ -630,6 +651,39 @@ mod tests {
                 }
             }
         }
+        assert!(!Scene::from_file(&f).has_bounds());
+    }
+
+    /// FUN_1408cab80 deletes a loaded line of tool 8, 9, 10, 11 or 22: not walked, no bounds.
+    #[test]
+    fn tool_lines_are_deleted_at_load() {
+        use crate::lines::{BlockBody, File, ItemValue};
+        let data = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rm/Lines_v2.rm")).unwrap();
+        let count = |f: &File| {
+            let mut n = 0;
+            Scene::from_file(f).walk(&mut |v, _| n += usize::from(matches!(v, ItemValue::Line(_))));
+            n
+        };
+        let mut f = File::read(&data).unwrap();
+        let all = count(&f);
+        assert!(all > 1);
+        let mut first = true;
+        for b in &mut f.blocks {
+            if let BlockBody::Item(it) = &mut b.body
+                && let Some(ItemValue::Line(l)) = it.value.as_mut().map(|v| &mut v.v)
+            {
+                l.tool = Some(if std::mem::take(&mut first) { 2 } else { 22 });
+            }
+        }
+        assert_eq!(count(&f), 1, "only the tool 2 line is left");
+        for b in &mut f.blocks {
+            if let BlockBody::Item(it) = &mut b.body
+                && let Some(ItemValue::Line(l)) = it.value.as_mut().map(|v| &mut v.v)
+            {
+                l.tool = Some(8);
+            }
+        }
+        assert_eq!(count(&f), 0);
         assert!(!Scene::from_file(&f).has_bounds());
     }
 
