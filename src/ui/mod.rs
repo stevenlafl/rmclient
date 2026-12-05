@@ -2913,9 +2913,14 @@ impl App {
             let paper = paper.unwrap_or(crate::pageedit::DEFAULT_PAPER);
             // The held scene (loads 0); the store writes it with loads 1 (lines::store).
             d.doc.pending.insert(page, crate::pageedit::blank_scene_layout(&author, "Layer 1", paper, 1));
-        } else if paper.is_some_and(|p| p != crate::pageedit::DEFAULT_PAPER) {
-            // Not built: FUN_1408aa520 on a scene that already has content.
-            log::warn!("setTemplateForPage: stamping paper size {paper:?} on a loaded page is not built");
+        } else if let Some(p) = paper
+            && d.stamp_paper_size(&page, p)
+        {
+            // FUN_1408aa520 on the page's scene (held or loaded from its file): the stamped
+            // scene is held and goes to disk with the page's store. That the stamp alone defers
+            // a store is inferred: the scene is changed in memory, and only the template change
+            // is traced to onModifiedPageNumber.
+            changed = true;
         }
         if changed {
             // doSetPageTemplate's templateChanged -> onModifiedPageNumber -> FUN_140565180.

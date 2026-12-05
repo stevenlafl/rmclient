@@ -1018,6 +1018,27 @@ impl DocumentView {
             .unwrap_or_else(|_| crate::pageedit::blank_page_sized(&self.author, "Layer 1", crate::pageedit::DEFAULT_PAPER))
     }
 
+    /// setTemplateForPage's stamp on a page the view has a scene for (held, or read from its
+    /// file): FUN_1408aa520 with `paper`; a change holds the stamped scene for the store set.
+    /// True when the size changed.
+    pub fn stamp_paper_size(&mut self, pid: &str, paper: (u32, u32)) -> bool {
+        let bytes = self.page_bytes(pid);
+        let mut scene = match crate::sceneedit::PageScene::load(&bytes, &self.author) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("page {pid}: no scene to stamp: {e:#}");
+                return false;
+            }
+        };
+        if !scene.set_paper_size(paper) {
+            return false;
+        }
+        self.doc.pending.insert(pid.to_string(), scene.write());
+        self.loaded = None;
+        self.tex = None;
+        true
+    }
+
     /// The current page's editable scene, loaded (or loaded again when another writer replaced
     /// the page, which drops its history) on first use.
     fn editor(&mut self) -> Option<&mut Editor> {
