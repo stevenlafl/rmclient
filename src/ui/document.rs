@@ -801,6 +801,9 @@ impl DocumentView {
             }
             if self.text_editor() {
                 let sp = self.to_scene(view, scale, p);
+                if !shift {
+                    self.refresh_content();
+                }
                 self.text.press(sp, p, shift, now);
             }
             self.text_selecting = true;
@@ -919,6 +922,7 @@ impl DocumentView {
         self.text.active = true;
         // editingText = true hides the format menu on the initial show (onStatusChanged).
         self.text.editing = true;
+        self.refresh_content();
         let e = self.text.ensure_root();
         self.text_edited(e, now, out);
     }
@@ -996,6 +1000,56 @@ impl DocumentView {
         self.text_editor();
     }
 
+    /// Scene +0x2e0 for text mode (PageScene::items_rect), taken with the text back in the
+    /// scene, before what reads the content rect: focusRootDocument, a press, Down, the
+    /// conversion paste's setCursorPosition. Inferred: the app keeps +0x2e0 from the last item
+    /// action (FUN_1408ab350); reading it when needed gives the same rect unless a text edit
+    /// moved anchored ink since.
+    fn refresh_content(&mut self) {
+        self.reclaim_text();
+        let content = self.editor().and_then(|e| e.scene.items_rect());
+        self.text.content = content;
+        self.text_editor();
+    }
+
+    /// FUN_14094be00 before an edit at the text cursor (`keep_anchor` false: typing, paste,
+    /// the input method's text, setParagraphStyle), or moveCursor with KeepAnchor over
+    /// placeholder lines (FUN_140951c10): the placeholder lines written out at the cursor and
+    /// the ink anchored as the scene's anchor manager does (PageScene::before_text_edit,
+    /// write_placeholder), each push its own undo entry, then the cursor after the newlines.
+    fn write_placeholder_first(&mut self, keep_anchor: bool, out: &mut Vec<Out>) {
+        if !self.text_editor() {
+            return;
+        }
+        let (pos, n) = (self.text.cursor, self.text.lines());
+        // Nothing to write out and a text that is not empty: FUN_14094be00 returns at once.
+        if n == 0 && self.text.len() > 0 {
+            return;
+        }
+        self.reclaim_text();
+        let Some(ed) = self.editor.as_mut().filter(|e| Some(&e.page) == self.text.page.as_ref()) else { return };
+        let entries = if keep_anchor { ed.scene.write_placeholder(pos) } else { ed.scene.before_text_edit(pos) };
+        let pushed = !entries.is_empty();
+        for e in entries {
+            let m = ed.stack.mark();
+            for a in e {
+                ed.stack.push(a, &mut ed.scene);
+            }
+            ed.stack.fold(m);
+        }
+        if pushed {
+            self.stored();
+            out.push(Out::PageEdited(self.current));
+        }
+        self.text_editor();
+        if n > 0 {
+            self.text.cursor = pos + n;
+            if !keep_anchor {
+                self.text.anchor = pos + n;
+            }
+        }
+    }
+
     /// The SceneView's keys in text mode: SceneKeyHandler actions to keyAction; PageUp and
     /// PageDown scroll; Escape exitEditMode (DocumentView.qml:132-136).
     fn text_keys(&mut self, ui: &mut egui::Ui, view: Rect, scale: f64, now: f64, out: &mut Vec<Out>) {
@@ -1026,6 +1080,10 @@ impl DocumentView {
             match x {
                 egui::ImeEvent::Preedit { text, .. } => self.text.set_preedit(&text, now),
                 egui::ImeEvent::Commit(t) => {
+                    // replaceText (FUN_1409537c0) -> FUN_14094d710 at a collapsed cursor.
+                    if !self.text.has_selection() && !t.is_empty() {
+                        self.write_placeholder_first(false, out);
+                    }
                     let e = self.text.commit(&t, now);
                     self.text_edited(e, now, out);
                     moved = true;
@@ -1054,6 +1112,14 @@ impl DocumentView {
                     continue;
                 }
                 _ => {}
+            }
+            if self.text.edits_at_cursor(&k) {
+                self.write_placeholder_first(false, out);
+            } else if self.text.keep_anchor_first(&k) {
+                self.write_placeholder_first(true, out);
+            }
+            if matches!(k, textmode::Key::Move { op: textmode::Move::Down, keep: false }) {
+                self.refresh_content();
             }
             let e = self.text.key(k, now);
             self.text_edited(e, now, out);
@@ -1099,6 +1165,9 @@ impl DocumentView {
         if let Some(style) = self.text.menu(ui, view, &to_view, scale)
             && self.text_editor()
         {
+            if self.text.edits_at_cursor(&textmode::Key::Style(style)) {
+                self.write_placeholder_first(false, out);
+            }
             let e = self.text.paragraph_style(style, now);
             self.text_edited(e, now, out);
         }
@@ -1809,7 +1878,7 @@ impl DocumentView {
         self.reclaim_text();
         let Some(ed) = self.editor() else { return false };
         let Some(layer) = ed.scene.current_layer() else { return false };
-        let Some((acts, add, cursor)) = ed.scene.insert_image_in_text(layer, &p, pos) else {
+        let Some(crate::sceneedit::TextImage { acts, steps, cursor, .. }) = ed.scene.insert_image_in_text(layer, &p, pos) else {
             self.text_editor();
             return false;
         };
@@ -1817,7 +1886,9 @@ impl DocumentView {
         for a in acts {
             ed.stack.push(Box::new(crate::sceneedit::TextEdit::new(a)), &mut ed.scene);
         }
-        ed.stack.push(Box::new(add), &mut ed.scene);
+        for a in steps {
+            ed.stack.push(a, &mut ed.scene);
+        }
         ed.stack.fold(m);
         self.stored();
         out.push(Out::PageEdited(self.current));
@@ -1891,17 +1962,24 @@ impl DocumentView {
     /// text mode on (ensureRootDocument, the Title root held with no undo action), the cursor
     /// at `origin` + 50 view px down mapped with the view as it is now (FUN_14093a750 with
     /// OverscrollAllowed), then pasteClipboardContent(KeepStyle, MergeWithPreviousAction):
-    /// the paste's actions as one entry joined with the one under it, the strokes' delete.
-    /// APPROX: the overscroll (handwriting-selection.md 5.2) is not built; the cursor goes to
-    /// the hit-tested position, which 5.3 finds is also the app's result on a page with no
-    /// other ink below the text.
+    /// the paste's actions as one entry joined with the one under it: the strokes' delete, or
+    /// the last entry the placeholder lines' write-out pushed (FUN_1409502d0 runs
+    /// FUN_14094d710 first, which pushes it). With ink below the text the cursor goes to the
+    /// end of the text and the overscroll becomes placeholder lines (handwriting-selection.md
+    /// 5.2), written out before the paste.
     pub fn paste_conversion(&mut self, origin: Pos2, paras: &[crate::textedit::ClipParagraph], now: f64, out: &mut Vec<Out>) -> bool {
         let Some(v) = self.view else { return false };
         self.set_text_mode(true, now, out);
         if !self.text.active || !self.text_editor() {
             return false;
         }
-        let pos = self.text.pos_at(v.to_scene(origin + Vec2::new(0.0, 50.0)));
+        self.refresh_content();
+        self.text.place_cursor(v.to_scene(origin + Vec2::new(0.0, 50.0)), crate::text::Overscroll::Allowed, now);
+        self.write_placeholder_first(false, out);
+        if !self.text_editor() {
+            return false;
+        }
+        let pos = self.text.cursor;
         let Some(ed) = self.text.ed.as_mut() else { return false };
         let (acts, end) = ed.paste(pos, 0, paras);
         if acts.is_empty() {
@@ -1926,6 +2004,9 @@ impl DocumentView {
             return;
         }
         let editing = self.text.editing;
+        if self.text.edits_at_cursor(&k) {
+            self.write_placeholder_first(false, out);
+        }
         let e = match k {
             textmode::Key::Style(s) => self.text.paragraph_style(s, now),
             textmode::Key::Char(c) => self.text.char_style(c, now),
@@ -1987,6 +2068,10 @@ impl DocumentView {
         }
         if !self.text_editor() {
             return false;
+        }
+        // pasteText (FUN_140952250) -> FUN_14094d710 at a collapsed cursor.
+        if !self.text.has_selection() {
+            self.write_placeholder_first(false, out);
         }
         let e = self.text.paste(c, keep, now);
         let pushed = matches!(e, textmode::Edit::Pushed);

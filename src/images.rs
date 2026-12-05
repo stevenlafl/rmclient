@@ -615,11 +615,6 @@ mod tests {
         assert_eq!(inline.images_table().unwrap(), want);
     }
 
-    /// insertImageAsSceneItem in text mode (FUN_14042ca90): the picture scaled to the text
-    /// width, its top 50 below the middle of a room of Paragraph newlines typed at the cursor
-    /// (FUN_140a4ed10), the ticks in the app's order, the style after the room given back,
-    /// the cursor after the newlines, and one undo step taking back the text and the item.
-    /// Needs the app's fonts.
     /// A paste into a checkbox tree leaves the checkbox manager nothing for the next edit
     /// (text-mode.md B.4.6). The room's newlines carry no format state and become Paragraph,
     /// so no record changes here; insert_image_in_text stages them through Editor::stage all
@@ -650,6 +645,12 @@ mod tests {
         }
     }
 
+    /// insertImageAsSceneItem in text mode (FUN_14042ca90): the picture scaled to the text
+    /// width, its top 50 below the middle of a room of Paragraph newlines typed at the cursor
+    /// (FUN_140a4ed10), anchored in mode 2 (FUN_14096ca70: a new Vertical group on a
+    /// character of the room, the manager's threshold), the ticks in the app's order, the
+    /// style after the room given back, the cursor after the newlines, and one undo step
+    /// taking back the text, the item and the group. Needs the app's fonts.
     #[test]
     fn a_picture_pasted_in_text_mode_goes_into_a_room_below_the_cursor() {
         use crate::textedit::ParagraphStyle;
@@ -681,7 +682,7 @@ mod tests {
             let (_, start, end) = before.block_at(pos);
             let width = before.width;
             let c0 = s.clock;
-            let (acts, add, cursor) = s.insert_image_in_text(layer, &p, pos).unwrap();
+            let crate::sceneedit::TextImage { acts, steps, cursor, placed } = s.insert_image_in_text(layer, &p, pos).unwrap();
             let scale = ((if width > 0.0 { width } else { 740.0 }) / 2000.0).min(1.0);
             let (w, h) = (2000.0 * scale, 1000.0 * scale);
             let room = h + 88.0;
@@ -696,25 +697,36 @@ mod tests {
             assert_eq!(text, format!("{head}{}{tail}", "\n".repeat(count)), "pos {pos}");
             assert_eq!(cursor, pos + count);
             // Table entry, field 2, key; the newlines' IDs; one tick per paragraph styled;
-            // the restore's tick; the item.
+            // the restore's tick; then the group (node, group item, anchor ID, type,
+            // threshold) and the item.
             let paras = (n as i64 + i64::from(pos == end) - i64::from(pos != start || start == end)).max(0) as u64;
-            let item = &add.entries[0].inserted[0];
+            let room_end = c0 + 3 + count as u64 + paras + u64::from(restored);
+            assert_eq!(placed.len(), 1);
+            let node = placed[0].parent;
+            assert_eq!(node.counter, room_end + 1, "pos {pos}: a new group");
+            let item = s.item(node, placed[0].ids[0]).unwrap().clone();
             let img = item.image.as_ref().unwrap();
             assert_eq!((img.change.counter, img.key_ts.counter), (c0 + 2, c0 + 3));
-            assert_eq!(item.id.counter, c0 + 3 + count as u64 + paras + u64::from(restored) + 1, "pos {pos}");
+            assert_eq!(item.id.counter, room_end + 6, "pos {pos}");
             assert_eq!(s.clock, item.id.counter);
+            assert_eq!(s.live(layer).filter(|n| n.image.is_some()).count(), 0, "not in the layer itself");
             assert_eq!(acts.len(), 2 + usize::from(restored), "insert, paragraph styles, restore");
+            let (a, th) = s.node_anchor(node).unwrap();
+            assert_eq!((a.kind, th.map(f32::to_bits)), (2, Some(crate::sceneedit::anchor::THRESHOLD.to_bits())), "Vertical, the manager's threshold");
+            // Anchored on a character of the room (the picture's centre of gravity is in it).
+            let d = s.with_text(|t| t.doc()).unwrap();
+            let at = d.index_of(a.id).unwrap();
+            assert!((pos as i64..=(pos + count) as i64).contains(&at), "pos {pos}: anchored at {at}");
             // The scaled picture with its top at 0, moved down into the room's middle + 50.
-            let sel = [crate::sceneedit::Selected { parent: layer, ids: vec![item.id] }];
-            let r = s.bounds(&sel).unwrap();
-            assert_eq!((r.0, r.2, r.3), (-w * 0.5, w, h));
+            let r = s.bounds(&placed).unwrap();
+            assert!((r.0 + w * 0.5).abs() < 1e-6 && (r.2 - w).abs() < 1e-6 && (r.3 - h).abs() < 1e-6, "pos {pos}: {r:?}");
             let d = s.with_text(|t| t.doc()).unwrap();
             let lay = d.layout().unwrap();
             let (t0, b0) = d.block_y(&lay, pos).unwrap();
             let above = if pos == start { t0 } else { b0 };
             let idx = pos + n + usize::from(pos == end);
             let gap = (d.block_y(&lay, idx).unwrap().0 - above - room).max(0.0);
-            assert!((r.1 - (above + gap * 0.5 + 50.0)).abs() < 1e-9, "pos {pos}: {r:?} {above} {gap}");
+            assert!((r.1 - (above + gap * 0.5 + 50.0)).abs() < 1e-6, "pos {pos}: {r:?} {above} {gap}");
             // As stored: the room's paragraphs are Paragraph, the text after it keeps Title.
             let back = crate::sceneedit::PageScene::load(&s.write(), &[0x22; 16]).unwrap();
             if restored {
@@ -730,11 +742,20 @@ mod tests {
             for a in acts {
                 stack.push(Box::new(crate::sceneedit::TextEdit::new(a)), &mut s);
             }
-            stack.push(Box::new(add), &mut s);
+            for a in steps {
+                stack.push(a, &mut s);
+            }
             stack.fold(m);
+            let written = s.write();
             stack.undo(&mut s);
             assert_eq!(s.with_text(|t| String::from_utf16_lossy(&t.units())).unwrap(), format!("{head}{tail}"));
-            assert_eq!(s.live(layer).filter(|n| n.image.is_some()).count(), 0);
+            assert_eq!(s.live(node).count(), 0, "pos {pos}: the picture gone");
+            assert_eq!(s.parents_now().get(&node), Some(&crate::lines::Id::default()), "pos {pos}: the group detached");
+            // Redo puts the text, the group and the picture back.
+            stack.redo(&mut s);
+            assert_eq!(s.live(node).filter(|n| n.image.is_some()).count(), 1);
+            assert_eq!(s.parents_now().get(&node), Some(&layer));
+            assert!(written.len() <= s.write().len());
         }
     }
 

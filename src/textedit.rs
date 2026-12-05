@@ -86,6 +86,11 @@ pub struct Editor {
     pub edited: bool,
     /// Where an undo or redo left the cursor (FUN_140a4a2f0), for the view to take.
     pub cursor_hint: Option<usize>,
+    /// The placeholder lines below the text (SceneTextItem +0x520): blank lines the cursor
+    /// stands on past the end, not yet in the text. Kept with the text, as the item keeps
+    /// them, so text mode's exit leaves them and the anchor manager finds them
+    /// (FUN_1409525c0).
+    pub placeholder: usize,
     /// The inline pictures loaded for the text's objects, by table key (FUN_140a3de80 gives
     /// each object its image format at load), so the layout sizes them (images.md 4).
     pub pictures: std::collections::HashMap<[u8; 16], std::sync::Arc<tiny_skia::Pixmap>>,
@@ -186,7 +191,7 @@ impl Editor {
                 f.entries.clear();
             }
         }
-        let mut ed = Editor { nodes, formats, buckets, clock, base: Some(base), page: None, remap: Default::default(), edited: false, cursor_hint: None, pictures: Default::default(), checkboxes: crate::checkbox::Manager::build(&[]), in_stack: false, nested: Vec::new() };
+        let mut ed = Editor { nodes, formats, buckets, clock, base: Some(base), page: None, remap: Default::default(), edited: false, cursor_hint: None, placeholder: 0, pictures: Default::default(), checkboxes: crate::checkbox::Manager::build(&[]), in_stack: false, nested: Vec::new() };
         ed.checkboxes = crate::checkbox::Manager::build(&ed.paragraphs());
         ed
     }
@@ -389,6 +394,7 @@ impl Editor {
                 remap: Default::default(),
                 edited: false,
                 cursor_hint: None,
+                placeholder: 0,
                 pictures: Default::default(),
                 checkboxes: crate::checkbox::Manager::build(&[]),
                 in_stack: false,
@@ -970,14 +976,6 @@ impl Editor {
         self.checkboxes = crate::checkbox::Manager::build(&[]);
         self.set_style(NONE, ParagraphStyle::TITLE);
         true
-    }
-
-    /// focusRootDocument with no point: the cursor stays when it is already in the text,
-    /// else FUN_1409311c0 puts it at the hit test two line pitches below the content, which
-    /// for the text alone is its end (APPROX: the placeholder lines for ink below the text are
-    /// not built).
-    pub fn focus_position(&self) -> usize {
-        self.len()
     }
 
     /// Typing (FUN_140952940): one SceneTextInsertAction with the FormatState `want`, placed by
@@ -2391,6 +2389,25 @@ impl Editor {
             gap = 0.0;
         }
         Some((acts, gap * 0.5 + y0, pos + count))
+    }
+
+    /// FUN_14092ef90, the placeholder lines written out: one SceneTextInsertAction of
+    /// QString(n, '\n') at `pos` (the cursor, +0x510) with no format state, and the count
+    /// zeroed. Staged like any typed edit (the checkbox manager's pushes join it). Nothing with
+    /// no placeholder lines. The insert's cursor restore (FUN_140a4a2f0, mode 0) puts the
+    /// cursor after the newlines.
+    pub fn commit_placeholder(&mut self, pos: usize) -> Vec<Action> {
+        let n = std::mem::take(&mut self.placeholder);
+        let mut acts = Vec::new();
+        if n == 0 {
+            return acts;
+        }
+        let pos = pos.min(self.len());
+        // No format state: placed where the text there is (as make_room's insert).
+        let want = self.locate(pos).2.on();
+        let a = self.insert(pos, &"\n".repeat(n), want);
+        self.stage(&mut acts, a);
+        acts
     }
 
     /// FUN_140aba250, a range format's undo and later redo: the markers it added are deleted

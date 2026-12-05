@@ -117,32 +117,9 @@ impl Text<'_> {
         (self.hit(p) as i64).min(self.len() - 1)
     }
 
-    /// FUN_14093a750(text, x, y, 0): Qt's fuzzy hit test at y, and at half a line pitch above
-    /// and below while those stay inside the document; the one whose caret (charPos) is
-    /// nearest the point wins, the earlier probe on a tie.
+    /// FUN_14093a750(text, x, y, 0) (Doc::point_index, no overscroll).
     fn hit(&self, p: (f64, f64)) -> usize {
-        let (_, top, _, h) = self.rect();
-        let pitch = self.doc.line_pitch().unwrap_or(0.0);
-        let probe = |y: f64| {
-            let i = self.doc.hit_fuzzy(self.lay, p.0, y);
-            let c = self.doc.caret_pos(self.lay, i as i64);
-            (i, ((p.0 - c.0).powi(2) + (p.1 - c.1).powi(2)).sqrt())
-        };
-        let ly = p.1 - top;
-        let mut best = probe(p.1);
-        if ly - pitch * 0.5 > 0.0 {
-            let c = probe(p.1 - pitch * 0.5);
-            if c.1 < best.1 {
-                best = c;
-            }
-        }
-        if ly + pitch * 0.5 < h {
-            let c = probe(p.1 + pitch * 0.5);
-            if c.1 < best.1 {
-                best = c;
-            }
-        }
-        best.0
+        self.doc.point_index(self.lay, p, crate::text::Overscroll::Not, 0.0).max(0) as usize
     }
 
     /// charPos (FUN_140934270) at the index clamped to [0, len - 1].
@@ -229,9 +206,17 @@ impl PageScene {
     }
 
     /// Each node's parent by its latest move (layers::parents).
-    pub(super) fn parents_now(&self) -> std::collections::HashMap<Id, Id> {
+    pub(crate) fn parents_now(&self) -> std::collections::HashMap<Id, Id> {
         let f = lines::File { version_field: *b"6          ", blocks: self.rest.clone(), leftovers: Vec::new(), truncated_tail: Vec::new() };
         crate::layers::parents(&f)
+    }
+
+    /// A tree node's anchor and its own threshold (+0x190).
+    pub(crate) fn node_anchor(&self, node: Id) -> Option<(crate::scene::Anchor, Option<f32>)> {
+        self.rest.iter().find_map(|b| match &b.body {
+            BlockBody::TreeNode(n) if n.id == Some(node) => crate::scene::anchor_of(n).map(|a| (a, node_threshold(n))),
+            _ => None,
+        })
     }
 
     /// The leaves under group node `node` drawn at `off` (ItemIterator FUN_140a32750: groups
@@ -250,6 +235,207 @@ impl PageScene {
                 _ => out.push((k, at)),
             }
         }
+    }
+
+    /// The anchored groups the manager lists (attached at load, FUN_140a78ee0, or by
+    /// AddAnchorAction): tree nodes with an anchor that are still in the tree, in tree order.
+    /// Inferred: the manager's list, sorted by index, keeps that order among equal indices.
+    fn attached(&self) -> Vec<(Id, Id)> {
+        let parents = self.parents_now();
+        let root = crate::scene::ROOT;
+        let in_tree = |mut n: Id| {
+            for _ in 0..64 {
+                match parents.get(&n) {
+                    Some(p) if *p == root => return true,
+                    Some(p) if *p != Id::default() => n = *p,
+                    _ => return false,
+                }
+            }
+            false
+        };
+        self.rest
+            .iter()
+            .filter_map(|b| match &b.body {
+                BlockBody::TreeNode(n) => {
+                    let id = n.id?;
+                    crate::scene::anchor_of(n)?;
+                    in_tree(id).then(|| (id, parents[&id]))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Scene +0x2e0, the items' rect (Scene::calculateBoundingRect FUN_1408a4b90 with flag 1):
+    /// every node the tree walk reaches from the root (FUN_1408d1670), its live items united
+    /// (FUN_1408c38d0, slot +0x18) and moved by the node's offset when it is anchored; the
+    /// visibility flag (4) is not passed, so hidden layers count. Inferred: a group item adds
+    /// nothing of its own, its node being walked too. (x, y, w, h).
+    pub fn items_rect(&self) -> Option<super::RectF> {
+        let offsets = self.offsets();
+        let parents = self.parents_now();
+        let root = crate::scene::ROOT;
+        let mut todo = vec![root];
+        let mut seen = std::collections::HashSet::new();
+        let mut r = None;
+        while let Some(n) = todo.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            let mut own = None;
+            for it in self.live(n) {
+                match it.value.as_ref().map(|v| &v.v) {
+                    Some(ItemValue::Group(g)) => {
+                        if let Some(c) = g.node_id.filter(|c| parents.get(c) == Some(&n)) {
+                            todo.push(c);
+                        }
+                    }
+                    _ => {
+                        if let Some(b) = super::item_rect(it) {
+                            own = super::unite(own, b);
+                        }
+                    }
+                }
+            }
+            if let Some(b) = own {
+                let (ox, oy) = offsets.get(&n).copied().unwrap_or((0.0, 0.0));
+                r = super::unite(r, (b.0 + ox, b.1 + oy, b.2, b.3));
+            }
+        }
+        r
+    }
+
+    /// FUN_14094be00, run before an edit at a collapsed cursor (FUN_14094d710: typing, paste,
+    /// the input method's text; setParagraphStyle FUN_140954780): with placeholder lines they
+    /// are written out at `pos` (FUN_14092ef90) and the groups anchored past the end re-added
+    /// (FUN_140975140) when the manager lists any, else on an empty text the ink anchored
+    /// (FUN_14096e060); with none, the ink is anchored only on an empty text with nothing
+    /// anchored yet. Returns the undo entries in push order, each a list of actions (applied)
+    /// the caller folds into one.
+    pub fn before_text_edit(&mut self, pos: usize) -> Vec<Vec<Step>> {
+        let Some(len) = self.text.as_ref().filter(|t| t.has_root()).map(|t| t.len()) else { return Vec::new() };
+        let n = self.text.as_ref().map_or(0, |t| t.placeholder);
+        if n == 0 {
+            if len == 0 && self.attached().is_empty() {
+                return self.initial_anchors();
+            }
+            return Vec::new();
+        }
+        let mut entries = Vec::new();
+        let offsets = self.offsets();
+        // FUN_14096fc70 disconnects the manager first, so the insert leaves the groups'
+        // offsets as they were.
+        let acts = self.with_text(|t| t.commit_placeholder(pos)).unwrap_or_default();
+        entries.push(acts.into_iter().map(|a| Box::new(super::TextEdit::new(a)) as Step).collect::<Vec<_>>());
+        if !self.attached().is_empty() {
+            let r = self.readd_beyond_end(&offsets);
+            if !r.is_empty() {
+                entries.push(r);
+            }
+        } else if len == 0 {
+            entries.extend(self.initial_anchors());
+        }
+        entries.retain(|e| !e.is_empty());
+        entries
+    }
+
+    /// moveCursor with KeepAnchor (FUN_140951c10) over placeholder lines: they are written out
+    /// at `pos` (one push) and the groups anchored past the end re-added (one folded push).
+    pub fn write_placeholder(&mut self, pos: usize) -> Vec<Vec<Step>> {
+        if self.text.as_ref().is_none_or(|t| t.placeholder == 0) {
+            return Vec::new();
+        }
+        let offsets = self.offsets();
+        let acts = self.with_text(|t| t.commit_placeholder(pos)).unwrap_or_default();
+        let mut entries = vec![acts.into_iter().map(|a| Box::new(super::TextEdit::new(a)) as Step).collect::<Vec<_>>()];
+        entries.push(self.readd_beyond_end(&offsets));
+        entries.retain(|e| !e.is_empty());
+        entries
+    }
+
+    /// FUN_14096ca70's first step: placeholder lines on the text ("cursor is beyond end of
+    /// document, committing state first") are written out and the groups anchored past the
+    /// end re-added, inside the caller's fold. Inferred: the lines are written at the end of
+    /// the text, where the cursor stands whenever there are any (focusRootDocument,
+    /// setCursorPosition and FUN_140938140 only set them with the cursor there).
+    pub(super) fn commit_placeholder(&mut self, steps: &mut Vec<Step>) {
+        let Some(len) = self.text.as_ref().filter(|t| t.placeholder > 0).map(|t| t.len()) else { return };
+        log::debug!("cursor is beyond end of document, committing state first");
+        for e in self.write_placeholder(len) {
+            steps.extend(e);
+        }
+    }
+
+    /// FUN_140975140, " - re-adding items anchored beyond document end": from the end of the
+    /// manager's list, while the group's anchor is past the end (0xffffffffffff), its live
+    /// items deleted, the anchor dropped (RemoveAnchorAction, the list only) and the group
+    /// deleted (SceneDeleteGroupActionCrdt), one SceneMacroAction; the items, moved by the
+    /// group's offset `offsets` held before the text changed (their move ID kept when set,
+    /// else their ID), then anchored one at a time in mode 0 (FUN_14096ca70) per layer, all
+    /// folded into one entry. Empty when nothing is anchored past the end.
+    fn readd_beyond_end(&mut self, offsets: &std::collections::HashMap<Id, (f64, f64)>) -> Vec<Step> {
+        log::debug!(" - re-adding items anchored beyond document end");
+        let end = Id { author: 0, counter: 0xffffffffffff };
+        let mut steps: Vec<Step> = Vec::new();
+        let mut per_layer: Vec<(Id, Vec<Node>)> = Vec::new();
+        for (node, layer) in self.attached().into_iter().rev() {
+            if self.node_anchor(node).map(|a| a.0.id) != Some(end) {
+                break;
+            }
+            let kids: Vec<Node> = self.live(node).cloned().collect();
+            let deleted: Vec<Node> = kids.iter().filter_map(|k| self.delete(node, k.id)).collect();
+            steps.push(Box::new(SwapItems::new("scene-delete-items-crdt", vec![Swap { parent: node, deleted, inserted: Vec::new() }])));
+            self.delete_node(node);
+            steps.push(Box::new(TreeStep::DeleteGroup { node, parent: layer, first: true }));
+            let go = offsets.get(&node).copied().unwrap_or((0.0, 0.0));
+            let items: Vec<Node> = kids.iter().map(|k| request_clone(k, go)).collect();
+            match per_layer.iter_mut().find(|(l, _)| *l == layer) {
+                Some((_, v)) => v.extend(items),
+                None => per_layer.push((layer, items)),
+            }
+        }
+        if per_layer.iter().all(|(_, v)| v.is_empty()) {
+            log::debug!(" - no items to re-add");
+            return steps;
+        }
+        for (layer, items) in per_layer {
+            for it in items {
+                let Some((doc, lay)) = self.text_layout() else { continue };
+                let t = Text { doc: &doc, lay: &lay };
+                self.anchor(vec![it], layer, false, &t, &mut steps);
+            }
+        }
+        steps
+    }
+
+    /// FUN_14096e060, "Building initial anchors for all items in scene", once per manager
+    /// (+0x38): per layer (FUN_1408a79a0's order), its live items less the node's selection
+    /// (none in text mode), clustered at the manager's threshold (FUN_140a58e00 mode 1), and
+    /// each cluster anchored by FUN_140977bf0 with no request, not bidirectional
+    /// (0x14096e62f-0x14096e696). Nothing folds these pushes, so each is its own undo entry.
+    fn initial_anchors(&mut self) -> Vec<Vec<Step>> {
+        if std::mem::replace(&mut self.anchors_built, true) {
+            return Vec::new();
+        }
+        log::debug!("Building initial anchors for all items in scene");
+        let Some((doc, lay)) = self.text_layout() else { return Vec::new() };
+        let t = Text { doc: &doc, lay: &lay };
+        let mut out = Vec::new();
+        for layer in self.layers() {
+            let items = self.layer_items(layer);
+            let loose: Vec<&Node> = items.iter().filter(|i| i.group.is_none() && is_geometry(&i.node)).map(|i| &i.node).collect();
+            if loose.is_empty() {
+                continue;
+            }
+            log::debug!(" - anchoring layer id={layer} with {} items", loose.len());
+            for c in cluster::clusters(&loose, f64::from(THRESHOLD)) {
+                let ns: Vec<Node> = c.items.iter().map(|&i| loose[i].clone()).collect();
+                let mut steps = Vec::new();
+                self.build(Vec::new(), false, layer, ns, Vec::new(), &t, &mut steps);
+                out.extend(steps.into_iter().map(|s| vec![s]));
+            }
+        }
+        out
     }
 
     /// The committed copies of `sel` re-anchored (FUN_140975b10). Returns the actions, already
@@ -275,17 +461,19 @@ impl PageScene {
         let mut out = Vec::new();
         for grp in groups {
             let items: Vec<Node> = grp.items.iter().map(|&i| requests[i].clone()).collect();
-            out.extend(self.anchor(items, layer, t, steps));
+            out.extend(self.anchor(items, layer, false, t, steps));
         }
         out
     }
 
-    /// FUN_14096ca70(manager, cluster, layer, mode 0): mode 2 (Vertical, threshold) when an
-    /// item is over 178.74 both ways; else bidirectional with threshold 0 when an item meets
-    /// the text's lines (FUN_1409741d0). Pending blank lines below the text are never held
-    /// here (inferred: rmclient's text mode commits them as it ends).
-    fn anchor(&mut self, items: Vec<Node>, layer: Id, t: &Text, steps: &mut Vec<Step>) -> Vec<Selected> {
-        let big = items.iter().filter_map(super::item_rect).any(|r| r.2 > BIG && r.3 > BIG);
+    /// FUN_14096ca70(manager, cluster, layer, mode, 0): `vertical` is mode 2 (the text-mode
+    /// picture paste, FUN_140951040); mode 0 (`vertical` false) becomes 2 when an item is over
+    /// 178.74 both ways. Mode 2 anchors Vertical with the manager's threshold (bl 0 at
+    /// 0x14096cd23); otherwise bidirectional with threshold 0 when an item meets the text's
+    /// lines (FUN_1409741d0). The items need not be in the layer: they are requests, added to
+    /// the group FUN_140977bf0 picks.
+    pub(super) fn anchor(&mut self, items: Vec<Node>, layer: Id, vertical: bool, t: &Text, steps: &mut Vec<Step>) -> Vec<Selected> {
+        let big = vertical || items.iter().filter_map(super::item_rect).any(|r| r.2 > BIG && r.3 > BIG);
         let bl = !big && items.iter().any(|n| text_hit(t, n));
         let threshold = if bl { 0.0 } else { f64::from(THRESHOLD) };
         let (ov_items, ov_groups, rest) = self.overlaps(layer, &items, threshold, bl, t);
@@ -632,6 +820,99 @@ mod tests {
         assert!((1..len).contains(&i), "{i}");
     }
 
+    /// The anchored group of the fixture with the most items, anchored past the end of the
+    /// text, and its items' bounds where they are drawn.
+    fn past_end(s: &mut PageScene) -> (Id, Id, super::super::RectF) {
+        let (node, layer) = s.attached().into_iter().max_by_key(|(n, _)| s.live(*n).count()).expect("an anchored group");
+        let end = Id { author: 0, counter: 0xffffffffffff };
+        let ts = s.tick();
+        s.tree_node_mut(node).unwrap().anchor_id = Some(Lww { timestamp: Some(ts), value: Some(end), extra: Vec::new() });
+        let ids: Vec<Id> = s.live(node).map(|n| n.id).collect();
+        let r = s.bounds(&[Selected { parent: node, ids }]).unwrap();
+        (node, layer, r)
+    }
+
+    /// FUN_14094be00 with placeholder lines on a text whose manager lists groups: the newlines
+    /// written out at the cursor (one entry, FUN_14092ef90), then the groups anchored past the
+    /// end deleted and their items anchored again on the new text, drawn where they were (one
+    /// entry, FUN_140975140); undoing both gives the text and the group back.
+    #[test]
+    fn placeholder_lines_are_written_out_and_the_ink_past_the_end_re_anchored() {
+        let mut s = page();
+        if s.text_layout().is_none() {
+            return;
+        }
+        let len = s.text.as_ref().unwrap().len();
+        let (node, layer, r0) = past_end(&mut s);
+        let kids = s.live(node).count();
+        s.text.as_mut().unwrap().placeholder = 3;
+        let c0 = s.clock;
+        let entries = s.before_text_edit(len);
+        assert_eq!(entries.len(), 2);
+        let t = s.text.as_ref().unwrap();
+        assert_eq!((t.len(), t.placeholder), (len + 3, 0));
+        assert_eq!(String::from_utf16_lossy(&t.units()[len..]), "\n\n\n");
+        assert!(s.clock >= c0 + 3);
+        assert_eq!(s.parents_now().get(&node), Some(&Id::default()), "the old group deleted");
+        assert_eq!(s.live(node).count(), 0);
+        // The items now sit in groups anchored on real characters of the layer, drawn where
+        // they were.
+        let mut placed = Vec::new();
+        let (doc, _) = s.text_layout().unwrap();
+        for (n, l) in s.attached() {
+            if l != layer || n == node {
+                continue;
+            }
+            let a = s.node_anchor(n).unwrap().0;
+            let ids: Vec<Id> = s.live(n).filter(|i| i.id.counter > c0).map(|i| i.id).collect();
+            if !ids.is_empty() {
+                assert!(doc.index_of(a.id).is_some_and(|i| (0..doc.char_count() as i64).contains(&i)), "{}", a.id);
+                placed.push(Selected { parent: n, ids });
+            }
+        }
+        assert_eq!(placed.iter().map(|p| p.ids.len()).sum::<usize>(), kids);
+        let r1 = s.bounds(&placed).unwrap();
+        for (a, b) in [(r0.0, r1.0), (r0.1, r1.1), (r0.2, r1.2), (r0.3, r1.3)] {
+            assert!((a - b).abs() < 1e-3, "{r0:?} {r1:?}");
+        }
+        let mut stack: crate::undo::Stack<PageScene> = crate::undo::Stack::new();
+        for e in entries {
+            let m = stack.mark();
+            for a in e {
+                stack.push(a, &mut s);
+            }
+            stack.fold(m);
+        }
+        stack.undo(&mut s);
+        stack.undo(&mut s);
+        assert_eq!(s.text.as_ref().unwrap().len(), len);
+        assert_eq!(s.parents_now().get(&node), Some(&layer), "the group back");
+        assert_eq!(s.live(node).count(), kids);
+    }
+
+    /// A picture pasted in text mode over placeholder lines: the room is made, then
+    /// FUN_14096ca70 writes the lines out at the end ("cursor is beyond end of document")
+    /// before it anchors the picture.
+    #[test]
+    fn a_picture_paste_writes_out_placeholder_lines_first() {
+        let mut s = page();
+        if crate::text::paragraph_pitch().is_none() || s.text_layout().is_none() {
+            return;
+        }
+        let len = s.text.as_ref().unwrap().len();
+        s.text.as_mut().unwrap().placeholder = 2;
+        let layer = s.current_layer().unwrap();
+        let pic = crate::images::place::Picture { w: 2, h: 1, rgba: vec![255; 8], alpha: false };
+        let p = crate::images::place::Persisted { key: [5; 16], name: "x.png".into(), size: (200, 100), pic };
+        let got = s.insert_image_in_text(layer, &p, len).unwrap();
+        let t = s.text.as_ref().unwrap();
+        assert_eq!(t.placeholder, 0);
+        assert_eq!(t.len(), got.cursor + 2, "the room, then the two lines after it");
+        assert!(t.units()[len..].iter().all(|&u| u == u16::from(b'\n')));
+        assert_eq!(got.placed.len(), 1);
+        assert!(got.steps.iter().any(|a| a.name() == "insert text"));
+    }
+
     /// The tree node a new anchored group gets has the shape of the tablet's (node 1:20 of the
     /// fixture): the new anchor form with all four LWWs, origin_x stamped with the
     /// node's own ID, and this build's manager threshold for a Vertical group.
@@ -676,4 +957,33 @@ mod tests {
         assert_eq!(s.clock, clock + 1);
         assert_eq!(s.parents_now().get(&id), Some(&Id::default()));
     }
+
+    /// Writing the placeholder lines out after a checkbox tree: FUN_14092ef90's insert goes
+    /// through Editor::stage, so the checkbox manager's pushes stay inside the entry and
+    /// nothing is left for the next edit. Needs the app's fonts.
+    #[test]
+    fn placeholder_lines_after_a_checkbox_tree_leave_no_upkeep_behind() {
+        use crate::textedit::{Editor, ParagraphStyle};
+        if crate::text::paragraph_pitch().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        let cb = |indent: u32, st: u32| ParagraphStyle { kind: 3, props: indent | 1 << 4 | st << 8 };
+        let mut ed = Editor::open_page(None, false, &[5; 16]).unwrap();
+        assert!(ed.ensure_root());
+        ed.insert(0, "Task\nsub", (false, false)).unwrap();
+        ed.set_paragraph_style(0, 0, cb(0, 1)).unwrap();
+        ed.set_paragraph_style(5, 5, cb(1, 3)).unwrap();
+        let bytes = ed.write_page().unwrap();
+        for keep in [false, true] {
+            let mut s = PageScene::load(&bytes, &[0x22; 16]).unwrap();
+            let len = s.with_text(|t| t.len()).unwrap();
+            s.with_text(|t| t.placeholder = 2).unwrap();
+            let entries = if keep { s.write_placeholder(len) } else { s.before_text_edit(len) };
+            assert!(!entries.is_empty());
+            assert!(s.with_text(|t| t.placeholder == 0 && t.take_nested().is_empty() && t.flush_pending().is_none()).unwrap(), "keep {keep}: nothing left for the next edit");
+            assert_eq!(s.with_text(|t| String::from_utf16_lossy(&t.units())).unwrap(), "Task\nsub\n\n");
+        }
+    }
+
 }

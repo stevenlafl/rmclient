@@ -178,6 +178,9 @@ pub struct PageScene {
     /// The root text open for editing (SceneTextItem at scene +0x278), None when the page's
     /// text cannot be edited (textedit refuses it). Text mode borrows it (lend_text).
     pub text: Option<crate::textedit::Editor>,
+    /// The anchor manager's +0x38: FUN_14096e060 has built the initial anchors (once per
+    /// manager, so once per scene held).
+    anchors_built: bool,
 }
 
 impl PageScene {
@@ -286,7 +289,7 @@ impl PageScene {
         // The reader's raises (docs/traces/text-mode.md A.1): reset to 10, node LWW timestamps
         // included, and for a held scene every tick it took.
         let clock = clock.max(floor);
-        let mut s = PageScene { rest, seqs, parents, author: 0, clock, uuids, text };
+        let mut s = PageScene { rest, seqs, parents, author: 0, clock, uuids, text, anchors_built: false };
         s.set_author(author);
         Ok(s)
     }
@@ -703,6 +706,16 @@ impl crate::undo::Edit<PageScene> for SwapItems {
 /// A text action on the scene's stack (docs/traces/text-mode.md D). Text mode already made the
 /// edit, so the first redo does nothing; undo and later redos run the action's CRDT undo and
 /// redo on the scene's root text with the scene's clock.
+/// insert_image_in_text's result: the text actions and the anchoring's actions, all applied,
+/// for one undo step (FUN_140951040's mark and fold, text first), where the text cursor goes,
+/// and where the picture went.
+pub struct TextImage {
+    pub acts: Vec<crate::textedit::Action>,
+    pub steps: Vec<anchor::Step>,
+    pub cursor: usize,
+    pub placed: Vec<Selected>,
+}
+
 pub struct TextEdit {
     pub action: crate::textedit::Action,
     first: bool,
@@ -1065,19 +1078,17 @@ impl PageScene {
         self.add_and_select(layer, vec![Node::image(img)], pos).context("image not added")
     }
 
-    /// insertImageAsSceneItem's scene-thread closure (FUN_14042ca90, images.md 5.1) for a
+    /// insertImageAsSceneItem's scene-thread closure (FUN_14042ca90, images.md 5.1.1) for a
     /// picture `persist` stored, at text position `pos`: the table entry (a tick), then
     /// FUN_140950bd0's item: scale = min(1, root text width (+0x500, 740 when not above 0) /
     /// picture width) (FUN_140440ce0), field 2 and the key's change ID (two ticks), rect
     /// (-w/2, 0, w, h) at that scale, identity transform. FUN_140951040 then makes room in the
-    /// text for h + 50 + 38 (Editor::make_room) and moves the item down to the room's y + 50.
-    /// Returns the text actions and the item's add, all applied, for one undo step, and where
-    /// the text cursor goes.
-    /// APPROX(FUN_14096ca70): the app hands the item to the anchor manager (mode 2), which
-    /// puts it in a group anchored to the text (selection.md 6, not built); rmclient appends it
-    /// to `layer` as FUN_140951040 does on a scene with no anchor manager
-    /// (SceneAddItemsActionCrdt). None without a root text or without the app's fonts.
-    pub fn insert_image_in_text(&mut self, layer: Id, p: &Persisted, pos: usize) -> Option<(Vec<crate::textedit::Action>, SwapItems, usize)> {
+    /// text for h + 50 + 38 (Editor::make_room), moves the item down to the room's y + 50 and
+    /// hands it to the anchor manager in mode 2 (FUN_14096ca70: Vertical, the manager's
+    /// threshold), which adds it to a new group anchored to the character at its centre, or
+    /// to the anchored group it overlaps (anchor.rs). None without a root text or without the
+    /// app's fonts.
+    pub fn insert_image_in_text(&mut self, layer: Id, p: &Persisted, pos: usize) -> Option<TextImage> {
         let width = self.with_text(|t| t.doc().width)?;
         crate::text::paragraph_pitch()?;
         if let Err(e) = self.add_image_entry(p) {
@@ -1104,8 +1115,25 @@ impl PageScene {
             Some((acts, y, cursor))
         })??;
         translate(&mut node, (0.0, 50.0 + y));
-        let added = self.add_items(layer, vec![node]);
-        Some((acts, SwapItems::new("scene-add-items-crdt", vec![Swap { parent: layer, deleted: Vec::new(), inserted: added }]), cursor))
+        let mut steps: Vec<anchor::Step> = Vec::new();
+        self.commit_placeholder(&mut steps);
+        let placed = match self.text_layout() {
+            Some((doc, lay)) => {
+                let t = anchor::Text { doc: &doc, lay: &lay };
+                self.anchor(vec![node], layer, true, &t, &mut steps)
+            }
+            None => {
+                // APPROX(FUN_140951040): with no layout to anchor against (the fonts checked
+                // above make this unreachable), the item goes to the layer as on a scene with
+                // no anchor manager.
+                log::warn!("no text layout: picture added to the layer unanchored");
+                let added = self.add_items(layer, vec![node]);
+                let ids = added.iter().map(|n| n.id).collect();
+                steps.push(Box::new(SwapItems::new("scene-add-items-crdt", vec![Swap { parent: layer, deleted: Vec::new(), inserted: added }])));
+                vec![Selected { parent: layer, ids }]
+            }
+        };
+        Some(TextImage { acts, steps, cursor, placed })
     }
 
     /// FUN_1409af310: the items' united bounds centred on `pos` (vtable +0x48 on each), appended
@@ -1265,6 +1293,8 @@ impl PageScene {
         // stay where the commit put them and the page differs from the app's.
         let has_root = self.text.as_ref().map_or_else(|| self.rest.iter().any(|b| matches!(b.body, BlockBody::RootText(_))), |t| t.has_root());
         if has_root {
+            // FUN_14096ca70 writes out placeholder lines first (the first cluster's call).
+            self.commit_placeholder(&mut steps);
             match self.text_layout() {
                 Some((doc, lay)) => {
                     let t = anchor::Text { doc: &doc, lay: &lay };
