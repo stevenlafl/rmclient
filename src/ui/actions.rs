@@ -35,6 +35,11 @@ pub struct DocCtx {
     pub clipboard_items: bool,
     /// Clipboard.hasText (the system clipboard's text, HTML, image or urls).
     pub clipboard_text: bool,
+    /// Clipboard.lastCopiedType === Clipboard.Items (items copied, the system clipboard not
+    /// changed since as far as rmclient last saw).
+    pub items_last: bool,
+    /// sceneController.hasTextSelection: text mode with a selection.
+    pub text_selection: bool,
     /// sceneController.backgroundVisible.
     pub background_visible: bool,
     /// templateForPage(currentPage) !== Strings.defaultTemplateName.
@@ -303,13 +308,17 @@ pub fn props(a: A, c: &Ctx) -> Props {
 fn props_default(a: A, c: &Ctx) -> Props {
     use A::*;
     // DocumentViewport.handleAction (DocumentViewport.qml 478-535, 644-670) while the document
-    // view shows. Text selection, PDF text selection and text paste are not built.
+    // view shows. PDF text selection is not built.
     if c.viewing && let Some(d) = c.doc {
         match a {
-            Copy => return p("Copy", true, d.selection_visible),
-            Cut => return p("Cut", true, d.selection_visible),
+            // hasTextSelection || selectionHandler.visible || pdfTextSelection.hasSelection.
+            Copy => return p("Copy", true, d.text_selection || d.selection_visible),
+            // hasTextSelection && canEditDocuments || selectionHandler.visible.
+            Cut => return p("Cut", true, (d.text_selection && c.can_edit_documents) || d.selection_visible),
             // canEditDocuments && ((Clipboard.hasText && notePage) || Clipboard.hasItems).
             Paste => return p("Paste", true, c.can_edit_documents && ((d.clipboard_text && d.note_page) || d.clipboard_items)),
+            // canEditDocuments && hasText && notePage && lastCopiedType === Text.
+            PasteWithoutFormatting => return p("Paste without formatting", true, c.can_edit_documents && d.clipboard_text && d.note_page && !d.items_last),
             Undo => return p("Undo", true, d.undo_available),
             Redo => return p("Redo", true, d.redo_available),
             DeleteSelection => return p("Delete", true, d.selection_mode && d.selection_visible),
@@ -504,9 +513,15 @@ pub fn match_shortcut(input: &eframe::egui::InputState, c: &Ctx) -> Option<A> {
         if !pr.enabled || !pr.visible {
             continue;
         }
-        let pressed = shortcuts(a, c)
-            .iter()
-            .any(|s| input.modifiers.matches_logically(s.modifiers) && input.key_pressed(s.logical_key));
+        // egui-winit turns Ctrl+C, Ctrl+X and Ctrl+V into Event::Copy, Cut and Paste and sends
+        // no key event for them (egui-winit 0.38 on_keyboard_input); Paste only when the
+        // clipboard has text or an image.
+        let clip = |k: Key| {
+            input.events.iter().any(|e| matches!((k, e), (Key::C, eframe::egui::Event::Copy) | (Key::X, eframe::egui::Event::Cut) | (Key::V, eframe::egui::Event::Paste(_))))
+        };
+        let pressed = shortcuts(a, c).iter().any(|s| {
+            (input.modifiers.matches_logically(s.modifiers) && input.key_pressed(s.logical_key)) || (s.modifiers == Modifiers::COMMAND && clip(s.logical_key))
+        });
         if pressed {
             if hit.is_some() {
                 // Ambiguous, as Qt: neither fires.
@@ -520,6 +535,20 @@ pub fn match_shortcut(input: &eframe::egui::InputState, c: &Ctx) -> Option<A> {
 
 #[cfg(test)]
 mod tests {
+
+    /// egui-winit sends Ctrl+C, Ctrl+X and Ctrl+V as Event::Copy, Cut and Paste with no key
+    /// event; they still reach the Copy, Cut and Paste actions.
+    #[test]
+    fn clipboard_events_trigger_their_actions() {
+        use super::*;
+        let doc = Some(DocCtx { scale_factor: 1.0, note_page: true, text_selection: true, clipboard_text: true, ..Default::default() });
+        let c = Ctx { active: true, viewing: true, logged_in: true, can_edit_documents: true, document_visible: true, doc, ..Ctx::default() };
+        for (e, a) in [(eframe::egui::Event::Copy, A::Copy), (eframe::egui::Event::Cut, A::Cut), (eframe::egui::Event::Paste("x".into()), A::Paste)] {
+            let mut i = eframe::egui::InputState::default();
+            i.events = vec![e];
+            assert_eq!(match_shortcut(&i, &c), Some(a));
+        }
+    }
 
     #[test]
     fn page_overview_handles_its_actions() {

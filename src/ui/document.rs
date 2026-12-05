@@ -925,7 +925,8 @@ impl DocumentView {
     /// PageDown scroll; Escape exitEditMode (DocumentView.qml:132-136).
     fn text_keys(&mut self, ui: &mut egui::Ui, view: Rect, scale: f64, now: f64, out: &mut Vec<Out>) {
         let keys = ui.input(textmode::keys);
-        if keys.is_empty() && !ui.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::PageUp) || i.key_pressed(Key::PageDown)) {
+        let ime: Vec<egui::ImeEvent> = ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::Ime(x) = e { Some(x.clone()) } else { None }).collect());
+        if keys.is_empty() && ime.is_empty() && !ui.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::PageUp) || i.key_pressed(Key::PageDown)) {
             return;
         }
         if !self.text_editor() {
@@ -945,6 +946,21 @@ impl DocumentView {
             return;
         }
         let mut moved = false;
+        // inputMethodEvent (FUN_140455b70): the commit replaces, the preedit only shows.
+        for x in ime {
+            match x {
+                egui::ImeEvent::Preedit { text, .. } => self.text.set_preedit(&text, now),
+                egui::ImeEvent::Commit(t) => {
+                    let e = self.text.commit(&t, now);
+                    self.text_edited(e, now, out);
+                    moved = true;
+                }
+                _ => {}
+            }
+        }
+        // While the input method composes, the keys are its (inferred: on Linux winit does not
+        // send the keys an input method takes).
+        let keys = if self.text.preedit.is_some() { Vec::new() } else { keys };
         for k in keys {
             // Ctrl+Z and Ctrl+Y in text mode are the scene's undo and redo (keyAction).
             match k {
@@ -990,6 +1006,17 @@ impl DocumentView {
         let to_view = move |x: f64, y: f64| Pos2::new(c.x + ((x - center.0) * scale) as f32, c.y + ((y - center.1) * scale) as f32);
         let painter = ui.painter().with_clip_rect(view);
         self.text.paint(&painter, &to_view, scale, now);
+        // UX-FIX(SceneView inputMethodQuery FUN_140456030): the app answers the input method's
+        // cursor rectangle with QRectF(-1.318e305, -1.318e305, 0, 0) (DAT_140c8bf40), so the
+        // candidate window has no place near the text; we give it the text cursor because a
+        // candidate list away from the text is hard to use.
+        if self.keys_free
+            && let Some((x, y, h)) = self.text.ime_cursor()
+        {
+            let top = to_view(x, y);
+            let cursor_rect = Rect::from_min_size(top, Vec2::new(2.0, (h * scale) as f32));
+            ui.ctx().output_mut(|o| o.ime = Some(egui::output::IMEOutput { purpose: Default::default(), rect: view, cursor_rect, should_interrupt_composition: false }));
+        }
         if let Some(style) = self.text.menu(ui, view, &to_view, scale)
             && self.text_editor()
         {
@@ -1753,6 +1780,55 @@ impl DocumentView {
         self.text.pushed.push(textmode::Push::Merge(crate::textedit::Action::Group(acts)));
         self.text_edited(textmode::Edit::Pushed, now, out);
         true
+    }
+
+    /// sceneController.hasTextSelection.
+    pub fn text_selection(&self) -> bool {
+        self.text.active && self.text.has_selection()
+    }
+
+    /// copySelectedText: the text mode selection's clipboard content.
+    pub fn copy_text(&mut self) -> Option<crate::textedit::ClipText> {
+        if !self.text.active || !self.text_editor() {
+            return None;
+        }
+        self.text.copy()
+    }
+
+    /// cutSelectedText: the content, and the selection removed (one undo step).
+    pub fn cut_text(&mut self, now: f64, out: &mut Vec<Out>) -> Option<crate::textedit::ClipText> {
+        if !self.text.active || !self.text_editor() {
+            return None;
+        }
+        let (c, e) = self.text.cut(now);
+        self.text_edited(e, now, out);
+        c
+    }
+
+    /// pasteClipboardData's text branch (DocumentViewport.qml 1081-1104): outside text mode
+    /// (shouldPasteClipboardContentInTextMode, FUN_140443290: the content has text)
+    /// enterTextModeAndPaste turns text mode on and moves the cursor to the end (MoveAnchor);
+    /// then pasteClipboardContent, KeepStyle or MatchStyle.
+    pub fn paste_text(&mut self, c: &crate::textedit::ClipText, keep: bool, now: f64, out: &mut Vec<Out>) -> bool {
+        if !c.has_text() {
+            return false;
+        }
+        if !self.text.active {
+            self.set_text_mode(true, now, out);
+            if !self.text.active {
+                return false;
+            }
+            let end = self.text.len();
+            self.text.cursor = end;
+            self.text.anchor = end;
+        }
+        if !self.text_editor() {
+            return false;
+        }
+        let e = self.text.paste(c, keep, now);
+        let pushed = matches!(e, textmode::Edit::Pushed);
+        self.text_edited(e, now, out);
+        pushed
     }
 
     pub fn selection_strokes(&mut self) -> Vec<crate::hwc::Stroke> {
