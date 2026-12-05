@@ -40,6 +40,14 @@ impl Offer {
         Self::read_system()
     }
 
+    /// The clipboard's text/plain alone, for a text field's paste (ui::clipboard_events).
+    pub fn read_text() -> Option<String> {
+        #[cfg(test)]
+        return TEST_OFFER.with(|o| o.borrow().as_ref().and_then(|o| o.text.clone()));
+        #[cfg(not(test))]
+        arboard::Clipboard::new().ok()?.get_text().ok()
+    }
+
     #[cfg(not(test))]
     fn read_system() -> Offer {
         let Ok(mut cb) = arboard::Clipboard::new() else { return Offer::default() };

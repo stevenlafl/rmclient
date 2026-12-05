@@ -119,6 +119,9 @@ pub struct DocumentView {
     text_selecting: bool,
     /// No widget had keyboard focus last frame (the viewport had the keys).
     keys_free: bool,
+    /// An action moved the text cursor outside the key handler: onTextCursorPositionChanged
+    /// scrolls it into view on the next frame, which knows the view.
+    follow_pending: bool,
     /// Text mode (DocumentView textMode).
     pub text: TextMode,
     /// The library author (the scene's setAuthor UUID), for text edits.
@@ -221,6 +224,7 @@ impl DocumentView {
             text_was_editing: false,
             text_selecting: false,
             keys_free: true,
+            follow_pending: false,
             text: TextMode::default(),
             author: [0; 16],
             selection_mode: false,
@@ -467,6 +471,9 @@ impl DocumentView {
         self.input(ui, &resp, view, scale, now, can_edit, r, &mut out);
         self.bits_input(ui, &resp, view, scale, now, can_edit, &mut out);
         let scale = vs * self.scale_factor;
+        if std::mem::take(&mut self.follow_pending) && self.text.active {
+            self.follow_cursor(view, scale);
+        }
         self.clamp(view, scale, r);
         self.view = Some(super::selection::View { rect: view, center: self.center, scale });
         self.paint(ui, view, scale);
@@ -977,15 +984,19 @@ impl DocumentView {
         // send the keys an input method takes).
         let keys = if self.text.preedit.is_some() { Vec::new() } else { keys };
         for k in keys {
-            // Ctrl+Z and Ctrl+Y in text mode are the scene's undo and redo (keyAction).
+            // Undo and Redo reach keyAction only while undoAction or redoAction is off, or
+            // as Ctrl+Shift+Z, which is no action's shortcut (App::action_keys): the scene's
+            // undo and redo, and onSceneKeyActionReceived's textEdited() (editingText).
             match k {
                 textmode::Key::Undo => {
                     self.undo();
+                    self.text.editing = true;
                     moved = true;
                     continue;
                 }
                 textmode::Key::Redo => {
                     self.redo();
+                    self.text.editing = true;
                     moved = true;
                     continue;
                 }
@@ -1588,8 +1599,11 @@ impl DocumentView {
     /// undo left.
     fn text_after_undo(&mut self) {
         if self.text.active {
-            self.text.editing = true;
             self.text_editor();
+            // The cursor scrolls into view (onTextCursorPositionChanged) whichever way the undo
+            // came. editingText is set only on the key path (text_keys): undoAction does not
+            // pass onSceneKeyActionReceived.
+            self.follow_pending = true;
         }
     }
 
@@ -1795,6 +1809,31 @@ impl DocumentView {
         self.text.pushed.push(textmode::Push::Merge(crate::textedit::Action::Group(acts)));
         self.text_edited(textmode::Edit::Pushed, now, out);
         true
+    }
+
+    /// The triggers of the formatting actions and of selectAllAction in text mode
+    /// (DocumentViewport.qml 539-608): cycleParagraphStyle for all seven paragraph actions
+    /// (Ctrl+1..4 included, where keyAction would call setParagraphStyle), setTextStyle, and
+    /// selectText(SelectAll). The action path does not pass onSceneKeyActionReceived, so
+    /// editingText (the formatting menu's visibility) stays as it was; the cursor still
+    /// scrolls into view (onTextCursorPositionChanged).
+    pub fn text_action(&mut self, k: textmode::Key, now: f64, out: &mut Vec<Out>) {
+        if !self.text.active || !self.text_editor() {
+            return;
+        }
+        let editing = self.text.editing;
+        let e = match k {
+            textmode::Key::Style(s) => self.text.paragraph_style(s, now),
+            textmode::Key::Char(c) => self.text.char_style(c, now),
+            k @ textmode::Key::SelectAll => self.text.key(k, now),
+            k => {
+                log::warn!("{k:?} is no action's trigger");
+                return;
+            }
+        };
+        self.text_edited(e, now, out);
+        self.text.editing = editing;
+        self.follow_pending = true;
     }
 
     /// sceneController.hasTextSelection.

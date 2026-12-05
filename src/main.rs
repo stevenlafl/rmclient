@@ -255,6 +255,10 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Resul
             .with_app_id("rmclient")
             .with_inner_size([1270.0, 875.0])
             .with_min_inner_size([420.0, 400.0]),
+        // egui-winit sends Ctrl+V on only when the clipboard has text/plain or an image, so a
+        // clipboard holding text/html alone never reached the Paste action; the keys come as
+        // key events and ui::clipboard_events gives text fields their clipboard events.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     eframe::run_native(

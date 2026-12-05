@@ -1534,6 +1534,7 @@ impl App {
                 // when a paste reads it (clip_mark).
                 items_last: !self.scene_clip.is_empty() && self.clip_mark.is_some(),
                 text_selection: d.text_selection(),
+                cursor_active: d.text.active,
                 clipboard_text: self.clip_text.load(Ordering::SeqCst),
                 background_visible: d.background_visible_loaded(),
                 has_template: d.doc.templates.get(d.current).is_none_or(|t| t != layers::DEFAULT_TEMPLATE),
@@ -1871,6 +1872,28 @@ impl App {
                     self.open_document_in_window(ctx, &id);
                 }
             }
+            // DocumentViewport.handleAction's formatting actions, on while the cursor is active
+            // (DocumentViewport.qml 546-608): cycleParagraphStyle or setTextStyle.
+            A::Title | A::Subheading | A::Subheading2 | A::Paragraph | A::Bulletpoint | A::NumberedList | A::Checkbox | A::Bold | A::Italic if c.viewing => {
+                use crate::textedit::{CharStyle, ParagraphStyle};
+                let k = match a {
+                    A::Title => textmode::Key::Style(ParagraphStyle::TITLE),
+                    A::Subheading => textmode::Key::Style(ParagraphStyle::SUBHEADING),
+                    A::Subheading2 => textmode::Key::Style(ParagraphStyle::SUBHEADING2),
+                    A::Paragraph => textmode::Key::Style(ParagraphStyle::PARAGRAPH),
+                    A::Bulletpoint => textmode::Key::Style(ParagraphStyle::BULLET),
+                    A::NumberedList => textmode::Key::Style(ParagraphStyle::NUMBERED),
+                    A::Checkbox => textmode::Key::Style(ParagraphStyle::CHECKBOX),
+                    A::Bold => textmode::Key::Char(CharStyle::Bold),
+                    _ => textmode::Key::Char(CharStyle::Italic),
+                };
+                self.text_action(ctx, k);
+            }
+            // selectAllAction in the document view (DocumentViewport.qml:539-545): its enabled
+            // is the instance binding's !searchViewVisible (ActionManager.qml:457), so it is on
+            // outside text mode too. Not traced: what selectText(SelectAll) does to a page
+            // whose cursor is not active; rmclient selects only in text mode.
+            A::SelectAll if c.viewing => self.text_action(ctx, textmode::Key::SelectAll),
             // Formatting actions have no trigger in the library; Numbered list does nothing.
             A::Title
             | A::Subheading
@@ -2556,6 +2579,10 @@ impl App {
         self.clipboard_html = Some(html.clone());
         // The in-memory copy is the conversion's now; rmclient keeps none for it.
         self.text_clip = None;
+        // Clipboard.hasText (HTML counts) and lastCopiedType Text, as for set_clipboard_text,
+        // so Paste and Paste without formatting are on for it.
+        self.clip_mark = None;
+        self.clip_text.store(true, Ordering::SeqCst);
         if cfg!(test) {
             return;
         }
@@ -2783,6 +2810,22 @@ impl App {
         if !in_selection {
             self.enter_text_mode(now);
         }
+    }
+
+    /// A text mode action's trigger on the open view (Document::text_action), its edits
+    /// deferred for the store.
+    fn text_action(&mut self, ctx: &egui::Context, k: textmode::Key) {
+        let now = ctx.input(|i| i.time);
+        let mut out = Vec::new();
+        if let Some(d) = self.document.as_mut() {
+            d.text_action(k, now, &mut out);
+        }
+        for o in out {
+            if let document::Out::PageEdited(i) = o {
+                self.defer_page(i, now);
+            }
+        }
+        self.document_edits(ctx);
     }
 
     /// `documentView.textMode = true` on the open view, deferred like the app's until the page
@@ -3991,6 +4034,11 @@ fn self_screenshot(ctx: &egui::Context, frames: &mut u32, target: ViewportId) {
 }
 
 impl eframe::App for App {
+    /// The root viewport's clipboard events for text fields (clipboard_events).
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        clipboard_events(&mut raw_input.events, crate::images::clip::Offer::read_text);
+    }
+
     /// Shutdown: the open document's worker completes its deferred work.
     fn on_exit(&mut self) {
         self.release_document();
@@ -4070,15 +4118,9 @@ impl eframe::App for App {
             self.main_focused = focused;
         });
         self.watch_clipboard();
-        // Action shortcuts belong to the main window (main.md 4.4). Text fields keep their keys.
-        if self.main_focused && !ctx.egui_wants_keyboard_input() {
-            let c = self.ctx();
-            // In text mode the SceneView takes these keys first (SceneKeyHandler accepts them,
-            // docs/traces/text-mode.md C.1), so the shell's actions do not see them.
-            let text_mode = self.document.as_ref().is_some_and(|d| d.text.active && d.overview.is_none());
-            if let Some(a) = ctx.input(|i| actions::match_shortcut(i, &c)).filter(|a| !(text_mode && scene_key(*a))) {
-                self.run(&ctx, a);
-            }
+        // Action shortcuts belong to the main window (main.md 4.4).
+        if self.main_focused {
+            self.action_keys(&ctx);
         }
         self.main_window(ui);
         self.child_windows(&ctx);
@@ -4086,15 +4128,58 @@ impl eframe::App for App {
     }
 }
 
-/// The keys the SceneView takes first in text mode (SceneKeyHandler accepts them,
-/// docs/traces/text-mode.md C.1), so the shell's actions do not see them.
-fn scene_key(a: A) -> bool {
-    // Not Copy, Cut and Paste: SceneView leaves ShortcutOverride unaccepted (no event()
-    // override, vtable 0x140c8c5c8 slot 4 is QQuickItem::event; qquickitem.cpp:5768-5774), so
-    // the enabled copyAction, cutAction or pasteAction takes the key first
-    // (qwindowsysteminterface.cpp:1194-1203); with the action disabled keyAction's Copy and Cut
-    // find no selection and its Paste is unhandled, so nothing happens either way.
-    matches!(a, A::Delete | A::SelectAll | A::Bold | A::Italic | A::Title | A::Subheading | A::Subheading2 | A::Paragraph | A::Bulletpoint | A::NumberedList | A::Checkbox | A::Undo | A::Redo | A::ImportFiles)
+/// What egui-winit's clipboard shortcuts gave egui's text fields. rmclient turns them off
+/// (main.rs): egui-winit drops Ctrl+V when the clipboard has no text/plain and no image, as
+/// after a selection conversion (text/html only), so the Paste action never saw it. The key
+/// events stay for the actions (actions::match_shortcut); before each key press egui-winit
+/// would have taken, this adds Event::Copy or Cut, and Event::Paste with the clipboard's text
+/// when there is some (CRLF as LF, as egui-winit does). The root viewport
+/// runs it from App::raw_input_hook, each ChildWindow at the start of its pass (eframe calls
+/// the hook for the root only).
+pub(crate) fn clipboard_events(events: &mut Vec<egui::Event>, read_text: impl Fn() -> Option<String>) {
+    let mut out = Vec::with_capacity(events.len());
+    for e in events.drain(..) {
+        if let egui::Event::Key { key, pressed: true, modifiers: m, .. } = &e {
+            // egui-winit's is_cut_command, is_copy_command and is_paste_command on Linux.
+            let only = m.command_only();
+            if *key == Key::Cut || (only && *key == Key::X) {
+                out.push(egui::Event::Cut);
+            } else if *key == Key::Copy || (only && *key == Key::C) {
+                out.push(egui::Event::Copy);
+            } else if (*key == Key::Paste || (only && *key == Key::V))
+                && let Some(t) = read_text().map(|t| t.replace("\r\n", "\n")).filter(|t| !t.is_empty())
+            {
+                out.push(egui::Event::Paste(t));
+            }
+        }
+        out.push(e);
+    }
+    *events = out;
+}
+
+impl App {
+    /// The window's action shortcuts (main.md 4.4), for the main window and each ChildWindow.
+    /// Text fields keep their keys (they accept ShortcutOverride). The SceneView does not
+    /// (docs/traces/text-mode.md E.4), so in text mode an enabled action takes its key before
+    /// SceneKeyHandler, and only a disabled one leaves it to the SceneView's handler
+    /// (Document::text_keys, text-mode.md C.1): Ctrl+Z and Ctrl+Y with nothing to undo or
+    /// redo, Ctrl+A while the search view shows, Delete. The shortcut map eats the key it
+    /// matched, so the key is taken out of this frame's input in text mode.
+    fn action_keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let c = self.ctx();
+        let Some(a) = ctx.input(|i| actions::match_shortcut(i, &c)) else { return };
+        if self.document.as_ref().is_some_and(|d| d.text.active && d.overview.is_none()) {
+            ctx.input_mut(|i| {
+                for s in actions::shortcuts(a, &c) {
+                    i.consume_shortcut(&s);
+                }
+            });
+        }
+        self.run(ctx, a);
+    }
 }
 
 #[cfg(test)]
@@ -5367,6 +5452,164 @@ mod tests {
         assert_eq!(text(&app), "Hellox yz", "the commit is one step");
         set_test_offer(None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Text mode's keys go the app's way (docs/traces/text-mode.md E.4): an enabled action
+    /// takes its shortcut before the SceneView's key handler, once (the key does not reach the
+    /// handler too), and a disabled one leaves the key to the handler. Ctrl+1..7 cycle,
+    /// Ctrl+B and Ctrl+I set the style, Ctrl+Z and Ctrl+Y are undoAction and redoAction,
+    /// Ctrl+A is selectAllAction unless the search view shows, and Ctrl+Shift+Z, no action's
+    /// shortcut, is keyAction's Redo. Ctrl+V and Ctrl+Shift+V paste a clipboard holding only
+    /// text/html, as a selection conversion leaves it.
+    #[test]
+    fn text_mode_shortcuts_reach_the_actions_first() {
+        use crate::images::clip::{Offer, set_test_offer};
+        use crate::textedit::ParagraphStyle;
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000ea";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-textkeys-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        app.enter_text_mode(0.0);
+        set_test_offer(None);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let ctrl_shift = ctrl | egui::Modifiers::SHIFT;
+        let key = |k: egui::Key, m: egui::Modifiers| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m };
+        // One frame as the main window runs it: the clipboard events (raw_input_hook), the
+        // action shortcuts, then the window with the SceneView's keys.
+        let frame = |app: &mut App, mut events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            clipboard_events(&mut events, Offer::read_text);
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| {
+                app.action_keys(ui.ctx());
+                app.main_window(ui);
+            })
+            .textures_delta
+            .clear();
+        };
+        let press = |app: &mut App, k: egui::Key, m: egui::Modifiers| frame(app, vec![key(k, m)], m);
+        let text = |app: &App| {
+            let d = app.document.as_ref().unwrap();
+            let b = d.doc.pending.get("A").cloned().unwrap();
+            String::from_utf16_lossy(&crate::textedit::Editor::open_page(Some(&b), true, &app.author).unwrap().units())
+        };
+        let style = |app: &App| app.document.as_ref().unwrap().text.current_style().unwrap();
+        let sel = |app: &App| {
+            let t = &app.document.as_ref().unwrap().text;
+            (t.anchor, t.cursor)
+        };
+        let enabled = |app: &App, a: A| actions::props(a, &app.ctx()).enabled;
+        frame(&mut app, vec![], egui::Modifiers::NONE);
+        frame(&mut app, vec![egui::Event::Text("Hello".into())], egui::Modifiers::NONE);
+        assert_eq!(text(&app), "Hello");
+        // Ctrl+5 once: cycleParagraphStyle(Bulletpoint) makes a bullet at indent 0; the key
+        // handler seeing it too would cycle the indent to 1.
+        press(&mut app, egui::Key::Num5, ctrl);
+        assert_eq!(style(&app), ParagraphStyle::BULLET);
+        // Ctrl+4 is paragraphAction's cycleParagraphStyle(Paragraph).
+        press(&mut app, egui::Key::Num4, ctrl);
+        assert_eq!(style(&app), ParagraphStyle::PARAGRAPH);
+        // Ctrl+A: selectAllAction.
+        press(&mut app, egui::Key::A, ctrl);
+        assert_eq!(sel(&app), (0, 5));
+        // Ctrl+B once: bold on (twice would put it back off). The formatting menu's
+        // editingText is left as it was: the action path does not call textEdited().
+        let editing = app.document.as_ref().unwrap().text.editing;
+        press(&mut app, egui::Key::B, ctrl);
+        assert_eq!(app.document.as_ref().unwrap().text.editing, editing);
+        let bold = |app: &mut App| {
+            let t = app.document.as_mut().unwrap().copy_text().unwrap();
+            crate::textedit::clip_html(&t.paras).contains("font-weight:700")
+        };
+        assert!(bold(&mut app), "bold once");
+        // Ctrl+Z: undoAction, one step (bold off; the style change stays).
+        assert!(enabled(&app, A::Undo));
+        press(&mut app, egui::Key::Z, ctrl);
+        assert!(!bold(&mut app));
+        assert_eq!((text(&app), style(&app)), ("Hello".to_string(), ParagraphStyle::PARAGRAPH));
+        // Ctrl+Shift+Z is no action's shortcut: keyAction's Redo brings bold back.
+        press(&mut app, egui::Key::Z, ctrl_shift);
+        assert!(bold(&mut app));
+        // Ctrl+Y with nothing to redo: redoAction is off and the key handler's Redo does nothing.
+        assert!(!enabled(&app, A::Redo));
+        press(&mut app, egui::Key::Y, ctrl);
+        assert!(bold(&mut app));
+        // With the search view showing selectAllAction is off: Ctrl+A reaches keyAction's
+        // SelectAll, which selects as well.
+        press(&mut app, egui::Key::End, ctrl);
+        assert_eq!(sel(&app), (5, 5));
+        app.library.search_visible = true;
+        assert!(!enabled(&app, A::SelectAll));
+        press(&mut app, egui::Key::A, ctrl);
+        assert_eq!(sel(&app), (0, 5));
+        app.library.search_visible = false;
+        press(&mut app, egui::Key::End, ctrl);
+
+        // A selection conversion leaves text/html alone on the clipboard; Paste was off before.
+        app.clip_text.store(false, Ordering::SeqCst);
+        assert!(!enabled(&app, A::Paste));
+        let html = crate::textedit::clipboard_html(&[(ParagraphStyle::PARAGRAPH, " conv".into())]);
+        app.set_clipboard_html(html.clone());
+        set_test_offer(Some(Offer { html: Some(html), ..Default::default() }));
+        assert!(enabled(&app, A::Paste) && enabled(&app, A::PasteWithoutFormatting));
+        press(&mut app, egui::Key::V, ctrl);
+        assert_eq!(text(&app), "Helloconv", "Ctrl+V reached pasteAction");
+        press(&mut app, egui::Key::V, ctrl_shift);
+        assert_eq!(text(&app), "Helloconvconv", "Ctrl+Shift+V reached pasteWithoutFormattingAction");
+        set_test_offer(None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// clipboard_events gives text fields what egui-winit's clipboard shortcuts gave them,
+    /// keeping the key events for the actions: Copy and Cut, and Paste only with text/plain.
+    /// A focused field pastes it, and no action runs.
+    #[test]
+    fn clipboard_events_feed_text_fields_and_keep_the_keys() {
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let key = |k: egui::Key, m: egui::Modifiers| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m };
+        let mut ev = vec![key(egui::Key::C, ctrl), key(egui::Key::X, ctrl), key(egui::Key::V, ctrl)];
+        clipboard_events(&mut ev, || Some("a\r\nb".into()));
+        assert_eq!(
+            ev,
+            vec![egui::Event::Copy, key(egui::Key::C, ctrl), egui::Event::Cut, key(egui::Key::X, ctrl), egui::Event::Paste("a\nb".into()), key(egui::Key::V, ctrl)]
+        );
+        // No text/plain (HTML only, or an image): the key alone. Ctrl+Shift+V is a key only.
+        let mut ev = vec![key(egui::Key::V, ctrl), key(egui::Key::V, ctrl | egui::Modifiers::SHIFT)];
+        clipboard_events(&mut ev, || None);
+        assert_eq!(ev, vec![key(egui::Key::V, ctrl), key(egui::Key::V, ctrl | egui::Modifiers::SHIFT)]);
+
+        // A focused text field in the main window pastes; the shortcut dispatch stays out.
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, rx, SharedFb::default(), true);
+        let ctx = egui::Context::default();
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0)));
+        let mut field = String::new();
+        let id = egui::Id::unique("field");
+        let pass = |field: &mut String, app: &mut App, mut events: Vec<egui::Event>, modifiers| {
+            clipboard_events(&mut events, || Some("pasted".into()));
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| {
+                app.action_keys(ui.ctx());
+                ui.add(egui::TextEdit::singleline(field).id(id));
+            })
+            .textures_delta
+            .clear();
+        };
+        pass(&mut field, &mut app, vec![], egui::Modifiers::NONE);
+        ctx.memory_mut(|m| m.request_focus(id));
+        pass(&mut field, &mut app, vec![], egui::Modifiers::NONE);
+        pass(&mut field, &mut app, vec![key(egui::Key::V, ctrl)], ctrl);
+        assert_eq!(field, "pasted");
     }
 
     /// The document view's Add page (DocumentViewport.qml:609-624, the header's page_add

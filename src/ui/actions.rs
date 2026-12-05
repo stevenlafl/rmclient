@@ -2,8 +2,9 @@
 //! menu item, header button and shortcut goes through one of these actions, whose text,
 //! visibility and enabled state follow the app's conditions exactly.
 //!
-//! Only the default handler (ActionManager.handleAction) exists so far. The focused-item
-//! handlers (TagsView, DocumentViewport, PageOverview, TagSelectionPopup) come with those views.
+//! props answers with the default handler (ActionManager.handleAction) and the focused-item
+//! handlers rmclient has: PageOverview, TagsView and DocumentViewport. TagSelectionPopup's is
+//! not built.
 
 use eframe::egui::{Key, KeyboardShortcut, Modifiers};
 
@@ -40,6 +41,8 @@ pub struct DocCtx {
     pub items_last: bool,
     /// sceneController.hasTextSelection: text mode with a selection.
     pub text_selection: bool,
+    /// DocumentViewport.cursorActive (DocumentView.textMode is its alias): text mode on.
+    pub cursor_active: bool,
     /// sceneController.backgroundVisible.
     pub background_visible: bool,
     /// templateForPage(currentPage) !== Strings.defaultTemplateName.
@@ -310,7 +313,7 @@ pub fn props(a: A, c: &Ctx) -> Props {
 
 fn props_default(a: A, c: &Ctx) -> Props {
     use A::*;
-    // DocumentViewport.handleAction (DocumentViewport.qml 478-535, 644-670) while the document
+    // DocumentViewport.handleAction (DocumentViewport.qml 478-608, 644-670) while the document
     // view shows. PDF text selection is not built.
     if c.viewing && let Some(d) = c.doc {
         match a {
@@ -326,6 +329,18 @@ fn props_default(a: A, c: &Ctx) -> Props {
             Redo => return p("Redo", true, d.redo_available),
             DeleteSelection => return p("Delete", true, d.selection_mode && d.selection_visible),
             ConvertSelectionToText => return p("Convert to text", true, d.selection_mode && d.selection_visible),
+            // The formatting actions (DocumentViewport.qml 546-608): visible, enabled while the
+            // cursor is active, so in text mode their shortcuts reach them before the
+            // SceneView's key handler (docs/traces/text-mode.md E.4).
+            Title => return p("Title", true, d.cursor_active),
+            Subheading => return p("Subheading", true, d.cursor_active),
+            Subheading2 => return p("Subheading 2", true, d.cursor_active),
+            Paragraph => return p("Body text", true, d.cursor_active),
+            Bulletpoint => return p("Bullet points", true, d.cursor_active),
+            NumberedList => return p("Numbered list", true, d.cursor_active),
+            Checkbox => return p("Checkboxes", true, d.cursor_active),
+            Bold => return p("Bold", true, d.cursor_active),
+            Italic => return p("Italic", true, d.cursor_active),
             _ => {}
         }
     }
@@ -520,15 +535,9 @@ pub fn match_shortcut(input: &eframe::egui::InputState, c: &Ctx) -> Option<A> {
         if !pr.enabled || !pr.visible {
             continue;
         }
-        // egui-winit turns Ctrl+C, Ctrl+X and Ctrl+V into Event::Copy, Cut and Paste and sends
-        // no key event for them (egui-winit 0.38 on_keyboard_input); Paste only when the
-        // clipboard has text or an image.
-        let clip = |k: Key| {
-            input.events.iter().any(|e| matches!((k, e), (Key::C, eframe::egui::Event::Copy) | (Key::X, eframe::egui::Event::Cut) | (Key::V, eframe::egui::Event::Paste(_))))
-        };
-        let pressed = shortcuts(a, c).iter().any(|s| {
-            (input.modifiers.matches_logically(s.modifiers) && input.key_pressed(s.logical_key)) || (s.modifiers == Modifiers::COMMAND && clip(s.logical_key))
-        });
+        // Ctrl+C, Ctrl+X and Ctrl+V come as key events too (clipboard_shortcuts off, main.rs;
+        // ui::clipboard_events).
+        let pressed = shortcuts(a, c).iter().any(|s| shortcut_pressed(input, s));
         if pressed {
             if hit.is_some() {
                 // Ambiguous, as Qt: neither fires.
@@ -540,21 +549,111 @@ pub fn match_shortcut(input: &eframe::egui::InputState, c: &Ctx) -> Option<A> {
     hit
 }
 
+/// A press of `s` as QShortcutMap matches it on Windows: the modifiers exactly, and, since
+/// QWindowsKeyMapper::possibleKeyCombinations also offers a key's Shift layer when it is
+/// another Qt key, without its Shift (main.md 4.4), Shift held on top of a shifted character
+/// egui reports as its own key (Ctrl+Shift+= gives Plus on US). A letter's Shift layer is the
+/// same Qt key, so Ctrl+Shift+V is not Ctrl+V and Ctrl+Shift+Z is not Ctrl+Z; and a key egui
+/// gives as its physical key (no egui Key for the shifted glyph, as Shift+5 = '%') is not a
+/// shifted character. APPROX: a layout whose Shift layer of a digit key is that digit
+/// (AZERTY's Shift+& = 1) matches in Qt and not here, egui naming it by its physical key.
+fn shortcut_pressed(input: &eframe::egui::InputState, s: &KeyboardShortcut) -> bool {
+    let m = input.modifiers;
+    let name = s.logical_key.name();
+    let letter = name.len() == 1 && name.chars().all(|c| c.is_ascii_alphabetic());
+    input.events.iter().any(|e| match e {
+        eframe::egui::Event::Key { key, physical_key, pressed: true, .. } if *key == s.logical_key => {
+            m.matches_exact(s.modifiers)
+                || (!letter
+                    && *physical_key != Some(*key)
+                    && m.shift
+                    && !s.modifiers.shift
+                    && Modifiers { shift: false, ..m }.matches_exact(s.modifiers))
+        }
+        _ => false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
 
-    /// egui-winit sends Ctrl+C, Ctrl+X and Ctrl+V as Event::Copy, Cut and Paste with no key
-    /// event; they still reach the Copy, Cut and Paste actions.
+    /// Ctrl+C, Ctrl+X and Ctrl+V reach the Copy, Cut and Paste actions as key events, whatever
+    /// the clipboard holds; a clipboard event alone (ui::clipboard_events) triggers nothing.
     #[test]
-    fn clipboard_events_trigger_their_actions() {
+    fn clipboard_keys_trigger_their_actions() {
         use super::*;
+        use eframe::egui::Event;
         let doc = Some(DocCtx { scale_factor: 1.0, note_page: true, text_selection: true, clipboard_text: true, ..Default::default() });
         let c = Ctx { active: true, viewing: true, logged_in: true, can_edit_documents: true, document_visible: true, doc, ..Ctx::default() };
-        for (e, a) in [(eframe::egui::Event::Copy, A::Copy), (eframe::egui::Event::Cut, A::Cut), (eframe::egui::Event::Paste("x".into()), A::Paste)] {
+        let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let key = |k, m| Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m };
+        let input = |events: Vec<Event>, m: Modifiers| {
             let mut i = eframe::egui::InputState::default();
-            i.events = vec![e];
-            assert_eq!(match_shortcut(&i, &c), Some(a));
+            i.modifiers = m;
+            i.events = events;
+            i
+        };
+        for (k, a) in [(Key::C, A::Copy), (Key::X, A::Cut), (Key::V, A::Paste)] {
+            assert_eq!(match_shortcut(&input(vec![key(k, ctrl)], ctrl), &c), Some(a));
         }
+        let shift = ctrl | Modifiers::SHIFT;
+        assert_eq!(match_shortcut(&input(vec![key(Key::V, shift)], shift), &c), Some(A::PasteWithoutFormatting));
+        for e in [Event::Copy, Event::Cut, Event::Paste("x".into())] {
+            assert_eq!(match_shortcut(&input(vec![e], ctrl), &c), None);
+        }
+    }
+
+    /// Modifiers match as Qt's shortcut map does: Ctrl+Shift+Z is not Ctrl+Z, Ctrl+Shift+5
+    /// (no egui key for '%', so the physical 5) is not Ctrl+5, and Ctrl+Shift+= (egui's Plus)
+    /// is Ctrl++.
+    #[test]
+    fn shortcuts_match_with_qts_modifier_rules() {
+        use super::*;
+        use eframe::egui::Event;
+        let doc = Some(DocCtx { scale_factor: 1.0, note_page: true, undo_available: true, cursor_active: true, ..Default::default() });
+        let c = Ctx { active: true, viewing: true, logged_in: true, can_edit_documents: true, document_visible: true, doc, ..Ctx::default() };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let shift = ctrl | Modifiers::SHIFT;
+        let at = |k: Key, p: Option<Key>, m: Modifiers| {
+            let mut i = eframe::egui::InputState::default();
+            i.modifiers = m;
+            i.events = vec![Event::Key { key: k, physical_key: p, pressed: true, repeat: false, modifiers: m }];
+            match_shortcut(&i, &c)
+        };
+        assert_eq!(at(Key::Z, Some(Key::Z), ctrl), Some(A::Undo));
+        assert_eq!(at(Key::Z, Some(Key::Z), shift), None);
+        assert_eq!(at(Key::Num5, Some(Key::Num5), ctrl), Some(A::Bulletpoint));
+        assert_eq!(at(Key::Num5, Some(Key::Num5), shift), None);
+        assert_eq!(at(Key::Plus, Some(Key::Equals), shift), Some(A::ZoomIn));
+        assert_eq!(at(Key::Plus, Some(Key::Equals), ctrl | Modifiers::ALT), None);
+    }
+
+    /// In text mode the formatting actions are on (DocumentViewport.qml 546-608), and Delete
+    /// and Import are off while the document shows, so none of them leaves its key to the
+    /// SceneView except when disabled (docs/traces/text-mode.md E.4).
+    #[test]
+    fn text_mode_formatting_actions_follow_the_cursor() {
+        use super::*;
+        let mut d = DocCtx { scale_factor: 1.0, note_page: true, ..Default::default() };
+        let mut c = Ctx { active: true, viewing: true, logged_in: true, can_edit_documents: true, document_visible: true, doc: Some(d), ..Ctx::default() };
+        let style = [A::Title, A::Subheading, A::Subheading2, A::Paragraph, A::Bulletpoint, A::NumberedList, A::Checkbox, A::Bold, A::Italic];
+        for a in style {
+            let pr = props(a, &c);
+            assert!(pr.visible && !pr.enabled, "{a:?}: visible, off without the cursor");
+        }
+        d.cursor_active = true;
+        c.doc = Some(d);
+        for a in style {
+            assert!(props(a, &c).enabled, "{a:?} is on in text mode");
+        }
+        assert!(!props(A::ImportFiles, &c).enabled && !props(A::Delete, &c).enabled);
+        assert!(props(A::SelectAll, &c).enabled);
+        c.search_view_visible = true;
+        assert!(!props(A::SelectAll, &c).enabled, "the instance binding: !searchViewVisible");
+        assert!(!props(A::Undo, &c).enabled && !props(A::Redo, &c).enabled, "nothing to undo");
+        // Outside a document the default handler hides them and leaves them on.
+        let lib = Ctx { active: true, ..Ctx::default() };
+        assert!(!props(A::Bold, &lib).visible && props(A::Bold, &lib).enabled);
     }
 
     #[test]
