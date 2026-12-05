@@ -377,6 +377,17 @@ impl Editor {
                 _ => None,
             })
             .unwrap_or(1);
+        let paper_width = file.blocks.iter().find_map(|b| match &b.body {
+            lines::BlockBody::SceneInfo(si) => si
+                .lww_paper_size_f
+                .as_ref()
+                .and_then(|l| l.value.as_ref())
+                .map(|v| v.v[0])
+                .or(si.paper_size_f.as_ref().map(|v| v.v[0]))
+                .or(si.paper_size.as_ref().map(|v| v.v[0] as f64)),
+            _ => None,
+        });
+        let mode = paper_width.map_or(mode, |w| crate::hwc::apply::fit_mode(mode, w));
         let stats = file.blocks.iter().find_map(|b| match &b.body {
             lines::BlockBody::PageStats(p) => p.fields[0],
             _ => None,
@@ -2674,6 +2685,26 @@ mod tests {
             let v = i.value.as_ref();
             (i.id.unwrap(), i.left.unwrap(), i.right.unwrap(), i.deleted_length.unwrap_or(0), v.map(|v| v.text.text().to_string()), v.and_then(|v| v.format).unwrap_or(0) as i32)
         }).collect()
+    }
+
+    /// Typing on a Paper Pro Move page with no layout stamped: the app's mode 1 box (936 at
+    /// -468) would run past the 820-wide page, so the text is 740 wide at -370, as the Move
+    /// writes it (Steven's Quick sheets page). A 1404-wide page keeps the app's 936.
+    #[test]
+    fn a_new_root_text_fits_a_narrow_page() {
+        let root = |paper| {
+            let bytes = crate::pageedit::blank_scene_layout(&[7; 16], "Layer 1", paper, 1);
+            let mut ed = Editor::open_page(Some(&bytes), true, &[7; 16]).unwrap();
+            assert!(ed.ensure_root());
+            let rt = ed.to_root();
+            (rt.pos.unwrap().v, rt.width.unwrap())
+        };
+        let mv = (954.0 * (227.0 / 264.0), 1696.0 * (227.0 / 264.0));
+        assert_eq!(root(mv), ([-370.0, 234.0], 740.0));
+        assert_eq!(root((1404.0, 1872.0)), ([-468.0, 234.0], 936.0));
+        assert_eq!(root((1620.0, 2160.0)), ([-468.0, 234.0], 936.0));
+        assert_eq!(crate::hwc::apply::fit_mode(2, 1404.0), 2, "1152 fits 1404");
+        assert_eq!(crate::hwc::apply::fit_mode(2, 954.0), 0);
     }
 
     #[test]

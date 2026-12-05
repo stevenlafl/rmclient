@@ -25,6 +25,16 @@ pub fn width_for_mode(mode: i32) -> f64 {
     }
 }
 
+/// UX-FIX(FUN_1408a55f0): the app sizes a new root text from the layout mode alone, so a page
+/// without a stamped layout takes the worker's mode 1 and its 936-wide text at x -468 runs 58
+/// units past both edges of a Paper Pro Move page (820.3 wide), where nobody can see or reach
+/// it. We take mode 0, 740 wide at x -370, on paper narrower than the mode's box: what the Move
+/// itself stamps and writes for its own pages (traces/text-mode.md B.1). Other paper keeps the
+/// app's mode.
+pub fn fit_mode(mode: i32, paper_width: f64) -> i32 {
+    if width_for_mode(mode) > paper_width { 0 } else { mode }
+}
+
 /// The paragraph style value the formats writer emits for a block's button type (section
 /// 5.4), or None for Paragraph, which writes no entry on a fresh key.
 fn format_of(kind: Kind) -> Option<Format> {
@@ -113,7 +123,7 @@ pub fn converted_page(author: &[u8; 16], label: &str, paper: crate::pageedit::Pa
     // The clock after doAddPage and initPage: 1:14, or 1:15 when the paper size was stamped
     // (page-edits-open.md C), the desktop's author at index 1.
     let counter = if crate::pageedit::same_paper(paper, crate::pageedit::DEFAULT_PAPER) { 14 } else { 15 };
-    let (rt, _, _) = root_text(blocks, Id { author: 1, counter }, width_for_mode(mode));
+    let (rt, _, _) = root_text(blocks, Id { author: 1, counter }, width_for_mode(fit_mode(mode, paper.0)));
     let doc = crate::text::Doc::from_root(&rt, &|_| *author).with_layout(crate::text::scene_layout(&f));
     let chars = doc.char_count() + 1;
     let lines = match doc.layout() {

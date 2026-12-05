@@ -7316,7 +7316,20 @@ mod tests {
         if crate::text::paragraph_pitch().is_none() {
             return;
         }
-        let (mut app, dir) = one_page_doc("cursor-masked", "6f0d6a6e-0000-4000-8000-0000000000f1", Some(inked_page((820, 1458), &[500.0, 600.0])));
+        // A Move page holding a 936-wide root text at -468, as an earlier rmclient (and the app)
+        // made it there: the text and its cursor run past the page's -410.
+        let page = {
+            use crate::lines;
+            let me = [9u8; 16];
+            let wide = crate::pageedit::blank_scene_layout(&me, "Layer 1", (1404.0, 1872.0), 1);
+            let mut ed = crate::textedit::Editor::open_page(Some(&wide), true, &me).unwrap();
+            assert!(ed.ensure_root());
+            let rt = lines::File::read(&ed.write_page().unwrap()).unwrap().blocks.into_iter().find(|b| matches!(b.body, lines::BlockBody::RootText(_))).unwrap();
+            let mut f = lines::File::read(&inked_page((820, 1458), &[500.0, 600.0])).unwrap();
+            f.blocks.push(rt);
+            f.write()
+        };
+        let (mut app, dir) = one_page_doc("cursor-masked", "6f0d6a6e-0000-4000-8000-0000000000f1", Some(page));
         let ctx = egui::Context::default();
         app.open_document(&ctx, "6f0d6a6e-0000-4000-8000-0000000000f1", None);
         let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
@@ -7327,7 +7340,7 @@ mod tests {
         let d = app.document.as_ref().unwrap();
         assert!(d.text.active);
         let (x, _, _) = d.text.cursor_scene().unwrap();
-        assert_eq!(x, -464.0, "the empty text's cursor, left of the page's -410");
+        assert_eq!(x, -464.0, "the wide text's cursor, left of the page's -410");
         let v = d.view.unwrap();
         let left = v.rect.center().x + ((-410.0 - v.center.0) * v.scale) as f32;
         let right = v.rect.center().x + ((410.0 - v.center.0) * v.scale) as f32;
