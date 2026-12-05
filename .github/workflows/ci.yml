@@ -22,6 +22,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # No debug info in the test builds: with it the e2e job's second debug build of rmclient
+  # filled the runner's disk and ld died with SIGBUS (signal 7) at the link.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   client:
@@ -86,6 +89,13 @@ jobs:
         ssh-key: ${{ secrets.CLOUD_DEPLOY_KEY }}
         path: cloud
         submodules: false
+
+    # Headroom for the build: toolchains the runner image ships and this job never uses.
+    - name: Free disk space
+      working-directory: .
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h /
 
     - name: Install build tools
       working-directory: .
