@@ -7,7 +7,7 @@
 //! export writes through `Writer` (docs/traces/bundle.md).
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -73,9 +73,8 @@ fn extra_ok(mut e: &[u8]) -> bool {
 }
 
 /// KZipFileEntry::createDevice (FUN_140734540) read through readAll: stored data is csize
-/// bytes; method 8 is raw deflate (windowBits -15), keeping what decoded before an error or the
-/// end of input, and restarting on bytes left after a stream's end; no CRC is checked. Other
-/// methods give no device.
+/// bytes; method 8 is raw deflate (windowBits -15) through KCompressionDevice and KGzipFilter,
+/// no CRC checked. Other methods give no device.
 fn decode(bytes: &[u8], pos: usize, csize: usize, method: u32) -> Option<Vec<u8>> {
     let start = pos.min(bytes.len());
     let data = &bytes[start..pos.saturating_add(csize).min(bytes.len())];
@@ -86,25 +85,90 @@ fn decode(bytes: &[u8], pos: usize, csize: usize, method: u32) -> Option<Vec<u8>
         log::error!("This zip file contains files compressed with method {method}, this method is currently not supported by KZip, please use a command-line tool to handle this file.");
         return None;
     }
-    let mut out = Vec::new();
-    let mut rest = data;
-    while !rest.is_empty() {
-        let mut d = flate2::bufread::DeflateDecoder::new(rest);
-        let mut buf = [0u8; 0x2000];
-        let ok = loop {
-            match d.read(&mut buf) {
-                Ok(0) => break true,
-                Ok(n) => out.extend_from_slice(&buf[..n]),
-                Err(_) => break false,
+    Some(inflate_read_all(data))
+}
+
+/// What KGzipFilter::uncompress (FUN_14073ae60) returns: Ok on zlib's Z_OK, End once the input
+/// is used up at a stream's end, Error on anything else.
+#[derive(PartialEq)]
+enum Filter {
+    Ok,
+    End,
+    Error,
+}
+
+/// QIODevice::readAll over the deflate device, byte for byte as the app keeps a damaged
+/// stream. readAll (qiodevice.cpp 1238, Qt 6.10) asks readData for 16384 bytes at a time (the
+/// buffer's chunk size, read straight into the result) until a call gives fewer.
+/// KCompressionDevice::readData (FUN_140739f20) fills that request: whenever the filter's input
+/// is used up it reads 0x2000 bytes of the member (the limited device) and runs the filter
+/// again on what is left of the request; it counts what each filter call produced, except the
+/// call that returns Error, which ends the read and is dropped, and the next readData returns
+/// -1. So a corrupt stream keeps exactly the output of the filter calls before the one that
+/// met the damage: everything that decoded from the 0x2000-byte input chunks (or 16384-byte
+/// output requests) before it. At a stream's end with member bytes left, the filter starts a
+/// new stream on the rest (FUN_14073ae60 in the same call, readData's init FUN_14073abf0 at a
+/// chunk boundary).
+fn inflate_read_all(data: &[u8]) -> Vec<u8> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    // KGzipFilter::uncompress: inflate(Z_SYNC_FLUSH) while input is left; Z_OK returns Ok, a
+    // stream end with input left re-inits (windowBits -15) and goes on with that input.
+    fn uncompress(z: &mut Decompress, input: &mut &[u8], out: &mut [u8]) -> (Filter, usize) {
+        let mut made = 0;
+        while !input.is_empty() {
+            let (i0, o0) = (z.total_in(), z.total_out());
+            let r = z.decompress(input, &mut out[made..], FlushDecompress::Sync);
+            *input = &input[(z.total_in() - i0) as usize..];
+            made += (z.total_out() - o0) as usize;
+            match r {
+                Ok(Status::Ok) => return (Filter::Ok, made),
+                Ok(Status::StreamEnd) => {
+                    if input.is_empty() {
+                        return (Filter::End, made);
+                    }
+                    *z = Decompress::new(false);
+                }
+                Ok(Status::BufError) | Err(_) => return (Filter::Error, made),
             }
-        };
-        let used = d.total_in() as usize;
-        if !ok || used == 0 || used >= rest.len() {
-            break;
         }
-        rest = &rest[used..];
+        (Filter::End, made)
     }
-    Some(out)
+    const REQUEST: usize = 16384;
+    const CHUNK: usize = 0x2000;
+    let mut z = Decompress::new(false);
+    let mut device = data;
+    let mut input: &[u8] = &[];
+    let mut out = Vec::new();
+    loop {
+        let mut buf = vec![0u8; REQUEST];
+        let mut got = 0;
+        let mut failed = false;
+        while got < REQUEST {
+            if input.is_empty() {
+                let n = device.len().min(CHUNK);
+                if n == 0 {
+                    break;
+                }
+                (input, device) = device.split_at(n);
+            }
+            let (state, made) = uncompress(&mut z, &mut input, &mut buf[got..]);
+            if state == Filter::Error {
+                failed = true;
+                break;
+            }
+            got += made;
+            if state == Filter::End {
+                if device.is_empty() {
+                    break;
+                }
+                z = Decompress::new(false);
+            }
+        }
+        out.extend_from_slice(&buf[..got]);
+        if failed || got < REQUEST {
+            return out;
+        }
+    }
 }
 
 /// KArchiveDirectory::findOrCreate (FUN_14072dea0) from the root.
@@ -747,10 +811,44 @@ pub mod tests {
         }
         let r = open(&z).unwrap();
         let got = file(&r, "t.html").unwrap();
-        // What comes out before inflate notices the damage may itself be wrong, so only the
-        // front is checked: the member is read, damaged, with no error.
-        assert!(got.len() >= 1000 && got.len() < text.len() + 0x2000);
+        // The member is read, damaged, with no error. What decodes just before inflate notices
+        // the damage may itself be wrong, so only the front is checked.
+        assert!(got.len() >= 1000 && got.len() < text.len());
         assert_eq!(&got[..1000], &text[..1000]);
+    }
+
+    /// Raw deflate of stored blocks of `n` bytes each (BTYPE 00), the last one final.
+    fn stored_blocks(data: &[u8], n: usize) -> Vec<u8> {
+        let mut v = Vec::new();
+        let parts: Vec<&[u8]> = data.chunks(n).collect();
+        for (k, p) in parts.iter().enumerate() {
+            let len = p.len() as u16;
+            v.push(u8::from(k + 1 == parts.len()));
+            v.extend_from_slice(&len.to_le_bytes());
+            v.extend_from_slice(&(!len).to_le_bytes());
+            v.extend_from_slice(p);
+        }
+        v
+    }
+
+    /// A corrupt stream keeps exactly what the filter calls before the failing one produced:
+    /// the first 0x2000-byte input chunk here (three 5-byte block headers in it), not the two
+    /// whole blocks that decoded in the failing chunk before the bad header.
+    #[test]
+    fn a_corrupt_stream_keeps_the_output_of_the_calls_before_the_error() {
+        let text: Vec<u8> = (0..30000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let mut d = stored_blocks(&text, 3000);
+        // Block 4's header starts at 4 * 3005 = 12020, inside the second input chunk.
+        d[12020 + 3] ^= 0xff;
+        let got = inflate_read_all(&d);
+        assert_eq!(got.len(), 0x2000 - 3 * 5);
+        assert_eq!(&got[..], &text[..got.len()]);
+        // Undamaged, it all comes back, across several 16384-byte requests.
+        assert_eq!(inflate_read_all(&stored_blocks(&text, 3000)), text);
+        // Two streams back to back are both read.
+        let mut two = stored_blocks(&text[..100], 3000);
+        two.extend(stored_blocks(&text[100..200], 3000));
+        assert_eq!(inflate_read_all(&two), &text[..200]);
     }
 
     #[test]
