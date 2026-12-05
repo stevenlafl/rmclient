@@ -192,10 +192,11 @@ pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
 /// EpubContext::extractAndStoreCoverArtwork (FUN_1406e5390, epubcontext.cpp): nothing to do
 /// when `cover` exists; else the book is opened, its cover item decoded as QImage::fromData
 /// would, and saved as PNG at the image's own size through `<cover>.tmp` and a rename.
-/// APPROX: SVG, XBM and XPM covers, which the app decodes through qsvg and Qt's built-in
-/// readers, are not decoded here, so such a book's page 0 is drawn instead; and JPEG goes
-/// through the image crate's decoder, not Qt's libjpeg-turbo (Alice's cover: every channel
-/// within 4 levels).
+/// An SVG cover (one the svg image plugin takes, gzip included) is the plugin's image,
+/// crate::qsvg::image: defaultSize, transparent where nothing is drawn.
+/// APPROX: XBM and XPM covers, which Qt's built-in readers decode, are not decoded here, so
+/// such a book's page 0 is drawn instead; and JPEG goes through the image crate's decoder, not
+/// Qt's libjpeg-turbo (Alice's cover: every channel within 4 levels).
 pub fn extract_cover(epub: &Path, cover: &Path) -> Result<()> {
     use crate::epub::book;
     if cover.exists() {
@@ -208,7 +209,13 @@ pub fn extract_cover(epub: &Path, cover: &Path) -> Result<()> {
         .with_context(|| format!("failed loading epub {}", epub.display()))?;
     let img = b
         .cover_bytes()
-        .and_then(|d| image::load_from_memory(d).ok())
+        .and_then(|d| {
+            if crate::epub::imagesize::is_svg(d) {
+                crate::qsvg::image(d).map(|pm| image::DynamicImage::ImageRgba8(crate::qsvg::to_rgba(&pm)))
+            } else {
+                image::load_from_memory(d).ok()
+            }
+        })
         .with_context(|| format!("got null cover image for {}", epub.display()))?
         .to_rgba8();
     let dir = cover.parent().context("cover path")?;
