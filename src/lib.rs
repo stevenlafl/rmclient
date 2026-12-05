@@ -24,6 +24,7 @@ pub mod recovery;
 pub mod rfb;
 pub mod store;
 pub mod scene;
+pub mod search;
 pub mod sync;
 pub mod text;
 pub mod thumbs;

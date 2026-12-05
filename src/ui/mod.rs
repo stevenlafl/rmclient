@@ -18,6 +18,7 @@ mod overview;
 mod palette;
 mod recovery;
 mod screenshare;
+mod searchbar;
 mod sheets;
 mod checker;
 mod update;
@@ -4894,5 +4895,62 @@ mod tests {
         assert!(app.ctx().active);
         app.settings.show();
         assert!(!app.ctx().active, "settings open");
+    }
+
+    /// The document view's search, driven by keys: Ctrl+F shows the bar and hides the tools,
+    /// typing searches the page (Page only), the page keys stay with the field while it has the
+    /// focus, Escape hides the bar and the highlights, Ctrl+F toggles.
+    #[test]
+    fn the_document_views_search_bar_finds_and_highlights() {
+        crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e5";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-viewsearch-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let page = |id: &str, v: &str| serde_json::json!({"id": id, "idx": {"timestamp": "1:2", "value": v}, "redir": {"timestamp": "1:2", "value": 0}});
+        let c = serde_json::json!({"fileType": "pdf", "formatVersion": 2, "pageCount": 2, "cPages": {"pages": [page("p", "ba"), page("q", "bb")]}});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{D}.pdf")), crate::pdf::tests::text_pdf("")).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.open_document(&ctx, D, None);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        let key = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let d = |app: &App| app.document.as_ref().unwrap().search.visible;
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(egui::Key::F, egui::Modifiers::COMMAND)]);
+        assert!(d(&app), "Ctrl+F shows the bar");
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("world".into())]);
+        for _ in 0..50 {
+            if !app.document.as_ref().unwrap().search.ctl.running {
+                break;
+            }
+            frame(&mut app, vec![]);
+        }
+        let v = app.document.as_ref().unwrap();
+        assert_eq!((v.search.text.as_str(), v.search.label()), ("world", "1 / 1".to_string()));
+        assert_eq!((v.search.ctl.filtered.len(), v.search.ctl.filtered_index), (1, 0));
+        assert!(!v.search.ctl.filtered[0].rects.is_empty());
+        // The field has the focus: the arrows do not turn the page.
+        frame(&mut app, vec![key(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
+        assert_eq!(app.document.as_ref().unwrap().current, 0);
+        // Escape hides the bar (it does not close the document), and the highlights go.
+        frame(&mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        let v = app.document.as_ref().expect("still open");
+        assert!(!v.search.visible && v.search.ctl.filtered.is_empty() && v.search.text.is_empty());
+        // Ctrl+F twice: shown, then hidden.
+        frame(&mut app, vec![key(egui::Key::F, egui::Modifiers::COMMAND)]);
+        assert!(d(&app));
+        frame(&mut app, vec![key(egui::Key::F, egui::Modifiers::COMMAND)]);
+        assert!(!d(&app));
+        eframe::App::on_exit(&mut app);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
