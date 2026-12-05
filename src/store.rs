@@ -100,6 +100,10 @@ pub struct Settings {
     /// Windows those fonts are simply installed.
     #[serde(rename = "rmclient/WindowsFontsFolder", default, skip_serializing_if = "Option::is_none")]
     pub windows_fonts: Option<String>,
+    /// Onboarding.clientEdit.completed: Settings.setRawValue("Onboarding", "ClientEdit"), stored
+    /// as `Onboarding/ClientEdit` (OnboardingState.qml; ui/onboarding.rs). Unset reads false.
+    #[serde(rename = "Onboarding/ClientEdit", default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_client_edit: Option<bool>,
 }
 
 /// The sizes the paperSize getter accepts, in its order (table 0x14102b900): reMarkable 1 and
@@ -119,7 +123,7 @@ fn one() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { home_sort_order: 0, grid_zoom: 1.0, paper_size: None, auth_automatic_migrate: None, show_inactive_warning: None, windows_fonts: None }
+        Settings { home_sort_order: 0, grid_zoom: 1.0, paper_size: None, auth_automatic_migrate: None, show_inactive_warning: None, windows_fonts: None, onboarding_client_edit: None }
     }
 }
 
@@ -176,5 +180,8 @@ mod tests {
         assert!(j.get("PaperSize").is_none() && j.get("Auth/automaticMigrate").is_none());
         let back: Settings = serde_json::from_value(serde_json::json!({"PaperSize": [1620, 2160], "Auth/automaticMigrate": true})).unwrap();
         assert_eq!((back.paper_size(), back.auth_automatic_migrate), ((1620, 2160), Some(true)));
+        let o: Settings = serde_json::from_value(serde_json::json!({"Onboarding/ClientEdit": true})).unwrap();
+        assert_eq!(o.onboarding_client_edit, Some(true));
+        assert!(j.get("Onboarding/ClientEdit").is_none());
     }
 }

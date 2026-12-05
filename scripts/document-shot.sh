@@ -4,7 +4,7 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release --bin rmclient --example import --example image_page) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|settings|epub|convert|convert-wait|convert-error|convert-overview|new-notebook|check-sync [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|settings|epub|convert|convert-wait|convert-error|convert-overview|new-notebook|check-sync|onboarding [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
 # whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
@@ -32,7 +32,9 @@
 # convert-error answers 408 three times, which shows the ServerError text; convert-overview
 # converts from the page overview, which selects the new page instead of opening it;
 # new-notebook opens the New notebook dialog over the library; check-sync opens Settings, Cloud
-# and presses Check sync once the user token is in.
+# and presses Check sync once the user token is in. Every mode but onboarding stores the
+# client-edit tutorial as completed, since it shows over a notebook while the token's clientEdit
+# toggle is on; onboarding opens the notebook with the tutorial up (if the bench's token has it).
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -172,6 +174,14 @@ if [ "$WHICH" = settings ]; then
 import json,os,sys
 p=sys.argv[1]; s=json.load(open(p)) if os.path.exists(p) else {}
 s["rmclient/WindowsFontsFolder"]="/home/someone/.local/share/wineprefixes/windows-11/drive_c/windows/Fonts"
+os.makedirs(os.path.dirname(p),exist_ok=True); json.dump(s,open(p,"w"))
+PY
+fi
+if [ "$WHICH" != onboarding ]; then
+  python3 -I - "$W/a/config/rmclient/settings.json" <<'PY'
+import json,os,sys
+p=sys.argv[1]; s=json.load(open(p)) if os.path.exists(p) else {}
+s["Onboarding/ClientEdit"]=True
 os.makedirs(os.path.dirname(p),exist_ok=True); json.dump(s,open(p,"w"))
 PY
 fi

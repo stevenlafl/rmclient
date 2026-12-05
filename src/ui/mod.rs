@@ -13,6 +13,7 @@ mod hwc;
 mod library;
 mod login;
 mod menu;
+mod onboarding;
 mod overview;
 mod palette;
 mod recovery;
@@ -322,6 +323,8 @@ pub struct App {
     library: library::Library,
     settings: sheets::Settings,
     recovery: recovery::Recovery,
+    /// OnboardingClientEdit, the tutorial overlay (ui/onboarding.rs).
+    onboarding: onboarding::Onboarding,
     /// The synced library folder and its entries (reloaded after each sync run).
     library_dir: Option<std::path::PathBuf>,
     frames: u32,
@@ -461,6 +464,7 @@ impl App {
             library: library::Library::with_settings(),
             settings: sheets::Settings::default(),
             recovery: recovery::Recovery::default(),
+            onboarding: onboarding::Onboarding::load(),
             library_dir: None,
             frames: 0,
             entries: Vec::new(),
@@ -1263,7 +1267,7 @@ impl App {
             Some(Dialog::Export | Dialog::About | Dialog::Naming(_) | Dialog::LogoutConfirm)
         );
         Ctx {
-            active: !blocking && !wizard_visible && !self.settings.open() && !screen_share_on && !self.recovery.visible,
+            active: !blocking && !wizard_visible && !self.settings.open() && !screen_share_on && !self.recovery.visible && !self.onboarding.visible,
             // The document view is the only viewer in this build; not while its page overview
             // shows (main.qml:111).
             viewing: self.document.as_ref().is_some_and(|d| d.overview.is_none()),
@@ -1275,7 +1279,7 @@ impl App {
             doc: self.document.as_ref().map(|d| actions::DocCtx { scale_factor: d.scale_factor, note_page: d.note_page() }),
             // Every main-window dialog, sheet and popup rmclient draws (Screen Share's live view
             // is its own window and leaves the main window's focus alone).
-            modal: self.dialog.is_some() || wizard_visible || self.settings.open() || self.recovery.visible || self.accept_dialog || self.disconnect_dialog,
+            modal: self.dialog.is_some() || wizard_visible || self.settings.open() || self.recovery.visible || self.accept_dialog || self.disconnect_dialog || self.onboarding.visible,
             logged_in: self.logged_in,
             can_edit_documents: self.client_edit,
             filter: Some(self.library.filter),
@@ -1653,6 +1657,7 @@ impl App {
 
     fn main_window(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.onboarding.take_keys(&ctx);
         let hook = self.auto_open.clone();
         if hook.as_deref() == Some("settings") {
             self.auto_open = None;
@@ -1719,14 +1724,14 @@ impl App {
             email: &self.email,
             account_type: "",
             client_edit: self.client_edit,
-            onboarding_visible: false,
+            onboarding_visible: self.onboarding.visible,
             screen_share_active: self.active,
         };
         let picked = egui::Panel::top("menu").show(ui, |ui| menu::bar(ui, &c, &info)).inner;
         match picked {
             Some(menu::Picked::Action(a)) => self.run(&ctx, a),
             Some(menu::Picked::Extra(menu::Extra::WhatsNew)) => self.dialog = Some(Dialog::WhatsNew),
-            Some(menu::Picked::Extra(menu::Extra::RestartTutorial)) => log::info!("onboarding: not built yet"),
+            Some(menu::Picked::Extra(menu::Extra::RestartTutorial)) => self.onboarding.show(),
             None => {}
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(pal().light)).show(ui, |ui| {
@@ -1761,6 +1766,12 @@ impl App {
                     match o {
                         recovery::Out::OpenUrl(u) => self.open_url(u),
                     }
+                }
+            }
+            // OnboardingClientEdit: over the whole window, taking every click.
+            for o in self.onboarding.ui(&ctx) {
+                match o {
+                    onboarding::Out::OpenUrl(u) => self.open_url(&u),
                 }
             }
             // WinSparkle's window is its own top-level window over the app.
@@ -1834,6 +1845,10 @@ impl App {
         let mut view = document::DocumentView::open(&dir, id, &e.name, last, now, password);
         view.user_id = self.user_id.clone();
         self.document = Some(view);
+        // DocumentView.open: a Notebook shows the tutorial while it is `ready`.
+        if e.file_type == crate::library::FileType::Notebook && self.onboarding.ready(self.client_edit) {
+            self.onboarding.show();
+        }
         // The load cleared the error: the thumbnails it stopped are asked for again, as
         // PageThumbnail requests a missing one whenever it shows (rmclient's queue keeps
         // finished jobs, Covers::forget_all).
@@ -2810,7 +2825,7 @@ impl App {
                 sheets::Out::OpenUrl(u) => self.open_url(u),
                 sheets::Out::ConfirmLogout => self.dialog = Some(Dialog::LogoutConfirm),
                 sheets::Out::WhatsNew => self.dialog = Some(Dialog::WhatsNew),
-                sheets::Out::RestartTutorial => log::info!("onboarding: not built yet"),
+                sheets::Out::RestartTutorial => self.onboarding.show(),
                 sheets::Out::DiscoverDevice => self.recovery.discover(ui.ctx()),
                 sheets::Out::Todo(what) => log::info!("{what}: not built yet"),
                 sheets::Out::CheckSync => self.start_check(),
