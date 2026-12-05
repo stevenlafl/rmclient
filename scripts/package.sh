@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Packs this machine's release package of rmclient, the file the updater (src/update.rs install)
+# downloads and puts in place:
+# - Linux:   rmclient-<version>-linux-<arch>.tar.gz: rmclient, rm_recover, libpdfium.so and the
+#            notices, with no folder.
+# - Windows: rmclient-<version>-windows-<arch>.zip: rmclient.exe, rm_recover.exe, pdfium.dll,
+#            OpenSSL's libssl-3-x64.dll and libcrypto-3-x64.dll (datachannel links them, as
+#            reMarkable.exe ships them) and the notices, with no folder.
+# - macOS:   rmclient-<version>-macos-<arch>.zip: rmclient.app, with rmclient, rm_recover and
+#            libpdfium.dylib in Contents/MacOS (beside the executable, where src/pdf.rs and the
+#            Recovery page look) and the notices in Contents/Resources. Unsigned beyond the
+#            linker's own ad-hoc signature; no notarization.
+# rm_recover's uuu scripts are built into it (src/recover/uuu, under NXP's BSD-3-Clause notice
+# there, shipped as NOTICE).
+#
+#   package.sh <version> <repo> <out dir>
+#
+# Builds first with scripts/build-release.sh <repo>, unless RMCLIENT_PREBUILT names a folder
+# holding rmclient and rm_recover already built (and on Windows the two OpenSSL DLLs and
+# OPENSSL-LICENSE, else they come from vendor/openssl). Then it starts each binary from the
+# packed layout (rm_recover --version, and rmclient's usage exit) to show that every library it
+# needs is found there, and on macOS lists what each links (otool -L).
+# Fails if <version> is not the version in Cargo.toml.
+set -euo pipefail
+[[ $# -eq 3 ]] || { sed -n '2,24p' "$0" >&2; exit 2; }
+version=$1 repo=$2 out=$3
+here=$(cd "$(dirname "$0")/.." && pwd)
+
+cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$here/Cargo.toml" | head -1)
+[[ $version == "$cargo_version" ]] || { echo "version $version does not match Cargo.toml version $cargo_version" >&2; exit 1; }
+
+case $(uname -s) in
+  Linux) os=linux exe= ;;
+  Darwin) os=macos exe= ;;
+  MINGW* | MSYS* | CYGWIN*) os=windows exe=.exe ;;
+  *) echo "unsupported OS $(uname -s)" >&2; exit 1 ;;
+esac
+case $(uname -m) in
+  x86_64 | amd64) arch=x64 ;;
+  aarch64 | arm64) arch=arm64 ;;
+  *) echo "unsupported machine $(uname -m)" >&2; exit 1 ;;
+esac
+
+if [[ -n ${RMCLIENT_PREBUILT:-} ]]; then
+  bin=$RMCLIENT_PREBUILT
+else
+  "$here/scripts/build-release.sh" "$repo"
+  bin=$here/target/release
+fi
+for b in rmclient rm_recover; do [[ -f $bin/$b$exe ]] || { echo "no $bin/$b$exe" >&2; exit 1; }; done
+
+"$here/scripts/fetch-pdfium.sh" "$os-$arch"
+pdfium="$here/vendor/pdfium/$os-$arch"
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+stage=$(mktemp -d)
+trap 'rm -rf -- "${stage:?}"' EXIT
+
+# Starts the packed binaries: rm_recover prints its version, rmclient `pair` with no code
+# prints its usage and exits 2. Both fail at once if a library is missing.
+check() {
+  local dir=$1 v
+  v=$("$dir/rm_recover$exe" --version)
+  echo "packed rm_recover: $v"
+  set +e
+  "$dir/rmclient$exe" pair >/dev/null 2>&1
+  local code=$?
+  set -e
+  [[ $code -eq 2 ]] || { echo "packed rmclient did not start (exit $code)" >&2; exit 1; }
+}
+
+case $os in
+  linux)
+    name="rmclient-$version-linux-$arch.tar.gz"
+    cp "$bin/rmclient" "$bin/rm_recover" "$pdfium/lib/libpdfium.so" "$stage/"
+    cp "$pdfium/LICENSE" "$stage/PDFIUM-LICENSE"
+    cp "$here/src/recover/uuu/NOTICE" "$stage/NOTICE"
+    chmod 755 "$stage/rmclient" "$stage/rm_recover"
+    check "$stage"
+    tar -czf "$out/$name" -C "$stage" rmclient rm_recover PDFIUM-LICENSE libpdfium.so NOTICE
+    ;;
+  windows)
+    name="rmclient-$version-windows-$arch.zip"
+    ssl=$bin
+    [[ -f $ssl/libssl-3-x64.dll ]] || ssl="$here/vendor/openssl/x64-windows/bin"
+    lic="$ssl/OPENSSL-LICENSE"
+    [[ -f $lic ]] || lic="$here/vendor/openssl/x64-windows/share/openssl/copyright"
+    cp "$bin/rmclient.exe" "$bin/rm_recover.exe" "$pdfium/bin/pdfium.dll" "$ssl/libssl-3-x64.dll" "$ssl/libcrypto-3-x64.dll" "$stage/"
+    cp "$pdfium/LICENSE" "$stage/PDFIUM-LICENSE"
+    cp "$lic" "$stage/OPENSSL-LICENSE"
+    cp "$here/src/recover/uuu/NOTICE" "$stage/NOTICE"
+    # Only the system's folders on PATH, so the DLLs must come from beside the executables.
+    PATH="/c/Windows/System32:/c/Windows" check "$stage"
+    # Windows' own bsdtar writes a zip when the name ends in .zip (-a).
+    (cd "$stage" && /c/Windows/System32/tar.exe -a -c -f "$(cygpath -w "$out/$name")" rmclient.exe rm_recover.exe pdfium.dll libssl-3-x64.dll libcrypto-3-x64.dll PDFIUM-LICENSE OPENSSL-LICENSE NOTICE)
+    ;;
+  macos)
+    name="rmclient-$version-macos-$arch.zip"
+    app="$stage/rmclient.app"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    cp "$bin/rmclient" "$bin/rm_recover" "$pdfium/lib/libpdfium.dylib" "$app/Contents/MacOS/"
+    chmod 755 "$app/Contents/MacOS/rmclient" "$app/Contents/MacOS/rm_recover"
+    cp "$pdfium/LICENSE" "$app/Contents/Resources/PDFIUM-LICENSE"
+    cp "$here/src/recover/uuu/NOTICE" "$app/Contents/Resources/NOTICE"
+    owner=$(printf '%s' "${repo%%/*}" | tr -c 'A-Za-z0-9\n' '-')
+    cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>rmclient</string>
+  <key>CFBundleIdentifier</key><string>com.github.$owner.rmclient</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>rmclient</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+    for f in rmclient rm_recover libpdfium.dylib; do otool -L "$app/Contents/MacOS/$f"; done
+    check "$app/Contents/MacOS"
+    ditto -c -k --keepParent "$app" "$out/$name"
+    ;;
+esac
+echo "wrote $out/$name ($(wc -c < "$out/$name" | tr -d ' ') bytes)"

@@ -54,9 +54,11 @@ jobs:
       with:
         workspaces: client -> target
 
-    - name: Cache OpenSSL (Windows)
+    # Saved right after the fetch, so a later failing step does not lose the 15-minute build.
+    - name: Restore OpenSSL (Windows)
       if: runner.os == 'Windows'
-      uses: actions/cache@v4
+      id: openssl
+      uses: actions/cache/restore@v4
       with:
         path: client/vendor/openssl
         key: openssl-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
@@ -69,6 +71,13 @@ jobs:
         echo "OPENSSL_ROOT_DIR=$(cygpath -w "$root")" >> "$GITHUB_ENV"
         echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-L native=$(cygpath -w "$root/lib")" >> "$GITHUB_ENV"
         cygpath -w "$root/bin" >> "$GITHUB_PATH"
+
+    - name: Save OpenSSL (Windows)
+      if: runner.os == 'Windows' && steps.openssl.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: client/vendor/openssl
+        key: openssl-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
 
     - name: Fetch pdfium
       run: scripts/fetch-pdfium.sh

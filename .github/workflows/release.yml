@@ -1,16 +1,163 @@
 name: Build & Release (Tagged Version)
 
-# A v* tag builds rmclient and publishes a GitHub release with the tarball and the Sparkle
-# appcast the built-in updater reads (client/src/update.rs). The build itself is
-# client/scripts/release.sh, which runs the same way locally.
+# A v* tag builds rmclient for Linux x64, Windows x64 and macOS (arm64 and x64) and publishes
+# one GitHub release with the four packages and the Sparkle appcast the built-in updater reads
+# (client/src/update.rs). Unsigned: no code signing or notarization.
+#
+# - build: one job per platform runs client/scripts/build-release.sh and uploads the binaries
+#   (and on Windows OpenSSL's DLLs and licence).
+# - package-linux, package-windows, package-macos: client/scripts/package.sh packs each
+#   platform's binaries with pdfium and the notices, starts them from the packed layout, and
+#   uploads the package.
+# - release: client/scripts/appcast.sh writes one appcast item per package; on a tag the
+#   release is published.
+# Run by hand (workflow_dispatch) it does everything but publish: the packages and appcast are
+# left as the run's `release` artifact, for the version in Cargo.toml. The scripts run the same
+# way locally (client/scripts/release.sh).
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, os: ubuntu-24.04 }
+          - { platform: windows-x64, os: windows-latest }
+          - { platform: macos-arm64, os: macos-latest }
+          - { platform: macos-x64, os: macos-15-intel }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install build tools (Linux)
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake pkg-config libssl-dev libclang-dev
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    # Saved right after the fetch, so a later failing step does not lose the 15-minute build.
+    - name: Restore OpenSSL (Windows)
+      if: runner.os == 'Windows'
+      id: openssl
+      uses: actions/cache/restore@v4
+      with:
+        path: client/vendor/openssl
+        key: openssl-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
+
+    - name: Fetch OpenSSL (Windows)
+      if: runner.os == 'Windows'
+      run: client/scripts/fetch-openssl-windows.sh
+
+    - name: Save OpenSSL (Windows)
+      if: runner.os == 'Windows' && steps.openssl.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: client/vendor/openssl
+        key: openssl-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
+
+    - name: Build
+      run: client/scripts/build-release.sh "${{ github.repository }}"
+
+    - name: Collect binaries
+      run: |
+        mkdir -p bin
+        if [[ $RUNNER_OS == Windows ]]; then
+          cp client/target/release/rmclient.exe client/target/release/rm_recover.exe bin/
+          cp client/vendor/openssl/x64-windows/bin/libssl-3-x64.dll client/vendor/openssl/x64-windows/bin/libcrypto-3-x64.dll bin/
+          cp client/vendor/openssl/x64-windows/share/openssl/copyright bin/OPENSSL-LICENSE
+        else
+          cp client/target/release/rmclient client/target/release/rm_recover bin/
+        fi
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: bin-${{ matrix.platform }}
+        path: bin/
+        if-no-files-found: error
+
+  package-linux:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        name: bin-linux-x64
+        path: bin
+    - name: Package
+      run: |
+        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
+        RMCLIENT_PREBUILT=$PWD/bin client/scripts/package.sh "$version" "${{ github.repository }}" dist
+    - uses: actions/upload-artifact@v4
+      with:
+        name: package-linux-x64
+        path: dist/
+        if-no-files-found: error
+
+  package-windows:
+    needs: build
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        name: bin-windows-x64
+        path: bin
+    - name: Package
+      run: |
+        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
+        RMCLIENT_PREBUILT=$PWD/bin client/scripts/package.sh "$version" "${{ github.repository }}" dist
+    - uses: actions/upload-artifact@v4
+      with:
+        name: package-windows-x64
+        path: dist/
+        if-no-files-found: error
+
+  package-macos:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: macos-arm64, os: macos-latest }
+          - { platform: macos-x64, os: macos-15-intel }
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/download-artifact@v4
+      with:
+        name: bin-${{ matrix.platform }}
+        path: bin
+    - name: Package
+      run: |
+        chmod 755 bin/rmclient bin/rm_recover
+        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
+        RMCLIENT_PREBUILT=$PWD/bin client/scripts/package.sh "$version" "${{ github.repository }}" dist
+    - uses: actions/upload-artifact@v4
+      with:
+        name: package-${{ matrix.platform }}
+        path: dist/
+        if-no-files-found: error
+
   release:
+    needs: [package-linux, package-windows, package-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -20,16 +167,17 @@ jobs:
       with:
         fetch-depth: 0  # Fetch all history for the changelog
 
-    - name: Install build tools
+    - name: Version
+      id: version
       run: |
-        sudo apt-get update
-        sudo apt-get install -y cmake pkg-config libssl-dev
-
-    - uses: dtolnay/rust-toolchain@stable
-
-    - name: Extract version from tag
-      id: extract_version
-      run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+        cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
+        if [[ $GITHUB_REF == refs/tags/v* ]]; then
+          v=${GITHUB_REF_NAME#v}
+          [[ $v == "$cargo" ]] || { echo "tag v$v does not match Cargo.toml version $cargo" >&2; exit 1; }
+        else
+          v=$cargo
+        fi
+        echo "VERSION=$v" >> "$GITHUB_OUTPUT"
 
     - name: Generate release notes
       run: |
@@ -40,10 +188,28 @@ jobs:
           git log --pretty=format:"- %s (%h)" --reverse ${PREV_TAG}..HEAD > RELEASE_NOTES.md
         fi
 
-    - name: Build
-      run: client/scripts/release.sh "${{ steps.extract_version.outputs.VERSION }}" "${{ github.repository }}" RELEASE_NOTES.md dist
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: package-*
+        path: dist
+        merge-multiple: true
+
+    - name: Appcast
+      run: client/scripts/appcast.sh "${{ steps.version.outputs.VERSION }}" "${{ github.repository }}" RELEASE_NOTES.md dist
+
+    - name: Keep the release files (run by hand)
+      if: github.event_name == 'workflow_dispatch'
+      uses: actions/upload-artifact@v4
+      with:
+        name: release
+        path: |
+          dist/rmclient-*
+          dist/appcast.xml
+          RELEASE_NOTES.md
+        if-no-files-found: error
 
     - name: Create Release
+      if: startsWith(github.ref, 'refs/tags/v')
       uses: softprops/action-gh-release@v2
       with:
         name: rmclient ${{ github.ref_name }}
@@ -52,6 +218,7 @@ jobs:
         body_path: RELEASE_NOTES.md
         files: |
           dist/rmclient-*.tar.gz
+          dist/rmclient-*.zip
           dist/appcast.xml
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
