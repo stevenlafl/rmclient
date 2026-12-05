@@ -10,7 +10,7 @@ use anyhow::{Result, bail, ensure};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use tiny_skia::{FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pattern, Pixmap, PixmapMut, Rect, SpreadMode, Stroke, Transform};
+use tiny_skia::{FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pattern, Pixmap, PixmapMut, Rect, SpreadMode, Stroke, Transform};
 
 /// An item's placement: the unit square (-0.5, -0.5, 1, 1) under this transform, Qt's
 /// QTransform m11, m12, m21, m22, dx, dy (x' = m11 x + m21 y + dx, y' = m12 x + m22 y + dy).
