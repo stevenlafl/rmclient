@@ -269,9 +269,9 @@ type Key = (String, Option<usize>, Option<std::time::SystemTime>);
 
 impl super::App {
     /// The current page's scene as the controller holds it: the held scene when there is one,
-    /// else the page file (DocumentView::scene_from_disk), else a new scene (FUN_1408a6080 gives an empty
-    /// scene "Layer 1"; APPROX: at the default paper size, as template_task does). A legacy page
-    /// file is not built here: the app migrates it on load (lines_legacy::scene_file).
+    /// else the page file (DocumentView::disk_scene: a legacy file as its migration leaves it,
+    /// with that scene's clock), else a new scene (FUN_1408a6080 gives an empty scene "Layer 1";
+    /// APPROX: at the default paper size, as template_task does).
     fn layer_page(&self) -> Option<crate::layers::Page> {
         let d = self.document.as_ref()?;
         let pid = &d.doc.pages.get(d.current)?.0;
@@ -285,13 +285,16 @@ impl super::App {
         if let Some(b) = d.doc.pending.get(pid) {
             return open(b);
         }
-        match d.scene_from_disk(pid) {
-            Ok(b) if crate::lines_legacy::legacy_version(&b).is_some() => {
-                log::info!("layers: legacy page {pid}: editing its layers is not built");
+        match d.disk_scene(pid) {
+            Ok((b, floor)) => open(&b).map(|mut p| {
+                p.raise_clock(floor);
+                p
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => open(&crate::pageedit::blank_page_layout(&self.author, "Layer 1", crate::pageedit::DEFAULT_PAPER, 1)),
+            Err(e) => {
+                log::warn!("layers: page {pid} does not read: {e:#}");
                 None
             }
-            Ok(b) => open(&b),
-            Err(_) => open(&crate::pageedit::blank_page_layout(&self.author, "Layer 1", crate::pageedit::DEFAULT_PAPER, 1)),
         }
     }
 
@@ -387,6 +390,7 @@ impl super::App {
         let bytes = page.bytes();
         let Some(d) = self.document.as_mut() else { return };
         let Some(pid) = d.doc.pages.get(d.current).map(|p| p.0.clone()) else { return };
+        d.legacy_base(&pid);
         d.doc.pending.insert(pid, bytes);
         d.page_edited();
         if let Some(f) = d.layers.as_mut() {
@@ -590,6 +594,70 @@ mod tests {
         app.run(&ctx, A::HideTemplate);
         let held = File::read(&app.document.as_ref().unwrap().doc.pending["A"]).unwrap();
         assert!(!L::background_visible(&held));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A legacy version 5 page opens through the migration (lines_legacy::migrated_scene): a
+    /// layer op holds the migrated scene, its new IDs start one above the migration's tick M
+    /// (the clock the scene stands at, not in the bytes of a page with no lines), and the store
+    /// set writes it as version 6 with our author at index 1, Conversion 1:1 migrated, loads 1.
+    #[test]
+    fn a_legacy_page_is_edited_as_its_migration_and_stored_as_version_6() {
+        use crate::layers as L;
+        use crate::lines::{BlockBody, File, Id};
+        const D: &str = "6f0d6a6e-0000-4000-8000-00000000a7e3";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-layers-legacy-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 2, "pages": ["A", "B"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(D).join("A.rm"), crate::lines_legacy::sample_v5(0)).unwrap();
+        std::fs::write(dir.join(D).join("B.rm"), crate::lines_legacy::sample_v5(2)).unwrap();
+        let mut app = super::super::App::new(tx, rx, crate::engine::SharedFb::default(), true).with_library(dir.clone());
+        app.open_document(&ctx, D, None);
+        app.client_edit = true;
+        let me = app.author;
+        // Page A has no lines: M is 0:14, nowhere in the bytes; the new layer is node 1:15.
+        app.layer_op(Op::AddLayer, 1.0);
+        let held = File::read(&app.document.as_ref().unwrap().doc.pending["A"]).unwrap();
+        assert_eq!(L::layers(&held).iter().map(|l| l.node).collect::<Vec<_>>(), [Id { author: 0, counter: 11 }, Id { author: 1, counter: 15 }]);
+        let rm = dir.join(D).join("A.rm");
+        assert!(crate::lines_legacy::legacy_version(&std::fs::read(&rm).unwrap()).is_some(), "held until the store set");
+        app.document_timers(&ctx, 1000.0);
+        let bytes = std::fs::read(&rm).unwrap();
+        assert!(bytes.starts_with(b"reMarkable .lines file, version=6"));
+        let f = File::read(&bytes).unwrap();
+        assert_eq!(f.authors().map(|a| (a.index, a.uuid)).collect::<Vec<_>>(), [(1, me)]);
+        let conv = f.blocks.iter().find_map(|b| match &b.body {
+            BlockBody::Conversion(c) => Some((c.id, c.is_device, c.field3)),
+            _ => None,
+        });
+        assert_eq!(conv, Some((Some(Id { author: 1, counter: 1 }), Some(0), Some(1))));
+        let loads = f.blocks.iter().find_map(|b| match &b.body {
+            BlockBody::PageStats(s) => s.fields[0],
+            _ => None,
+        });
+        assert_eq!(loads, Some(1));
+        assert_eq!(L::layers(&f).len(), 2);
+
+        // Page B's two lines, 0:14 and 0:15, carry M (0:16) as their last change; the new layer
+        // is 1:17.
+        app.document.as_mut().unwrap().go_to_page(1, 2000.0);
+        app.layer_op(Op::AddLayer, 2001.0);
+        let held = File::read(&app.document.as_ref().unwrap().doc.pending["B"]).unwrap();
+        assert_eq!(L::layers(&held)[1].node, Id { author: 1, counter: 17 });
+        app.document_timers(&ctx, 3000.0);
+        let f = File::read(&std::fs::read(dir.join(D).join("B.rm")).unwrap()).unwrap();
+        let lines: Vec<_> = f.items().filter_map(|(_, i)| match &i.value.as_ref()?.v {
+            crate::lines::ItemValue::Line(l) => Some((i.id.unwrap(), l.last_change_id)),
+            _ => None,
+        }).collect();
+        let id = |c| Id { author: 0, counter: c };
+        assert_eq!(lines, [(id(14), Some(id(16))), (id(15), Some(id(16)))]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

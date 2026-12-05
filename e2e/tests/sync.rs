@@ -2002,9 +2002,11 @@ async fn page_tags_from_the_overview_sync() {
 
 /// loadAuxiliaryData's legacy notebook step on a document the tablet left as one `<id>.lines`
 /// (lines_legacy::convert_notebook): the entry load writes `<id>/<n>.rm` through the app's
-/// writer and removes the `.lines`, and the next sync uploads the pages. What sync then does
-/// with the server's `.lines` is rmclient's sync rule for a removed file, not traced for this
-/// case; the test pins that it does not come back and that the runs settle.
+/// writer and removes the `.lines`, and the next sync uploads the pages. The server's `.lines`
+/// then goes: findFilesInEntry never lists `.lines` in the local tree (sync.rs entry_files), so
+/// sync's table removes the server's copy as for any file the tree no longer has. The next load
+/// runs moveIndexedLinesToUuid (lines_legacy::move_indexed_lines): the pages take page IDs and
+/// `.content` lists them, and the next sync carries that to another desktop.
 #[tokio::test]
 async fn a_legacy_notebook_is_converted_on_load_and_synced() {
     let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
@@ -2052,15 +2054,126 @@ async fn a_legacy_notebook_is_converted_on_load_and_synced() {
     assert!(!lib.join(format!("{doc}.lines")).exists(), "the legacy file came back: {o:?}");
     let o = a.run(&user).await.unwrap();
     assert_eq!((o.files_uploaded, o.files_fetched), (0, 0), "{o:?}");
+    // The server's entry no longer lists the `.lines`.
+    let get = |path: String| {
+        let (c, token) = (w.c.clone(), w.token.clone());
+        async move { c.get(path).bearer_auth(token).send().await.unwrap().text().await.unwrap() }
+    };
+    let root: Value = serde_json::from_str(&get(format!("{}/sync/v4/root", w.base)).await).unwrap();
+    let index = get(format!("{}/sync/v3/files/{}", w.base, root["hash"].as_str().unwrap())).await;
+    let entry = index.lines().find(|l| l.split(':').nth(2) == Some(doc)).unwrap().split(':').next().unwrap().to_owned();
+    let schema = get(format!("{}/sync/v3/files/{entry}", w.base)).await;
+    assert!(schema.contains(&format!(":{doc}/0.rm:")) && !schema.contains(".lines"), "{schema}");
     // A second desktop sees the converted pages and no legacy file.
     let mut b = Syncer { t: Transport::new(paired(&base, "desk-l2", "desktop-windows").await).unwrap(), library: tmp.join("library2"), tree_file: tmp.join("tree2.json"), reports: Default::default(), progress: Default::default() };
     b.run(&user).await.unwrap();
     assert_eq!(read(&b.library, &format!("{doc}/0.rm")), p0);
     assert_eq!(read(&b.library, &format!("{doc}/1.rm")), p1);
     assert!(!b.library.join(format!("{doc}.lines")).exists());
-    // Loading again does nothing more.
+    // The next load moves the pages to page IDs, in order, and `.content` lists them.
     rmclient::library::load_entry_writes(&lib);
-    assert_eq!(read(&lib, &format!("{doc}/0.rm")), p0);
+    let c: Value = serde_json::from_slice(&read(&lib, &format!("{doc}.content"))).unwrap();
+    let pages: Vec<String> = c["pages"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_owned()).collect();
+    assert_eq!((pages.len(), c["pageCount"].as_i64()), (2, Some(2)));
+    assert!(!lib.join(format!("{doc}/0.rm")).exists());
+    assert_eq!(read(&lib, &format!("{doc}/{}.rm", pages[0])), p0);
+    let o = a.run(&user).await.unwrap();
+    assert!(o.files_uploaded >= 3 && o.conflicts.is_empty(), "{o:?}");
+    b.run(&user).await.unwrap();
+    assert!(!b.library.join(format!("{doc}/0.rm")).exists() && !b.library.join(format!("{doc}/1.rm")).exists());
+    assert_eq!(read(&b.library, &format!("{doc}/{}.rm", pages[0])), p0);
+    assert_eq!(read(&b.library, &format!("{doc}/{}.rm", pages[1])), p1);
+    let c: Value = serde_json::from_slice(&read(&b.library, &format!("{doc}.content"))).unwrap();
+    assert_eq!(c["pages"], Value::from(pages.clone()));
+    // Loading again does nothing more.
+    let before = read(&lib, &format!("{doc}.content"));
+    rmclient::library::load_entry_writes(&lib);
+    assert_eq!(read(&lib, &format!("{doc}.content")), before);
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
+/// A version 5 page the tablet left, edited on a desktop (ISSUES.md, legacy pages): the view
+/// opens it as the app's load leaves it (scene::Doc::held_legacy: the migration, then
+/// initPage's setAuthor), a layer is added, and the store writes version 6. A second desktop
+/// gets the app's version 6 page: our author at index 1, Conversion 1:1 migrated and not on
+/// device, one load, the migrated line with M as its last change, and the new layer's IDs above
+/// M.
+#[tokio::test]
+async fn a_version_5_page_edited_on_a_desktop_syncs_as_version_6() {
+    use rmclient::lines::{BlockBody, File, Id, ItemValue};
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-V5", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-v5", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("v5-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (mut a, mut b) = (syncer("a"), syncer("b"));
+    let author = [7u8; 16];
+    let doc = "55555555-5555-4555-8555-555555555555";
+    // One layer, one ballpoint line of two points.
+    let mut v5 = format!("reMarkable .lines file, version={:<11}", 5).into_bytes();
+    for v in [1i32, 1, 2, 0] {
+        v5.extend(v.to_le_bytes());
+    }
+    v5.extend(2.0f64.to_le_bytes());
+    v5.extend(0.0f32.to_le_bytes());
+    v5.extend(2i32.to_le_bytes());
+    for x in [700.0f32, 710.0] {
+        for f in [x, 100.0, 1.0, 0.0, 3.0, 0.5] {
+            v5.extend(f.to_le_bytes());
+        }
+    }
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), br#"{"fileType":"notebook","formatVersion":1,"pageCount":1,"pages":["p1"]}"#.to_vec()),
+            (format!("{doc}.metadata"), meta("Old page", "DocumentType", "")),
+            (format!("{doc}/p1.rm"), v5.clone()),
+        ],
+    );
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    let rm = format!("{doc}/p1.rm");
+    assert_eq!(read(&a.library, &rm), v5);
+
+    let view = rmclient::scene::Doc::open(&a.library, doc);
+    let (held, clock) = view.held_legacy(0, &v5, &author).unwrap();
+    assert_eq!(clock, 15, "the line is 0:14, M 0:15");
+    let mut page = rmclient::layers::Page::open(&held, &author, false).unwrap();
+    page.raise_clock(clock);
+    assert!(page.add_layer());
+    let bytes = page.bytes();
+    let dir = a.library.clone();
+    let lib = rmclient::pageedit::Library { dir: &dir, author };
+    rmclient::pageedit::store_lines(&lib, doc, &[("p1".into(), bytes.clone())]).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert!(o.files_uploaded >= 1 && o.hash_mismatches.is_empty() && o.conflicts.is_empty(), "{o:?}");
+    let o = b.run(&user).await.unwrap();
+    assert!(o.conflicts.is_empty(), "{o:?}");
+
+    let got = read(&b.library, &rm);
+    assert!(got.starts_with(b"reMarkable .lines file, version=6          "));
+    assert_eq!(got, rmclient::lines::store::store_bytes(&bytes).unwrap());
+    let f = File::read(&got).unwrap();
+    assert_eq!(f.authors().map(|a| (a.index, a.uuid)).collect::<Vec<_>>(), [(1, author)]);
+    let header = f.blocks.iter().fold((None, None), |acc, bl| match &bl.body {
+        BlockBody::Conversion(c) => (Some((c.id, c.is_device, c.field3)), acc.1),
+        BlockBody::PageStats(s) => (acc.0, s.fields[0]),
+        _ => acc,
+    });
+    assert_eq!(header, (Some((Some(Id { author: 1, counter: 1 }), Some(0), Some(1))), Some(1)));
+    let id = |a, c| Id { author: a, counter: c };
+    let line = f.items().find_map(|(_, i)| match &i.value.as_ref()?.v {
+        ItemValue::Line(l) => Some((i.id, i.parent, l.last_change_id, l.points.as_ref().map(|p| p.v.v2()[0].x))),
+        _ => None,
+    });
+    assert_eq!(line, Some((Some(id(0, 14)), Some(id(0, 11)), Some(id(0, 15)), Some(700.0 - 702.0))));
+    let layers = rmclient::layers::layers(&f);
+    assert_eq!(layers.iter().map(|l| l.node).collect::<Vec<_>>(), [id(0, 11), id(1, 16)]);
     std::fs::remove_dir_all(&tmp).ok();
 }
 

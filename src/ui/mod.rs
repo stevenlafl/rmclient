@@ -4496,6 +4496,52 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Text mode on a legacy version 5 page: the editor opens the migrated scene (its clock at
+    /// the migration's tick M, 0:15 here), so the root text's IDs start above it, and the store
+    /// writes the page as version 6 with the migrated line kept.
+    #[test]
+    fn text_on_a_legacy_page_is_stored_as_version_6() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e8";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-textmode-legacy-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let rm = dir.join(D).join("A.rm");
+        std::fs::write(&rm, crate::lines_legacy::sample_v5(1)).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        app.enter_text_mode(0.0);
+        assert!(app.document.as_ref().unwrap().text.active);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        for events in [vec![], vec![egui::Event::Text("Hi".into())]] {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        }
+        app.document_timers(&ctx, 1000.0);
+        let bytes = std::fs::read(&rm).unwrap();
+        assert!(bytes.starts_with(b"reMarkable .lines file, version=6"));
+        let ed = crate::textedit::Editor::open_page(Some(&bytes), false, &app.author).unwrap();
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "Hi");
+        let f = crate::lines::File::read(&bytes).unwrap();
+        let first = f.blocks.iter().find_map(|b| match &b.body {
+            crate::lines::BlockBody::RootText(t) => t.text.as_ref()?.items.as_ref()?.items.iter().filter_map(|i| i.id).map(|i| (i.author, i.counter)).min_by_key(|i| i.1),
+            _ => None,
+        });
+        assert_eq!(first.map(|f| f.0), Some(1));
+        assert!(first.is_some_and(|f| f.1 > 15), "{first:?}");
+        let line = f.items().find_map(|(_, i)| match &i.value.as_ref()?.v {
+            crate::lines::ItemValue::Line(l) => Some((i.id.unwrap().counter, l.last_change_id.unwrap().counter)),
+            _ => None,
+        });
+        assert_eq!(line, Some((14, 15)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The document view's Add page (DocumentViewport.qml:609-624, the "+" button and Ctrl+N
     /// through createNewAction): a Blank page after the current one with no paper size, the view
     /// on it, its scene held for the store set; the add's own store requests one upload, the

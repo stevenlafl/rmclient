@@ -422,6 +422,36 @@ impl Doc {
         }
     }
 
+    /// The size migratePage passes for page `i`'s legacy file (lines-format.md, Legacy
+    /// versions): the PDF page's scene size (`pdf`, its opened page), 1404 x 1872 for an EPUB page
+    /// drawn by the EPUB renderer, else the notebook's, landscape or not.
+    pub fn legacy_size(&self, i: usize, pdf: Option<&crate::pdf::OpenPage>) -> anyhow::Result<(f64, f64)> {
+        match (self.source_index(i), pdf) {
+            (Some(_), Some(p)) => Ok(p.scene_size()),
+            (Some(_), None) if self.is_epub && self.pdf.is_none() => Ok(crate::lines_legacy::notebook_size(false)),
+            (Some(_), None) => anyhow::bail!("legacy page {} has no source page size", self.pages.get(i).map_or("", |p| p.0.as_str())),
+            (None, _) => Ok(crate::lines_legacy::notebook_size(crate::export::is_landscape(&self.dir, &self.id))),
+        }
+    }
+
+    /// Page `i`'s legacy file `bytes` as the scene the worker holds once loadLines has migrated it
+    /// and initPage has run (lines_legacy::migrated_scene), with `author` registered: its held
+    /// bytes and the clock it stands at. An edit then stores it as version 6. The PDF page is
+    /// opened again for its size.
+    pub fn held_legacy(&self, i: usize, bytes: &[u8], author: &[u8; 16]) -> anyhow::Result<(Vec<u8>, u64)> {
+        let pid = self.pages.get(i).map(|p| p.0.clone()).unwrap_or_default();
+        let pdf = match (self.source_index(i), &self.pdf) {
+            (Some(n), Some(b)) => Some(crate::pdf::OpenPage::open(b.clone(), n, self.password.as_deref())?),
+            _ => None,
+        };
+        let size = self.legacy_size(i, pdf.as_ref())?;
+        let page = crate::lines_legacy::read(bytes)?;
+        let extra = crate::lines_legacy::Extras::read(&self.dir, &self.id, &pid);
+        // The desktop's worker is not on a device (worker +0x4ec, page-edits-open.md C).
+        let (f, clock) = crate::lines_legacy::migrated_scene(&page, size, &extra, author, false, self.is_pdf && pdf.is_some())?;
+        Ok((f.write(), clock))
+    }
+
     /// Loads page `i`. A page with no .rm yet is empty; a .rm the reader refuses, or a PDF
     /// page that fails to load, gives the error text (Page::StatusCode LoadError,
     /// docs/traces/document-open.md section 5) with whatever did load.
@@ -454,21 +484,11 @@ impl Doc {
                 },
             };
             // A legacy page goes through the app's migration (lines_legacy::scene_file) at the
-            // size migratePage passes: the PDF page's scene size, 1404 x 1872 for an EPUB page
-            // drawn by the EPUB renderer, else the notebook's.
+            // size migratePage passes (legacy_size).
             let read = match crate::lines_legacy::legacy_version(&bytes) {
-                Some(_) => {
-                    let size = match (self.source_index(i), &pdf) {
-                        (Some(_), Some(p)) => Some(p.scene_size()),
-                        (Some(_), None) if self.is_epub && self.pdf.is_none() => Some(crate::lines_legacy::notebook_size(false)),
-                        (Some(_), None) => None,
-                        (None, _) => Some(crate::lines_legacy::notebook_size(crate::export::is_landscape(&self.dir, &self.id))),
-                    };
-                    match size {
-                        Some(size) => crate::lines_legacy::read(&bytes).and_then(|p| crate::lines_legacy::scene_file(&p, size, &crate::lines_legacy::Extras::read(&self.dir, &self.id, pid))),
-                        None => Err(anyhow::anyhow!("legacy page {pid} has no source page size")),
-                    }
-                }
+                Some(_) => self
+                    .legacy_size(i, pdf.as_ref())
+                    .and_then(|size| crate::lines_legacy::read(&bytes).and_then(|p| crate::lines_legacy::scene_file(&p, size, &crate::lines_legacy::Extras::read(&self.dir, &self.id, pid)))),
                 None => crate::lines::File::read(&bytes),
             };
             match read {

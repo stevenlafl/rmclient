@@ -203,6 +203,12 @@ impl Page {
         Ok(Page { file, clock, author: index, dead: HashSet::new() })
     }
 
+    /// Raises the clock to at least `c`: a scene whose clock stands above every ID its bytes
+    /// hold (a migrated legacy page, DocumentView::disk_scene).
+    pub fn raise_clock(&mut self, c: u64) {
+        self.clock = self.clock.max(c);
+    }
+
     /// The page as the app's writer would store it.
     pub fn bytes(&mut self) -> Vec<u8> {
         self.end();
