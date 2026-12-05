@@ -53,6 +53,14 @@ pub struct Palette {
     /// UX-FIX(OnboardingClientEdit.qml:68): the app keeps #111111 on a card that turns dark in
     /// dark mode, which hides the link; the dark theme takes the theme's text colour.
     pub onboarding_link: Color32,
+    /// ArkTokens.ActionBar.primary: the selection's action bar, dark in both themes as in the
+    /// app (container #423c38; button hover #4d4542, active #635954; icon and label idle
+    /// #f9f6f1, hover and active #fcfbf8).
+    pub action_bar: Color32,
+    pub action_bar_hover: Color32,
+    pub action_bar_down: Color32,
+    pub action_bar_text: Color32,
+    pub action_bar_text_strong: Color32,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
@@ -80,6 +88,11 @@ pub const LIGHT: Palette = Palette {
     scrollbar_mid: rgb(0xbd, 0xbd, 0xbd),
     scrollbar_dark: rgb(0x35, 0x36, 0x37),
     onboarding_link: rgb(0x11, 0x11, 0x11),
+    action_bar: rgb(0x42, 0x3c, 0x38),
+    action_bar_hover: rgb(0x4d, 0x45, 0x42),
+    action_bar_down: rgb(0x63, 0x59, 0x54),
+    action_bar_text: rgb(0xf9, 0xf6, 0xf1),
+    action_bar_text_strong: rgb(0xfc, 0xfb, 0xf8),
 };
 
 pub const DARK: Palette = Palette {
@@ -103,6 +116,11 @@ pub const DARK: Palette = Palette {
     scrollbar_mid: rgb(0xbd, 0xbd, 0xbd),
     scrollbar_dark: rgb(0x35, 0x36, 0x37),
     onboarding_link: rgb(0xf9, 0xf6, 0xf1),
+    action_bar: rgb(0x42, 0x3c, 0x38),
+    action_bar_hover: rgb(0x4d, 0x45, 0x42),
+    action_bar_down: rgb(0x63, 0x59, 0x54),
+    action_bar_text: rgb(0xf9, 0xf6, 0xf1),
+    action_bar_text_strong: rgb(0xfc, 0xfb, 0xf8),
 };
 
 static IS_DARK: AtomicBool = AtomicBool::new(false);

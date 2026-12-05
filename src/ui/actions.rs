@@ -94,6 +94,9 @@ pub struct Sel {
     pub moving_into_own_folder: bool,
     /// documentViews.window(ids[0]) is set.
     pub has_window: bool,
+    /// DocumentSelection.includesOnlyPinned: every selected entry is a favorite, so
+    /// togglePinned will unpin them all.
+    pub includes_only_pinned: bool,
 }
 
 impl Ctx {
@@ -320,7 +323,11 @@ fn props_default(a: A, c: &Ctx) -> Props {
     match a {
         Tag => p("Tag", true, c.can_tag()),
         OpenWindow => p("Open in a new window", true, c.can_open()),
-        Bookmark => p("Favorite", true, c.can_bookmark()),
+        // UX-FIX(qml/client/ActionManager.qml:150-152): the app's bookmarkAction always reads
+        // "Favorite", though togglePinned unpins when every selected entry is already one, so
+        // its menus never say that the click removes; we say "Unfavorite" then (Steven,
+        // 2026-12-05). Not one of the app's strings, so it is not translated.
+        Bookmark => p(if c.sel.includes_only_pinned { "Unfavorite" } else { "Favorite" }, true, c.can_bookmark()),
         Copy => p("Copy", true, c.can_copy()),
         Cut => p("Cut", true, c.can_move()),
         // canMove && isMobile: never on desktop.

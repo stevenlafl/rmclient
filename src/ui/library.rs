@@ -220,6 +220,8 @@ pub enum Out {
     OpenPage(String, usize),
     /// The status icon of an exporting tile clicked: entry.abortExport().
     AbortExport(String),
+    /// A tile's star clicked: togglePinned on that entry alone (tile_star).
+    TogglePinned(String),
 }
 
 /// EntryStatusItem's export states on a document tile (EntryStatusIcon.qml, export.md 5).
@@ -615,23 +617,31 @@ impl Library {
             // ActionHeader: the ActionBar while something is selected (main.md 9.5), else the
             // NavigationBar.
             if !self.selection.is_empty() {
+                let bar = ui.available_rect_before_wrap();
+                let bar = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width(), HEADER_HEIGHT));
+                ui.painter().rect_filled(bar, 0.0, pal().action_bar);
                 ui.horizontal(|ui| {
                     ui.set_height(HEADER_HEIGHT);
-                    ui.add_space(16.0);
-                    if ui.button("Cancel").clicked() {
+                    ui.add_space(8.0);
+                    if action_bar_button(ui, None, &crate::i18n::tr("ActionHeader", "Cancel")) {
                         self.cancel_selection();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(16.0);
-                        for (a, text) in [
-                            (A::Delete, "Delete"),
-                            (A::Restore, "Restore"),
-                            (A::Export, "Export"),
-                            (A::Rename, "Rename"),
-                            (A::Bookmark, "Favorite"),
-                            (A::Tag, "Tag"),
+                        ui.add_space(8.0);
+                        // ActionHeader.qml:200-221, drawn right to left; the star is filled
+                        // when the selection is all favorites (onlyPinned).
+                        let star = if c.sel.includes_only_pinned { "star_inverted" } else { "star" };
+                        for (a, icon) in [
+                            (A::Delete, "trashcan"),
+                            (A::Restore, "restore"),
+                            (A::Export, "export"),
+                            (A::Rename, "text_edit"),
+                            (A::Bookmark, star),
+                            (A::Tag, "tag"),
                         ] {
-                            if actions::props(a, c).enabled && ui.button(text).clicked() {
+                            // The Export button's own text, "Export" (ActionHeader.qml:212).
+                            let text = if a == A::Export { crate::i18n::tr("ActionHeader", "Export") } else { super::menu::action_text(a, c) };
+                            if actions::props(a, c).enabled && action_bar_button(ui, Some(icon), &text) {
                                 out.push(Out::Action(a));
                             }
                         }
@@ -820,6 +830,8 @@ impl Library {
         let mut folder_rects: Vec<(String, egui::Rect)> = Vec::new();
         let mut drag_start: Option<String> = None;
         let mut abort: Option<String> = None;
+        let mut pin: Option<String> = None;
+        let stars = !c.is_trash();
         let mut area = egui::ScrollArea::vertical().auto_shrink(false);
         if std::mem::take(&mut self.scroll_top) {
             area = area.vertical_scroll_offset(0.0);
@@ -845,14 +857,25 @@ impl Library {
                         let selected = selection.contains(&e.id);
                         let r = rect.shrink(8.0);
                         let editing = renaming.as_deref() == Some(e.id.as_str());
+                        // The star: a favorite's, or the hover star of a tile under the pointer.
+                        let hot = stars && !editing && resp.contains_pointer();
                         let name_rect = if folder {
-                            folder_tile(ui, r, e, selected, resp.hovered(), all, editing);
+                            let star = !editing && (e.pinned || hot);
+                            let text = folder_tile(ui, r, e, selected, resp.hovered(), all, editing, star);
+                            if star && tile_star(ui, folder_star_at(r), e, selected, text, hot) {
+                                pin = Some(e.id.clone());
+                            }
                             egui::Rect::from_min_size(egui::pos2(r.left() + 35.0, r.center().y - 12.0), Vec2::new(r.width() - 46.0, 24.0))
                         } else {
                             let cover = self.covers.borrow_mut().page(ui.ctx(), e, super::covers::Covers::cover_page(e));
                             let status = statuses.get(&e.id).copied().unwrap_or(TileStatus::None);
                             let unviewable = self.covers.borrow().load_error(e);
-                            document_tile(ui, r, e, selected, resp.hovered(), all, editing, cover.as_ref(), unviewable, self.excluded.contains(&e.id), status);
+                            // The status item hides the pin while active.
+                            let star = !editing && status == TileStatus::None && (e.pinned || hot);
+                            document_tile(ui, r, e, selected, resp.hovered(), all, editing, cover.as_ref(), unviewable, self.excluded.contains(&e.id), status, star);
+                            if star && tile_star(ui, status_rect(r).center(), e, false, pal().dark, hot) {
+                                pin = Some(e.id.clone());
+                            }
                             if status_clicked(ui, r, e, status) {
                                 abort = Some(e.id.clone());
                             }
@@ -915,6 +938,9 @@ impl Library {
         }));
         if let Some(id) = abort {
             out.push(Out::AbortExport(id));
+        }
+        if let Some(id) = pin {
+            out.push(Out::TogglePinned(id));
         }
         if let Some(id) = drag_start {
             self.start_drag(id);
@@ -1209,7 +1235,11 @@ impl Library {
                 for (i, e) in chunk.iter().enumerate() {
                     let rect = egui::Rect::from_min_size(egui::pos2(left + i as f32 * fw, top), Vec2::new(fw, FOLDER_H));
                     let resp = ui.interact(rect, ui.scope_id().with(&e.id), Sense::click());
-                    folder_tile(ui, rect.shrink(8.0), e, selection.contains(&e.id), resp.hovered(), all, false);
+                    let r = rect.shrink(8.0);
+                    let text = folder_tile(ui, r, e, selection.contains(&e.id), resp.hovered(), all, false, e.pinned);
+                    if e.pinned {
+                        star_icon(ui, folder_star_at(r), selection.contains(&e.id), true, text);
+                    }
                     if resp.double_clicked() {
                         open = Some((*e).clone());
                     } else if resp.clicked() {
@@ -1232,7 +1262,11 @@ impl Library {
                             let cover = self.covers.borrow_mut().page(ui.ctx(), e, super::covers::Covers::cover_page(e));
                             let status = self.tile_status(&e.id);
                             let unviewable = self.covers.borrow().load_error(e);
-                            document_tile(ui, r, e, selection.contains(&e.id), resp.hovered(), all, false, cover.as_ref(), unviewable, self.excluded.contains(&e.id), status);
+                            let star = e.pinned && status == TileStatus::None;
+                            document_tile(ui, r, e, selection.contains(&e.id), resp.hovered(), all, false, cover.as_ref(), unviewable, self.excluded.contains(&e.id), status, star);
+                            if star {
+                                star_icon(ui, status_rect(r).center(), false, true, pal().dark);
+                            }
                             if status_clicked(ui, r, e, status) {
                                 out.push(Out::AbortExport(e.id.clone()));
                             }
@@ -1637,7 +1671,9 @@ fn context_menu(ui: &mut egui::Ui, c: &Ctx, out: &mut Vec<Out>) {
     item(ui, A::Delete, true);
 }
 
-fn folder_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool) {
+/// A folder tile; `star` keeps the star's place (drawn by the caller). Its label colour.
+#[allow(clippy::too_many_arguments)]
+fn folder_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool, star: bool) -> Color32 {
     let fill = if selected { pal().dark } else if hovered { pal().gray3 } else { pal().gray4 };
     let p = ui.painter();
     p.rect_filled(r, 2.0, fill);
@@ -1655,14 +1691,44 @@ fn folder_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered:
         p.text(egui::pos2(r.left() + 11.0 + 24.0, r.center().y), egui::Align2::LEFT_CENTER, name, FontId::proportional(14.0), text);
     }
     let mut right = r.right() - 11.0;
-    if e.pinned && !editing {
-        p.text(egui::pos2(right, r.center().y), egui::Align2::RIGHT_CENTER, "\u{2605}", FontId::proportional(14.0), text);
+    if star {
         right -= 16.0 + 11.0;
     }
     // tagIcon (ContentEntriesGridItem.qml:199-209): left of the star, when the folder has tags.
     if !e.tags.is_empty() && !editing {
         tag_icon(p, egui::pos2(right - 7.0, r.center().y), text);
     }
+    text
+}
+
+/// The pin's centre on a folder tile: navigatorFolderItemInnerMargin from the right, raised 3
+/// (ContentEntriesGridItem.qml:187-197).
+pub(super) fn folder_star_at(r: egui::Rect) -> egui::Pos2 {
+    egui::pos2(r.right() - 11.0 - 8.0, r.center().y - 3.0)
+}
+
+/// The pin icon, iconSizeSmall (16): star_inverted (filled) for a favorite, star when the tile
+/// is selected (its colours are inverted), as ContentEntriesGridItem.qml:189 picks; `filled`
+/// false gives the other one.
+fn star_icon(ui: &egui::Ui, at: egui::Pos2, selected: bool, filled: bool, colour: Color32) {
+    let icon = if filled != selected { "star_inverted" } else { "star" };
+    super::icons::paint(ui, icon, at, 16.0, colour);
+}
+
+/// UX-FIX(qml/client/navigator/ContentEntriesGridItem.qml:187-197, 452-462): the app's pin only
+/// shows that an entry is a favorite; favoriting takes the menu or the selection bar. We also
+/// show an outline star on a hovered tile that is not a favorite, and make the star a button:
+/// under the pointer it shows what a click gives (filled to favorite, outline to unfavorite,
+/// with that word as its tooltip) and a click runs togglePinned on that entry alone, without
+/// selecting or opening it (Steven, 2026-12-05). `hot`: the pointer is on the tile. Clicked.
+fn tile_star(ui: &egui::Ui, at: egui::Pos2, e: &Entry, selected: bool, colour: Color32, hot: bool) -> bool {
+    let area = egui::Rect::from_center_size(at, Vec2::splat(24.0));
+    let resp = ui.interact(area, ui.scope_id().with(("pin", &e.id)), Sense::click());
+    let on_star = resp.hovered();
+    let filled = e.pinned != on_star;
+    let colour = if e.pinned || on_star || !hot { colour } else { colour.gamma_multiply(0.5) };
+    star_icon(ui, at, selected, filled, colour);
+    resp.on_hover_text(if e.pinned { "Unfavorite" } else { "Favorite" }).clicked()
 }
 
 /// A small tag shape standing in for the tag / tag_inverted icons.
@@ -1736,6 +1802,12 @@ fn status_clicked(ui: &egui::Ui, r: egui::Rect, e: &Entry, status: TileStatus) -
 }
 
 impl Library {
+    /// A folder tile's rect as last drawn (its drop target).
+    #[cfg(test)]
+    pub(super) fn folder_rect(&self, id: &str) -> Option<egui::Rect> {
+        self.drop_targets.iter().find(|(f, _)| f == id).map(|t| t.1)
+    }
+
     fn tile_status(&self, id: &str) -> TileStatus {
         if let Some(&p) = self.exports.get(id) {
             TileStatus::Exporting(p)
@@ -1748,7 +1820,7 @@ impl Library {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool, cover_tex: Option<&egui::TextureHandle>, unviewable: Option<crate::docload::LoadErrorType>, inactive: bool, status: TileStatus) {
+fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovered: bool, all: &[Entry], editing: bool, cover_tex: Option<&egui::TextureHandle>, unviewable: Option<crate::docload::LoadErrorType>, inactive: bool, status: TileStatus, star: bool) {
     let p = ui.painter();
     let cover = egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.bottom() - BOTTOM));
     if hovered {
@@ -1771,15 +1843,12 @@ fn document_tile(ui: &egui::Ui, r: egui::Rect, e: &Entry, selected: bool, hovere
     p.rect_stroke(cover, 2.0, edge, egui::StrokeKind::Inside);
     thumbnail_tags(ui, cover, &e.tags);
     if !editing {
-        let name = elide(ui, &e.name, FontId::proportional(16.0), r.width() - if e.pinned { 20.0 } else { 0.0 });
+        let name = elide(ui, &e.name, FontId::proportional(16.0), r.width() - if star { 20.0 } else { 0.0 });
         p.text(egui::pos2(r.left(), cover.bottom() + 6.0), egui::Align2::LEFT_TOP, name, FontId::proportional(16.0), pal().dark);
     }
     // The status item hides the pin and the sublabel while active.
     match status {
         TileStatus::None => {
-            if e.pinned {
-                p.text(egui::pos2(r.right(), cover.bottom() + 6.0), egui::Align2::RIGHT_TOP, "\u{2605}", FontId::proportional(16.0), pal().dark);
-            }
             let sub = elide(ui, &lib::subtext(all, e), FontId::proportional(14.0), r.width());
             p.text(egui::pos2(r.left(), cover.bottom() + 28.0), egui::Align2::LEFT_TOP, sub, FontId::proportional(14.0), pal().dark);
         }
@@ -1978,6 +2047,43 @@ fn drop_overlay(ui: &egui::Ui, r: egui::Rect, t: &OverlayTexts) {
     }
 }
 
+
+/// ArkControls.ActionBar.ActionButton (ark controls/ActionBar.qml, tokens ActionBar.primary.
+/// item.actionButton): the icon, 24 square, over its label (label.sm_strong, 12 px bold) 4 apart,
+/// with 16 px side and 4 px vertical padding, radius 2, the hover and active fills; without an
+/// icon (ActionBar.Button, Cancel) the label alone, larger. Clicked.
+fn action_bar_button(ui: &mut egui::Ui, icon: Option<&str>, label: &str) -> bool {
+    let font = if icon.is_some() { FontId::new(12.0, egui::FontFamily::Proportional) } else { FontId::proportional(16.0) };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, pal().action_bar_text);
+    let content = match icon {
+        Some(_) => Vec2::new(galley.size().x.max(24.0), 24.0 + 4.0 + galley.size().y),
+        None => galley.size(),
+    };
+    let pad = if icon.is_some() { Vec2::new(16.0, 4.0) } else { Vec2::new(24.0, 8.0) };
+    let (rect, resp) = ui.allocate_exact_size(content + pad * 2.0, egui::Sense::click());
+    let fill = if resp.is_pointer_button_down_on() {
+        Some(pal().action_bar_down)
+    } else if resp.hovered() {
+        Some(pal().action_bar_hover)
+    } else {
+        None
+    };
+    if let Some(f) = fill {
+        ui.painter().rect_filled(rect, 2.0, f);
+    }
+    let colour = if fill.is_some() { pal().action_bar_text_strong } else { pal().action_bar_text };
+    match icon {
+        Some(icon) => {
+            let top = rect.center().y - content.y / 2.0;
+            super::icons::paint(ui, icon, egui::pos2(rect.center().x, top + 12.0), 24.0, colour);
+            ui.painter().galley(egui::pos2(rect.center().x - galley.size().x / 2.0, top + 28.0), galley, colour);
+        }
+        None => {
+            ui.painter().galley(rect.center() - galley.size() / 2.0, galley, colour);
+        }
+    }
+    resp.clicked()
+}
 #[cfg(test)]
 mod tests {
     use super::*;

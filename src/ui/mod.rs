@@ -1552,6 +1552,8 @@ impl App {
                 copy_count: self.clip.as_ref().map_or(0, |c| c.ids.len()),
                 moving_into_own_folder: self.clip.as_ref().is_some_and(|c| c.cut && c.parent == self.library.dir),
                 has_window: self.library.selection.first().is_some_and(|id| self.document_window(id).is_some()),
+                includes_only_pinned: !self.library.selection.is_empty()
+                    && self.library.selection.iter().all(|id| self.entries.iter().any(|e| &e.id == id && e.pinned)),
                 ..Default::default()
             },
             moving_pages: false,
@@ -3465,6 +3467,9 @@ impl App {
                 }
                 library::Out::OpenPage(doc, page) => self.open_document(&ctx, &doc, Some(page)),
                 library::Out::AbortExport(id) => self.abort_export(&id),
+                library::Out::TogglePinned(id) => {
+                    self.edit("togglePinned", |d, all| crate::library::edit::toggle_pinned(d, all, std::slice::from_ref(&id)));
+                }
                 library::Out::Move(ids, target) => {
                     if target == crate::library::TRASH_ID {
                         self.edit("moveEntriesToTrash", |d, _| crate::library::edit::trash(d, &ids));
@@ -4100,6 +4105,50 @@ mod tests {
         app.dialog = None;
         enter(&mut app);
         assert_eq!(app.library.dir, a, "without the dialog Enter opens the folder");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The star on a tile (library.rs tile_star, a UX-FIX): a click favorites that entry alone
+    /// without selecting it, and a second click unfavorites it; the selection's action reads
+    /// "Unfavorite" only when every selected entry is a favorite.
+    #[test]
+    fn a_tiles_star_toggles_the_favorite_and_the_action_says_which() {
+        use crate::library::edit;
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-star-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let a = edit::create_collection(&dir, "", "A").unwrap();
+        let b = edit::create_collection(&dir, "", "B").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        let pinned = |app: &App, id: &str| app.entries.iter().any(|e| e.id == id && e.pinned);
+        let click = |app: &mut App, at: Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(at)]);
+            frame(app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+            frame(app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let star = library::folder_star_at(app.library.folder_rect(&a).expect("folder A drawn"));
+        click(&mut app, star);
+        assert!(pinned(&app, &a) && !pinned(&app, &b));
+        assert!(app.library.selection.is_empty(), "the star does not select the tile");
+
+        app.library.selection = vec![a.clone()];
+        assert_eq!(actions::props(A::Bookmark, &app.ctx()).text, "Unfavorite");
+        app.library.selection = vec![a.clone(), b.clone()];
+        assert_eq!(actions::props(A::Bookmark, &app.ctx()).text, "Favorite", "not all are favorites");
+        app.library.selection.clear();
+
+        frame(&mut app, vec![]);
+        let star = library::folder_star_at(app.library.folder_rect(&a).unwrap());
+        click(&mut app, star);
+        assert!(!pinned(&app, &a), "a second click unfavorites");
         std::fs::remove_dir_all(&dir).ok();
     }
 
