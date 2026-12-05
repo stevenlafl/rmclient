@@ -36,6 +36,7 @@ pub mod thumbs;
 pub mod toc;
 pub mod sync_report;
 pub mod template;
+pub mod template_lib;
 pub mod ui;
 pub mod update;
 pub mod webrtc;

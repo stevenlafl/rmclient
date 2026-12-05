@@ -1,12 +1,15 @@
 //! Page templates, drawn the way the app's SceneTemplateRenderer does (docs/traces/templates.md).
 //!
-//! A page's cPages `template` register names an entry of the app's templates.json; its
+//! A page's cPages `template` register names an entry of the template library
+//! (template_lib.rs: the app's templates.json, imported zips, TemplateType documents); its
 //! `.template` JSON is parsed once per paper size into an item tree (groups that tile, paths,
 //! texts) with every expression evaluated at parse time, and drawn under the ink. The hexagon
-//! and calligraphy names are drawn in code. The template files and fonts are the app's own and
-//! are read at run time from the extracted resources (text.rs resources_dir), never committed.
+//! and calligraphy names are drawn in code, an imported template's PNG as a picture. The
+//! template files and fonts are the app's own and are read at run time from the extracted
+//! resources (text.rs resources_dir), never committed.
 
 use crate::ink::{Canvas, Xform};
+use crate::template_lib::{Library, Source};
 use crate::text::PaintFont;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -64,6 +67,8 @@ pub enum Template {
     Custom(Parsed),
     Hexagon(u8),
     Calligraphy(u8),
+    /// Kinds 3 (P_PngNonContinuous) and 11 (LS_PngNonContinuous): the picture drawn once.
+    Png { img: Arc<tiny_skia::Pixmap>, landscape: bool },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -491,22 +496,26 @@ fn templates_dir() -> Option<std::path::PathBuf> {
     Some(crate::text::resources_dir()?.join("templates"))
 }
 
-/// templates.json `filename` to `landscape`, first entry wins (FUN_1406c9160).
-fn library() -> &'static HashMap<String, bool> {
-    static L: OnceLock<HashMap<String, bool>> = OnceLock::new();
-    L.get_or_init(|| {
-        let mut m = HashMap::new();
-        let v: Value = templates_dir()
-            .and_then(|d| std::fs::read(d.join("templates.json")).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        for e in v["templates"].as_array().into_iter().flatten() {
-            if let Some(f) = e["filename"].as_str() {
-                m.entry(f.to_owned()).or_insert(e["landscape"].as_bool().unwrap_or(false));
-            }
-        }
-        m
-    })
+/// The app's Templates object (template_lib.rs): set up by `init` with rmclient's data folder,
+/// else the built-in entries alone.
+fn library() -> &'static Mutex<Library> {
+    LIB.get_or_init(|| Mutex::new(Library::built_in(templates_dir())))
+}
+
+static LIB: OnceLock<Mutex<Library>> = OnceLock::new();
+
+/// createTemplatesModel FUN_1404cdeb0: the Templates constructor with the roots under
+/// `<data_dir>/../templates` (template_lib::roots), which empties the import root and unpacks
+/// every zip of the custom root into it. Once per process; later calls do nothing.
+pub fn init(data_dir: &std::path::Path) {
+    let (custom, import) = crate::template_lib::roots(data_dir);
+    let _ = LIB.set(Mutex::new(Library::new(templates_dir(), custom, import)));
+}
+
+/// The library's TemplateType entries as custom templates (addCustomTemplate,
+/// removeCustomTemplate, updateCustomTemplate), after each load of the library folder `dir`.
+pub fn sync_custom(dir: &std::path::Path, entries: &[crate::library::Entry]) {
+    library().lock().unwrap().sync_custom(dir, entries);
 }
 
 /// The template for a page whose register holds `name`, on paper `paper` (FUN_1400a55c0,
@@ -517,40 +526,82 @@ pub fn for_page(name: &str, paper: (f64, f64)) -> Option<Arc<Template>> {
     if name == "Blank" || name.is_empty() {
         return None;
     }
-    let landscape = *library().get(name)?;
+    // No entry: the spec holds the name alone, which can still be a coded type.
+    let r = library().lock().unwrap().resolve(name);
+    let landscape = r.as_ref().is_some_and(|r| r.landscape);
     let spec = Spec::new(paper, landscape);
-    type Cache = Mutex<HashMap<(String, [u64; 2]), Option<Arc<Template>>>>;
+    // The JSON source: the `.template` file, or the custom template's loader bytes.
+    let (json, label): (Option<Vec<u8>>, String) = match r.as_ref().map(|r| &r.source) {
+        Some(Source::Files { template: Some(t), .. }) => (std::fs::read(t).ok(), t.display().to_string()),
+        Some(Source::Custom { id, file }) => {
+            let b = crate::template_lib::read_template(file);
+            if b.is_none() {
+                log::warn!("Unable to retrieve template {id} with error:Template file missing");
+            }
+            (b, String::new())
+        }
+        _ => (None, String::new()),
+    };
+    type Cache = Mutex<HashMap<(String, [u64; 2], Option<Vec<u8>>), Option<Arc<Template>>>>;
     static C: OnceLock<Cache> = OnceLock::new();
-    let key = (name.to_owned(), [spec.w.to_bits(), spec.h.to_bits()]);
+    // UX-FIX(FUN_140a83fd0): the app keys a loader spec's parse by name and spec only, so a
+    // re-synced custom `.template` keeps its old parse while cached; we key it by its bytes
+    // too so the page shows the template the library holds.
+    let custom = matches!(r.as_ref().map(|r| &r.source), Some(Source::Custom { .. }));
+    let key = (name.to_owned(), [spec.w.to_bits(), spec.h.to_bits()], if custom { json.clone() } else { None });
     let mut c = C.get_or_init(Default::default).lock().unwrap();
     c.entry(key)
         .or_insert_with(|| {
-            let file = templates_dir().map(|d| d.join(format!("{name}.template")));
-            if let Some(bytes) = file.as_ref().and_then(|f| std::fs::read(f).ok()) {
-                match parse(&bytes, spec) {
+            if let Some(bytes) = &json {
+                match parse(bytes, spec) {
                     Ok(p) => return Some(Arc::new(Template::Custom(p))),
-                    Err(e) => log::warn!("failed to parse template file: {}. Error: {e}", file.unwrap().display()),
+                    Err(e) => log::warn!("failed to parse template file: {label}. Error: {e}"),
                 }
             }
-            match name {
-                "P Hexagon large" => Some(1),
-                "P Hexagon medium" => Some(2),
-                "P Hexagon small" => Some(3),
+            let coded = match name {
+                "P Hexagon large" => Some(Template::Hexagon(1)),
+                "P Hexagon medium" => Some(Template::Hexagon(2)),
+                "P Hexagon small" => Some(Template::Hexagon(3)),
+                "P Calligraphy large" => Some(Template::Calligraphy(4)),
+                "P Calligraphy medium" => Some(Template::Calligraphy(5)),
+                "LS Calligraphy large" => Some(Template::Calligraphy(6)),
+                "LS Calligraphy medium" => Some(Template::Calligraphy(7)),
                 _ => None,
+            };
+            if let Some(t) = coded {
+                return Some(Arc::new(t));
             }
-            .map(|t| Arc::new(Template::Hexagon(t)))
-            .or_else(|| {
-                match name {
-                    "P Calligraphy large" => Some(4),
-                    "P Calligraphy medium" => Some(5),
-                    "LS Calligraphy large" => Some(6),
-                    "LS Calligraphy medium" => Some(7),
-                    _ => None,
+            // Kinds 2 and 3: the SVG when QSvgRenderer takes it, else the PNG as a QImage.
+            let Some(Source::Files { png, svg, .. }) = r.as_ref().map(|r| &r.source) else { return None };
+            if svg.is_some() {
+                // APPROX(FUN_140a0d990): no SVG renderer in rmclient yet; the PNG every
+                // imported template carries is drawn in its place.
+                log::debug!("template {name}: SVG not drawn, using its PNG");
+            }
+            let png = png.as_ref()?;
+            match decode_png(png) {
+                Some(img) => Some(Arc::new(Template::Png { img: Arc::new(img), landscape })),
+                None => {
+                    log::warn!("failed to load template image: {}", png.display());
+                    None
                 }
-                .map(|t| Arc::new(Template::Calligraphy(t)))
-            })
+            }
         })
         .clone()
+}
+
+/// QImage(path): the picture as tiny-skia's premultiplied RGBA.
+fn decode_png(path: &std::path::Path) -> Option<tiny_skia::Pixmap> {
+    let img = image::open(path).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let mut data = img.into_raw();
+    for px in data.chunks_exact_mut(4) {
+        let a = u16::from(px[3]);
+        for c in &mut px[..3] {
+            *c = ((u16::from(*c) * a + 127) / 255) as u8;
+        }
+    }
+    tiny_skia::Pixmap::from_vec(data, tiny_skia::IntSize::from_wh(w, h)?)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -575,6 +626,9 @@ pub enum Prim {
     /// A text run with its baseline start at (x, y), rotated `rot` degrees about it, in the
     /// app's font `file` at pixel size `size`.
     Text { text: String, size: f64, color: u32, x: f64, y: f64, rot: f64, file: &'static str },
+    /// A picture, unscaled, through `m` (tiny-skia's from_row order: sx, ky, kx, sy, tx, ty)
+    /// into scene coordinates; no smooth pixmap transform, so nearest sampling.
+    Image { img: Arc<tiny_skia::Pixmap>, m: [f64; 6] },
 }
 
 fn moved(segs: &[Seg], dx: f64, dy: f64) -> Vec<Seg> {
@@ -601,6 +655,21 @@ impl Template {
             }
             Template::Hexagon(t) => hexagons(&mut out, *t, paper, clip),
             Template::Calligraphy(t) => calligraphy(&mut out, *t, paper, clip),
+            Template::Png { img, landscape } => {
+                // Drawn only when the clip's top is within the portrait paper: its height for
+                // portrait, its width for landscape (FUN_140a0c740, FUN_1408a8eb0).
+                let limit = if *landscape { paper.0 } else { paper.1 };
+                if clip.1 <= limit {
+                    let m = if *landscape {
+                        // rotate(90), translate(0, -paperRect.width / 2), drawImage at (0, 0).
+                        [0.0, 1.0, -1.0, 0.0, paper.1 / 2.0, 0.0]
+                    } else {
+                        // drawImage at (-(imageWidth / 2), 0), integer division.
+                        [1.0, 0.0, 0.0, 1.0, -f64::from(img.width() as i32 / 2), 0.0]
+                    };
+                    out.push(Prim::Image { img: img.clone(), m });
+                }
+            }
         }
         out
     }
@@ -882,6 +951,11 @@ pub fn raster(tile: &mut Canvas, xf: Xform, prims: &[Prim]) {
                         pm.fill_path(&path, &paint(*color, true), FillRule::Winding, t, None);
                     }
                 }
+                Prim::Image { img, m } => {
+                    let t = tr.pre_concat(Transform::from_row(m[0] as f32, m[1] as f32, m[2] as f32, m[3] as f32, m[4] as f32, m[5] as f32));
+                    let p = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Nearest, ..Default::default() };
+                    pm.draw_pixmap(0, 0, img.as_ref().as_ref(), &p, t, None);
+                }
             }
         }
     }
@@ -984,5 +1058,31 @@ mod tests {
         assert_ne!(px(40, 26), 0xffffffff, "inside the landscape width (scene x -920)");
         assert_eq!(px(20, 26), 0xffffffff, "outside it (scene x -960)");
         assert!((px(500, 26) & 0xff) > 0xc0, "light grey, thinner than a pixel");
+    }
+
+    /// Kinds 3 and 11 (section 5): the PNG once, at (-(w / 2), 0) for portrait, rotated a
+    /// quarter turn about x = ph / 2 for landscape, only on tiles whose top is on the paper.
+    #[test]
+    fn png_templates_draw_once_where_the_app_puts_them() {
+        let mut pm = tiny_skia::Pixmap::new(5, 3).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        let img = Arc::new(pm);
+        let paper = (1404.0, 1872.0);
+        let p = Template::Png { img: img.clone(), landscape: false };
+        assert_eq!(p.prims((-10.0, 0.0, 20.0, 20.0), paper), vec![Prim::Image { img: img.clone(), m: [1.0, 0.0, 0.0, 1.0, -2.0, 0.0] }]);
+        assert!(p.prims((0.0, 1873.0, 20.0, 20.0), paper).is_empty(), "below the paper");
+        let l = Template::Png { img: img.clone(), landscape: true };
+        assert_eq!(l.prims((0.0, 1404.0, 20.0, 20.0), paper).len(), 1);
+        assert!(l.prims((0.0, 1405.0, 20.0, 20.0), paper).is_empty());
+        // Rasterised: portrait covers scene x -2..3, y 0..3; landscape (v, u) -> (936 - v, u).
+        let mut tile = Canvas::new(8, 8, 0xffffffff);
+        let xf = Xform { m11: 1.0, m22: 1.0, dx: 4.0, dy: 0.0 };
+        p.draw(&mut tile, xf, paper);
+        let at = |t: &Canvas, x: usize, y: usize| t.px[y * t.w + x];
+        assert_eq!((at(&tile, 2, 0), at(&tile, 6, 2), at(&tile, 7, 0), at(&tile, 2, 3)), (0xffff0000, 0xffff0000, 0xffffffff, 0xffffffff));
+        let mut tile = Canvas::new(8, 8, 0xffffffff);
+        l.draw(&mut tile, Xform { m11: 1.0, m22: 1.0, dx: -930.0, dy: 0.0 }, paper);
+        // Scene x 933..936 (tile 3..6), y 0..5.
+        assert_eq!((at(&tile, 3, 0), at(&tile, 5, 4), at(&tile, 2, 0), at(&tile, 6, 0), at(&tile, 3, 5)), (0xffff0000, 0xffff0000, 0xffffffff, 0xffffffff, 0xffffffff));
     }
 }
