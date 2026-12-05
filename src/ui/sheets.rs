@@ -23,6 +23,8 @@ pub enum Out {
     CheckSync,
     /// Pick the Windows fonts folder (rmclient only, see the General page).
     PickWindowsFonts,
+    /// HwcLanguagePicker: `Settings.handwritingConversionLanguage = code` on the click.
+    SetHwcLanguage(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,11 @@ pub const HWC_LANGUAGES: [(&str, &str); 33] = [
     ("sv_SE", "Swedish"),
 ];
 
+/// HandwritingLanguageModel::validCode (FUN_140399bf0): exact membership in the list.
+pub fn hwc_valid(code: &str) -> bool {
+    HWC_LANGUAGES.iter().any(|l| l.0 == code)
+}
+
 /// Values shown by the settings pages that come from services (UserInfo, Settings).
 pub struct Values<'a> {
     pub email: &'a str,
@@ -119,6 +126,9 @@ pub struct Values<'a> {
 #[derive(Default)]
 pub struct Settings {
     pub stack: Vec<Page>,
+    /// A picker's hide timer (egui time it fires), started by a click: 500 ms on
+    /// HwcLanguagePicker.
+    hide_at: Option<f64>,
 }
 
 impl Settings {
@@ -134,23 +144,38 @@ impl Settings {
 
     pub fn hide(&mut self) {
         self.stack.clear();
+        self.hide_at = None;
+    }
+
+    /// Closes the top page, as its Back button, Escape or a picker's timer do.
+    fn pop(&mut self) {
+        self.stack.pop();
+        self.hide_at = None;
     }
 
     /// Draws the top page into `ui`. Escape is disabled on the top-level page and hides
     /// a nested page (SettingsDialog: nested pages keep SheetDialog's default onEscape).
-    pub fn ui(&mut self, ui: &mut egui::Ui, v: &Values, v_paper: &mut (u32, u32), v_hwc: &mut String) -> Vec<Out> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, v: &Values, v_paper: &mut (u32, u32)) -> Vec<Out> {
         let mut out = Vec::new();
         let Some(&page) = self.stack.last() else { return out };
         let nested = self.stack.len() > 1;
+        let now = ui.input(|i| i.time);
+        if let Some(t) = self.hide_at {
+            if now >= t {
+                self.pop();
+                return out;
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(t - now));
+        }
         if nested && ui.input(|i| i.key_pressed(Key::Escape)) {
-            self.stack.pop();
+            self.pop();
             return out;
         }
         ui.painter().rect_filled(ui.max_rect(), 0.0, pal().light);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(8.0);
             if nested && ui.button("\u{2039} Back").clicked() {
-                self.stack.pop();
+                self.pop();
                 return;
             }
             ui.add_space(8.0);
@@ -160,14 +185,14 @@ impl Settings {
                     ui.set_max_width(500.0);
                     ui.label(RichText::new(page.title()).size(20.0).color(pal().dark));
                     ui.add_space(32.0);
-                    self.page(ui, page, v, v_paper, v_hwc, &mut out);
+                    self.page(ui, page, v, v_paper, now, &mut out);
                 });
             });
         });
         out
     }
 
-    fn page(&mut self, ui: &mut egui::Ui, page: Page, v: &Values, paper: &mut (u32, u32), hwc: &mut String, out: &mut Vec<Out>) {
+    fn page(&mut self, ui: &mut egui::Ui, page: Page, v: &Values, paper: &mut (u32, u32), now: f64, out: &mut Vec<Out>) {
         let mut go = |ui: &mut egui::Ui, label: &str, status: &str, to: Option<Page>| -> bool {
             let clicked = cell_row(ui, label, status);
             if clicked && let Some(p) = to {
@@ -214,9 +239,12 @@ impl Settings {
                 }
             }
             Page::Handwriting => {
+                // HwcLanguagePicker.qml: the click sets the setting at once, then the page hides
+                // after 500 ms.
                 for (code, name) in HWC_LANGUAGES {
-                    if ui.radio(hwc.as_str() == code, name).clicked() {
-                        *hwc = code.into();
+                    if ui.radio(v.hwc_language == code, name).clicked() {
+                        out.push(Out::SetHwcLanguage(code));
+                        self.hide_at = Some(now + 0.5);
                     }
                 }
             }
@@ -716,9 +744,9 @@ mod tests {
         if page != Page::General {
             s.stack.push(page);
         }
-        let (mut paper, mut hwc) = (v.paper, String::new());
+        let mut paper = v.paper;
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            s.ui(ui, v, &mut paper, &mut hwc);
+            s.ui(ui, v, &mut paper);
         });
         let mut out = out;
         out.textures_delta.clear();

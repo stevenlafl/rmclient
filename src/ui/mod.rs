@@ -353,6 +353,7 @@ pub struct App {
     /// store::Settings::windows_fonts, and the folder picker's answer.
     windows_fonts: String,
     windows_fonts_pick: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    /// Settings.handwritingConversionLanguage, as read from the store (row 4).
     hwc_language: String,
     /// hwcFullPage: the page conversion's notification bar while it is visible.
     hwc_bar: Option<hwc::HwcBar>,
@@ -481,7 +482,7 @@ impl App {
             paper: crate::store::load_settings().paper_size(),
             windows_fonts: crate::store::load_settings().windows_fonts.unwrap_or_default(),
             windows_fonts_pick: Default::default(),
-            hwc_language: "en_US".into(),
+            hwc_language: crate::store::load_settings().handwriting_conversion_language(sheets::hwc_valid),
             hwc_bar: None,
             clip: None,
             page_clip: None,
@@ -2729,7 +2730,7 @@ impl App {
         }
         let mut settings_out = Vec::new();
         let paper_before = self.paper;
-        let (settings, paper, hwc) = (&mut self.settings, &mut self.paper, &mut self.hwc_language);
+        let (settings, paper) = (&mut self.settings, &mut self.paper);
         let open = settings.open();
         // RecoveryPopup ignores Escape (line 14); the page under it must not see it either.
         let popup = self.recovery.visible;
@@ -2737,7 +2738,7 @@ impl App {
             if popup {
                 ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             }
-            settings_out = settings.ui(ui, &values, paper, hwc)
+            settings_out = settings.ui(ui, &values, paper)
         };
         // A dialog or popup over the library (the tag popup, the delete confirmation, What's new)
         // takes keyboard focus in the app, so the grid's Keys handler and Ctrl+F see nothing
@@ -2802,6 +2803,15 @@ impl App {
                 sheets::Out::DiscoverDevice => self.recovery.discover(ui.ctx()),
                 sheets::Out::Todo(what) => log::info!("{what}: not built yet"),
                 sheets::Out::CheckSync => self.start_check(),
+                sheets::Out::SetHwcLanguage(code) => {
+                    // The setter writes on every click (docs/traces/dialogs-shell.md row 4).
+                    let mut st = crate::store::load_settings();
+                    st.set_handwriting_conversion_language(code, sheets::hwc_valid);
+                    if let Err(e) = crate::store::save_settings(&st) {
+                        log::warn!("saving settings: {e:#}");
+                    }
+                    self.hwc_language = st.handwriting_conversion_language(sheets::hwc_valid);
+                }
                 sheets::Out::PickWindowsFonts => {
                     let (slot, ctx) = (self.windows_fonts_pick.clone(), ui.ctx().clone());
                     std::thread::spawn(move || {
@@ -4421,6 +4431,61 @@ mod tests {
         ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest())).textures_delta.clear();
         assert_eq!(app.entries.len(), before + 1);
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// One library-screen frame at `time` with `events`; returns every text drawn with its rect.
+    fn settings_frame(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+        let input = egui::RawInput { time: Some(time), events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 900.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let c = app.ctx();
+            app.library_screen(ui, &c);
+        });
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for c in out.shapes {
+            if let egui::epaint::Shape::Text(t) = c.shape {
+                texts.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2())));
+            }
+        }
+        texts
+    }
+
+    /// Clicks the text `label` drawn by the settings page at `time` (press, then release).
+    fn click_setting(app: &mut App, ctx: &egui::Context, time: f64, label: &str) {
+        let texts = settings_frame(app, ctx, time, vec![]);
+        let at = texts.iter().find(|t| t.0 == label).unwrap_or_else(|| panic!("{label} not drawn: {texts:?}")).1.center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        settings_frame(app, ctx, time + 0.01, vec![egui::Event::PointerMoved(at), button(true)]);
+        settings_frame(app, ctx, time + 0.02, vec![button(false)]);
+    }
+
+    /// HwcLanguagePicker: a click stores `HandwritingConversion/Language` (dropping the legacy
+    /// key) and the conversion uses it; the page hides 500 ms later. A new App reads it back.
+    #[test]
+    fn the_handwriting_language_is_stored_and_read_back() {
+        let mut st = crate::store::load_settings();
+        st.language_hwr = Some("de_DE".into());
+        crate::store::save_settings(&st).unwrap();
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut app = App::new(tx, rx, SharedFb::default(), true);
+        assert_eq!(app.hwc_language, "de_DE", "LanguageHWR is read first");
+        app.settings.show();
+        let general = settings_frame(&mut app, &ctx, 1.0, vec![]);
+        assert!(general.iter().any(|t| t.0 == "Handwriting conversion") && general.iter().any(|t| t.0 == "German (DE)"), "{general:?}");
+        app.settings.stack.push(sheets::Page::Handwriting);
+        click_setting(&mut app, &ctx, 2.0, "French (FR)");
+        assert_eq!(app.hwc_language, "fr_FR");
+        let st = crate::store::load_settings();
+        assert_eq!((st.language_hwr.as_deref(), st.hwc_language.as_deref()), (None, Some("fr_FR")));
+        settings_frame(&mut app, &ctx, 2.3, vec![]);
+        assert_eq!(app.settings.stack.len(), 2, "still up before 500 ms");
+        settings_frame(&mut app, &ctx, 2.6, vec![]);
+        assert_eq!(app.settings.stack, vec![sheets::Page::General], "hidden after 500 ms");
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        assert_eq!(App::new(tx, rx, SharedFb::default(), true).hwc_language, "fr_FR");
     }
 
     /// RecoveryPopup ignores Escape, so the Recovery page under it must stay.
