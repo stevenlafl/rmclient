@@ -252,6 +252,100 @@ fn glyph_page(text_len: usize) -> File {
     f
 }
 
+/// A block payload past the 1 MiB buffer: the put that would cross the end (here the glyph's
+/// text, one memcpy) is dropped and the rest lands, the block's length being what landed. With
+/// no RootText nothing checks the error state, so the write succeeds. Byte for byte at a 64-byte
+/// buffer.
+#[test]
+fn a_put_past_the_buffer_is_dropped_and_the_rest_lands() {
+    let f = glyph_page(100);
+    let out = write_with(&f, 64, ROOT_MAX).unwrap();
+    let g = blocks(&out).into_iter().find(|x| x.0 == 0x03).unwrap();
+    // Envelope 1-5, value tag and length, kind, 2, 3, 4, the text's tag, length, varint 100 and
+    // encoding; the 100 bytes dropped; rects (empty) and ARGB (field 10, a two-byte tag) still land.
+    let want = concat!(
+        "1f000b", "2f010e", "3f0000", "4f0000", "5400000000",
+        "6c23000000", "01", "2400000000", "3401000000", "4403000000",
+        "5c02000000", "6401",
+        "6c01000000", "00",
+        "a401000000ff",
+    );
+    assert_eq!(hex::encode(&g.3), want);
+    // The same page at the app's 1 MiB keeps the text.
+    let out = write(&f).unwrap();
+    let g = blocks(&out).into_iter().find(|x| x.0 == 0x03).unwrap();
+    assert_eq!(g.3.len(), 57 + 100);
+}
+
+fn with_root_text(mut f: File, chars: usize) -> File {
+    let rt = RootText {
+        id: Some(Id { author: 0, counter: 0 }),
+        text: Some(Text {
+            items: Some(TextItems {
+                items: vec![TextItem {
+                    tag: 0x0c,
+                    id: Some(Id { author: 1, counter: 16 }),
+                    left: Some(Id::default()),
+                    right: Some(Id::default()),
+                    deleted_length: Some(0),
+                    value: Some(TextValue { text: Str { encoding: 1, bytes: vec![b'a'; chars] }, format: None, extra: vec![] }),
+                    extra: vec![],
+                }],
+                inner_extra: vec![],
+                extra: vec![],
+            }),
+            formats: None,
+            extra: vec![],
+        }),
+        pos: Some(Sub { v: [-468.0, 234.0], extra: vec![] }),
+        width: Some(936.0),
+        field5: None,
+        extra: vec![],
+    };
+    f.blocks.push(Block { tag: tag::ROOT_TEXT, version: 1, min_version: 1, extra_header: vec![], body: BlockBody::RootText(rt) });
+    f
+}
+
+/// RootText over the cap fails the whole write ("Failed to write root document in {} bytes
+/// (maximum allowed {} bytes)"); at the cap it is written. Run at a 1000-byte cap: the rule is
+/// the size comparison, and a 100 MiB page is not needed to show it.
+#[test]
+fn root_text_over_the_cap_refuses_the_page() {
+    let blank = || File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404, 1872), 1)).unwrap();
+    let mut m = Wr::default();
+    let f = with_root_text(blank(), 900);
+    let BlockBody::RootText(rt) = &f.blocks.last().unwrap().body else { unreachable!() };
+    write_root_text(&mut m, rt);
+    let size = m.v.len();
+    assert_eq!(write_with(&f, BUFFER, size - 1), Err(Refused::RootTooLarge(size)));
+    let out = write_with(&f, BUFFER, size).unwrap();
+    assert!(blocks(&out).iter().any(|x| x.0 == 0x07 && x.3.len() == size));
+}
+
+/// RootText larger than the buffer gets a buffer of its own size, which clears an earlier error
+/// state and stays for the blocks after it; an error state left by an earlier block with a
+/// RootText that fits fails the write.
+#[test]
+fn root_text_resizes_the_buffer_and_checks_the_error_state() {
+    let page = glyph_page(100);
+    // The glyph item comes after RootText: a 300-byte root text grows the 64-byte buffer to its
+    // size, so the glyph's 157 bytes land whole.
+    let out = write_with(&with_root_text(page.clone(), 250), 64, ROOT_MAX).unwrap();
+    let g = blocks(&out).into_iter().find(|x| x.0 == 0x03).unwrap();
+    assert_eq!(g.3.len(), 157);
+    // An overflow before RootText (SceneInfo, well over 100 bytes, does not fit) with a root
+    // text that fits the buffer exactly: the write fails.
+    let one = with_root_text(page.clone(), 1);
+    let BlockBody::RootText(rt) = &one.blocks.last().unwrap().body else { unreachable!() };
+    let mut m = Wr::default();
+    write_root_text(&mut m, rt);
+    let size = m.v.len();
+    assert!(size < 100, "{size}");
+    assert_eq!(write_with(&one, size, ROOT_MAX), Err(Refused::RootOverflow(size)));
+    // The same overflow with no root text: written, nothing checks the state.
+    assert!(write_with(&page, 64, ROOT_MAX).is_ok());
+}
+
 /// A deleted item keeps its block's type (the reader makes the object from the tag): a deleted
 /// glyph goes out as tag 0x03 at its version with no value, and one read from a tombstone block
 /// as tag 0x08, version 1, 1. A value of kind 4 or 5 fails the write ("Attempt to write an item

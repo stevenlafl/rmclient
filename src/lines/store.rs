@@ -1,6 +1,6 @@
 //! The app's page writer: writeSceneFileV6 (FUN_1405b9d80) calling FUN_140a094e0(file, scene,
 //! 0x100000, 0x6400000), as storePage (FUN_1405a95e0, pageio.cpp) runs it when a changed page
-//! is stored (docs/app/lines-format.md, Writing a page). The two size limits are not applied.
+//! is stored (docs/app/lines-format.md, Writing a page).
 //!
 //! `File::write` gives back the bytes a page was read from; this writes a page the way the app
 //! writes the scene it holds: its block order, its block versions, every field its writers emit
@@ -10,15 +10,25 @@
 //!
 //! Observed: the order, header versions and field rules cited at each step. Inferred, each
 //! marked where it is used: defaults for fields a file left out, the QUuid ordering of authors,
-//! and the field defaults.
+//! and that the measure FUN_140920ab0 returns the RootText payload size.
 
 use super::*;
+
+/// FUN_140a094e0's third argument: the scratch buffer every block payload is serialised into.
+pub const BUFFER: usize = 0x100000;
+/// Its fourth: the most RootText may take before the whole write fails.
+pub const ROOT_MAX: usize = 0x6400000;
 
 /// Why writeSceneFileV6 returned 2 (failed): storePage then logs "Failed to store lines" and the
 /// page's file is left as it was (FUN_1405a9080 writes a temporary file and renames it over the
 /// page only on success).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Refused {
+    /// "Failed to write root document in {} bytes (maximum allowed {} bytes)".
+    RootTooLarge(usize),
+    /// "Failed to write root document in {} bytes": the serialiser was in error state 2 after
+    /// RootText, which an earlier block's dropped put also leaves when RootText fits the buffer.
+    RootOverflow(usize),
     /// "Attempt to write an item of unknown type": a live item with no value (kind 0), or kind
     /// 4 or 5.
     UnknownItem(u8),
@@ -27,6 +37,8 @@ pub enum Refused {
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Refused::RootTooLarge(n) => write!(f, "Failed to write root document in {n} bytes (maximum allowed {ROOT_MAX} bytes)"),
+            Refused::RootOverflow(n) => write!(f, "Failed to write root document in {n} bytes"),
             Refused::UnknownItem(k) => write!(f, "Attempt to write an item of unknown type ({k})"),
         }
     }
@@ -34,16 +46,21 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// writeSceneFileV6 with the app's limits.
+pub fn write(f: &File) -> std::result::Result<Vec<u8>, Refused> {
+    write_with(f, BUFFER, ROOT_MAX)
+}
+
 /// The stored form of page bytes held in memory (pageedit::store_lines).
 pub fn store_bytes(held: &[u8]) -> Result<Vec<u8>> {
     let f = File::read(held)?;
     Ok(write(&f)?)
 }
 
-/// writeSceneFileV6.
-pub fn write(f: &File) -> std::result::Result<Vec<u8>, Refused> {
+/// The writer with its two size arguments, for tests.
+pub fn write_with(f: &File, buffer: usize, root_max: usize) -> std::result::Result<Vec<u8>, Refused> {
     let mut out = b"reMarkable .lines file, version=6          ".to_vec();
-    let mut w = Wr::default();
+    let mut w = Wr { cap: Some(buffer), ..Wr::default() };
     // Each block: the header FUN_140a78ca0(tag, version, minVersion, extra 0, position), then
     // the buffer up to its position; the position goes back to 0, the error state stays.
     let emit = |out: &mut Vec<u8>, w: &mut Wr, tag: u8, version: u8, min: u8| {
@@ -165,12 +182,28 @@ pub fn write(f: &File) -> std::result::Result<Vec<u8>, Refused> {
         emit(&mut out, &mut w, tag::SCENE_TREE_MOVE, v, mn);
     }
 
-    // RootText, FUN_14091ff90, when the scene has one.
+    // RootText, FUN_14091ff90, when the scene has one. The writer measures it first
+    // (FUN_140920ab0): over root_max the write fails; over the buffer's capacity the buffer is
+    // replaced by one of exactly that size, which clears error state 2 and stays for the rest
+    // of the file. An error state after the write fails it.
     if let Some((b, rt)) = f.blocks.iter().find_map(|b| match &b.body {
         BlockBody::RootText(r) => Some((b, r)),
         _ => None,
     }) {
+        let mut m = Wr::default();
+        write_root_text(&mut m, rt);
+        let size = m.v.len();
+        if size > root_max {
+            return Err(Refused::RootTooLarge(size));
+        }
+        if size > w.cap.unwrap_or(usize::MAX) {
+            w.cap = Some(size);
+            w.overflowed = false;
+        }
         write_root_text(&mut w, rt);
+        if w.overflowed {
+            return Err(Refused::RootOverflow(w.cap.unwrap_or(0)));
+        }
         let (v, mn) = if b.version != 0 { (b.version, b.min_version) } else { (1, 1) };
         emit(&mut out, &mut w, tag::ROOT_TEXT, v, mn);
     }
@@ -454,7 +487,9 @@ fn write_value(w: &mut Wr, v: &ItemValue) {
                 b.push(p.pressure);
             }
             w.tag(5, TSUB);
-            w.u32(b.len() as u32);
+            for x in (b.len() as u32).to_le_bytes() {
+                w.byte(x);
+            }
             w.bytes(&b);
             l.last_change_id.unwrap_or_default().write(w, 6);
             if let Some(m) = l.move_id.filter(|m| m.counter & 0xffff_ffff_ffff != 0) {

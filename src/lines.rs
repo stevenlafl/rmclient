@@ -158,36 +158,56 @@ impl<'a> Rd<'a> {
     }
 }
 
+/// A block payload being written. `File::write` leaves `cap` unset. The app's writer
+/// (lines::store) sets it to its scratch buffer's capacity, and every put then follows the
+/// app's serialiser: a single byte (FUN_14093b170, varints FUN_140914ab0, the bytes of a
+/// putFixed FUN_140912240) lands only while the position is below the capacity, and a memcpy
+/// put (FUN_14093afa0: u16, u32, floats, strings, raw bytes) lands whole or not at all. A
+/// dropped put sets `overflowed`, the serialiser's error state 2; later puts that fit still land.
 #[derive(Default)]
 pub struct Wr {
     pub v: Vec<u8>,
+    pub cap: Option<usize>,
+    pub overflowed: bool,
 }
 
 impl Wr {
+    fn byte(&mut self, x: u8) {
+        match self.cap {
+            Some(c) if self.v.len() >= c => self.overflowed = true,
+            _ => self.v.push(x),
+        }
+    }
+    fn chunk(&mut self, b: &[u8]) {
+        match self.cap {
+            Some(c) if self.v.len() + b.len() > c => self.overflowed = true,
+            _ => self.v.extend_from_slice(b),
+        }
+    }
     fn u8(&mut self, x: u8) {
-        self.v.push(x);
+        self.byte(x);
     }
     fn u16(&mut self, x: u16) {
-        self.v.extend_from_slice(&x.to_le_bytes());
+        self.chunk(&x.to_le_bytes());
     }
     fn u32(&mut self, x: u32) {
-        self.v.extend_from_slice(&x.to_le_bytes());
+        self.chunk(&x.to_le_bytes());
     }
     fn f32(&mut self, x: f32) {
-        self.v.extend_from_slice(&x.to_le_bytes());
+        self.chunk(&x.to_le_bytes());
     }
     fn f64(&mut self, x: f64) {
-        self.v.extend_from_slice(&x.to_le_bytes());
+        self.chunk(&x.to_le_bytes());
     }
     fn varint(&mut self, mut x: u64) {
         loop {
             let b = (x & 0x7f) as u8;
             x >>= 7;
             if x == 0 {
-                self.v.push(b);
+                self.byte(b);
                 return;
             }
-            self.v.push(b | 0x80);
+            self.byte(b | 0x80);
         }
     }
     fn id(&mut self, i: Id) {
@@ -197,20 +217,26 @@ impl Wr {
     fn tag(&mut self, idx: u8, ty: u8) {
         self.varint(u64::from(idx) << 4 | u64::from(ty));
     }
-    /// A sub-block body: u32 length, then what `f` writes.
+    /// A sub-block body: u32 length, then what `f` writes. The app reserves the length with a
+    /// putFixed of 0 and patches it with the bytes that landed after it (FUN_140912240 at the
+    /// saved position), so under a cap only the placeholder bytes that landed are patched.
     fn sub_body(&mut self, f: impl FnOnce(&mut Wr)) {
         let at = self.v.len();
-        self.u32(0);
+        for _ in 0..4 {
+            self.byte(0);
+        }
+        let start = self.v.len();
         f(self);
-        let len = (self.v.len() - at - 4) as u32;
-        self.v[at..at + 4].copy_from_slice(&len.to_le_bytes());
+        let len = (self.v.len() - start) as u32;
+        let end = start.min(at + 4);
+        self.v[at..end].copy_from_slice(&len.to_le_bytes()[..end - at]);
     }
     fn sub(&mut self, idx: u8, f: impl FnOnce(&mut Wr)) {
         self.tag(idx, TSUB);
         self.sub_body(f);
     }
     fn bytes(&mut self, b: &[u8]) {
-        self.v.extend_from_slice(b);
+        self.chunk(b);
     }
 }
 
