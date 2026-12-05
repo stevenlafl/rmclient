@@ -31,6 +31,9 @@ pub struct Palette {
     pub item_down: Color32,
     pub item_selected: Color32,
     pub item_text: Color32,
+    /// Ark's hover, active and selected icon and label fill (#211e1c; Toolbar and Button
+    /// tokens), next to item_text's idle #2c2826.
+    pub item_text_strong: Color32,
     /// The document view's toolbar gray (#d9d9d9).
     pub toolbar_gray: Color32,
     /// The document view's #f5f5f5 button face.
@@ -68,6 +71,7 @@ pub const LIGHT: Palette = Palette {
     item_down: rgb(0xd9, 0xd2, 0xc4),
     item_selected: rgb(0xe0, 0xda, 0xcc),
     item_text: rgb(0x2c, 0x28, 0x26),
+    item_text_strong: rgb(0x21, 0x1e, 0x1c),
     toolbar_gray: rgb(0xd9, 0xd9, 0xd9),
     button_face: rgb(0xf5, 0xf5, 0xf5),
     surface: Color32::WHITE,
@@ -90,6 +94,7 @@ pub const DARK: Palette = Palette {
     item_down: rgb(0x55, 0x4d, 0x49),
     item_selected: rgb(0x4d, 0x45, 0x42),
     item_text: rgb(0xed, 0xe9, 0xe2),
+    item_text_strong: rgb(0xf9, 0xf6, 0xf1),
     toolbar_gray: rgb(0x4d, 0x45, 0x42),
     button_face: rgb(0x37, 0x32, 0x2f),
     surface: rgb(0x37, 0x32, 0x2f),

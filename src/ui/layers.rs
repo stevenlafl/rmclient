@@ -8,9 +8,24 @@ use super::palette::pal;
 use crate::layers::{Layer, MAX_LAYERS};
 use eframe::egui::{self, Align2, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
-pub const WIDTH: f32 = 340.0;
-const ROW_H: f32 = 48.0;
-const ICON: f32 = 36.0;
+/// LayerComponent's row (ark/controls/LayerComponent.qml) with the client tokens
+/// (ark/tokens/Toolbar.qml primary.foldout): every padding and spacing is
+/// foldout.layer.idle.container.spacing 8, and each eye and action button is a 24 px icon in
+/// 8 px of padding (layer.idle.action.background spacing 8), so 40 square and the row
+/// 8 + 40 + 8 = 56 tall. FoldoutItem ("New layer") is 16 + 24 + 16 = 56 (foldout.item
+/// background verticalPadding 16).
+const ROW_H: f32 = 56.0;
+const PAD: f32 = 8.0;
+const BUTTON: f32 = 40.0;
+const ICON: f32 = 24.0;
+/// The label's fixedWidth (LayerComponent.qml:124, 196 without accessibility).
+const LABEL_W: f32 = 196.0;
+/// The four action buttons (up, down, merge, trash) with their spacing.
+const ACTIONS_W: f32 = 4.0 * BUTTON + 3.0 * PAD;
+/// FoldoutItem: horizontalPadding 16, icon, itemSpacing 8, then the label.
+const ITEM_PAD: f32 = 16.0;
+/// Style.label.md: 14 px.
+const LABEL_PX: f32 = 14.0;
 /// QQuickItem's press-and-hold threshold (QStyleHints::mousePressAndHoldInterval, 800 ms).
 const HOLD: f64 = 0.8;
 /// Strings.defaultTemplateName (Strings.qml:13).
@@ -67,7 +82,42 @@ pub enum Out {
     Close,
 }
 
+/// The eye button of a row (the first item of LayerComponent's left Row).
+pub fn eye_rect(row: Rect) -> Rect {
+    Rect::from_min_size(Pos2::new(row.min.x + PAD, row.min.y + PAD), Vec2::splat(BUTTON))
+}
+
+/// Action button `k` (0 up, 1 down, 2 merge, 3 trash) of a layer row; hidden buttons keep
+/// their place (opacity 0).
+pub fn action_rect(row: Rect, k: usize) -> Rect {
+    let x = row.max.x - PAD - ACTIONS_W + k as f32 * (BUTTON + PAD);
+    Rect::from_min_size(Pos2::new(x, row.min.y + PAD), Vec2::splat(BUTTON))
+}
+
+/// A LayerComponent.Button's icon colour and background for its ButtonBase state (disabled,
+/// then hover or down; the layer buttons are never `selected`).
+fn button_state(r: &egui::Response, disabled: bool) -> (egui::Color32, Option<egui::Color32>) {
+    if disabled {
+        (pal().divider, None)
+    } else if r.is_pointer_button_down_on() {
+        (pal().item_text_strong, Some(pal().item_down))
+    } else if r.hovered() {
+        (pal().item_text_strong, Some(pal().item_hover))
+    } else {
+        (pal().item_text, None)
+    }
+}
+
 impl Foldout {
+    /// The foldout's width: its content's implicit width (Foldout has no padding). A layer row
+    /// is 8 + (40 + 8 + 196) + 8 + 8 + actions + 8, the actions 4 x 40 + 3 x 8 when a layer
+    /// can be deleted (two or more layers) and empty otherwise; FoldoutItem's "New layer" is
+    /// narrower than either.
+    pub fn width(s: &State) -> f32 {
+        let actions = if s.layers.len() > 1 { ACTIONS_W } else { 0.0 };
+        4.0 * PAD + BUTTON + PAD + LABEL_W + actions
+    }
+
     /// The foldout's height for `s`.
     pub fn height(s: &State) -> f32 {
         let rows = s.layers.len() + s.root_document_available as usize + s.has_template as usize + (!s.note_page && !s.note_book) as usize + 1;
@@ -76,18 +126,19 @@ impl Foldout {
 
     /// Where the foldout sits under the layers button (DocumentView.qml layersFoldout x/y):
     /// centred on the button, moved left when it would pass the header's right edge.
-    pub fn place(button: Rect, header_right: f32) -> Pos2 {
-        let x = button.center().x - WIDTH / 2.0;
-        Pos2::new(x.min(header_right - WIDTH - 2.0 * CONTENT_MARGIN), button.max.y)
+    pub fn place(button: Rect, header_right: f32, width: f32) -> Pos2 {
+        let x = button.center().x - width / 2.0;
+        Pos2::new(x.min(header_right - width - 2.0 * CONTENT_MARGIN), button.max.y)
     }
 
     /// Draws the foldout with its top left corner at `pos` and returns what happened.
     pub fn ui(&mut self, ui: &mut egui::Ui, pos: Pos2, s: &State, now: f64) -> Vec<Out> {
         let mut out = Vec::new();
-        let rect = Rect::from_min_size(pos, Vec2::new(WIDTH, Self::height(s)));
+        let w = Self::width(s);
+        let rect = Rect::from_min_size(pos, Vec2::new(w, Self::height(s)));
         let p = ui.painter().clone();
-        p.rect_filled(rect.expand(1.0), 4.0, pal().divider);
-        p.rect_filled(rect, 4.0, pal().surface);
+        // foldout.container: fill #f9f6f1, a 0.5 px #d2cabc border, radius 2.
+        p.rect(rect, 2.0, pal().light, Stroke::new(0.5, pal().divider), egui::StrokeKind::Outside);
         // Blocks clicks through to the page under it.
         ui.interact(rect, ui.scope_id().with("layers-bg"), Sense::click_and_drag());
         // onSelectedChanged hides the renamed row's field when that row's selection changes.
@@ -100,54 +151,55 @@ impl Foldout {
         let count = s.layers.len();
         let mut y = rect.min.y;
         for i in (0..count).rev() {
-            let row = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(WIDTH, ROW_H));
+            let row = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(w, ROW_H));
             y += ROW_H;
             self.layer_row(ui, row, s, i, now, &mut out);
         }
-        let mut simple = |ui: &mut egui::Ui, label: &str, visible: bool, toggle: Op, name_op: Option<Op>, template: bool| {
-            let row = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(WIDTH, ROW_H));
+        // The Text, Template and Background rows: LayerComponents with no actions. The
+        // Template row's actionDelegate is the template button, but its actionsModel is an
+        // empty ListModel (LayersFoldout.qml:243-247), so no button is made.
+        let mut simple = |ui: &mut egui::Ui, label: &str, visible: bool, toggle: Op, name_op: Option<Op>| {
+            let row = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(w, ROW_H));
             y += ROW_H;
             if eye(ui, row, label, visible) {
                 out.push(Out::Op(toggle.clone()));
             }
-            let name = Rect::from_min_max(Pos2::new(row.min.x + ICON + 16.0, row.min.y), Pos2::new(row.max.x - if template { ICON + 8.0 } else { 0.0 }, row.max.y));
+            let name = name_rect(row);
             let r = ui.interact(name, ui.scope_id().with(("layers-name", label)), Sense::click());
-            ui.painter().text(name.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(15.0), pal().ink);
+            ui.painter().text(name.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(LABEL_PX), pal().item_text);
+            // The Template row's name and the row itself emit chooseTemplateSelected, which
+            // no handler in the desktop QML connects (docs/traces/layers.md 4).
             if r.clicked()
                 && let Some(op) = &name_op
             {
                 out.push(Out::Op(op.clone()));
             }
-            if template {
-                // The template action button: chooseTemplateSelected, which no handler in the
-                // desktop QML connects (docs/traces/layers.md 4), so it does nothing.
-                let b = Rect::from_center_size(Pos2::new(row.max.x - 8.0 - ICON / 2.0, row.center().y), Vec2::splat(ICON));
-                ui.interact(b, ui.scope_id().with("layers-template"), Sense::click());
-                ui.painter().text(b.center(), Align2::CENTER_CENTER, "\u{25a4}", FontId::proportional(18.0), pal().ink);
-            }
         };
         if s.root_document_available {
             let t = Op::SetRootDocumentVisible(!s.root_document_visible);
-            simple(ui, "Text", s.root_document_visible, t.clone(), Some(t), false);
+            simple(ui, "Text", s.root_document_visible, t.clone(), Some(t));
         }
         if s.has_template {
-            simple(ui, "Template", s.background_visible, Op::SetBackgroundVisible(!s.background_visible), None, true);
+            simple(ui, "Template", s.background_visible, Op::SetBackgroundVisible(!s.background_visible), None);
         }
         if !s.note_page && !s.note_book {
             let t = Op::SetBackgroundVisible(!s.background_visible);
-            simple(ui, "Background", s.background_visible, t.clone(), Some(t), false);
+            simple(ui, "Background", s.background_visible, t.clone(), Some(t));
         }
-        // newLayerRow, with its top divider.
-        let row = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(WIDTH, ROW_H));
-        ui.painter().line_segment([row.left_top(), row.right_top()], Stroke::new(1.0, pal().divider));
+        // newLayerRow: a FoldoutItem with its top divider (FoldoutDivider, 1 px #d2cabc). At
+        // the limit it stays enabled and only ignores the click (LayersFoldout.qml:284-290),
+        // so it still takes hover and press fills.
+        let row = Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(w, ROW_H));
         let limit = count >= MAX_LAYERS;
-        let (glyph, label) = if limit { ("\u{24d8}", "Limit of 5 layers reached") } else { ("\u{2295}", "New layer") };
+        let (icon, label) = if limit { ("information_circle", "Limit of 5 layers reached") } else { ("plus_circle", "New layer") };
         let r = ui.interact(row, ui.scope_id().with("layers-new"), Sense::click());
-        if r.hovered() && !limit {
-            ui.painter().rect_filled(row, 0.0, pal().item_hover);
+        let (colour, fill) = button_state(&r, false);
+        if let Some(f) = fill {
+            ui.painter().rect_filled(row, 0.0, f);
         }
-        ui.painter().text(Pos2::new(row.min.x + 8.0 + ICON / 2.0, row.center().y), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), pal().ink);
-        ui.painter().text(Pos2::new(row.min.x + ICON + 16.0, row.center().y), Align2::LEFT_CENTER, label, FontId::proportional(15.0), pal().ink);
+        ui.painter().line_segment([row.left_top(), row.right_top()], Stroke::new(1.0, pal().divider));
+        super::icons::paint(ui, icon, Pos2::new(row.min.x + ITEM_PAD + ICON / 2.0, row.center().y), ICON, colour);
+        ui.painter().text(Pos2::new(row.min.x + ITEM_PAD + ICON + PAD, row.center().y), Align2::LEFT_CENTER, label, FontId::proportional(LABEL_PX), colour);
         if r.clicked() && !limit {
             out.push(Out::Op(Op::AddLayer));
         }
@@ -165,9 +217,12 @@ impl Foldout {
         let l = &s.layers[i];
         let count = s.layers.len();
         let selected = s.current == i;
+        // LayerComponent's states are Idle and Selected only: no hover fill on the row; the
+        // selected one takes foldout.item's selected fill and label colour.
         if selected {
             ui.painter().rect_filled(row, 0.0, pal().item_selected);
         }
+        let label_colour = if selected { pal().item_text_strong } else { pal().item_text };
         // LayerComponent (ark/controls/LayerComponent.qml) is a button whose eye, name and
         // action buttons each take their own presses, so the row's onPressed fires only on the
         // rest of the row, at the press (setCurrentLayer, which ticks even on the current
@@ -185,26 +240,25 @@ impl Foldout {
         let merge = i > 0;
         let trash = count > 1;
         let actions: [(&str, &str, bool, bool, Op); 4] = [
-            ("up", "\u{2191}", count == 1, !up, Op::MoveLayer(i, i as i64 + 1)),
-            ("down", "\u{2193}", count == 1, !down, Op::MoveLayer(i, i as i64 - 1)),
-            ("merge", "\u{2a06}", !merge, !merge, Op::MergeLayerDown(i)),
-            ("delete", "\u{1f5d1}", !trash, !trash, Op::DeleteLayer(i)),
+            ("up", "arrow_up", count == 1, !up, Op::MoveLayer(i, i as i64 + 1)),
+            ("down", "arrow_down", count == 1, !down, Op::MoveLayer(i, i as i64 - 1)),
+            ("merge", "merge", !merge, !merge, Op::MergeLayerDown(i)),
+            ("delete", "trashcan", !trash, !trash, Op::DeleteLayer(i)),
         ];
+        // `if (!layerTrashEnabled) return;` leaves the model empty: no buttons at all.
         let n = if trash { actions.len() } else { 0 };
-        let mut x = row.max.x - 8.0 - n as f32 * ICON;
-        let name = Rect::from_min_max(Pos2::new(row.min.x + ICON + 16.0, row.min.y), Pos2::new(x - 4.0, row.max.y));
-        for (key, glyph, hidden, disabled, op) in actions.into_iter().take(n) {
-            let b = Rect::from_min_size(Pos2::new(x, row.center().y - ICON / 2.0), Vec2::splat(ICON));
-            x += ICON;
+        let name = name_rect(row);
+        for (k, (key, icon, hidden, disabled, op)) in actions.into_iter().take(n).enumerate() {
+            let b = action_rect(row, k);
             if hidden {
                 continue;
             }
-            let r = ui.interact(b, ui.scope_id().with(("layers-act", i, key)), if disabled { Sense::hover() } else { Sense::click() }).on_hover_text(key);
-            if r.hovered() && !disabled {
-                ui.painter().rect_filled(b, 4.0, pal().item_hover);
+            let r = ui.interact(b, ui.scope_id().with(("layers-act", i, key)), if disabled { Sense::hover() } else { Sense::click() });
+            let (colour, fill) = button_state(&r, disabled);
+            if let Some(f) = fill {
+                ui.painter().rect_filled(b, 2.0, f);
             }
-            let c = if disabled { pal().divider } else { pal().ink };
-            ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(18.0), c);
+            super::icons::paint(ui, icon, b.center(), ICON, colour);
             if r.clicked() {
                 out.push(Out::Op(op));
             }
@@ -212,7 +266,7 @@ impl Foldout {
         if let Some((idx, text, focused)) = self.rename.as_mut().filter(|r| r.0 == i) {
             let _ = idx;
             let id = ui.scope_id().with(("layers-rename", i));
-            let edit = ui.put(name, egui::TextEdit::singleline(text).id(id).font(FontId::proportional(15.0)));
+            let edit = ui.put(name, egui::TextEdit::singleline(text).id(id).font(FontId::proportional(LABEL_PX)));
             if !*focused {
                 edit.request_focus();
                 if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
@@ -231,7 +285,7 @@ impl Foldout {
             return;
         }
         let r = ui.interact(name, ui.scope_id().with(("layers-name", i)), Sense::click_and_drag());
-        ui.painter().text(name.left_center(), Align2::LEFT_CENTER, &l.name, FontId::proportional(15.0), pal().ink);
+        ui.painter().with_clip_rect(name).text(name.left_center(), Align2::LEFT_CENTER, &l.name, FontId::proportional(LABEL_PX), label_colour);
         if r.is_pointer_button_down_on() {
             let (_, t0) = *self.press.get_or_insert((i, now));
             if now - t0 >= HOLD {
@@ -251,15 +305,22 @@ impl Foldout {
     }
 }
 
-/// The row's visibility icon (LayerComponent visibleIcon: eye or eye_closed); true when clicked.
+/// The row's label: after the eye and the Row's spacing, 196 wide. APPROX: Qt elides the
+/// middle of a longer name (Text.ElideMiddle); rmclient clips it.
+fn name_rect(row: Rect) -> Rect {
+    Rect::from_min_size(Pos2::new(row.min.x + PAD + BUTTON + PAD, row.min.y), Vec2::new(LABEL_W, ROW_H))
+}
+
+/// The row's visibility button (LayerComponent visibleIcon: eye or eye_closed); true when
+/// clicked. The icon tells the state; its colour follows the button state only.
 fn eye(ui: &mut egui::Ui, row: Rect, key: &str, visible: bool) -> bool {
-    let b = Rect::from_center_size(Pos2::new(row.min.x + 8.0 + ICON / 2.0, row.center().y), Vec2::splat(ICON));
+    let b = eye_rect(row);
     let r = ui.interact(b, ui.scope_id().with(("layers-eye", key)), Sense::click());
-    if r.hovered() {
-        ui.painter().rect_filled(b, 4.0, pal().item_hover);
+    let (colour, fill) = button_state(&r, false);
+    if let Some(f) = fill {
+        ui.painter().rect_filled(b, 2.0, f);
     }
-    let c = if visible { pal().ink } else { pal().divider };
-    ui.painter().text(b.center(), Align2::CENTER_CENTER, if visible { "\u{25c9}" } else { "\u{25cc}" }, FontId::proportional(20.0), c);
+    super::icons::paint(ui, if visible { "eye" } else { "eye_closed" }, b.center(), ICON, colour);
     r.clicked()
 }
 
@@ -350,7 +411,7 @@ impl super::App {
                 s
             }
         };
-        let pos = Foldout::place(button, ui.max_rect().right());
+        let pos = Foldout::place(button, ui.max_rect().right(), Foldout::width(&state));
         let Some(f) = self.document.as_mut().and_then(|d| d.layers.as_mut()) else { return };
         let outs = f.ui(ui, pos, &state, now);
         for o in outs {
@@ -469,12 +530,24 @@ mod tests {
         assert_eq!(order, ["Layer 1", "Text", "Background", "New layer"]);
     }
 
+    /// The row whose label is `label`, from the drawn texts.
+    fn row_of(texts: &[(String, Rect)], s: &State, label: &str) -> Rect {
+        let y = at(texts, label).y;
+        Rect::from_min_size(Pos2::new(0.0, y - ROW_H / 2.0), Vec2::new(Foldout::width(s), ROW_H))
+    }
+
     #[test]
     fn a_single_layer_has_no_actions_and_five_reach_the_limit() {
-        let (_, texts) = frame(&mut Foldout::default(), &state(1), 1.0, vec![]);
-        assert!(!texts.iter().any(|t| t.0 == "\u{1f5d1}"), "no trash with one layer");
         let ctx = egui::Context::default();
         let mut f = Foldout::default();
+        let s = state(1);
+        let (_, texts) = frame_in(&ctx, &mut f, &s, 0.5, vec![]);
+        // One layer: no action model, so the foldout is only as wide as the label row, and a
+        // press where a trash button would be only selects the layer (onPressed).
+        assert_eq!(Foldout::width(&s), 276.0);
+        assert_eq!(Foldout::width(&state(2)), 460.0);
+        let row = row_of(&texts, &s, "Layer 1");
+        assert_eq!(click(&ctx, &mut f, &s, 0.6, Pos2::new(row.max.x - 20.0, row.center().y)), [Out::Op(Op::SetCurrentLayer(0))]);
         let s = state(5);
         let (_, texts) = frame_in(&ctx, &mut f, &s, 1.0, vec![]);
         let p = at(&texts, "Limit of 5 layers reached");
@@ -495,20 +568,23 @@ mod tests {
         // A press on the row outside its buttons and name: onPressed, at the press.
         let row = Pos2::new(3.0, at(&texts, "Layer 1").y);
         assert_eq!(click(&ctx, &mut f, &s, 2.5, row), [Out::Op(Op::SetCurrentLayer(0))]);
-        // The template name emits chooseTemplateSelected, which nothing handles.
+        // The template name emits chooseTemplateSelected, which nothing handles, and the
+        // Template row has no template button (its action model is empty).
         assert!(click(&ctx, &mut f, &s, 3.0, at(&texts, "Template")).is_empty());
-        // Row "Layer 2" (index 1): its trash and merge buttons.
-        let y = at(&texts, "Layer 2").y;
-        let trash = texts.iter().find(|t| t.0 == "\u{1f5d1}" && (t.1.center().y - y).abs() < 1.0).unwrap().1.center();
-        assert_eq!(click(&ctx, &mut f, &s, 4.0, trash), [Out::Op(Op::DeleteLayer(1))]);
-        let merge = texts.iter().find(|t| t.0 == "\u{2a06}" && (t.1.center().y - y).abs() < 1.0).unwrap().1.center();
-        assert_eq!(click(&ctx, &mut f, &s, 5.0, merge), [Out::Op(Op::MergeLayerDown(1))]);
-        let up = texts.iter().find(|t| t.0 == "\u{2191}" && (t.1.center().y - y).abs() < 1.0).unwrap().1.center();
-        assert_eq!(click(&ctx, &mut f, &s, 6.0, up), [Out::Op(Op::MoveLayer(1, 2))]);
-        // The template eye toggles the background.
-        let ty = at(&texts, "Template").y;
-        let eye = texts.iter().find(|t| t.0 == "\u{25c9}" && (t.1.center().y - ty).abs() < 1.0).unwrap().1.center();
-        assert_eq!(click(&ctx, &mut f, &s, 7.0, eye), [Out::Op(Op::SetBackgroundVisible(false))]);
+        let t = row_of(&texts, &s, "Template");
+        assert!(click(&ctx, &mut f, &s, 3.5, action_rect(t, 3).center()).is_empty());
+        // Row "Layer 2" (index 1): its trash, merge and up buttons.
+        let l2 = row_of(&texts, &s, "Layer 2");
+        assert_eq!(click(&ctx, &mut f, &s, 4.0, action_rect(l2, 3).center()), [Out::Op(Op::DeleteLayer(1))]);
+        assert_eq!(click(&ctx, &mut f, &s, 5.0, action_rect(l2, 2).center()), [Out::Op(Op::MergeLayerDown(1))]);
+        assert_eq!(click(&ctx, &mut f, &s, 6.0, action_rect(l2, 0).center()), [Out::Op(Op::MoveLayer(1, 2))]);
+        assert_eq!(click(&ctx, &mut f, &s, 6.5, action_rect(l2, 1).center()), [Out::Op(Op::MoveLayer(1, 0))]);
+        // The top layer cannot move up: a disabled button, so the press reaches the row.
+        let l3 = row_of(&texts, &s, "Layer 3");
+        assert_eq!(click(&ctx, &mut f, &s, 6.8, action_rect(l3, 0).center()), [Out::Op(Op::SetCurrentLayer(2))]);
+        // The eyes: a layer's toggles its visibility, the template's the background.
+        assert_eq!(click(&ctx, &mut f, &s, 6.9, eye_rect(l2).center()), [Out::Op(Op::SetLayerVisible(1, false))]);
+        assert_eq!(click(&ctx, &mut f, &s, 7.0, eye_rect(t).center()), [Out::Op(Op::SetBackgroundVisible(false))]);
         // A press outside closes it.
         let outs = click(&ctx, &mut f, &s, 8.0, Pos2::new(700.0, 700.0));
         assert_eq!(outs.first(), Some(&Out::Close));

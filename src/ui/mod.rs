@@ -26,6 +26,7 @@ mod selection;
 mod sheets;
 mod textmode;
 mod checker;
+mod childwin;
 mod update;
 mod whatsnew;
 
@@ -99,6 +100,8 @@ struct Clip {
 struct PasswordDialog {
     id: String,
     page: Option<usize>,
+    /// openDocumentInWindow's request: the accepted document opens in a ChildWindow.
+    window: bool,
     name: String,
     text: String,
     show: bool,
@@ -446,11 +449,20 @@ pub struct App {
     updater: update::Updater,
     /// The DocumentView sheet over the library, while a document is open (main.md 10.1).
     document: Option<document::DocumentView>,
+    /// The ChildWindows ("Open in a new window"), each with its own DocumentView (childwin.rs).
+    children: Vec<childwin::ChildWindow>,
+    /// window.activeWindow when it is a ChildWindow (None: the main window).
+    active_child: Option<ViewportId>,
+    next_child: u64,
+    /// The ChildWindow whose pass raised the open dialog: it is drawn there and its result
+    /// runs with that window's view (None: the main window's).
+    dialog_owner: Option<ViewportId>,
     /// Dev hook RMCLIENT_OPEN_DOCUMENT=<id>: opens that document once it is in the library;
     /// `export:<id>` selects it and opens the Export dialog instead; `select:<id>` only selects
-    /// its tile; `view-export:<id>` opens it and then Export (page mode); `overview:<id>` opens
-    /// it and its page overview with page 1 selected; `overview-dup:<id>` then duplicates that
-    /// page and `overview-delete:<id>` asks to delete it; `convert:<id>` opens it and presses
+    /// its tile; `window:<id>` selects it and opens it in a new window; `view-export:<id>`
+    /// opens it and then Export (page mode); `overview:<id>` opens it and its page overview
+    /// with page 1 selected; `overview-dup:<id>` then duplicates that page and
+    /// `overview-delete:<id>` asks to delete it; `convert:<id>` opens it and presses
     /// Convert to text; `convert-overview:<id>` opens its page overview with the current page
     /// selected and presses Convert there. `settings` opens the Settings sheet; `new-notebook`
     /// opens the New notebook dialog.
@@ -550,6 +562,10 @@ impl App {
             importer: Default::default(),
             page_tag_target: Default::default(),
             document: None,
+            children: Vec::new(),
+            active_child: None,
+            next_child: 0,
+            dialog_owner: None,
             auto_open: std::env::var("RMCLIENT_OPEN_DOCUMENT").ok(),
             picked: Arc::default(),
             open_with: None,
@@ -806,7 +822,7 @@ impl App {
                 password: e.locked_by_password.then(|| self.export_password.clone()),
                 keep: e.locked_by_password && self.export_dialog.1,
                 pages: self.export_pages.clone(),
-                held: self.document.as_ref().filter(|d| d.id == e.id).map(|d| d.doc.pending.clone()).unwrap_or_default(),
+                held: self.held_scenes(&e.id),
             };
             match req.prepare() {
                 Ok(req) => self.exports.push(ExportJob::start(req)),
@@ -1439,6 +1455,7 @@ impl App {
                 includes_exporting: self.library.selection.iter().any(|id| self.is_exporting(id)),
                 copy_count: self.clip.as_ref().map_or(0, |c| c.ids.len()),
                 moving_into_own_folder: self.clip.as_ref().is_some_and(|c| c.cut && c.parent == self.library.dir),
+                has_window: self.library.selection.first().is_some_and(|id| self.document_window(id).is_some()),
                 ..Default::default()
             },
             moving_pages: false,
@@ -1699,8 +1716,14 @@ impl App {
                 };
                 self.export_open(docs, pages);
             }
-            // closeAction in the main window: hide an open document; nothing else on Windows.
-            A::Close => {}
+            // closeAction (childwin.rs close_action).
+            A::Close => self.close_action(ctx),
+            // openWindowAction: openDocumentInWindow(Library.entryForId(selection.ids[0])).
+            A::OpenWindow => {
+                if let Some(id) = self.library.selection.first().cloned() {
+                    self.open_document_in_window(ctx, &id);
+                }
+            }
             // Formatting actions have no trigger in the library; Numbered list does nothing.
             A::Title
             | A::Subheading
@@ -1742,7 +1765,11 @@ impl App {
 
     fn event(&mut self, ctx: &egui::Context, e: Event) {
         match e {
-            Event::Converted(out) => self.converted(ctx, out),
+            // The job's document may be shown in a ChildWindow.
+            Event::Converted(out) => {
+                let id = self.hwc_bar.as_ref().map(|b| b.doc.clone()).unwrap_or_default();
+                self.with_doc(&id, |app| app.converted(ctx, out));
+            }
             Event::LibraryChanged { updated } => {
                 if let Some(d) = &self.library_dir {
                     self.entries = crate::library::load(d);
@@ -1751,11 +1778,18 @@ impl App {
                     self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
                 }
                 self.library.covers.get_mut().forget_all();
-                // onEntryUpdate on the open document: its updated pages reload in the view.
-                if let Some(doc) = self.document.as_mut()
-                    && let Some((_, pages)) = updated.iter().find(|(id, _)| *id == doc.id)
-                {
-                    doc.sync_updated(pages);
+                // onEntryUpdate on each open document: its updated pages reload in the view,
+                // the main window's and every ChildWindow's.
+                let reload = |app: &mut App| {
+                    if let Some(doc) = app.document.as_mut()
+                        && let Some((_, pages)) = updated.iter().find(|(id, _)| *id == doc.id)
+                    {
+                        doc.sync_updated(pages);
+                    }
+                };
+                reload(self);
+                for k in 0..self.children.len() {
+                    self.with_child(k, reload);
                 }
             }
             // main.rs routes them to the sync task; nothing for the UI.
@@ -1868,13 +1902,16 @@ impl App {
             self.run(&ctx, A::CreateNew);
         } else if let Some(h) = hook {
             let (mode, id) = match h.split_once(':') {
-                Some((m @ ("export" | "select" | "view-export" | "overview" | "overview-dup" | "overview-delete" | "convert" | "convert-overview" | "layers" | "select-all" | "text" | "zoom"), i)) => (m, i.to_owned()),
+                Some((m @ ("export" | "select" | "window" | "view-export" | "overview" | "overview-dup" | "overview-delete" | "convert" | "convert-overview" | "layers" | "select-all" | "text" | "zoom"), i)) => (m, i.to_owned()),
                 _ => ("open", h.clone()),
             };
             if self.entries.iter().any(|e| e.id == id) {
                 self.auto_open = None;
                 if mode == "select" {
                     self.library.selection = vec![id];
+                } else if mode == "window" {
+                    self.library.selection = vec![id];
+                    self.run(&ctx, A::OpenWindow);
                 } else if mode.starts_with("overview") {
                     self.open_document(&ctx, &id, None);
                     if let Some(d) = self.document.as_mut() {
@@ -1966,7 +2003,7 @@ impl App {
                 if self.dialog == Some(Dialog::LogoutConfirm) {
                     self.dialogs(ui);
                 }
-            } else if self.dialog.is_some() {
+            } else if self.dialog.is_some() && self.dialog_owner.is_none() {
                 self.dialogs(ui);
             } else if self.password.is_some() {
                 self.password_screen(ui);
@@ -2002,15 +2039,30 @@ impl App {
     /// open(document): updateLastOpened and markOpened, then the sheet on lastOpenedPage. A
     /// tagged page double-clicked first sets lastOpenedPage (ui/library.rs OpenPage).
     fn open_document(&mut self, ctx: &egui::Context, id: &str, page: Option<usize>) {
-        let Some(e) = self.entries.iter().find(|e| e.id == id && e.kind != crate::library::Kind::Collection).cloned() else {
+        if !self.entries.iter().any(|e| e.id == id && e.kind != crate::library::Kind::Collection) {
             return;
-        };
+        }
+        // ContentEntriesBase.qml:439-448: a document already shown in a ChildWindow is not
+        // opened again; its window is raised and activated.
+        if let Some(w) = self.document_window(id).filter(|w| *w != ViewportId::ROOT) {
+            ctx.send_viewport_cmd_to(w, ViewportCommand::Focus);
+            return;
+        }
         // Navigator onOpenEntry (main.qml:363-364).
         if self.is_exporting(id) {
             self.toast = Some(("Unable to open document while it is being exported".into(), 0.0));
             self.toast_pending = true;
             return;
         }
+        self.request_open_document(ctx, id, page, false);
+    }
+
+    /// requestOpenDocument (main.qml:147-169); `window`: openDocumentInWindow's callback, so the
+    /// view opens in a new ChildWindow.
+    fn request_open_document(&mut self, ctx: &egui::Context, id: &str, page: Option<usize>, window: bool) {
+        let Some(e) = self.entries.iter().find(|e| e.id == id && e.kind != crate::library::Kind::Collection).cloned() else {
+            return;
+        };
         // requestOpenDocument (main.qml:147-169): a load error other than PotentiallyUnstable
         // shows unableToViewDialog with its description instead of opening, before the password
         // check. rmclient records 1, 5 and 15 (crate::docload; 1 from the legacy notebook step
@@ -2025,13 +2077,13 @@ impl App {
             return;
         }
         if e.locked_by_password {
-            self.password = Some(PasswordDialog { id: id.into(), page, name: e.name.clone(), text: String::new(), show: false, invalid: false, fresh: true });
+            self.password = Some(PasswordDialog { id: id.into(), page, window, name: e.name.clone(), text: String::new(), show: false, invalid: false, fresh: true });
             return;
         }
-        self.open_unlocked(ctx, id, page, None);
+        self.open_unlocked(ctx, id, page, None, window);
     }
 
-    fn open_unlocked(&mut self, ctx: &egui::Context, id: &str, page: Option<usize>, password: Option<String>) {
+    fn open_unlocked(&mut self, ctx: &egui::Context, id: &str, page: Option<usize>, password: Option<String>, window: bool) {
         let Some(e) = self.entries.iter().find(|e| e.id == id && e.kind != crate::library::Kind::Collection).cloned() else {
             return;
         };
@@ -2044,7 +2096,9 @@ impl App {
         }
         self.local_edit("updateLastOpened", |d| crate::library::edit::document_opened(d, id));
         let now = ctx.input(|i| i.time);
-        self.release_document();
+        if !window {
+            self.release_document();
+        }
         // DocumentViewport.open sets viewport.document, and main.qml's pageSelection.documentId
         // follows it: setDocumentId (FUN_1404ed250) acquires the worker with behaviour 0, so a
         // document with no worker queues loadDocument(NotIfPreviouslyFailed) ahead of the
@@ -2065,7 +2119,11 @@ impl App {
         let mut view = document::DocumentView::open(&dir, id, &e.name, last, now, password);
         view.user_id = self.user_id.clone();
         view.author = self.author;
-        self.document = Some(view);
+        if window {
+            self.add_child_window(view, &e.name);
+        } else {
+            self.document = Some(view);
+        }
         // DocumentView.open: a Notebook shows the tutorial while it is `ready`.
         if e.file_type == crate::library::FileType::Notebook && self.onboarding.ready(self.client_edit) {
             self.onboarding.show();
@@ -2137,12 +2195,12 @@ impl App {
         match action {
             Some(false) => self.password = None,
             Some(true) => {
-                let (id, page, pw) = (d.id.clone(), d.page, d.text.clone());
+                let (id, page, pw, window) = (d.id.clone(), d.page, d.text.clone(), d.window);
                 if self.unlock(&id, &pw) {
                     // acceptAction (main.qml:160): exportDialog.password = password.
                     self.export_password = pw.clone();
                     self.password = None;
-                    self.open_unlocked(&ctx, &id, page, Some(pw));
+                    self.open_unlocked(&ctx, &id, page, Some(pw), window);
                 } else if let Some(d) = self.password.as_mut() {
                     d.invalid = true;
                     // The dialog stays up for another try with the field focused (egui drops
@@ -2226,7 +2284,6 @@ impl App {
                     self.hide_document(ui.ctx());
                     return;
                 }
-                document::Out::NotBuilt(what) => log::info!("document view: {what} is not built yet"),
                 document::Out::OpenUrl(u) => {
                     self.open_url(&u);
                     return self.hwc_bar_ui(ui, now);
@@ -2313,7 +2370,7 @@ impl App {
     fn hwc_bar_ui(&mut self, ui: &mut egui::Ui, now: f64) {
         let Some(doc) = self.document.as_ref() else { return };
         // goToPage: a page other than the converted one hides the finished bar.
-        if self.hwc_bar.as_ref().is_some_and(|b| b.new_page.is_some_and(|p| p != doc.current)) {
+        if self.hwc_bar.as_ref().is_some_and(|b| b.doc == doc.id && b.new_page.is_some_and(|p| p != doc.current)) {
             self.hwc_bar = None;
         }
         let hwc_out = match &mut self.hwc_bar {
@@ -2516,7 +2573,7 @@ impl App {
             self.export_pw = if self.export_password.is_empty() {
                 docs.iter()
                     .filter_map(|id| self.entries.iter().find(|e| &e.id == id && e.locked_by_password))
-                    .map(|e| PasswordDialog { id: e.id.clone(), page: None, name: e.name.clone(), text: String::new(), show: false, invalid: false, fresh: true })
+                    .map(|e| PasswordDialog { id: e.id.clone(), page: None, window: false, name: e.name.clone(), text: String::new(), show: false, invalid: false, fresh: true })
                     .collect()
             } else {
                 Vec::new()
@@ -2823,6 +2880,7 @@ impl App {
             self.flush_stores();
             self.flush_deferred_now();
         }
+        self.release_children();
         self.request(Request::Logout);
     }
 
@@ -3624,7 +3682,8 @@ impl App {
 /// Dev hook: with RMCLIENT_SCREENSHOT=<file.png> the app saves its own main window after a
 /// few frames and quits (for checking the UI without capturing anything else on screen).
 /// RMCLIENT_SCREENSHOT_AFTER=<seconds> waits that long first (e.g. past the sync bar's 20 s).
-fn self_screenshot(ctx: &egui::Context, frames: &mut u32) {
+/// With a ChildWindow open it saves that window instead.
+fn self_screenshot(ctx: &egui::Context, frames: &mut u32, target: ViewportId) {
     let Some(path) = std::env::var_os("RMCLIENT_SCREENSHOT") else { return };
     let after: f64 = std::env::var("RMCLIENT_SCREENSHOT_AFTER").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
     if *frames < 29 || ctx.input(|i| i.time) >= after {
@@ -3649,10 +3708,10 @@ fn self_screenshot(ctx: &egui::Context, frames: &mut u32) {
                 Ok(()) => log::info!("screenshot saved to {}", std::path::Path::new(&path).display()),
                 Err(e) => log::error!("screenshot: {e:#}"),
             }
-            c.send_viewport_cmd(ViewportCommand::Close);
+            c.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
             c.request_repaint();
         });
-        ctx.send_viewport_cmd(ViewportCommand::Screenshot(cb));
+        ctx.send_viewport_cmd_to(target, ViewportCommand::Screenshot(cb));
     }
     ctx.request_repaint();
 }
@@ -3661,6 +3720,7 @@ impl eframe::App for App {
     /// Shutdown: the open document's worker completes its deferred work.
     fn on_exit(&mut self) {
         self.release_document();
+        self.release_children();
     }
 
     /// Runs before every pass and also while the main window is hidden.
@@ -3673,6 +3733,7 @@ impl eframe::App for App {
         let now = ctx.input(|i| i.time);
         self.clock = now;
         self.document_timers(ctx, now);
+        self.child_timers(ctx, now);
         self.logout_timer(ctx, now);
         if let Some(wait) = self.inactivity.tick(&self.entries, now, crate::sync_report::now_ms()) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.max(1.0)));
@@ -3714,7 +3775,8 @@ impl eframe::App for App {
         self.ui_time = ui.input(|i| i.time);
         self.checker.tick(self.ui_time);
         let ctx = ui.ctx().clone();
-        self_screenshot(&ctx, &mut self.frames);
+        let target = self.children.first().map_or(ViewportId::ROOT, |c| c.id);
+        self_screenshot(&ctx, &mut self.frames, target);
         self.take_drop(&ctx);
         ctx.input(|i| {
             if let Some(r) = i.viewport().inner_rect {
@@ -3727,6 +3789,7 @@ impl eframe::App for App {
             let focused = i.viewport().focused.unwrap_or(false);
             if focused && !self.main_focused {
                 self.viewer_is_active_window.store(false, Ordering::SeqCst);
+                self.active_child = None;
             }
             self.main_focused = focused;
         });
@@ -3736,14 +3799,20 @@ impl eframe::App for App {
             // In text mode the SceneView takes these keys first (SceneKeyHandler accepts them,
             // docs/traces/text-mode.md C.1), so the shell's actions do not see them.
             let text_mode = self.document.as_ref().is_some_and(|d| d.text.active && d.overview.is_none());
-            let scene_keys = |a: A| matches!(a, A::Delete | A::SelectAll | A::Bold | A::Italic | A::Title | A::Subheading | A::Subheading2 | A::Paragraph | A::Bulletpoint | A::NumberedList | A::Checkbox | A::Copy | A::Cut | A::Paste | A::Undo | A::Redo | A::ImportFiles);
-            if let Some(a) = ctx.input(|i| actions::match_shortcut(i, &c)).filter(|a| !(text_mode && scene_keys(*a))) {
+            if let Some(a) = ctx.input(|i| actions::match_shortcut(i, &c)).filter(|a| !(text_mode && scene_key(*a))) {
                 self.run(&ctx, a);
             }
         }
         self.main_window(ui);
+        self.child_windows(&ctx);
         self.viewer_window(&ctx);
     }
+}
+
+/// The keys the SceneView takes first in text mode (SceneKeyHandler accepts them,
+/// docs/traces/text-mode.md C.1), so the shell's actions do not see them.
+fn scene_key(a: A) -> bool {
+    matches!(a, A::Delete | A::SelectAll | A::Bold | A::Italic | A::Title | A::Subheading | A::Subheading2 | A::Paragraph | A::Bulletpoint | A::NumberedList | A::Checkbox | A::Copy | A::Cut | A::Paste | A::Undo | A::Redo | A::ImportFiles)
 }
 
 #[cfg(test)]
@@ -4496,10 +4565,11 @@ mod tests {
             frame(&mut app, events);
         }
         assert!(app.document.as_ref().unwrap().text.active, "a press on the page");
-        // The header's T (seventh from the right: Search, Add page, Page overview, Layers,
-        // Convert, Selection, Text) toggles it off. Walk down its column as the "+" test does.
+        // The header's Text button (seventh from the right: Search, Add page, Page overview,
+        // Layers, Convert, Selection, Text; 72 wide after 8 px of padding) toggles it off.
+        // Walk down its column as the Add page test does.
         for y in (2..120).step_by(4) {
-            for events in click(Pos2::new(1270.0 - 8.0 - 6.0 * 44.0 - 20.0, y as f32)) {
+            for events in click(Pos2::new(1270.0 - 8.0 - 6.0 * 72.0 - 36.0, y as f32)) {
                 frame(&mut app, events);
             }
             if !app.document.as_ref().unwrap().text.active {
@@ -4556,8 +4626,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The document view's Add page (DocumentViewport.qml:609-624, the "+" button and Ctrl+N
-    /// through createNewAction): a Blank page after the current one with no paper size, the view
+    /// The document view's Add page (DocumentViewport.qml:609-624, the header's page_add
+    /// button and Ctrl+N through createNewAction): a Blank page after the current one with no paper size, the view
     /// on it, its scene held for the store set; the add's own store requests one upload, the
     /// store timer writes the `.rm`, and shutdown stores a page still held. Without clientEdit
     /// nothing happens, and the library's naming dialog never opens.
@@ -4661,7 +4731,7 @@ mod tests {
         };
         frame(&mut app, vec![]);
         for y in (2..120).step_by(4) {
-            for events in click(Pos2::new(1270.0 - 8.0 - 44.0 - 20.0, y as f32)) {
+            for events in click(Pos2::new(1270.0 - 8.0 - 72.0 - 36.0, y as f32)) {
                 frame(&mut app, events);
             }
             if app.document.as_ref().unwrap().doc.pages.len() > 5 {

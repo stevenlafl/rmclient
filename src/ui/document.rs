@@ -2,8 +2,7 @@
 //! drawing pages with crate::scene. This slice shows pages and moves between them, searches
 //! them (super::searchbar), types on note pages in text mode (ui/textmode.rs), has the
 //! selection tool (ui::selection, docs/traces/selection.md) with the page's undo stack
-//! (crate::undo) and opens the layers foldout (ui/layers.rs); ChildWindows are not built
-//! (ISSUES.md, Document view).
+//! (crate::undo) and opens the layers foldout (ui/layers.rs).
 
 use crate::ink::{Canvas, Xform};
 use crate::scene;
@@ -20,15 +19,18 @@ const BOTTOM_PADDING: f32 = 100.0;
 const MIN_SCALE: f64 = 0.5;
 const MAX_SCALE: f64 = 6.0;
 const PAGE_LABEL_MS: f64 = 3.0;
-const HEADER_H: f32 = 48.0;
+/// The header NavigationBar: a 48 px button row in 8 px of padding (ark tokens
+/// NavigationBar.qml primary.container spacing 8; tertiary Button 24 + 2 x 12).
+const HEADER_H: f32 = 64.0;
+const NAV_PAD: f32 = 8.0;
+const NAV_BUTTON: Vec2 = Vec2::new(72.0, 48.0);
+const NAV_ICON: f32 = 24.0;
 
 /// What the shell must do after a frame.
 #[derive(Debug, PartialEq)]
 pub enum Out {
     /// hide(): the sheet closes; the shell runs close() (setLastOpenedPage).
     Close,
-    /// A header button whose feature is not built.
-    NotBuilt(&'static str),
     /// The Page overview button: openPageOverview() (main.md 10.1).
     Overview,
     /// hwcButton with no item selection: convertPageToTextAction.
@@ -137,6 +139,8 @@ pub struct DocumentView {
     /// when the button is hidden).
     pub layers: Option<super::layers::Foldout>,
     pub layers_button: Option<Rect>,
+    /// Shown in a ChildWindow, not the main window: no Back button (DocumentView.qml:559).
+    pub child: bool,
     /// Pages stored since the document opened. The app keeps a page's scene in memory across
     /// its stores and the writer adds one load without storing it back, so the file holds the
     /// scene's loads plus one; rmclient drops a stored page from memory, so reading that file
@@ -219,6 +223,7 @@ impl DocumentView {
             bits: Default::default(),
             layers: None,
             layers_button: None,
+            child: false,
             stored_this_open: Default::default(),
         };
         // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
@@ -554,51 +559,65 @@ impl DocumentView {
     }
 
     fn header(&mut self, ui: &mut egui::Ui, r: Rect, can_edit: bool, out: &mut Vec<Out>, ev: &mut Vec<crate::search::Event>) {
-        let p = ui.painter();
-        p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, pal().toolbar_gray));
-        let font = FontId::proportional(15.0);
-        let back = Rect::from_min_size(r.min + Vec2::new(8.0, 4.0), Vec2::new(40.0, 40.0));
-        let resp = ui.interact(back, ui.scope_id().with("doc-back"), Sense::click()).on_hover_text("Back");
-        if resp.hovered() {
-            p.rect_filled(back, 4.0, pal().toolbar_gray);
+        // ArkControls.NavigationBar, primary: fill #f9f6f1, 8 px padding, no divider (no
+        // borderPosition). Its buttons are tertiary Buttons, Large: a 24 px icon in 24 px of
+        // horizontal and 12 px of vertical padding, so 72 x 48, side by side (ark tokens
+        // NavigationBar.qml, Button.qml tertiary; controls/NavigationBar.qml).
+        ui.painter().rect_filled(r, 0.0, pal().light);
+        let inner = r.shrink(NAV_PAD);
+        // backButton: chevron_left and "Back" (label.lg_subtle, 16 px), only in the main
+        // window (DocumentView.qml:553-560). The bar has no title, so the document's name is
+        // not shown (a ChildWindow carries it in its window title).
+        let mut left = inner.min.x;
+        if !self.child {
+            let font = FontId::proportional(16.0);
+            let tw = ui.painter().layout_no_wrap("Back".into(), font.clone(), pal().item_text).size().x;
+            let back = Rect::from_min_size(inner.min, Vec2::new(NAV_ICON + 8.0 + tw + 2.0 * 24.0, NAV_BUTTON.y));
+            left = back.max.x;
+            let resp = ui.interact(back, ui.scope_id().with("doc-back"), Sense::click());
+            let colour = nav_button(ui, back, &resp, false);
+            let x0 = back.center().x - (NAV_ICON + 8.0 + tw) / 2.0;
+            super::icons::paint(ui, "chevron_left", Pos2::new(x0 + NAV_ICON / 2.0, back.center().y), NAV_ICON, colour);
+            ui.painter().text(Pos2::new(x0 + NAV_ICON + 8.0, back.center().y), Align2::LEFT_CENTER, "Back", font, colour);
+            if resp.clicked() {
+                out.push(Out::Close);
+            }
         }
-        p.text(back.center(), Align2::CENTER_CENTER, "\u{2039}", FontId::proportional(28.0), pal().ink);
-        if resp.clicked() {
-            out.push(Out::Close);
-        }
-        p.text(back.right_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, &self.name, font, pal().ink);
         // Right side, right to left (main.md 10.1 header table). While the search bar shows,
         // only Page overview stays.
         let note = self.note_page();
         let tools = !self.search.visible;
         let buttons: [(&'static str, &'static str, bool); 7] = [
-            ("Search", "\u{2315}", tools),
-            ("Add page", "+", can_edit && tools),
-            ("Page overview", "\u{25a6}", true),
-            ("Layers and templates", "\u{2261}", can_edit && tools),
-            ("Convert to text", "A", can_edit && note && tools),
-            ("Selection tool", "\u{2b1a}", can_edit && tools),
-            ("Text", "T", can_edit && note && tools),
+            ("Search", "lens", tools),
+            ("Add page", "page_add", can_edit && tools),
+            ("Page overview", "page_overview", true),
+            ("Layers and templates", "layers", can_edit && tools),
+            ("Convert to text", "hwc", can_edit && note && tools),
+            ("Selection tool", "selection_tool", can_edit && tools),
+            ("Text", "typing", can_edit && note && tools),
         ];
-        let mut x = r.max.x - 8.0;
+        let mut x = inner.max.x;
         self.layers_button = None;
-        for (tip, glyph, visible) in buttons {
+        for (tip, icon, visible) in buttons {
             if !visible {
                 continue;
             }
-            let b = Rect::from_min_size(Pos2::new(x - 40.0, r.min.y + 4.0), Vec2::new(40.0, 40.0));
-            x -= 44.0;
+            let b = Rect::from_min_size(Pos2::new(x - NAV_BUTTON.x, inner.min.y), NAV_BUTTON);
+            x -= NAV_BUTTON.x;
             let resp = ui.interact(b, ui.scope_id().with(("doc-btn", tip)), Sense::click()).on_hover_text(tip);
             if tip == "Layers and templates" {
                 self.layers_button = Some(b);
             }
-            // textEditButton.checked: textMode; selectionToolButton's and layersButton's
-            // "selected" state (the latter while the foldout is visible).
-            let open = tip == "Layers and templates" && self.layers.is_some();
-            if resp.hovered() || open || (tip == "Text" && self.text.active) || (tip == "Selection tool" && self.selection_mode) {
-                ui.painter().rect_filled(b, 4.0, pal().toolbar_gray);
-            }
-            ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), pal().ink);
+            // textEditButton, selectionToolButton and layersButton: down ? active : hovered ?
+            // hover : (mode or foldout on) ? selected : idle (DocumentView.qml:614, 632, 672).
+            let selected = match tip {
+                "Layers and templates" => self.layers.is_some(),
+                "Text" => self.text.active,
+                "Selection tool" => self.selection_mode,
+                _ => false,
+            };
+            let colour = nav_button(ui, b, &resp, selected);
+            super::icons::paint(ui, icon, b.center(), NAV_ICON, colour);
             if resp.clicked() && tip == "Search" {
                 self.search.show();
             } else if resp.clicked() {
@@ -623,8 +642,7 @@ impl DocumentView {
                         self.set_selection_mode(on);
                         continue;
                     }
-                    "Layers and templates" => Out::Layers,
-                    _ => Out::NotBuilt(tip),
+                    _ => Out::Layers,
                 });
             }
         }
@@ -637,7 +655,7 @@ impl DocumentView {
             } else {
                 f32::INFINITY
             };
-            let (left, right) = (back.max.x + 8.0, x - 4.0);
+            let (left, right) = (left, x);
             let w = page_w.min(r.width() / 2.0).max(500.0).min(right - left);
             let cx = (left + right) / 2.0;
             let br = Rect::from_min_max(Pos2::new(cx - w / 2.0, r.min.y), Pos2::new(cx + w / 2.0, r.max.y - 1.0));
@@ -1020,13 +1038,19 @@ impl DocumentView {
         if wide {
             p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.0), pal().ink);
         }
-        for (b, glyph, enabled, step) in [(prev, "\u{2039}", self.current > 0, -1i64), (next, "\u{203a}", self.current + 1 < self.doc.pages.len(), 1)] {
+        // buttonLeft and buttonRight: RMIconButtons with chevron_left and angle_right at
+        // Values.iconSizeSidebarMenu (40 x 0.5), in Colors.gray1, at half opacity when
+        // disabled; the cell behind takes gray4 on hover and gray3 when pressed
+        // (DocumentView.qml:429-439, 471-523).
+        for (b, icon, enabled, step) in [(prev, "chevron_left", self.current > 0, -1i64), (next, "angle_right", self.current + 1 < self.doc.pages.len(), 1)] {
             let resp = ui.interact(b, ui.scope_id().with(("doc-page", step)), Sense::click());
-            if enabled && resp.hovered() {
-                ui.painter().rect_filled(b, 4.0, pal().toolbar_gray);
+            if enabled && resp.is_pointer_button_down_on() {
+                ui.painter().rect_filled(b, 4.0, pal().gray3);
+            } else if enabled && resp.hovered() {
+                ui.painter().rect_filled(b, 4.0, pal().gray4);
             }
-            let col = if enabled { pal().ink } else { Color32::GRAY };
-            ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(24.0), col);
+            let col = if enabled { pal().dark } else { pal().dark.gamma_multiply(0.5) };
+            super::icons::paint(ui, icon, b.center(), 20.0, col);
             if enabled && resp.clicked() {
                 self.go_to_page((self.current as i64 + step) as usize, now);
             }
@@ -1034,6 +1058,28 @@ impl DocumentView {
         if wide {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((self.label_until - now).max(0.0)));
         }
+    }
+}
+
+/// A tertiary NavigationBar button's background for its ButtonBase state (active when down,
+/// else hover, else selected; radius 2), returning its icon and label colour (tertiary
+/// tokens: idle #2c2826, the others #211e1c).
+fn nav_button(ui: &egui::Ui, b: Rect, resp: &egui::Response, selected: bool) -> Color32 {
+    let fill = if resp.is_pointer_button_down_on() {
+        Some(pal().item_down)
+    } else if resp.hovered() {
+        Some(pal().item_hover)
+    } else if selected {
+        Some(pal().item_selected)
+    } else {
+        None
+    };
+    match fill {
+        Some(f) => {
+            ui.painter().rect_filled(b, 2.0, f);
+            pal().item_text_strong
+        }
+        None => pal().item_text,
     }
 }
 

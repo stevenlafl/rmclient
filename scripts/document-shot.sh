@@ -4,7 +4,7 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release --bin rmclient --example import --example image_page) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|settings|epub|convert|convert-wait|convert-error|convert-overview|new-notebook|check-sync|onboarding|layers|select-all|text|zoom [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|settings|epub|convert|convert-wait|convert-error|convert-overview|new-notebook|check-sync|onboarding|layers|select-all|text|zoom|window [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
 # whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
@@ -37,7 +37,8 @@
 # toggle is on; onboarding opens the notebook with the tutorial up (if the bench's token has it).
 # layers opens the notebook with the layers and templates foldout up; select-all turns on
 # selection mode and selects every stroke on the page; text turns on text mode; zoom opens it
-# at scale 2.5, which shows the scrollbars.
+# at scale 2.5, which shows the scrollbars; window opens the notebook in a new window (Open in
+# a new window) and saves that window.
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -196,14 +197,17 @@ s["Onboarding/ClientEdit"]=True
 os.makedirs(os.path.dirname(p),exist_ok=True); json.dump(s,open(p,"w"))
 PY
 fi
-ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL; [ "$WHICH" = images ] && ID=$IMG; [ "$WHICH" = settings ] && ID=settings; [ "$WHICH" = new-notebook ] && ID=new-notebook; [ "$WHICH" = check-sync ] && ID=check-sync; [ "$WHICH" = epub ] && ID=$EPUB; [ "${WHICH%%-*}" = convert ] && ID=convert:$NB; [ "$WHICH" = convert-overview ] && ID=convert-overview:$NB; case $WHICH in layers|select-all|text|zoom) ID=$WHICH:$NB;; esac
+ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL; [ "$WHICH" = images ] && ID=$IMG; [ "$WHICH" = settings ] && ID=settings; [ "$WHICH" = new-notebook ] && ID=new-notebook; [ "$WHICH" = check-sync ] && ID=check-sync; [ "$WHICH" = epub ] && ID=$EPUB; [ "${WHICH%%-*}" = convert ] && ID=convert:$NB; [ "$WHICH" = convert-overview ] && ID=convert-overview:$NB; case $WHICH in layers|select-all|text|zoom|window) ID=$WHICH:$NB;; esac
 fault() { curl -sf -o /dev/null -X POST -H 'content-type: application/json' --data "$1" "$URL/bench/v1/convert/fault"; }
 [ "$WHICH" = convert-wait ] && fault '{"delayMs": 20000}'
 [ "$WHICH" = convert-error ] && fault '{"status": 408, "times": 3}'
-kwin_wayland --virtual --socket wayland-rmdoc --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
+# One socket per run: parallel runs that shared a fixed name raced for it, and the loser's
+# client never drew a frame.
+SOCK=wayland-rmdoc-$$
+kwin_wayland --virtual --socket "$SOCK" --width 1300 --height 900 >"$W/kwin.log" 2>&1 &
 KP=$!
 trap 'kill $BP $KP 2>/dev/null; sleep 0.5; rm -rf "${W:?}"' EXIT
-for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/wayland-rmdoc" ] && break; sleep 0.1; done
-WAYLAND_DISPLAY=wayland-rmdoc RMCLIENT_OPEN_DOCUMENT=$ID RMCLIENT_SCREENSHOT=$OUT RMCLIENT_SCREENSHOT_AFTER=6 \
+for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/$SOCK" ] && break; sleep 0.1; done
+WAYLAND_DISPLAY=$SOCK RMCLIENT_OPEN_DOCUMENT=$ID RMCLIENT_SCREENSHOT=$OUT RMCLIENT_SCREENSHOT_AFTER=6 \
   timeout 60 bash -c "$(declare -f prof); W=$W RM=$RM URL=$URL prof a" 2>&1 | tail -5
 echo "saved $OUT"
