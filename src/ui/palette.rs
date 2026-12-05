@@ -39,6 +39,9 @@ pub struct Palette {
     pub surface: Color32,
     /// Black interface text.
     pub ink: Color32,
+    /// Colors.selectionToolBlue: the selection box over the page, which is paper white in
+    /// both themes, so the same in both.
+    pub selection_blue: Color32,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
@@ -61,6 +64,7 @@ pub const LIGHT: Palette = Palette {
     button_face: rgb(0xf5, 0xf5, 0xf5),
     surface: Color32::WHITE,
     ink: Color32::BLACK,
+    selection_blue: rgb(0x35, 0xa7, 0xff),
 };
 
 pub const DARK: Palette = Palette {
@@ -79,6 +83,7 @@ pub const DARK: Palette = Palette {
     button_face: rgb(0x37, 0x32, 0x2f),
     surface: rgb(0x37, 0x32, 0x2f),
     ink: rgb(0xf9, 0xf6, 0xf1),
+    selection_blue: rgb(0x35, 0xa7, 0xff),
 };
 
 static IS_DARK: AtomicBool = AtomicBool::new(false);

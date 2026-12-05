@@ -43,17 +43,24 @@ pub fn page_strokes(scene: &Scene) -> Vec<Stroke> {
     let mut out = Vec::new();
     scene.walk(&mut |v, (dx, dy)| {
         let ItemValue::Line(l) = v else { return };
-        let points = l.points.as_ref().map(|p| p.v.v2()).unwrap_or_default();
-        let tool = l.tool.unwrap_or(0);
-        let color = l.color.unwrap_or(0);
-        if points.len() < 2 || !writes(tool) || color == 2 || tool == 5 || tool == 18 || tool == 23 {
-            return;
-        }
+        let Some(s) = line_stroke(l) else { return };
         // QTransform::fromTranslate(pos.x, pos.y) mapped over the float points.
-        let points = points.iter().map(|p| ((p.x as f64 + dx) as f32, (p.y as f64 + dy) as f32)).collect();
+        let points = s.points.iter().map(|p| ((p.0 as f64 + dx) as f32, (p.1 as f64 + dy) as f32)).collect();
         out.push(Stroke { points });
     });
     out
+}
+
+/// The line filter both jobs use (FUN_140179b60): more than one point, a writing tool, not
+/// White (2), not a highlighter (5, 18), not ShadingMarker (23).
+pub fn line_stroke(l: &crate::lines::Line) -> Option<Stroke> {
+    let points = l.points.as_ref().map(|p| p.v.v2()).unwrap_or_default();
+    let tool = l.tool.unwrap_or(0);
+    let color = l.color.unwrap_or(0);
+    if points.len() < 2 || !writes(tool) || color == 2 || tool == 5 || tool == 18 || tool == 23 {
+        return None;
+    }
+    Some(Stroke { points: points.iter().map(|p| (p.x, p.y)).collect() })
 }
 
 /// The page height setupTasks cuts by (0x14102b780).

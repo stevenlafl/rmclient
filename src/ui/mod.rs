@@ -19,6 +19,7 @@ mod palette;
 mod recovery;
 mod screenshare;
 mod searchbar;
+mod selection;
 mod sheets;
 mod textmode;
 mod checker;
@@ -378,6 +379,8 @@ pub struct App {
     /// hwcFullPage: the page conversion's notification bar while it is visible.
     hwc_bar: Option<hwc::HwcBar>,
     clip: Option<Clip>,
+    /// Clipboard.items: the scene items a selection copy or cut put there (cloneSelectedItems).
+    scene_clip: Vec<crate::sceneedit::Node>,
     /// movePageSelection, the page overview's page clipboard (main.md 11.2).
     page_clip: Option<overview::Clip>,
     /// The library authorId: the CRDT author of this install's page edits (library.md 10).
@@ -509,6 +512,7 @@ impl App {
             hwc_language: crate::store::load_settings().handwriting_conversion_language(sheets::hwc_valid),
             hwc_bar: None,
             clip: None,
+            scene_clip: Vec::new(),
             page_clip: None,
             author: crate::pageedit::uuid_v5(&crate::pageedit::X500, b""),
             sync_kick: None,
@@ -1337,7 +1341,15 @@ impl App {
             screen_share_on,
             search_view_visible: self.library.search_visible,
             document_visible: self.document.is_some(),
-            doc: self.document.as_ref().map(|d| actions::DocCtx { scale_factor: d.scale_factor, note_page: d.note_page() }),
+            doc: self.document.as_ref().map(|d| actions::DocCtx {
+                scale_factor: d.scale_factor,
+                note_page: d.note_page(),
+                selection_mode: d.selection_mode,
+                selection_visible: d.selection_visible(),
+                undo_available: d.undo_available(),
+                redo_available: d.redo_available(),
+                clipboard_items: !self.scene_clip.is_empty(),
+            }),
             // Every main-window dialog, sheet and popup rmclient draws (Screen Share's live view
             // is its own window and leaves the main window's focus alone).
             modal: self.dialog.is_some() || wizard_visible || self.settings.open() || self.recovery.visible || self.accept_dialog || self.disconnect_dialog,
@@ -1507,6 +1519,46 @@ impl App {
                     self.library.selection.clear();
                 }
             }
+            // DocumentViewport.handleAction's selection and undo cases (DocumentViewport.qml
+            // 478-535, 644-670).
+            A::Undo if c.viewing => {
+                if let Some(d) = self.document.as_mut() {
+                    d.undo();
+                }
+                self.document_edits(ctx);
+            }
+            A::Redo if c.viewing => {
+                if let Some(d) = self.document.as_mut() {
+                    d.redo();
+                }
+                self.document_edits(ctx);
+            }
+            A::Copy if c.viewing => {
+                if let Some(d) = self.document.as_mut() {
+                    self.scene_clip = d.clone_selection();
+                }
+            }
+            A::Cut if c.viewing => {
+                if let Some(d) = self.document.as_mut() {
+                    self.scene_clip = d.clone_selection();
+                    d.delete_selection();
+                }
+                self.document_edits(ctx);
+            }
+            A::Paste if c.viewing => {
+                let pointer = ctx.input(|i| i.pointer.hover_pos());
+                if let Some(d) = self.document.as_mut() {
+                    d.paste_items(&self.scene_clip, pointer);
+                }
+                self.document_edits(ctx);
+            }
+            A::DeleteSelection => {
+                if let Some(d) = self.document.as_mut() {
+                    d.delete_selection();
+                }
+                self.document_edits(ctx);
+            }
+            A::ConvertSelectionToText => self.convert_selection(ctx),
             A::Rename => self.library.start_rename(&self.entries),
             A::Restore => {
                 let ids = std::mem::take(&mut self.library.selection);
@@ -2076,9 +2128,61 @@ impl App {
                     return self.hwc_bar_ui(ui, now);
                 }
                 document::Out::PageEdited(_) => {}
+                document::Out::Act(a) => {
+                    self.run(&ui.ctx().clone(), a);
+                    return self.hwc_bar_ui(ui, now);
+                }
             }
         }
+        self.document_edits(ui.ctx());
         self.hwc_bar_ui(ui, now);
+    }
+
+    /// The stack's changed() for each edited page (deferred store and thumbnail), and
+    /// onUndoAvailableChanged: once the converted page's history is clear, the finished
+    /// hwcFullPage hides when an edit makes undo available (DocumentViewport.qml 1381-1387).
+    fn document_edits(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let Some(d) = self.document.as_mut() else { return };
+        let edited = d.take_edited();
+        let changed = d.take_undo_changed();
+        let (current, available) = (d.current, d.undo_available());
+        for i in edited {
+            self.defer_page(i, now);
+        }
+        if changed.is_some()
+            && let Some(bar) = self.hwc_bar.as_mut()
+            && !bar.selection
+        {
+            if bar.new_page == Some(current) && !available {
+                bar.undo_cleared = true;
+            } else if bar.undo_cleared && available {
+                self.hwc_bar = None;
+            }
+        }
+    }
+
+    /// convertSelectionToTextAction (DocumentViewport.qml 660-670): the selection's clones go
+    /// to startSelectionToolJob, hwcSelection shows, and the strokes are deleted (one undo
+    /// step) and the selection ends.
+    fn convert_selection(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let lang = self.hwc_language.clone();
+        let Some(d) = self.document.as_mut() else { return };
+        let strokes = d.selection_strokes();
+        let page = d.current;
+        let range = crate::hwc::strokes_range(&strokes);
+        // setupTasks with page index 0 (FUN_14017b9c0).
+        let tasks: Vec<crate::hwc::job::Task> =
+            crate::hwc::tasks(&strokes, range).into_iter().map(|t| crate::hwc::job::Task { page: 0, strokes: t.into_iter().map(|i| strokes[i].clone()).collect() }).collect();
+        d.delete_selection();
+        let id = d.id.clone();
+        log::info!("{} tasks, estimated conversion time: {} ms", tasks.len(), tasks.len() * 20000);
+        let mut bar = hwc::HwcBar::new(&id, vec![page], &lang, tasks.len(), now);
+        bar.selection = true;
+        self.hwc_bar = Some(bar);
+        self.send(Cmd::Convert { lang, tasks });
+        self.document_edits(ctx);
     }
 
     /// hwcFullPage over the document view or its page overview.
@@ -2092,7 +2196,25 @@ impl App {
             Some(bar) if bar.doc == doc.id => bar.ui(ui, ui.max_rect(), now),
             _ => None,
         };
+        let selection = self.hwc_bar.as_ref().is_some_and(|b| b.selection);
         match hwc_out {
+            // hwcSelection's onCancel: abortSelectionToolJob, undo, hide; onUndo: undo,
+            // selectionMode = true, hide (DocumentView.qml 917-970).
+            Some(hwc::Out::Cancel) if selection => {
+                self.hwc_cancel();
+                if let Some(d) = self.document.as_mut() {
+                    d.undo();
+                }
+                self.document_edits(ui.ctx());
+            }
+            Some(hwc::Out::Undo(_)) if selection => {
+                if let Some(d) = self.document.as_mut() {
+                    d.undo();
+                    d.set_selection_mode(true);
+                }
+                self.hwc_bar = None;
+                self.document_edits(ui.ctx());
+            }
             Some(hwc::Out::Cancel) => self.hwc_cancel(),
             Some(hwc::Out::Undo(page)) => {
                 // onUndo: DocumentController.deletePages(id, [newPage]), then select newPage - 1
@@ -2151,6 +2273,20 @@ impl App {
             }
             return;
         }
+        if bar.selection {
+            // onFinishedChanged: Clipboard.text = formattedTextToClipboardText() (APPROX: the
+            // plain text only, not the HTML form of handwriting-selection.md 2), then on a
+            // note page selectionConversionFinished pastes it into the page's text at the
+            // selection's place. That paste needs the root text editor, which is not built
+            // (ISSUES.md, Document view).
+            ctx.copy_text(out.plain_text());
+            log::info!("selection conversion finished; pasting into the page text is not built");
+            let page = bar.pages.first().copied().unwrap_or(0);
+            if let Some(bar) = self.hwc_bar.as_mut() {
+                bar.finish(hwc::State::Done(page), now);
+            }
+            return;
+        }
         let (id, new_page) = (bar.doc.clone(), bar.pages.iter().max().map_or(0, |p| p + 1));
         // FUN_14018e910: each page of the map in order, its lines through the formatter.
         let blocks: Vec<crate::hwc::Block> = out.pages.values().flat_map(|l| crate::hwc::blocks(l.clone())).collect();
@@ -2186,6 +2322,10 @@ impl App {
             if let Some(bar) = self.hwc_bar.as_mut() {
                 bar.finish(hwc::State::Done(new_page), now);
                 bar.new_page = opened.then_some(new_page);
+                // The job clears the new page's stack after its pushes (FUN_14018e910), the
+                // undoAvailable false edge that sets doneAndUndoStackCleared; the new page has
+                // no history in rmclient, so the flag is set here.
+                bar.undo_cleared = opened;
             }
         } else {
             self.hwc_bar = None;
@@ -2196,12 +2336,12 @@ impl App {
     /// addPageWithTemplateAndPageSize(id, currentPage + 1, "Blank", explicitPaperSize), and in
     /// its callback setCurrentPage(currentPage + 1). onPageMapChanged keeps currentPage on the
     /// viewed page's id first, which the insert after it does not move, so the view lands on
-    /// the new page. The callback then turns selection mode back on if it was on, else text
-    /// mode (rmclient has no selection mode on this branch). A refused add (page-edits.md 5)
-    /// never runs the callback, so the view stays.
+    /// the new page. The callback then turns selection mode back on if it was on (the view
+    /// keeps selection_mode), else text mode. A refused add (page-edits.md 5) never runs the
+    /// callback, so the view stays.
     fn view_add_page(&mut self, ctx: &egui::Context) {
         let Some(d) = self.document.as_ref() else { return };
-        let (id, pos) = (d.id.clone(), d.current + 1);
+        let (id, pos, in_selection) = (d.id.clone(), d.current + 1, d.selection_mode);
         let held = d.doc.pending.clone();
         // UX-FIX(FUN_140490510, docs/traces/page-edits.md 3.1.1): the app passes
         // explicitPaperSize, invalid for a page opened from disk, so its new page is an
@@ -2219,9 +2359,11 @@ impl App {
             d.reload(cur);
             d.go_to_page(cur, now);
         }
-        // HOOK(feat/selection): `if (inSelectionMode) selectionMode = true; else textMode =
-        // true;` rmclient has no selection mode on this branch, so text mode always.
-        self.enter_text_mode(now);
+        // `if (inSelectionMode) selectionMode = true; else textMode = true;` The page change
+        // ends the item selection but keeps selection_mode.
+        if !in_selection {
+            self.enter_text_mode(now);
+        }
     }
 
     /// `documentView.textMode = true` on the open view, deferred like the app's until the page
@@ -2451,6 +2593,14 @@ impl App {
 
     /// documentView.hide(): the view's Close, and signOutAction before its confirmation.
     fn hide_document(&mut self, ctx: &egui::Context) {
+        // UX-FIX(DocumentViewport.qml:771-785 close): the app's close destroys the view
+        // (nukeView) without endItemSelection, so a selection moved but not yet committed is
+        // dropped (inferred: nothing on that path applies the pending edit); we commit it first
+        // because losing a visible move on close looks like data loss.
+        if let Some(d) = self.document.as_mut() {
+            d.end_item_selection();
+        }
+        self.document_edits(ctx);
         // onClosed: hwcFullPage.cancel().
         self.hwc_cancel();
         let Some(doc) = self.document.as_mut() else { return };
@@ -2694,8 +2844,9 @@ impl App {
             log::warn!("storeLines {}: {e:#}", d.id);
             return Vec::new();
         }
-        for (p, _) in &pages {
+        for (p, b) in &pages {
             d.doc.pending.remove(p);
+            d.file_base.insert(p.clone(), document::file_hash(b));
         }
         self.entries = crate::library::load(&dir);
         self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
@@ -3845,6 +3996,173 @@ mod tests {
         let stored = crate::lines::File::read(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(stored.items().count(), tablet.items().count(), "the tablet's strokes survive the store");
         assert!(stored.authors().any(|a| a.uuid == app.author));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The selection tool through the shell: a rubber band over the page, Delete selection,
+    /// the store, then Undo and Redo (Edit menu actions), each stored like any held page.
+    #[test]
+    fn a_selection_delete_and_its_undo_are_stored() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e1";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-selection-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let file = dir.join(D).join("A.rm");
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Color_and_tool_v3.14.4.rm"), &file).unwrap();
+        let lines = |f: &std::path::Path| {
+            crate::lines::File::read(&std::fs::read(f).unwrap()).unwrap().items().filter(|(_, i)| matches!(i.value.as_ref().map(|v| &v.v), Some(crate::lines::ItemValue::Line(_)))).count()
+        };
+        let before = lines(&file);
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        assert!(!actions::props(A::Undo, &app.ctx()).enabled);
+        let d = app.document.as_mut().unwrap();
+        d.selection_mode = true;
+        d.add_selection_rect((-100_000, -100_000, 200_000, 200_000), false);
+        assert!(d.selection_visible());
+        assert!(actions::props(A::DeleteSelection, &app.ctx()).enabled);
+        app.run(&ctx, A::DeleteSelection);
+        let d = app.document.as_ref().unwrap();
+        assert!(!d.selection_visible());
+        assert_eq!(d.stores, ["A".to_string()], "the edited page joined the store set");
+        assert!(actions::props(A::Undo, &app.ctx()).enabled);
+        app.document_timers(&ctx, 1e9);
+        let deleted = lines(&file);
+        assert!(deleted < before, "{deleted} of {before}");
+        let stored = crate::lines::File::read(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(stored.authors().any(|a| a.uuid == app.author));
+        assert!(stored.blocks.iter().any(|b| b.tag == crate::lines::tag::TOMBSTONE_ITEM));
+        app.run(&ctx, A::Undo);
+        assert!(actions::props(A::Redo, &app.ctx()).enabled);
+        app.document_timers(&ctx, 2e9);
+        assert_eq!(lines(&file), before);
+        app.run(&ctx, A::Redo);
+        app.document_timers(&ctx, 3e9);
+        assert_eq!(lines(&file), deleted);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A notebook with one page, the rmscene fixture with strokes, for the selection tests.
+    fn stroke_notebook(tag: &str, d: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rmclient-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{d}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{d}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Color_and_tool_v3.14.4.rm"), dir.join(d).join("A.rm")).unwrap();
+        dir
+    }
+
+    /// The selection tool's mouse path through frames: a rubber band selects, a drag on the box
+    /// moves it as a pending edit, a click outside commits it and the page is stored with the
+    /// strokes moved (new IDs, move IDs pointing at the originals).
+    #[test]
+    fn selection_mouse_through_frames() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e2";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = stroke_notebook("selframes", D);
+        let file = dir.join(D).join("A.rm");
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        let t = std::cell::Cell::new(0.0);
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            t.set(t.get() + 0.05);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))), time: Some(t.get()), events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        let press = |p: Pos2, down: bool| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() };
+        let drag = |app: &mut App, a: Pos2, b: Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(a)]);
+            frame(app, vec![press(a, true)]);
+            for k in 1..=5 {
+                frame(app, vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 5.0))]);
+            }
+            frame(app, vec![press(b, false)]);
+            frame(app, vec![]);
+        };
+        frame(&mut app, vec![]);
+        app.document.as_mut().unwrap().selection_mode = true;
+        frame(&mut app, vec![]);
+        let v = app.document.as_ref().unwrap().view().expect("a frame ran");
+        // A rubber band over the whole viewport selects the page's strokes.
+        drag(&mut app, v.rect.min + Vec2::new(5.0, 5.0), v.rect.max - Vec2::new(5.0, 5.0));
+        let h = app.document.as_ref().unwrap().tool.handler.clone().expect("selected");
+        assert!(!h.sel.is_empty());
+        assert_eq!(h.pending, selection::IDENTITY);
+        // A drag on the box moves it 40 px right (in scene units at this zoom).
+        let centre = v.to_view((h.rect.0 + h.rect.2 / 2.0, h.rect.1 + h.rect.3 / 2.0));
+        drag(&mut app, centre, centre + Vec2::new(40.0, 0.0));
+        let h2 = app.document.as_ref().unwrap().tool.handler.clone().expect("still selected");
+        assert!((h2.pending[4] - 40.0 / v.scale).abs() < 1e-6 && h2.pending[5].abs() < 1e-6, "{:?}", h2.pending);
+        assert!(app.document.as_ref().unwrap().stores.is_empty(), "nothing written before the commit");
+        // A click outside the box ends the selection and commits the move.
+        let outside = v.rect.min + Vec2::new(3.0, 3.0);
+        assert!(!h2.rect.0.is_nan());
+        frame(&mut app, vec![egui::Event::PointerMoved(outside)]);
+        frame(&mut app, vec![press(outside, true)]);
+        frame(&mut app, vec![press(outside, false)]);
+        frame(&mut app, vec![]);
+        let d = app.document.as_ref().unwrap();
+        assert!(d.tool.handler.is_none());
+        assert_eq!(d.stores, ["A".to_string()]);
+        app.document_timers(&ctx, 1e9);
+        let f = crate::lines::File::read(&std::fs::read(&file).unwrap()).unwrap();
+        let moved: Vec<_> = f
+            .items()
+            .filter_map(|(_, i)| match i.value.as_ref().map(|v| &v.v) {
+                Some(crate::lines::ItemValue::Line(l)) if i.id.is_some_and(|id| id.author != 0 && f.authors().any(|a| a.uuid == app.author && a.index == id.author)) => Some(l.move_id),
+                _ => None,
+            })
+            .collect();
+        assert!(!moved.is_empty() && moved.iter().all(|m| m.is_some()), "the moved copies are ours, each with a move ID");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// onUndoAvailableChanged: after a page conversion opens the new page, its first undoable
+    /// edit hides the finished hwcFullPage.
+    #[test]
+    fn an_edit_on_the_converted_page_hides_the_finished_bar() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e3";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = stroke_notebook("selhwc", D);
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        let frame = |app: &mut App| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))), ..Default::default() };
+            ctx.run_ui(input, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        frame(&mut app);
+        // Copy the page's strokes for a paste later.
+        let d = app.document.as_mut().unwrap();
+        d.selection_mode = true;
+        d.add_selection_rect((-100_000, -100_000, 200_000, 200_000), false);
+        app.run(&ctx, A::Copy);
+        assert!(!app.scene_clip.is_empty());
+        app.document.as_mut().unwrap().end_item_selection();
+        app.start_convert(0.0, vec![0]);
+        let out = crate::hwc::job::Outcome { status: crate::hwc::job::Status::Done, error: crate::hwc::job::ConvertError::NoError, pages: Default::default() };
+        app.converted(&ctx, out);
+        assert_eq!(app.document.as_ref().unwrap().current, 1, "the converted page opened");
+        assert!(app.hwc_bar.as_ref().is_some_and(|b| b.undo_cleared));
+        frame(&mut app);
+        assert!(app.hwc_bar.is_some(), "viewing the page keeps the bar");
+        app.run(&ctx, A::Paste);
+        assert!(app.document.as_ref().unwrap().undo_available());
+        assert!(app.hwc_bar.is_none(), "the edit hid it");
         std::fs::remove_dir_all(&dir).ok();
     }
 

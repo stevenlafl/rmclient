@@ -25,6 +25,14 @@ pub enum Filter {
 pub struct DocCtx {
     pub scale_factor: f64,
     pub note_page: bool,
+    /// DocumentView.selectionMode and selectionHandler.visible.
+    pub selection_mode: bool,
+    pub selection_visible: bool,
+    /// sceneController.undoAvailable / redoAvailable.
+    pub undo_available: bool,
+    pub redo_available: bool,
+    /// Clipboard.hasItems.
+    pub clipboard_items: bool,
 }
 
 /// What the action conditions read. Field names follow ActionManager.qml.
@@ -287,6 +295,20 @@ pub fn props(a: A, c: &Ctx) -> Props {
 
 fn props_default(a: A, c: &Ctx) -> Props {
     use A::*;
+    // DocumentViewport.handleAction (DocumentViewport.qml 478-535, 644-670) while the document
+    // view shows. Text selection, PDF text selection and text paste are not built.
+    if c.viewing && let Some(d) = c.doc {
+        match a {
+            Copy => return p("Copy", true, d.selection_visible),
+            Cut => return p("Cut", true, d.selection_visible),
+            Paste => return p("Paste", true, c.can_edit_documents && d.clipboard_items),
+            Undo => return p("Undo", true, d.undo_available),
+            Redo => return p("Redo", true, d.redo_available),
+            DeleteSelection => return p("Delete", true, d.selection_mode && d.selection_visible),
+            ConvertSelectionToText => return p("Convert to text", true, d.selection_mode && d.selection_visible),
+            _ => {}
+        }
+    }
     match a {
         Tag => p("Tag", true, c.can_tag()),
         OpenWindow => p("Open in a new window", true, c.can_open()),
@@ -453,6 +475,16 @@ pub fn shortcut_text(a: A, c: &Ctx) -> String {
 /// key one fixed action, letting only visible actions take shortcuts, because a key that works
 /// on every other press looks broken.
 pub fn match_shortcut(input: &eframe::egui::InputState, c: &Ctx) -> Option<A> {
+    // The selection handler's Delete Shortcut (SceneSelectionHandler.qml 59-75, document.md
+    // 3.9) is the fixed action for Del while a selection shows.
+    if c.viewing
+        && !c.modal
+        && c.doc.is_some_and(|d| d.selection_visible)
+        && input.modifiers.matches_logically(Modifiers::NONE)
+        && input.key_pressed(Key::Delete)
+    {
+        return Some(A::DeleteSelection);
+    }
     let mut hit = None;
     for &a in WITH_SHORTCUTS {
         let pr = props(a, c);
@@ -479,7 +511,7 @@ mod tests {
     #[test]
     fn page_overview_handles_its_actions() {
         use super::*;
-        let doc = Some(DocCtx { scale_factor: 1.0, note_page: true });
+        let doc = Some(DocCtx { scale_factor: 1.0, note_page: true, ..Default::default() });
         let overview = super::super::overview::Enabled { on: true, add: true, ..Default::default() };
         let mut c = Ctx { active: true, logged_in: true, can_edit_documents: true, document_visible: true, page_overview: true, doc, overview, ..Ctx::default() };
         for a in [A::Export, A::SelectAll, A::ZoomIn, A::ZoomOut, A::ZoomReset, A::CreateNew] {
@@ -558,13 +590,39 @@ mod tests {
         assert!(props(A::CreateNew, &c).enabled && props(A::CreateQuicksheet, &c).enabled);
     }
 
+    /// DocumentViewport.handleAction's selection and undo cases (DocumentViewport.qml 478-535,
+    /// 644-670).
+    #[test]
+    fn the_document_view_enables_edit_actions_from_its_selection_and_stack() {
+        let mut c = library();
+        c.document_visible = true;
+        c.viewing = true;
+        c.can_edit_documents = true;
+        let mut d = DocCtx { scale_factor: 1.0, note_page: true, ..Default::default() };
+        c.doc = Some(d);
+        for a in [A::Undo, A::Redo, A::Copy, A::Cut, A::Paste, A::DeleteSelection, A::ConvertSelectionToText] {
+            assert!(!props(a, &c).enabled, "{a:?}");
+        }
+        d.selection_mode = true;
+        d.selection_visible = true;
+        d.undo_available = true;
+        d.clipboard_items = true;
+        c.doc = Some(d);
+        for a in [A::Undo, A::Copy, A::Cut, A::Paste, A::DeleteSelection, A::ConvertSelectionToText] {
+            assert!(props(a, &c).enabled, "{a:?}");
+        }
+        assert!(!props(A::Redo, &c).enabled);
+        c.can_edit_documents = false;
+        assert!(!props(A::Paste, &c).enabled);
+    }
+
     /// While the document view shows, the viewport answers createNewAction: Add page, on
     /// canEditDocuments alone (DocumentViewport.qml:609-624), so Ctrl+N and the menu add a page.
     #[test]
     fn the_document_view_turns_create_new_into_add_page() {
         let mut c = library();
         c.document_visible = true;
-        c.doc = Some(DocCtx { scale_factor: 1.0, note_page: true });
+        c.doc = Some(DocCtx { scale_factor: 1.0, note_page: true, ..Default::default() });
         let a = props(A::CreateNew, &c);
         assert_eq!(a.text, "Add page");
         assert!(a.visible && !a.enabled, "off without clientEdit");

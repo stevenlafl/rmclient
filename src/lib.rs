@@ -25,6 +25,8 @@ pub mod rfb;
 pub mod store;
 pub mod scene;
 pub mod search;
+pub mod sceneedit;
+pub mod undo;
 pub mod sync;
 pub mod text;
 pub mod textedit;
