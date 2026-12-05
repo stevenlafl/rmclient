@@ -139,13 +139,20 @@ async fn a_placed_and_moved_image_syncs_intact_to_a_second_desktop() {
     let mut stack: Stack<PageScene> = Stack::new();
     let (action, sel) = scene.place_image(layer, &stored, (200.0, 300.0)).unwrap();
     stack.push(Box::new(action), &mut scene);
+    // A sync while the page is still held (before the store set flushes): the marker holds
+    // the document back, and the new picture stays as it is.
+    let res = format!("{doc}/{pid}/{}", stored.name);
+    a.run(&user).await.unwrap();
+    assert!(a.library.join(&res).is_file(), "the picture survives a sync before the store");
+    for m in [".deleted", ".tombstone"] {
+        assert!(!a.library.join(format!("{res}{m}")).exists(), "no {m} beside it");
+    }
     rmclient::pageedit::store_lines(&lib, doc, &[(pid.into(), scene.write())]).unwrap();
     assert!(!a.library.join(format!("{doc}/{pid}.staleresources")).exists(), "the store clears the marker");
     let o = a.run(&user).await.unwrap();
     assert!(o.files_uploaded >= 2 && o.hash_mismatches.is_empty(), "{o:?}");
     let o = b.run(&user).await.unwrap();
     assert!(o.conflicts.is_empty(), "{o:?}");
-    let res = format!("{doc}/{pid}/{}", stored.name);
     assert_eq!(std::fs::read(b.library.join(&res)).unwrap(), std::fs::read(a.library.join(&res)).unwrap(), "the picture arrives byte for byte");
     assert_eq!(table(&b.library, &rm), vec![(stored.key, stored.name.clone())]);
     let got = live_images(&b.library, &rm);

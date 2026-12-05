@@ -1482,7 +1482,8 @@ impl DocumentView {
                     (x + off + f64::from(pic.w) / 2.0, y + off + f64::from(pic.h) / 2.0)
                 }
             };
-            if i == 0 {
+            // Inferred: a first file that does not load leaves the next one as the anchor.
+            if top_left.is_none() {
                 top_left = Some((first.0 - f64::from(pic.w) / 2.0, first.1 - f64::from(pic.h) / 2.0));
             }
             if self.place_picture(&pic, pos) {

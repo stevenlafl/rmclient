@@ -4413,6 +4413,95 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Images through the shell: a dropped PNG is placed and selected, the page stored with its
+    /// resource and the stale marker cleared; a click selects it in selection mode (not on its
+    /// clear part) and, outside selection mode, turns selection mode on; Copy and Paste store the
+    /// picture again under a new key; a clipboard picture is placed at the view's centre.
+    #[test]
+    fn images_are_dropped_selected_and_pasted() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e4";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = stroke_notebook("selimages", D);
+        let res = dir.join(D).join("A");
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        let t = std::cell::Cell::new(0.0);
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            t.set(t.get() + 0.05);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))), time: Some(t.get()), events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        let press = |p: Pos2, down: bool| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() };
+        let click = |app: &mut App, p: Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(p)]);
+            frame(app, vec![press(p, true)]);
+            frame(app, vec![press(p, false)]);
+            frame(app, vec![]);
+        };
+        frame(&mut app, vec![]);
+        let v = app.document.as_ref().unwrap().view().expect("a frame ran");
+        // 200 x 100, the right half clear: stored as PNG.
+        let png = dir.join("drop.PNG");
+        let rgba: Vec<u8> = (0..200 * 100).flat_map(|i| [200, 40, 40, if i % 200 < 100 { 255 } else { 0 }]).collect();
+        image::save_buffer(&png, &rgba, 200, 100, image::ExtendedColorType::Rgba8).unwrap();
+        let at = v.rect.center();
+        let d = app.document.as_mut().unwrap();
+        assert!(!d.accepts_drop(&[dir.join("a.pdf")], true) && !d.accepts_drop(std::slice::from_ref(&png), false));
+        assert_eq!(d.drop_files(std::slice::from_ref(&png), at, true), 1);
+        assert!(d.selection_mode && d.selection_visible());
+        let h = d.tool.handler.clone().unwrap();
+        assert!(!h.contains_stroke, "Convert to text is hidden for images only");
+        assert!(!d.accepts_drop(std::slice::from_ref(&png), true), "no drop over an item selection");
+        frame(&mut app, vec![]);
+        assert!(!app.document.as_ref().unwrap().tool.boxes.is_empty(), "the item's box shows");
+        app.document.as_mut().unwrap().end_item_selection();
+        app.document_timers(&ctx, 1e9);
+        let table = |app: &App| {
+            let f = crate::lines::File::read(&std::fs::read(dir.join(D).join("A.rm")).unwrap()).unwrap();
+            let _ = app;
+            f.blocks.iter().find_map(|b| match &b.body {
+                crate::lines::BlockBody::Raw(t) if b.tag == crate::lines::tag::SCENE_IMAGES_TABLE => crate::lines::images_table(t).ok(),
+                _ => None,
+            })
+        };
+        let t1 = table(&app).expect("the page has a table");
+        assert_eq!(t1.len(), 1);
+        assert!(t1[0].1.ends_with(".png") && res.join(&t1[0].1).is_file());
+        assert!(!dir.join(D).join("A.staleresources").exists(), "the store cleared the marker");
+        // Selection mode: a click on the opaque half selects it, on the clear half nothing.
+        let scale = v.scale as f32;
+        click(&mut app, at + Vec2::new(40.0 * scale, 0.0));
+        assert!(app.document.as_ref().unwrap().tool.handler.is_none(), "clear pixels are not hit");
+        click(&mut app, at - Vec2::new(40.0 * scale, 0.0));
+        assert!(app.document.as_ref().unwrap().selection_visible(), "the opaque half selects");
+        // Outside selection mode a single click on it turns selection mode on.
+        app.document.as_mut().unwrap().set_selection_mode(false);
+        click(&mut app, at - Vec2::new(40.0 * scale, 0.0));
+        let d = app.document.as_ref().unwrap();
+        assert!(d.selection_mode && d.selection_visible());
+        // Copy, Paste: a second item under a new key and file.
+        app.run(&ctx, A::Copy);
+        frame(&mut app, vec![egui::Event::PointerMoved(at + Vec2::new(0.0, 150.0))]);
+        app.run(&ctx, A::Paste);
+        app.document.as_mut().unwrap().end_item_selection();
+        app.document_timers(&ctx, 2e9);
+        let t2 = table(&app).unwrap();
+        assert_eq!(t2.len(), 2);
+        assert_ne!(t2[0].0, t2[1].0);
+        assert!(res.join(&t2[1].1).is_file());
+        // A clipboard picture goes in at the view's centre when the pointer is off the page.
+        let pic = crate::images::place::Picture { w: 10, h: 10, rgba: vec![0; 400], alpha: false };
+        let d = app.document.as_mut().unwrap();
+        assert!(d.paste_picture(&pic, None));
+        let h = d.tool.handler.clone().unwrap();
+        let c = v.to_scene(v.rect.center());
+        assert!(((h.rect.0 + h.rect.2 / 2.0) - c.0).abs() < 1e-6 && ((h.rect.1 + h.rect.3 / 2.0) - c.1).abs() < 1e-6, "{:?}", h.rect);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// onUndoAvailableChanged: after a page conversion opens the new page, its first undoable
     /// edit hides the finished hwcFullPage.
     #[test]
