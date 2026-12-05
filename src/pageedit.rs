@@ -651,17 +651,30 @@ fn clean_page(folder: &Path, doc: &str, page: &str) -> bool {
     ok
 }
 
-/// checkResourcesForPage's comparison (FUN_1405b0a10 with FUN_1405b2120 and FUN_1405b11a0):
-/// the page's `<uuid>.<ext>` resources against the names its images table lists. A file the
-/// table does not list gets `<name>.deleted` (setDeletedMarker FUN_14084bed0 through
-/// FUN_140842810), one it lists loses that marker (clearDeletedMarker through FUN_14083e8b0);
-/// nothing is removed or tombstoned here (the worker's exit pass deletes marked files,
-/// formats.md). Inferred: which of the two sorted lists is the files and which the table (a
-/// `.deleted` for a listed name with no file would mean nothing). False when a marker
-/// operation failed.
+/// checkResourcesForPage (FUN_1405b0a10, _global.c:981800-981835): three sorted lists, the
+/// page's `<uuid>.<ext>` files (FUN_1408403c0), the names the scene references (the resource
+/// handler's slot +0x10) and the names with a `.deleted` marker (FUN_140840620). With no
+/// marker and the first two equal it only clears the stale marker (FUN_1405b1310). Otherwise
+/// FUN_1405b2120 gives every file the scene does not reference `<name>.deleted`
+/// (FUN_140842810 -> setDeletedMarker FUN_14084bed0) and FUN_1405b11a0 clears the marker of
+/// every referenced name that has one (FUN_14083e8b0, clearDeletedMarker). Nothing is removed
+/// or tombstoned here (the worker's exit pass deletes marked files, formats.md). Inferred: the
+/// handler's names are the images table's, read here from the bytes just written. False when a
+/// marker operation failed, or when the page or its table does not parse (nothing is marked
+/// then, so an unreadable page never condemns its pictures).
 fn check_resources(folder: &Path, page: &str, written: &[u8]) -> bool {
+    let Ok(file) = crate::lines::File::read(written) else { return false };
+    let table = file.blocks.into_iter().find_map(|b| match b.body {
+        crate::lines::BlockBody::Raw(body) if b.tag == crate::lines::tag::SCENE_IMAGES_TABLE => Some(body),
+        _ => None,
+    });
+    let referenced: Vec<String> = match table.map(|t| crate::lines::images_table(&t)) {
+        None => Vec::new(),
+        Some(Ok(t)) => t.into_iter().map(|(_, n)| n).collect(),
+        Some(Err(_)) => return false,
+    };
     let res = folder.join(page);
-    let mut files: Vec<String> = std::fs::read_dir(&res)
+    let files: Vec<String> = std::fs::read_dir(&res)
         .into_iter()
         .flatten()
         .flatten()
@@ -669,26 +682,14 @@ fn check_resources(folder: &Path, page: &str, written: &[u8]) -> bool {
         .filter_map(|f| f.file_name().to_str().map(str::to_owned))
         .filter(|n| n.rfind('.') == Some(36) && crate::content::parse_uuid(&n[..36]).is_some())
         .collect();
-    files.sort();
-    let listed: Vec<String> = crate::lines::File::read(written)
-        .ok()
-        .and_then(|f| {
-            f.blocks.into_iter().find_map(|b| match b.body {
-                crate::lines::BlockBody::Raw(body) if b.tag == crate::lines::tag::SCENE_IMAGES_TABLE => Some(body),
-                _ => None,
-            })
-        })
-        .and_then(|body| crate::lines::images_table(&body).ok())
-        .map(|t| t.into_iter().map(|(_, n)| n).collect())
-        .unwrap_or_default();
     let mut ok = true;
-    for f in &files {
+    for f in files.iter().filter(|f| !referenced.contains(f)) {
         let marker = res.join(format!("{f}.deleted"));
-        if listed.contains(f) {
-            ok &= !marker.exists() || std::fs::remove_file(&marker).is_ok();
-        } else {
-            ok &= marker.exists() || std::fs::write(&marker, b"").is_ok();
-        }
+        ok &= marker.exists() || std::fs::write(&marker, b"").is_ok();
+    }
+    for r in &referenced {
+        let marker = res.join(format!("{r}.deleted"));
+        ok &= !marker.exists() || std::fs::remove_file(&marker).is_ok();
     }
     ok
 }
