@@ -478,6 +478,7 @@ pub fn match_shortcut(input: &eframe::egui::InputState, c: &Ctx) -> Option<A> {
     // The selection handler's Delete Shortcut (SceneSelectionHandler.qml 59-75, document.md
     // 3.9) is the fixed action for Del while a selection shows.
     if c.viewing
+        && !c.modal
         && c.doc.is_some_and(|d| d.selection_visible)
         && input.modifiers.matches_logically(Modifiers::NONE)
         && input.key_pressed(Key::Delete)

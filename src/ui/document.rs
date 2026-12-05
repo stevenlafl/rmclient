@@ -719,6 +719,12 @@ impl DocumentView {
 
     /// addSelectionRect(rect, InitalSelection or ToggleSelection) on the current layer, then
     /// areaSelected: a valid rect opens the handler, an empty one ends the selection.
+    /// The view mapping as of the last frame.
+    #[cfg(test)]
+    pub(super) fn view(&self) -> Option<super::selection::View> {
+        self.view
+    }
+
     pub(super) fn add_selection_rect(&mut self, rect: (i64, i64, i64, i64), toggle: bool) {
         // A pending edit is committed first, so the toggle sees the moved items.
         self.apply_pending();
@@ -783,15 +789,22 @@ impl DocumentView {
         }
     }
 
-    /// The selection preview: the page drawn with the selected items under the pending edit.
+    /// The selection preview: the page drawn with the selected items under the pending edit,
+    /// and the box set to their bounds (the scene's areaSelected after each preview step,
+    /// FUN_1409b1e40, document.md 3.7).
     fn refresh_preview(&mut self) {
         let Some(h) = self.tool.handler.clone() else { return };
         self.loaded = None;
         self.tex = None;
+        let Some(e) = self.editor.as_ref() else { return };
         if h.pending == super::selection::IDENTITY {
+            if let Some(r) = e.scene.bounds(&h.sel)
+                && let Some(t) = self.tool.handler.as_mut()
+            {
+                t.rect = r;
+            }
             return;
         }
-        let Some(e) = self.editor.as_ref() else { return };
         let mut copy = e.scene.clone();
         let pid = e.page.clone();
         for s in &h.sel {
@@ -802,6 +815,11 @@ impl DocumentView {
                     }
                 }
             }
+        }
+        if let Some(r) = copy.bounds(&h.sel)
+            && let Some(t) = self.tool.handler.as_mut()
+        {
+            t.rect = r;
         }
         let Ok(f) = copy.file() else { return };
         let mut sc = scene::Scene::from_file(&f);

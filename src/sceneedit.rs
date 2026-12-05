@@ -115,7 +115,11 @@ impl PageScene {
         for b in f.blocks {
             match &b.body {
                 BlockBody::Item(i) => {
-                    let Some(p) = i.parent else { continue };
+                    let Some(p) = i.parent else {
+                        // The reader cannot place it either; it is not written back.
+                        log::warn!("item {:?} without a parent dropped", i.id);
+                        continue;
+                    };
                     if !by_parent.contains_key(&p) {
                         parents.push(p);
                     }

@@ -29,6 +29,7 @@ pub const RUBBER_THRESHOLD: f32 = 10.0;
 pub type Affine = [f64; 6];
 pub const IDENTITY: Affine = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
+#[cfg(test)]
 pub fn map(m: &Affine, p: (f64, f64)) -> (f64, f64) {
     (m[0] * p.0 + m[2] * p.1 + m[4], m[1] * p.0 + m[3] * p.1 + m[5])
 }
@@ -71,7 +72,7 @@ enum Drag {
     Outside,
     /// A handle pressed, not yet past the threshold, or dragging: the pending edit when it
     /// started and the press point in scene units.
-    Handle { grip: Grip, press: Pos2, base: Affine, from: (f64, f64), live: bool },
+    Handle { grip: Grip, press: Pos2, base: Affine, rect: RectF, from: (f64, f64), live: bool },
 }
 
 /// What a frame of the handler asks for.
@@ -112,7 +113,9 @@ impl View {
 #[derive(Debug, Clone)]
 pub struct Handler {
     pub sel: Vec<Selected>,
-    /// sceneSelectionRect: areaSelected's rect.
+    /// sceneSelectionRect: areaSelected's rect, which the scene emits again after each preview
+    /// step with the bounds of the transformed items (document.md 3.7), so the box and its
+    /// handles stay axis-aligned.
     pub rect: RectF,
     /// The pending edit.
     pub pending: Affine,
@@ -124,10 +127,10 @@ pub struct Handler {
 }
 
 impl Handler {
-    /// The selection box's corners in scene units, the pending edit applied.
+    /// The selection box's corners in scene units.
     fn corners(&self) -> [(f64, f64); 4] {
         let (x, y, w, h) = self.rect;
-        [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|p| map(&self.pending, p))
+        [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
     }
 
     /// The box in view coordinates, grown to at least minRectSize about its centre
@@ -176,50 +179,47 @@ impl Handler {
     pub fn move_by(&mut self, dx: f64, dy: f64) {
         self.pending = then(&self.pending, &translate(dx, dy));
     }
+}
 
-    /// The new pending edit for a handle dragged to `to` (scene units).
-    fn drag_to(&self, grip: Grip, base: &Affine, from: (f64, f64), to: (f64, f64), v: &View) -> Affine {
-        match grip {
-            Grip::Body => then(base, &translate(to.0 - from.0, to.1 - from.1)),
-            Grip::Corner(i) => {
-                // Scale about the opposite corner, in the box's own frame (the base edit's
-                // axes), mirrored when the handle crosses it.
-                let (x, y, w, h) = self.rect;
-                let local = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
-                let anchor_l = local[(i + 2) % 4];
-                let corner_l = local[i];
-                let Some(inv) = invert(base) else { return *base };
-                let p = map(&inv, to);
-                let (dx0, dy0) = (corner_l.0 - anchor_l.0, corner_l.1 - anchor_l.1);
-                let mut sx = if dx0.abs() > 1e-9 { (p.0 - anchor_l.0) / dx0 } else { 1.0 };
-                let mut sy = if dy0.abs() > 1e-9 { (p.1 - anchor_l.1) / dy0 } else { 1.0 };
-                // minRectSize, in view px.
-                let k = v.scale * base_scale(base);
-                let min = f64::from(MIN_RECT);
-                if (sx * dx0).abs() * k < min {
-                    sx = sx.signum().max(if sx == 0.0 { 1.0 } else { -1.0 }) * min / (dx0.abs() * k).max(1e-9);
-                }
-                if (sy * dy0).abs() * k < min {
-                    sy = sy.signum().max(if sy == 0.0 { 1.0 } else { -1.0 }) * min / (dy0.abs() * k).max(1e-9);
-                }
-                then(&about(anchor_l, [sx, 0.0, 0.0, sy, 0.0, 0.0]), base)
+/// The pending edit for a handle dragged from `from` to `to` (scene units), `rect` being the
+/// box and `base` the pending edit when the drag started. Each case appends to the pending
+/// edit in scene space (pending *= ..., document.md 3.7).
+/// - Body: moveSelectedItems(dx, dy).
+/// - Corner (SelectionHandle.qml calculateScale and onReleased): one factor, |opposite corner
+///   to pointer| / |opposite corner to handle|, on both axes, negative on an axis where the
+///   pointer crossed the opposite corner, snapped to exactly +-1 when mirrored within 0.1;
+///   scaleSelectedItems about the opposite corner.
+/// - Rotate (SceneSelectionHandler.qml, document.md 3.6): the angle of the pointer about the
+///   box centre, 0 straight up and clockwise positive; rotateSelectedItems about the centre.
+fn drag_to(grip: Grip, rect: RectF, base: &Affine, from: (f64, f64), to: (f64, f64)) -> Affine {
+    let (x, y, w, h) = rect;
+    match grip {
+        Grip::Body => then(base, &translate(to.0 - from.0, to.1 - from.1)),
+        Grip::Corner(i) => {
+            let c = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+            let (p0, p1) = (c[i], c[(i + 2) % 4]);
+            let original = (p0.0 - p1.0).hypot(p0.1 - p1.1);
+            let current = (to.0 - p1.0).hypot(to.1 - p1.1);
+            let scale = if original > 0.0 { current / original } else { 1.0 };
+            let sign = |v: f64| if v < 0.0 { -1.0 } else { 1.0 };
+            let invert_x = sign(p0.0 - p1.0) != sign(to.0 - p1.0);
+            let invert_y = sign(p0.1 - p1.1) != sign(to.1 - p1.1);
+            let (mut sx, mut sy) = (if invert_x { -scale } else { scale }, if invert_y { -scale } else { scale });
+            if (invert_x || invert_y) && (1.0 - scale).abs() < 0.1 {
+                (sx, sy) = (sign(sx), sign(sy));
             }
-            Grip::Rotate => {
-                let (x, y, w, h) = self.rect;
-                let c = map(base, (x + w / 2.0, y + h / 2.0));
-                let a0 = (from.1 - c.1).atan2(from.0 - c.0);
-                let a1 = (to.1 - c.1).atan2(to.0 - c.0);
-                let (s, co) = (a1 - a0).sin_cos();
-                then(base, &about(c, [co, s, -s, co, 0.0, 0.0]))
-            }
+            then(base, &about(p1, [sx, 0.0, 0.0, sy, 0.0, 0.0]))
+        }
+        Grip::Rotate => {
+            let c = (x + w / 2.0, y + h / 2.0);
+            let deg = (to.0 - c.0).atan2(c.1 - to.1).to_degrees();
+            let (s, co) = deg.to_radians().sin_cos();
+            then(base, &about(c, [co, s, -s, co, 0.0, 0.0]))
         }
     }
 }
 
-fn base_scale(m: &Affine) -> f64 {
-    (m[0] * m[3] - m[1] * m[2]).abs().sqrt().max(1e-9)
-}
-
+#[cfg(test)]
 pub fn invert(m: &Affine) -> Option<Affine> {
     let det = m[0] * m[3] - m[1] * m[2];
     if det.abs() < 1e-12 {
@@ -266,19 +266,19 @@ impl Tool {
             let p = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).unwrap_or_default();
             let grip = self.handler.as_ref().filter(|_| !reselecting).and_then(|h| h.grip_at(v, p));
             self.drag = Some(match (grip, &self.handler) {
-                (Some(grip), Some(h)) => Drag::Handle { grip, press: p, base: h.pending, from: v.to_scene(p), live: false },
+                (Some(grip), Some(h)) => Drag::Handle { grip, press: p, base: h.pending, rect: h.rect, from: v.to_scene(p), live: false },
                 (None, Some(_)) if !reselecting => Drag::Outside,
                 _ => Drag::Rubber { start: p },
             });
         }
         let pointer = ui.input(|i| i.pointer.interact_pos());
         if let (Some(p), Some(drag)) = (pointer, self.drag.as_mut()) {
-            if let Drag::Handle { grip, press, base, from, live } = drag {
+            if let Drag::Handle { grip, press, base, rect, from, live } = drag {
                 if !*live && (p - *press).length() > DRAG_THRESHOLD {
                     *live = true;
                 }
                 if *live && let Some(h) = self.handler.as_mut() {
-                    let m = h.drag_to(*grip, base, *from, v.to_scene(p), v);
+                    let m = drag_to(*grip, *rect, base, *from, v.to_scene(p));
                     if m != h.pending {
                         h.pending = m;
                         out.push(Out::Pending);
@@ -411,38 +411,33 @@ mod tests {
         assert!(close(map(&i, map(&m, (3.0, -4.0))), (3.0, -4.0)));
     }
 
-    fn handler() -> (Handler, View) {
-        let h = Handler {
-            sel: vec![],
-            rect: (0.0, 0.0, 100.0, 50.0),
-            pending: IDENTITY,
-            from_paste: false,
-            contains_stroke: true,
-        };
-        let v = View { rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0)), center: (50.0, 25.0), scale: 1.0 };
-        (h, v)
-    }
+    const BOX: RectF = (0.0, 0.0, 100.0, 50.0);
 
     #[test]
-    fn a_corner_scales_about_the_opposite_one_and_mirrors() {
-        let (h, v) = handler();
-        // Bottom right dragged from (100, 50) to (200, 100): x2 about the top left.
-        let m = h.drag_to(Grip::Corner(2), &IDENTITY, (100.0, 50.0), (200.0, 100.0), &v);
+    fn a_corner_scales_by_one_factor_about_the_opposite_one_and_mirrors() {
+        // Bottom right dragged to (200, 100): x2 about the top left.
+        let m = drag_to(Grip::Corner(2), BOX, &IDENTITY, (100.0, 50.0), (200.0, 100.0));
         assert!(close(map(&m, (0.0, 0.0)), (0.0, 0.0)));
         assert!(close(map(&m, (100.0, 50.0)), (200.0, 100.0)));
-        // Past the anchor: mirrored.
-        let m = h.drag_to(Grip::Corner(2), &IDENTITY, (100.0, 50.0), (-100.0, 50.0), &v);
+        // Not proportional: one factor, |(0,0)-(200,60)| / |(0,0)-(100,50)|, on both axes.
+        let m = drag_to(Grip::Corner(2), BOX, &IDENTITY, (100.0, 50.0), (200.0, 60.0));
+        let k = 200f64.hypot(60.0) / 100f64.hypot(50.0);
+        assert!(close(map(&m, (100.0, 50.0)), (100.0 * k, 50.0 * k)));
+        // Past the anchor on x: mirrored on x only, and snapped to -1 near the original size.
+        let m = drag_to(Grip::Corner(2), BOX, &IDENTITY, (100.0, 50.0), (-100.0, 52.0));
         assert!(close(map(&m, (100.0, 50.0)), (-100.0, 50.0)));
     }
 
     #[test]
-    fn rotation_turns_about_the_centre_and_body_moves() {
-        let (h, v) = handler();
-        // From straight above the centre (50, 25) to its right: a quarter turn clockwise.
-        let m = h.drag_to(Grip::Rotate, &IDENTITY, (50.0, -100.0), (175.0, 25.0), &v);
+    fn rotation_follows_the_pointer_angle_and_body_moves() {
+        // Pointer straight right of the centre (50, 25): 90 degrees clockwise.
+        let m = drag_to(Grip::Rotate, BOX, &IDENTITY, (50.0, -100.0), (175.0, 25.0));
         assert!(close(map(&m, (50.0, 25.0)), (50.0, 25.0)));
         assert!(close(map(&m, (50.0, 0.0)), (75.0, 25.0)));
-        let m = h.drag_to(Grip::Body, &IDENTITY, (10.0, 10.0), (15.0, 30.0), &v);
+        let m = drag_to(Grip::Body, BOX, &IDENTITY, (10.0, 10.0), (15.0, 30.0));
         assert!(close(map(&m, (0.0, 0.0)), (5.0, 20.0)));
+        // Appended after an earlier edit, in scene space.
+        let m = drag_to(Grip::Body, BOX, &translate(1.0, 0.0), (0.0, 0.0), (0.0, 2.0));
+        assert!(close(map(&m, (0.0, 0.0)), (1.0, 2.0)));
     }
 }

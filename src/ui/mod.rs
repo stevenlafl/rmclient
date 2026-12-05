@@ -2265,6 +2265,10 @@ impl App {
             if let Some(bar) = self.hwc_bar.as_mut() {
                 bar.finish(hwc::State::Done(new_page), now);
                 bar.new_page = opened.then_some(new_page);
+                // The job clears the new page's stack after its pushes (FUN_14018e910), the
+                // undoAvailable false edge that sets doneAndUndoStackCleared; the new page has
+                // no history in rmclient, so the flag is set here.
+                bar.undo_cleared = opened;
             }
         } else {
             self.hwc_bar = None;
@@ -3833,6 +3837,123 @@ mod tests {
         app.run(&ctx, A::Redo);
         app.document_timers(&ctx, 3e9);
         assert_eq!(lines(&file), deleted);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A notebook with one page, the rmscene fixture with strokes, for the selection tests.
+    fn stroke_notebook(tag: &str, d: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rmclient-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{d}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{d}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Color_and_tool_v3.14.4.rm"), dir.join(d).join("A.rm")).unwrap();
+        dir
+    }
+
+    /// The selection tool's mouse path through frames: a rubber band selects, a drag on the box
+    /// moves it as a pending edit, a click outside commits it and the page is stored with the
+    /// strokes moved (new IDs, move IDs pointing at the originals).
+    #[test]
+    fn selection_mouse_through_frames() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e2";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = stroke_notebook("selframes", D);
+        let file = dir.join(D).join("A.rm");
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        let t = std::cell::Cell::new(0.0);
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            t.set(t.get() + 0.05);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))), time: Some(t.get()), events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        let press = |p: Pos2, down: bool| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() };
+        let drag = |app: &mut App, a: Pos2, b: Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(a)]);
+            frame(app, vec![press(a, true)]);
+            for k in 1..=5 {
+                frame(app, vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 5.0))]);
+            }
+            frame(app, vec![press(b, false)]);
+            frame(app, vec![]);
+        };
+        frame(&mut app, vec![]);
+        app.document.as_mut().unwrap().selection_mode = true;
+        frame(&mut app, vec![]);
+        let v = app.document.as_ref().unwrap().view().expect("a frame ran");
+        // A rubber band over the whole viewport selects the page's strokes.
+        drag(&mut app, v.rect.min + Vec2::new(5.0, 5.0), v.rect.max - Vec2::new(5.0, 5.0));
+        let h = app.document.as_ref().unwrap().tool.handler.clone().expect("selected");
+        assert!(!h.sel.is_empty());
+        assert_eq!(h.pending, selection::IDENTITY);
+        // A drag on the box moves it 40 px right (in scene units at this zoom).
+        let centre = v.to_view((h.rect.0 + h.rect.2 / 2.0, h.rect.1 + h.rect.3 / 2.0));
+        drag(&mut app, centre, centre + Vec2::new(40.0, 0.0));
+        let h2 = app.document.as_ref().unwrap().tool.handler.clone().expect("still selected");
+        assert!((h2.pending[4] - 40.0 / v.scale).abs() < 1e-6 && h2.pending[5].abs() < 1e-6, "{:?}", h2.pending);
+        assert!(app.document.as_ref().unwrap().stores.is_empty(), "nothing written before the commit");
+        // A click outside the box ends the selection and commits the move.
+        let outside = v.rect.min + Vec2::new(3.0, 3.0);
+        assert!(!h2.rect.0.is_nan());
+        frame(&mut app, vec![egui::Event::PointerMoved(outside)]);
+        frame(&mut app, vec![press(outside, true)]);
+        frame(&mut app, vec![press(outside, false)]);
+        frame(&mut app, vec![]);
+        let d = app.document.as_ref().unwrap();
+        assert!(d.tool.handler.is_none());
+        assert_eq!(d.stores, ["A".to_string()]);
+        app.document_timers(&ctx, 1e9);
+        let f = crate::lines::File::read(&std::fs::read(&file).unwrap()).unwrap();
+        let moved: Vec<_> = f
+            .items()
+            .filter_map(|(_, i)| match i.value.as_ref().map(|v| &v.v) {
+                Some(crate::lines::ItemValue::Line(l)) if i.id.is_some_and(|id| id.author != 0 && f.authors().any(|a| a.uuid == app.author && a.index == id.author)) => Some(l.move_id),
+                _ => None,
+            })
+            .collect();
+        assert!(!moved.is_empty() && moved.iter().all(|m| m.is_some()), "the moved copies are ours, each with a move ID");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// onUndoAvailableChanged: after a page conversion opens the new page, its first undoable
+    /// edit hides the finished hwcFullPage.
+    #[test]
+    fn an_edit_on_the_converted_page_hides_the_finished_bar() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e3";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = stroke_notebook("selhwc", D);
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        let frame = |app: &mut App| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0))), ..Default::default() };
+            ctx.run_ui(input, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        frame(&mut app);
+        // Copy the page's strokes for a paste later.
+        let d = app.document.as_mut().unwrap();
+        d.selection_mode = true;
+        d.add_selection_rect((-100_000, -100_000, 200_000, 200_000), false);
+        app.run(&ctx, A::Copy);
+        assert!(!app.scene_clip.is_empty());
+        app.document.as_mut().unwrap().end_item_selection();
+        app.start_convert(0.0, vec![0]);
+        let out = crate::hwc::job::Outcome { status: crate::hwc::job::Status::Done, error: crate::hwc::job::ConvertError::NoError, pages: Default::default() };
+        app.converted(&ctx, out);
+        assert_eq!(app.document.as_ref().unwrap().current, 1, "the converted page opened");
+        assert!(app.hwc_bar.as_ref().is_some_and(|b| b.undo_cleared));
+        frame(&mut app);
+        assert!(app.hwc_bar.is_some(), "viewing the page keeps the bar");
+        app.run(&ctx, A::Paste);
+        assert!(app.document.as_ref().unwrap().undo_available());
+        assert!(app.hwc_bar.is_none(), "the edit hid it");
         std::fs::remove_dir_all(&dir).ok();
     }
 
