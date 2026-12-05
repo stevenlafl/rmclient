@@ -53,6 +53,8 @@ pub struct Bits {
     /// When the scrollBarTimer was last restarted, and the last bar values it watched.
     bar_timer: f64,
     bar_last: Option<[(f64, f64); 2]>,
+    /// LoadingIndicator: when `running` turned on.
+    loading_since: Option<f64>,
 }
 
 struct Pinch {
@@ -168,6 +170,40 @@ pub fn scrollbars(b: (f64, f64, f64, f64), vis: (f64, f64, f64, f64)) -> [(f64, 
     let nx1 = ((vis.0 + origin) / b.2).max(0.0);
     let nx2 = ((vis.2 + origin) / b.2).min(1.0);
     [(ny1, ny2 - ny1), (nx1, nx2 - nx1)]
+}
+
+/// LoadingIndicator.qml (90 px, 9 px dots 9 apart, a 15 px hop, animationDuration 100): the
+/// dots' y offsets `t` seconds after `running` turned on, or None while still hidden. The
+/// pause timer shows it after 500 ms and fires again 500 ms later to start the hops; each dot
+/// rises 200 ms (starting 100 ms apart), then from 400 ms each falls 200 ms, the timer stops
+/// at 700 ms and the 500 ms pause restarts the cycle: 1200 ms a round.
+pub fn loading_dots(t: f64) -> Option<[f32; 3]> {
+    if t < 0.5 {
+        return None;
+    }
+    let hop = 90.0 / 6.0;
+    let mut y = [0.0f32; 3];
+    if t < 1.0 {
+        return Some(y);
+    }
+    let p = (t - 1.0) % 1.2;
+    for (i, d) in y.iter_mut().enumerate() {
+        let up = 0.1 + 0.1 * i as f64;
+        let down = 0.4 + 0.1 * i as f64;
+        let f = if p < up {
+            0.0
+        } else if p < up + 0.2 {
+            (p - up) / 0.2
+        } else if p < down {
+            1.0
+        } else if p < down + 0.2 {
+            1.0 - (p - down) / 0.2
+        } else {
+            0.0
+        };
+        *d = -(f as f32) * hop;
+    }
+    Some(y)
 }
 
 /// What the link cache is keyed on: the current index and every page id in order, so a page
@@ -402,9 +438,10 @@ impl DocumentView {
         self.center.1 = my + (self.center.1 - my) / k;
     }
 
-    /// The scrollbars, drawn over everything else in the view.
+    /// Scrollbars and the loading indicator, drawn over everything else in the view.
     pub(super) fn bits_overlay(&mut self, ui: &mut egui::Ui, view: Rect, sheet: Rect, now: f64) {
         self.bits_scrollbars(ui, view, sheet, now);
+        self.bits_loading(ui, sheet, now);
     }
 
     /// The vertical (right) and horizontal (bottom) ScrollBars (DocumentView.qml:762-806): size
@@ -504,6 +541,35 @@ impl DocumentView {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
+
+    /// documentViewport.isLoading (DocumentViewport.qml:202-206): no page error, and the page
+    /// not ready, the first tile set awaited, tiles pending outside a gesture, or the
+    /// controller working. rmclient loads and draws a page within the frame, so only a page
+    /// whose draw is still pending counts.
+    pub fn is_loading(&self) -> bool {
+        self.load_error.is_none() && self.tex.is_none() && self.loaded.is_some()
+    }
+
+    /// LoadingIndicator (DocumentView.qml:818-822): centred in the sheet, running while the
+    /// viewport is loading and the page overview hidden.
+    fn bits_loading(&mut self, ui: &mut egui::Ui, sheet: Rect, now: f64) {
+        if !self.is_loading() {
+            self.bits.loading_since = None;
+            return;
+        }
+        let t0 = *self.bits.loading_since.get_or_insert(now);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        let Some(dots) = loading_dots(now - t0) else { return };
+        let p = ui.painter();
+        // A white Rectangle, radius >= half its size, so a circle of 90 px.
+        p.circle_filled(sheet.center(), 45.0, Color32::WHITE);
+        let e = 9.0;
+        for (i, dy) in dots.iter().enumerate() {
+            // A Row of three, spacing one dot: 5 dots wide, centred.
+            let c = Pos2::new(sheet.center().x - 2.0 * e + 2.0 * e * i as f32, sheet.center().y + dy);
+            p.circle_filled(c, e / 2.0, Color32::BLACK);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -597,5 +663,21 @@ mod tests {
         let (p, s) = visual_area(0.5, 0.01, 0.1);
         assert_eq!(s, 0.1);
         assert!((p - 0.5 / 0.99 * 0.9).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_loading_indicator_waits_500_ms_and_hops_in_turn() {
+        assert_eq!(loading_dots(0.4), None);
+        assert_eq!(loading_dots(0.6), Some([0.0; 3]));
+        // 1.0 s: the hops start; at 1.2 s dot 0 is half up, dot 1 just starting.
+        let d = loading_dots(1.2).unwrap();
+        assert!((d[0] + 7.5).abs() < 1e-4 && d[1].abs() < 1e-4 && d[2] == 0.0);
+        // 1.35 s: dot 0 up, holding.
+        assert!((loading_dots(1.35).unwrap()[0] + 15.0).abs() < 1e-4);
+        // 1.75 s: dot 2 still falling (it started at 1.6); 1.85 s all down; the next round
+        // starts at 2.2 s.
+        assert!(loading_dots(1.75).unwrap()[2] < 0.0);
+        assert_eq!(loading_dots(1.85), Some([0.0; 3]));
+        assert!(loading_dots(2.4).unwrap()[0] < 0.0);
     }
 }
