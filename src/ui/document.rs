@@ -279,7 +279,7 @@ impl DocumentView {
     /// held for the next store. The view then follows the page list as DocumentViewport.qml
     /// 330-339 does on Document::pageMapChanged (emitted by the pageMapMerged handler
     /// FUN_14065aff0, docs/traces/document-open.md 6): it stays on the current page's ID, else
-    /// goes to the document's lastOpenedPage; setCurrentPage ignores an index outside the pages
+    /// goes to the document's lastOpenedPage (library::current_page); setCurrentPage ignores an index outside the pages
     /// (677-681), so the index then stays, kept inside the list.
     pub fn sync_updated(&mut self, pages: &[String], now: f64) {
         self.end_item_selection();
@@ -292,9 +292,13 @@ impl DocumentView {
         let target = match id.and_then(|id| self.doc.pages.iter().position(|(q, _)| *q == id)) {
             Some(i) => Some(i),
             None => {
-                let meta: Option<serde_json::Value> =
-                    std::fs::read(self.doc.dir.join(format!("{}.metadata", self.id))).ok().and_then(|b| serde_json::from_slice(&b).ok());
-                usize::try_from(crate::library::metadata_last_opened_page(meta.as_ref().and_then(|m| m.get("lastOpenedPage")))).ok()
+                // Document::lastOpenedPage (FUN_140660ca0): the cPages lastOpened register's
+                // live page, else `.metadata` lastOpenedPage, clamped at 0.
+                let read = |ext: &str| -> serde_json::Value {
+                    std::fs::read(self.doc.dir.join(format!("{}.{ext}", self.id))).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+                };
+                let meta = crate::library::metadata_last_opened_page(read("metadata").get("lastOpenedPage"));
+                usize::try_from(crate::library::current_page(&read("content"), meta)).ok()
             }
         };
         if let Some(n) = target {

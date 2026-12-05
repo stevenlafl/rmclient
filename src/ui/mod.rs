@@ -4674,27 +4674,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rmclient-syncfollow-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(dir.join(D)).unwrap();
-        let content = |pages: serde_json::Value| {
+        let content = |last: &str, pages: serde_json::Value| {
             let c = serde_json::json!({"fileType": "notebook", "formatVersion": 2, "cPages": {
-                "lastOpened": {"timestamp": "1:1", "value": "B"}, "pages": pages}});
+                "lastOpened": {"timestamp": "1:1", "value": last}, "pages": pages}});
             std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
         };
         let page = |id: &str, idx: &str| serde_json::json!({"id": id, "idx": {"timestamp": "1:1", "value": idx}});
-        content(serde_json::json!([page("A", "ba"), page("B", "bb"), page("C", "bc")]));
+        content("B", serde_json::json!([page("A", "ba"), page("B", "bb"), page("C", "bc")]));
         std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
         let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
         app.open_document(&ctx, D, None);
         assert_eq!(app.document.as_ref().unwrap().current, 1);
         // Another device put a page in front: the view stays on B.
-        content(serde_json::json!([page("Z", "aa"), page("A", "ba"), page("B", "bb"), page("C", "bc")]));
+        content("B", serde_json::json!([page("Z", "aa"), page("A", "ba"), page("B", "bb"), page("C", "bc")]));
         app.event(&ctx, Event::LibraryChanged { updated: vec![(D.into(), vec![])] });
         assert_eq!(app.document.as_ref().unwrap().current, 2);
-        // B deleted elsewhere: lastOpenedPage 0.
+        // B deleted elsewhere: Document::lastOpenedPage, the register's page A (index 1), not
+        // `.metadata`'s 0 or the index B had.
         let mut b = page("B", "bb");
         b["deleted"] = serde_json::json!({"timestamp": "1:2", "value": 1});
-        content(serde_json::json!([page("Z", "aa"), page("A", "ba"), b, page("C", "bc")]));
+        content("A", serde_json::json!([page("Z", "aa"), page("A", "ba"), b, page("C", "bc")]));
         app.event(&ctx, Event::LibraryChanged { updated: vec![(D.into(), vec![])] });
-        assert_eq!(app.document.as_ref().unwrap().current, 0);
+        assert_eq!(app.document.as_ref().unwrap().current, 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 

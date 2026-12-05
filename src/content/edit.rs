@@ -375,7 +375,7 @@ impl Edit {
     }
 
     /// recoverUnmappedPages (FUN_140665210, page-edits.md 1.1) over the names of the document
-    /// folder's files, then the FUN_14065e890 call loadAuxiliaryData makes after it on a format 2
+    /// folder's `.rm` files, then the FUN_14065e890 call loadAuxiliaryData makes after it on a format 2
     /// document. A name counts when QUuid reads a non-null UUID at the start of all but its last
     /// three characters (qt_uuid_prefix). A page the PageMap holds as deleted is un-deleted
     /// (FUN_140570d80: the deleted register's counter plus one); for a notebook, an ID that is
@@ -755,8 +755,8 @@ mod tests {
         let u = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
         assert_eq!(qt_uuid_prefix(&format!("{u}.rm")).as_deref(), Some(u));
         assert_eq!(qt_uuid_prefix(&format!("{{{}}}.rm", u.to_uppercase())).as_deref(), Some(u));
-        // Only the start counts: the cut leaves "<uuid>-metadata.j", still a UUID to QUuid.
-        assert_eq!(qt_uuid_prefix(&format!("{u}-metadata.json")).as_deref(), Some(u));
+        // Only the start counts: what follows the UUID before `.rm` is ignored.
+        assert_eq!(qt_uuid_prefix(&format!("{u}-copy.rm")).as_deref(), Some(u));
         assert_eq!(qt_uuid_prefix("12.rm"), None);
         assert_eq!(qt_uuid_prefix(&format!("{}.rm", &u[..35])), None);
         assert_eq!(qt_uuid_prefix("00000000-0000-0000-0000-000000000000.rm"), None);
@@ -775,9 +775,8 @@ mod tests {
         let names: Vec<String> = [
             "aaaaaaaa-0000-4000-8000-000000000001.rm",
             "aaaaaaaa-0000-4000-8000-000000000002.rm",
-            &format!("{n}-metadata.json"),
             &format!("{n}.rm"),
-            "notes.txt",
+            &format!("{n}.rm"),
         ]
         .map(String::from)
         .to_vec();
