@@ -1314,22 +1314,25 @@ impl DocumentView {
         if self.selection_mode {
             self.end_item_selection();
         }
-        let Some(e) = self.editor() else { return };
-        if e.stack.undo(&mut e.scene) {
+        if let Some(e) = self.editor()
+            && e.stack.undo(&mut e.scene)
+        {
             self.stored();
-            self.text_after_undo();
         }
+        self.text_after_undo();
     }
 
     pub fn redo(&mut self) {
-        let Some(e) = self.editor() else { return };
-        if e.stack.redo(&mut e.scene) {
+        if let Some(e) = self.editor()
+            && e.stack.redo(&mut e.scene)
+        {
             self.stored();
-            self.text_after_undo();
         }
+        self.text_after_undo();
     }
 
-    /// In text mode the editor goes back to text mode, with the cursor the undo left.
+    /// In text mode the editor goes back to text mode (editor() took it), with the cursor the
+    /// undo left.
     fn text_after_undo(&mut self) {
         if self.text.active {
             self.text.editing = true;

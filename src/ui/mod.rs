@@ -4630,10 +4630,26 @@ mod tests {
         assert_eq!(text(&app), "ab d");
         app.run(&ctx, A::Undo);
         assert_eq!(text(&app), "ab ");
+        // A selection removed, then both steps undone and redone through each other's IDs.
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        frame(&mut app, vec![key(egui::Key::ArrowLeft, shift)]);
+        frame(&mut app, vec![key(egui::Key::ArrowLeft, shift)]);
+        let t = &app.document.as_ref().unwrap().text;
+        assert_eq!((t.anchor, t.cursor), (3, 1), "the cursor the undo left, then Shift+Left twice");
+        frame(&mut app, vec![key(egui::Key::Backspace, egui::Modifiers::NONE)]);
+        assert_eq!(text(&app), "a");
+        frame(&mut app, vec![key(egui::Key::Z, ctrl)]);
+        assert_eq!(text(&app), "ab ");
+        frame(&mut app, vec![key(egui::Key::Z, ctrl)]);
+        assert_eq!(text(&app), "");
+        frame(&mut app, vec![key(egui::Key::Y, ctrl)]);
+        assert_eq!(text(&app), "ab ");
+        frame(&mut app, vec![key(egui::Key::Y, ctrl)]);
+        assert_eq!(text(&app), "a");
         app.document_timers(&ctx, 1000.0);
         let rm = dir.join(D).join("A.rm");
         let ed = crate::textedit::Editor::open_page(Some(&std::fs::read(&rm).unwrap()), false, &app.author).unwrap();
-        assert_eq!(String::from_utf16_lossy(&ed.units()), "ab ");
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "a");
         std::fs::remove_dir_all(&dir).ok();
     }
 

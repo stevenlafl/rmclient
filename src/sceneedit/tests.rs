@@ -352,3 +352,36 @@ fn paste_pos_keeps_the_box_on_the_page() {
     // No bottom clamp.
     assert_eq!(paste_pos(&items, bounds, (0.0, 5000.0), false).1, 5000.0);
 }
+
+/// The writer text mode now uses (PageScene::write with the lent editor) gives the bytes
+/// textedit's own page writer gives for the same edits: RootText placement, PageStats and the
+/// author table (the tablet stays 1, we join after it).
+#[test]
+fn text_edits_write_the_same_through_the_scene() {
+    let tablet_page = fixture("Bold_Heading_Bullet_Normal.rm");
+    for (bytes, held) in [(crate::pageedit::blank_page(&[5; 16], "Layer 1"), false), (tablet_page, false)] {
+        let edit = |ed: &mut crate::textedit::Editor| {
+            ed.ensure_root();
+            let n = ed.len();
+            ed.insert(n, "\nHi there", (false, false)).unwrap();
+            let n = ed.len();
+            ed.toggle_char_style(n - 5, n, crate::textedit::CharStyle::Bold).unwrap();
+            ed.toggle_char_style(n - 3, n - 1, crate::textedit::CharStyle::Bold).unwrap();
+            let mut r = ed.remove(n - 2, n).unwrap();
+            ed.undo(&mut r);
+        };
+        let mut ed = crate::textedit::Editor::open_page(Some(&bytes), held, &ME).unwrap();
+        edit(&mut ed);
+        let want = ed.write_page().unwrap();
+        let mut s = PageScene::load_held(&bytes, &ME, held).unwrap();
+        let mut t = s.lend_text().unwrap();
+        assert_eq!(t.clock, ed_clock_before(&bytes, held), "one clock on open");
+        edit(&mut t);
+        s.return_text(t);
+        assert_eq!(s.write(), want);
+    }
+}
+
+fn ed_clock_before(bytes: &[u8], held: bool) -> Id {
+    crate::textedit::Editor::open_page(Some(bytes), held, &ME).unwrap().clock
+}

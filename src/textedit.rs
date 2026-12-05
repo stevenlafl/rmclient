@@ -1417,6 +1417,8 @@ pub fn merge(top: &mut Action, next: &Action) -> bool {
             }
             true
         }
+        // A SceneMacroAction's merge is its last action's (FUN_1408f2f90).
+        (Action::Group(v), n) => v.last_mut().is_some_and(|l| merge(l, n)),
         _ => false,
     }
 }
@@ -1566,10 +1568,15 @@ impl Editor {
                 let (nf, nl) = self.take(n);
                 let mut k = 0u64;
                 for p in pieces.iter() {
-                    let at = Id { author: nf.author, counter: nf.counter + k };
-                    self.reinsert(p.first, &p.units, p.code, p.orig.clone(), at);
-                    self.record(p.first, p.units.len() as u64, at);
-                    k += p.units.len() as u64;
+                    let mut o = 0usize;
+                    for (f, l) in self.runs(p.first, p.units.len() as u64) {
+                        let at = Id { author: nf.author, counter: nf.counter + k };
+                        let whole = o == 0 && l as usize == p.units.len();
+                        self.reinsert(f, &p.units[o..o + l as usize], p.code, if whole { p.orig.clone() } else { None }, at);
+                        self.record(f, l, at);
+                        o += l as usize;
+                        k += l;
+                    }
                 }
                 for (id, style) in formats.iter() {
                     let key = self.resolve(*id);
@@ -1606,13 +1613,15 @@ impl Editor {
                 let n = last.counter - first.counter + 1;
                 let (nf, nl) = self.take(n);
                 let mut k = 0u64;
+                // Each run is keyed by the IDs it has now, so a chain through another action's
+                // undo or redo still resolves.
                 for (f, l) in self.runs(*first, n) {
                     let at = Id { author: nf.author, counter: nf.counter + k };
                     let end = ((k + l) as usize).min(units.len());
                     self.reinsert(f, &units[k as usize..end], 0, None, at);
+                    self.record(f, l, at);
                     k += l;
                 }
-                self.record(*first, n, nf);
                 *first = nf;
                 *last = nl;
                 *pos = self.pos_of(nf);
@@ -2094,5 +2103,45 @@ mod tests {
         ed.redo(&mut g);
         assert_eq!(text(&ed), "Notes\nHi");
         round_trips(&ed);
+    }
+
+    /// Two actions through each other's undo and redo (the remap followed in chains): type,
+    /// delete part of it, undo both, redo both, and again.
+    #[test]
+    fn interleaved_undo_and_redo_follow_the_remap() {
+        let mut ed = fresh();
+        let mut ins = ed.insert(0, "a", (false, false)).unwrap();
+        assert!(merge(&mut ins, &ed.insert(1, "b", (false, false)).unwrap()));
+        assert!(merge(&mut ins, &ed.insert(2, "c", (false, false)).unwrap()));
+        let mut rem = ed.remove(1, 2).unwrap();
+        assert_eq!(text(&ed), "ac");
+        for _ in 0..2 {
+            ed.undo(&mut rem);
+            assert_eq!(text(&ed), "abc");
+            round_trips(&ed);
+            ed.undo(&mut ins);
+            assert_eq!(text(&ed), "");
+            round_trips(&ed);
+            ed.redo(&mut ins);
+            assert_eq!(text(&ed), "abc");
+            round_trips(&ed);
+            ed.redo(&mut rem);
+            assert_eq!(text(&ed), "ac");
+            round_trips(&ed);
+        }
+        ed.undo(&mut rem);
+        ed.undo(&mut ins);
+        assert_eq!(text(&ed), "");
+    }
+
+    /// A macro's merge is its last action's: a letter after a paste joins the paste's insert.
+    #[test]
+    fn a_group_merges_through_its_last_action() {
+        let mut ed = fresh();
+        let (acts, end) = ed.paste(0, 0, &[(ParagraphStyle::PARAGRAPH, "Hi".into())]);
+        let mut g = Action::Group(acts);
+        assert!(merge(&mut g, &ed.insert(end, "x", (false, false)).unwrap()));
+        ed.undo(&mut g);
+        assert_eq!(text(&ed), "");
     }
 }

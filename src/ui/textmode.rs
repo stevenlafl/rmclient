@@ -262,7 +262,7 @@ impl TextMode {
             }
             Key::Tab { back } => self.tab(back, &units, now),
             Key::Move { op, keep } => {
-                let to = self.target(op, &units);
+                let to = self.target(op, keep, &units);
                 self.cursor = to;
                 if !keep {
                     self.anchor = to;
@@ -420,11 +420,13 @@ impl TextMode {
     }
 
     /// The cursor position a move operation (SceneTextItem::MoveOperation) goes to.
-    fn target(&self, op: Move, units: &[u16]) -> usize {
+    fn target(&self, op: Move, keep: bool, units: &[u16]) -> usize {
         let len = units.len();
         let c = self.cursor;
         let Some((d, Some(lay))) = self.view.as_ref() else {
             return match op {
+                Move::Left if !keep && self.has_selection() => self.range().0,
+                Move::Right if !keep && self.has_selection() => self.range().1,
                 Move::Left => prev_char(units, c),
                 Move::Right => next_char(units, c),
                 Move::Start => 0,
@@ -433,10 +435,11 @@ impl TextMode {
             };
         };
         match op {
-            // With a selection, Left and Right collapse it (QTextCursor's Left/Right with
-            // MoveAnchor; inferred from Qt's behaviour).
-            Move::Left if self.has_selection() => self.range().0,
-            Move::Right if self.has_selection() => self.range().1,
+            // With a selection, Left and Right with MoveAnchor collapse it (QTextCursor's
+            // Left/Right; inferred from Qt's behaviour); with KeepAnchor (Shift) they extend it
+            // (FUN_140951c10 skips the move only for MoveAnchor, text-mode.md C.2e).
+            Move::Left if !keep && self.has_selection() => self.range().0,
+            Move::Right if !keep && self.has_selection() => self.range().1,
             Move::Left => prev_char(units, c),
             Move::Right => next_char(units, c),
             Move::WordLeft => word_left(units, c),
