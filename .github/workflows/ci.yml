@@ -1,0 +1,107 @@
+name: CI
+
+# Builds rmclient and runs the tests that need nothing outside a clone: the unit and
+# integration tests in client/, qtext's, and the e2e package against ../cloud/bench. The
+# gitignored inputs (input/, extracted/, ghidra/, windows-fonts/, tests/data/samples/) are never
+# here; the tests that read them skip without them. pdfium comes from
+# client/scripts/fetch-pdfium.sh, as on a fresh clone.
+#
+# The e2e job checks out the private stevenlafl/remarkable-cloud next to desktop, as
+# client/e2e/Cargo.toml expects (../../../cloud/bench). That needs the CLOUD_DEPLOY_KEY secret:
+# the private half of a read-only deploy key on remarkable-cloud.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  client:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: client
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install build tools
+      working-directory: .
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake pkg-config libssl-dev libclang-dev
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: client -> target
+
+    - name: Fetch pdfium
+      run: scripts/fetch-pdfium.sh
+
+    - name: Build
+      run: cargo build --locked --bins
+
+    - name: Test
+      run: cargo test --locked --lib --bins --tests
+
+  qtext:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: client/qtext
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: client/qtext -> target
+
+    - name: Test
+      run: cargo test --locked
+
+  e2e:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: desktop/client/e2e
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: desktop
+
+    - uses: actions/checkout@v4
+      with:
+        repository: stevenlafl/remarkable-cloud
+        ssh-key: ${{ secrets.CLOUD_DEPLOY_KEY }}
+        path: cloud
+        submodules: false
+
+    - name: Install build tools
+      working-directory: .
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake pkg-config libssl-dev libclang-dev
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: desktop/client/e2e -> target
+
+    - name: Fetch pdfium
+      run: ../scripts/fetch-pdfium.sh
+
+    # fakecloud.rs skips without FAKECLOUD_URL; cloud/scripts/fakecloud-e2e.sh runs it locally.
+    - name: Test
+      run: cargo test --locked
