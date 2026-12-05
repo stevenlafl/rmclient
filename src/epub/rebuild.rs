@@ -108,18 +108,12 @@ fn anchor_block(doc: &qtext::document::Document, name: &str) -> Option<usize> {
     })
 }
 
-/// The `#fragment` of a TOC href: QUrl's first '#' on. PrettyDecoded would decode some percent
-/// escapes; taken raw here (not checked).
-fn url_fragment(href: &str) -> Option<&str> {
-    href.split_once('#').map(|(_, f)| f)
-}
-
 /// The resource sizes Qt's image handler reads for the images that lack a width or height
 /// (qtext's Document::image_sizes): loadResource(ImageResource) (FUN_140713f70) gives an
 /// `svgcache:n` name its cut-out SVG drawn at FUN_140711990's size, and any other name the
 /// book file at baseUrl.resolved(name).path(FullyDecoded), decoded by QImage. A name that loads
-/// nothing is left out (Qt's 16 x 16 fallback). Err for what is not ported: a `data:` URL
-/// (FUN_140713cc0 not read), an SVG or ICO file as an img.
+/// nothing is left out (Qt's 16 x 16 fallback); a `data` URL loads FUN_140713cc0's bytes. Err
+/// for what is not ported: an ICO file, and an SVG svg::default_size cannot size.
 fn image_sizes(doc: &qtext::document::Document, book: &Book, href: &str, svgs: &[Vec<u8>], page: Page) -> Result<std::collections::HashMap<String, (f64, f64)>, String> {
     let image_box = ((page.width - (page.left + page.right)) as i32, (page.height - (page.top + page.bottom + 15.0)) as i32);
     let mut out = std::collections::HashMap::new();
@@ -141,19 +135,26 @@ fn image_sizes(doc: &qtext::document::Document, book: &Book, href: &str, svgs: &
                     None
                 }
             }
-        } else if name.starts_with("data:") {
-            return Err(format!("img {name:.40}: a data: URL"));
         } else {
-            match book.archive.open(&super::url::resource_path(href, &name)) {
+            // A `data` URL's bytes come from FUN_140713cc0, anything else from the book.
+            let url = Url::parse(&name);
+            let data;
+            let bytes = if url.scheme() == Some("data") {
+                data = super::url::data_url_bytes(&url);
+                Some(&data[..])
+            } else {
+                book.archive.open(&super::url::resource_path(href, &name))
+            };
+            match bytes {
                 None => None,
                 Some(b) => {
-                    let head = b.iter().copied().skip_while(u8::is_ascii_whitespace).take(5).collect::<Vec<u8>>();
-                    if head.starts_with(b"<") || b.starts_with(b"\x1f\x8b") || b.starts_with(&[0, 0, 1, 0]) {
-                        return Err(format!("img {name}: an SVG or ICO file"));
+                    if b.starts_with(&[0, 0, 1, 0]) {
+                        return Err(format!("img {name:.60}: an ICO file"));
                     }
                     // The header's size; a file whose header reads but whose data QImage cannot
-                    // decode would get the fallback instead (not handled).
-                    let s = super::imagesize::qimage_size(b);
+                    // decode would get the fallback instead (not handled). An SVG is the
+                    // renderer's defaultSize.
+                    let s = super::imagesize::qimage_size_checked(b).map_err(|e| format!("img {name:.60}: {e}"))?;
                     (s != super::imagesize::INVALID).then_some(s)
                 }
             }
@@ -169,8 +170,8 @@ fn image_sizes(doc: &qtext::document::Document, book: &Book, href: &str, svgs: &
 /// way QImage::loadFromData reads them, or for `svgcache:n` FUN_140711990's image of the cut-out
 /// SVG `svgs[n - 1]`. Ok(None) when the book has no such file, QImage could not read its header,
 /// or the SVG is missing (Qt draws its file icon then). Err for what the port does not draw yet:
-/// an SVG svg::render does not port, a `data:` URL, an SVG or ICO file,
-/// and an image whose header reads but that the image crate cannot decode.
+/// an SVG svg::render does not port, an SVG or ICO file (a `data` URL's bytes come from
+/// FUN_140713cc0), and an image whose header reads but that the image crate cannot decode.
 pub fn chapter_image(book: &Book, href: &str, name: &str, svgs: &[Vec<u8>]) -> Result<Option<image::RgbaImage>> {
     if let Some(key) = name.strip_prefix("svgcache:") {
         let Some(svg) = key.parse::<usize>().ok().filter(|n| n.to_string() == key && *n >= 1).and_then(|n| svgs.get(n - 1)) else { return Ok(None) };
@@ -179,13 +180,18 @@ pub fn chapter_image(book: &Book, href: &str, name: &str, svgs: &[Vec<u8>]) -> R
         let (w, h) = super::svg::image_size(svg, image_box).map_err(|e| anyhow!("img {name}: {e}"))?;
         return super::svg::render(svg, (w, h)).map(Some).map_err(|e| anyhow!("img {name}: not drawn yet: {e}"));
     }
-    if name.starts_with("data:") {
-        return Err(anyhow!("img {name:.40}: not drawn yet"));
-    }
-    let Some(b) = book.archive.open(&super::url::resource_path(href, name)) else { return Ok(None) };
+    let url = Url::parse(name);
+    let data;
+    let b = if url.scheme() == Some("data") {
+        data = super::url::data_url_bytes(&url);
+        &data[..]
+    } else {
+        let Some(b) = book.archive.open(&super::url::resource_path(href, name)) else { return Ok(None) };
+        b
+    };
     let head = b.iter().copied().skip_while(u8::is_ascii_whitespace).take(5).collect::<Vec<u8>>();
     if head.starts_with(b"<") || b.starts_with(b"\x1f\x8b") || b.starts_with(&[0, 0, 1, 0]) {
-        return Err(anyhow!("img {name}: an SVG or ICO file"));
+        return Err(anyhow!("img {name:.60}: an SVG or ICO file, not drawn yet"));
     }
     if super::imagesize::qimage_size(b) == super::imagesize::INVALID {
         return Ok(None);
@@ -272,7 +278,8 @@ fn lay_out(book: &Book, base_db: &dyn Fn() -> std::io::Result<FontDb>, book_css:
             if Url::parse(th).path_fully_decoded() != href {
                 continue;
             }
-            let p = match url_fragment(th) {
+            // QUrl(tocHref).fragment(QUrl::PrettyDecoded) (epub-svg-toc.md 2).
+            let p = match Url::parse(th).fragment() {
                 Some(name) => match anchor_block(&doc, name) {
                     Some(b) => first_page + (layout.blocks[b].rect.1 / page.height).floor() as i32,
                     None => index.toc.last().map_or(first_page, |e| e.page),

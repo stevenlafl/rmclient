@@ -123,7 +123,14 @@ fn image(r: &XmlStreamReader, w: &mut XmlStreamWriter, href: &str, records: &[Re
     let m = matcher::image_match(records, book.stylesheets);
     let (width, height) = (attr(&attrs, "width"), attr(&attrs, "height"));
     let resource = &mut *book.resource;
-    let intrinsic = || resource(&resource_path(href, &src)).map_or(super::imagesize::INVALID, |b| super::imagesize::qimage_size(&b));
+    // loadResource(ImageResource): a `data` URL's bytes from FUN_140713cc0, else the book file.
+    let intrinsic = || {
+        let url = super::url::Url::parse(&src);
+        if url.scheme() == Some("data") {
+            return super::imagesize::qimage_size(&super::url::data_url_bytes(&url));
+        }
+        resource(&resource_path(href, &src)).map_or(super::imagesize::INVALID, |b| super::imagesize::qimage_size(&b))
+    };
     let Some((wv, hv)) = matcher::image_size(&src, width.as_deref(), height.as_deref(), intrinsic, &m, book.page) else {
         return false;
     };

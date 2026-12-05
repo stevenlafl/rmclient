@@ -13,18 +13,50 @@
 //! Only their fatal errors are ported; warnings and benign errors (the defaults when reading)
 //! never stop a header.
 //!
-//! Not built: SVG (qsvg's Size is QSvgRenderer::defaultSize, which needs an SVG renderer); its
-//! data gives (-1, -1) here, as does data the svg plugin would claim before a built-in handler.
+//! The svg plugin takes data QSvgTinyDocument::isLikelySvg accepts and answers
+//! QSvgRenderer::defaultSize (svg::default_size). Not ported: gzip-compressed SVG, and a root
+//! whose size would come from its content's bounds; `qimage_size_checked` gives Err for those
+//! and `qimage_size` (-1, -1).
 
 pub const INVALID: (i32, i32) = (-1, -1);
 
+/// QSvgTinyDocument::isLikelySvg (qsvgtinydocument.cpp:550) without the gzip branch:
+/// at least 8 bytes, and the first 4096 read as text (QTextStream: UTF-8 unless a BOM says
+/// otherwise; UTF-16 is not ported), trimmed, starting with `<svg` or `<!DOCTYPE svg`, or with
+/// `<?xml` or `<!--` and containing either (hasSvgHeader, line 50).
+fn likely_svg(data: &[u8]) -> bool {
+    if data.len() < 8 {
+        return false;
+    }
+    let head = &data[..data.len().min(4096)];
+    let head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    let text = String::from_utf8_lossy(head);
+    let t = text.trim_matches(|c: char| super::dom::qt_is_space(c));
+    if t.starts_with("<svg") || t.starts_with("<!DOCTYPE svg") {
+        return true;
+    }
+    (t.starts_with("<?xml") || t.starts_with("<!--")) && (t.contains("<!DOCTYPE svg") || t.contains("<svg"))
+}
+
 pub fn qimage_size(data: &[u8]) -> (i32, i32) {
-    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+    qimage_size_checked(data).unwrap_or(INVALID)
+}
+
+/// QImageReader::size() with the app's handlers in their order; Err where the svg plugin would
+/// take the data and the port cannot size it.
+pub fn qimage_size_checked(data: &[u8]) -> Result<(i32, i32), &'static str> {
+    if data.starts_with(&[0x1f, 0x8b]) && data.len() >= 8 {
+        // The gif, ico and jpeg plugins pass on it; isLikelySvg would inflate it.
+        return Err("a gzip-compressed SVG");
+    }
+    Ok(if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
         gif(data)
     } else if let Some(size) = ico(data) {
         size
     } else if data.starts_with(&[0xff, 0xd8]) {
         jpeg(data).unwrap_or(INVALID)
+    } else if likely_svg(data) {
+        super::svg::default_size(data)?
     } else if data.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
         png(data).unwrap_or(INVALID)
     } else if data.starts_with(b"BM") {
@@ -37,7 +69,7 @@ pub fn qimage_size(data: &[u8]) -> (i32, i32) {
         xpm(data).unwrap_or(INVALID)
     } else {
         INVALID
-    }
+    })
 }
 
 /// A read cursor over the buffer, as QBuffer's read/getChar/readLine see it.
@@ -703,6 +735,26 @@ fn scanf_int(s: &[u8], i: &mut usize) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An SVG file as an img: qsvg's defaultSize (QSvgTinyDocument::size): width and height
+    /// when both are positive (a pt length kept in points, a percentage of the viewBox),
+    /// otherwise the viewBox's size; data the renderer cannot load is (-1, -1).
+    #[test]
+    fn svg_file_sizes() {
+        let s = |t: &str| qimage_size_checked(t.as_bytes());
+        let gz: &[u8] = &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0];
+        assert_eq!(s(r#"<svg width="120" height="80" viewBox="0 0 10 10"/>"#), Ok((120, 80)));
+        assert_eq!(s(r#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300.4 150.6"></svg>"#), Ok((300, 151)));
+        assert_eq!(s(r#"<svg width="72pt" height="1in" viewBox="0 0 5 5"/>"#), Ok((72, 90)));
+        assert_eq!(s(r#"<svg width="50%" height="20" viewBox="0 0 300 100"/>"#), Ok((150, 20)));
+        assert_eq!(s(r#"<svg width="40" viewBox="0 0 300 100"/>"#), Ok((300, 100)), "one length alone is ignored");
+        assert_eq!(s(r#"<svg width="40" height="30"/>"#), Ok((40, 30)));
+        assert_eq!(s("  <!DOCTYPE svg><svg width='9' height='7'/>"), Ok((9, 7)));
+        assert_eq!(s("<svg><unclosed"), Ok(INVALID), "not loadable");
+        assert!(s("<svg><rect width='3' height='3'/></svg>").is_err(), "size from the content's bounds");
+        assert_eq!(s("<html><body/></html>"), Ok(INVALID), "not taken by the svg plugin");
+        assert!(qimage_size_checked(gz).is_err());
+    }
 
     fn png_file(w: u32, h: u32, color: u8, depth: u8, extra: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
         let chunk = |kind: &[u8; 4], data: &[u8]| {
