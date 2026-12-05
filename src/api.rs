@@ -134,9 +134,12 @@ pub struct Api {
     pub device_token: Option<String>,
     pub user: Option<UserToken>,
     webapp: Option<String>,
-    /// The one user token auth.rs keeps fresh (the app's shared UserToken). When set,
-    /// user_token() reads it instead of fetching its own.
+    /// The one user token auth.rs keeps fresh (AuthProvider's value). When set, user_token()
+    /// reads it instead of fetching its own.
     shared: Option<tokio::sync::watch::Receiver<Option<UserToken>>>,
+    /// Whether auth.rs holds a device token: with none, Authentication's getter (FUN_14007c390)
+    /// is error 1, else error 0 while no user token is held (user_token parks on 0).
+    logged_in: Option<tokio::sync::watch::Receiver<bool>>,
     /// Asks auth.rs for a new user token (AuthProvider::refreshAuthToken, FUN_140073ea0).
     refresh: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     /// The http::Manager every request goes through; clones and the sync Transport built from
@@ -281,12 +284,19 @@ fn json_body(rb: reqwest::RequestBuilder, body: &Value) -> reqwest::RequestBuild
     rb.header(reqwest::header::CONTENT_TYPE, "application/json").body(crate::content::qt_json(body))
 }
 
+/// The token calls' Authorization value: `"Bearer {}"` (FUN_14007fc40, FUN_140080420) set with
+/// QNetworkRequest::setRawHeader (FUN_1403433a0), whose QHttpHeaders trims the value (qtbase
+/// 6.10.3 qhttpheaders.cpp normalizedValue), so an empty token goes out as `Bearer`.
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}").trim().to_owned()
+}
+
 impl Api {
     pub fn new(cloud: Cloud, device_id: String, device_token: Option<String>) -> Result<Self> {
         // Qt's own redirect policy is off (setRedirectPolicy(0), FUN_140329200); http's
         // handleRedirect decides, and these requests keep the Request default, mode 0.
         let http = reqwest::Client::builder().user_agent(user_agent()).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self { http, cloud, device_id, device_token, user: None, webapp: None, shared: None, refresh: None, manager: Default::default() })
+        Ok(Self { http, cloud, device_id, device_token, user: None, webapp: None, shared: None, logged_in: None, refresh: None, manager: Default::default() })
     }
 
     /// The client every Api request goes through (the app's user agent).
@@ -338,7 +348,28 @@ impl Api {
         u
     }
 
-    async fn token_base(&mut self) -> Result<Url> {
+    /// The token host without a request: the bench's base, or the `webapp` host once
+    /// discovery has answered.
+    pub(crate) fn cached_token_base(&self) -> Option<Url> {
+        match &self.cloud {
+            Cloud::Bench(base) => Some(base.clone()),
+            Cloud::Production => self.webapp.as_ref().and_then(|h| Url::parse(&format!("https://{h}")).ok()),
+        }
+    }
+
+    /// The discovery `webapp` host this Api has cached.
+    pub(crate) fn webapp(&self) -> Option<String> {
+        self.webapp.clone()
+    }
+
+    /// Keep a `webapp` host a clone resolved.
+    pub(crate) fn set_webapp(&mut self, host: Option<String>) {
+        if host.is_some() {
+            self.webapp = host;
+        }
+    }
+
+    pub(crate) async fn token_base(&mut self) -> Result<Url> {
         if let Cloud::Bench(base) = &self.cloud {
             return Ok(base.clone());
         }
@@ -387,7 +418,7 @@ impl Api {
     pub async fn pair_as(&mut self, code: &str, desc: &str) -> Result<String> {
         match self.device_new(code, desc).await {
             Pairing::Token(t) => Ok(t),
-            Pairing::Failed { result, message } => bail!("pairing failed: {result:?} {message}"),
+            Pairing::Failed { result, message, .. } => bail!("pairing failed: {result:?} {message}"),
         }
     }
 
@@ -404,13 +435,13 @@ impl Api {
                     6 => (LoginResult::SslCertificateTimeError, "SslCertificateTimeError"),
                     _ => (LoginResult::NetworkError, "NetworkError"),
                 };
-                return Pairing::Failed { result, message: format!("Could not receive hostname: {name}") };
+                return Pairing::Failed { result, message: format!("Could not receive hostname: {name}"), detail: format!("Could not receive hostname: {e:#}") };
             }
         };
         let mut u = base;
         u.set_path("/token/json/2/device/new");
         if let Err(e) = self.check(&u) {
-            return Pairing::Failed { result: LoginResult::Ok, message: format!("{e:#}") };
+            return Pairing::Failed { result: LoginResult::Ok, message: format!("{e:#}"), detail: format!("{e:#}") };
         }
         let body = json!({"deviceID": self.device_id, "deviceDesc": desc, "code": code, "secret": ""});
         let (status, text, err) = match self.exchange(|| json_body(self.http.post(u.clone()), &body)).await {
@@ -452,7 +483,12 @@ impl Api {
         } else {
             simplified(&text)
         };
-        Pairing::Failed { result, message }
+        let detail = match status {
+            Some(s) if !simplified(&text).is_empty() => format!("HTTP {s}: {}", simplified(&text)),
+            Some(s) if err.is_none() => format!("HTTP {s}"),
+            _ => http_error_text(err.unwrap_or(10)).to_owned(),
+        };
+        Pairing::Failed { result, message, detail }
     }
 
     /// POST user/new with the device token as Bearer and no body (dialogs.md 2.9). Returns the
@@ -460,24 +496,37 @@ impl Api {
     /// transport or discovery failure.
     pub async fn user_new(&mut self) -> Result<(u16, String, bool)> {
         let dt = self.device_token.clone().context("need device token to create user token")?;
-        let mut u = self.token_base().await?;
+        let base = self.token_base().await?;
+        log::info!("POSTing user/new request");
+        let r = self.post_user_new(base, &dt).await?;
+        Ok((r.status, r.body, r.migrate))
+    }
+
+    /// The user/new request itself, on a resolved token host (onUserTokenHostNameReceived
+    /// FUN_14007eb10 onwards): the bearer is the device token as the caller read it then.
+    pub(crate) async fn post_user_new(&self, base: Url, device_token: &str) -> Result<UserNewReply> {
+        let mut u = base;
         u.set_path("/token/json/2/user/new");
         self.check(&u)?;
-        log::info!("POSTing user/new request");
-        let r = self.exchange(|| self.http.post(u.clone()).bearer_auth(&dt)).await?;
+        let auth = bearer(device_token);
+        let r = self.exchange(|| self.http.post(u.clone()).header(reqwest::header::AUTHORIZATION, &auth)).await?;
         ensure!(!r.incomplete, "{}", http_error_text(5));
         ensure!(!redirect_refused(r.status), "{}", http_error_text(3));
         let migrate = r.headers.contains_key("rm-migrate-auth-v2");
-        Ok((r.status, r.text(), migrate))
+        let content_type = r.headers.get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+        Ok(UserNewReply { status: r.status, body: r.text(), migrate, content_type })
     }
 
     /// Authentication::logout's server half (dialogs.md 2.12): POST device/delete with the old
-    /// device token as Bearer and no body. The result changes nothing.
+    /// device token as Bearer and no body. The result changes nothing. The token may be empty:
+    /// the logout a 401/403 on a user/new reply runs after an earlier logout copies an empty
+    /// device token and sends it all the same (FUN_14007cde0, FUN_14007e1d0).
     pub async fn device_delete(&mut self, device_token: &str) -> Result<()> {
         let mut u = self.token_base().await.context("Unable to receive hostname and log out")?;
         u.set_path("/token/json/3/device/delete");
         self.check(&u)?;
-        let r = self.exchange(|| self.http.post(u.clone()).bearer_auth(device_token)).await?;
+        let auth = bearer(device_token);
+        let r = self.exchange(|| self.http.post(u.clone()).header(reqwest::header::AUTHORIZATION, &auth)).await?;
         ensure!(!r.incomplete, "{}", http_error_text(5));
         ensure!(r.ok(), "Failed to logout: {}:{}", r.status, r.text());
         Ok(())
@@ -548,9 +597,12 @@ impl Api {
                 }
             };
             let got = tokio::time::timeout_at(deadline, rx.changed()).await;
-            let has = rx.borrow().is_some();
-            match got {
-                Ok(Ok(())) if has => return self.user_token().await,
+            let t = rx.borrow().clone();
+            match (got, t) {
+                (Ok(Ok(())), Some(t)) => {
+                    self.user = Some(t.clone());
+                    return Ok(t.raw);
+                }
                 _ => anyhow::bail!("{}", http_error_text(4)),
             }
         }
@@ -558,12 +610,40 @@ impl Api {
         Ok(self.user.as_ref().unwrap().raw.clone())
     }
 
+    /// The shared token as held, without parking: the notifications socket is not a Manager
+    /// request and does not connect without one (checkIfShouldConnect FUN_1402ea3e0).
+    fn held_token(&mut self) -> Result<String> {
+        let rx = self.shared.as_ref().context("no shared token")?;
+        let t = rx.borrow().clone().context("no user token (logged out or not fetched yet)")?;
+        self.user = Some(t.clone());
+        Ok(t.raw)
+    }
+
+    /// Mark whether auth.rs holds a device token (see `logged_in`).
+    pub fn with_login_state(mut self, rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.logged_in = Some(rx);
+        self
+    }
+
+    /// The bearer for a request through the Manager. With auth's shared token and none held,
+    /// executeTransaction (FUN_1402f36b0) asks Authentication's getter (FUN_14007c390): error 0
+    /// ("User token is empty", a device token is held) parks the request in state 1
+    /// (FUN_14031f980) and calls requestTokenRefresh (FUN_1402f53c0, which starts the 30 s
+    /// token timer), so it waits as a 401 requeue does; error 1 ("No device token, impossible
+    /// to fetch user token") fails it at once.
     pub async fn user_token(&mut self) -> Result<String> {
         if let Some(rx) = &self.shared {
             let t = rx.borrow().clone();
-            let t = t.context("no user token (logged out or not fetched yet)")?;
-            self.user = Some(t.clone());
-            return Ok(t.raw);
+            if let Some(t) = t {
+                self.user = Some(t.clone());
+                return Ok(t.raw);
+            }
+            if self.logged_in.as_ref().is_some_and(|l| *l.borrow()) {
+                log::info!("Token has expired (User token is empty). Attempting refresh");
+                return self.new_user_token().await;
+            }
+            log::info!("Token is unavailable (No device token, impossible to fetch user token). Failing transaction");
+            anyhow::bail!("no user token (logged out or not fetched yet)");
         }
         if self.user.as_ref().is_none_or(UserToken::needs_refresh) {
             self.refresh_user_token().await?;
@@ -640,7 +720,7 @@ impl Api {
         &mut self,
     ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
         use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
-        let tok = self.user_token().await?;
+        let tok = if self.shared.is_some() { self.held_token()? } else { self.user_token().await? };
         let u = self.notifications_url();
         self.check(&u)?;
         let mut req = u.as_str().into_client_request()?;
@@ -669,6 +749,36 @@ impl std::fmt::Display for TcpConnectFailed {
 
 impl std::error::Error for TcpConnectFailed {}
 
+/// A user/new reply: status, body, whether it carries `rm-migrate-auth-v2`, and its
+/// content-type (for cloud_error).
+#[derive(Debug, Clone)]
+pub struct UserNewReply {
+    pub status: u16,
+    pub body: String,
+    pub migrate: bool,
+    pub content_type: String,
+}
+
+/// Whether an error reply is the reMarkable cloud's own, by its body: the legacy token host
+/// answers a bad device token with 401 text/plain `invalid Authorization header` (live probe of
+/// webapp-prod.cloud.remarkable.engineering, 2026-12-04, junk and JWT-shaped bearers alike);
+/// its other services answer JSON whose `type` is under `https://errors.cloud.remarkable.com/`
+/// (application/problem+json, ../cloud/docs/rmfakecloud-fork.md) or v3's `{"message": ...}`.
+/// An HTML page, an empty body or any other text is not (a proxy, a captive portal, a CDN
+/// rule). The app does not ask (FUN_14007e700 logs out on any 401/403); see auth.rs.
+pub fn cloud_error(content_type: &str, body: &str) -> bool {
+    let ct = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let body = body.trim();
+    if ct == "text/plain" {
+        return body == "invalid Authorization header";
+    }
+    if ct == "application/json" || ct == "application/problem+json" {
+        let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
+        return v["type"].as_str().is_some_and(|t| t.starts_with("https://errors.cloud.remarkable.com/")) || v["message"].is_string();
+    }
+    false
+}
+
 /// Authentication's LoginResult enum (dialogs.md 2.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginResult {
@@ -682,11 +792,12 @@ pub enum LoginResult {
 }
 
 /// The outcome of device/new: a device token, or loginResult and loginErrorMessage as the app
-/// leaves them.
+/// leaves them, plus `detail`, the failure as the request saw it (status and body, or the
+/// transport error), which the wizard shows where the app would show nothing (ui/login.rs).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Pairing {
     Token(String),
-    Failed { result: LoginResult, message: String },
+    Failed { result: LoginResult, message: String, detail: String },
 }
 
 /// handleRedirect (FUN_14031ef20) for a request in the Request constructor's redirect mode 0
@@ -826,6 +937,64 @@ mod tests {
         assert!(r.is_err() && at == t1);
     }
 
+    /// With no user token held, a request parks and asks for one while a device token is held
+    /// (getter error 0), and fails at once without one (error 1), asking nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_without_a_user_token_parks_only_while_logged_in() {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let (ltx, lrx) = tokio::sync::watch::channel(false);
+        let (rtx, mut rrx) = tokio::sync::mpsc::unbounded_channel();
+        let a = Api::new(Cloud::Bench(Url::parse("http://127.0.0.1:9").unwrap()), "d".into(), None).unwrap().with_shared_token(rx, rtx).with_login_state(lrx);
+        assert!(a.clone().user_token().await.is_err());
+        assert!(rrx.try_recv().is_err(), "no refresh asked without a device token");
+        ltx.send(true).unwrap();
+        let mut a1 = a.clone();
+        let parked = tokio::spawn(async move { a1.user_token().await });
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert_eq!(rrx.try_recv(), Ok(()), "requestTokenRefresh");
+        assert!(!parked.is_finished());
+        let t = UserToken::parse(&jwt(json!({"exp": 100}))).unwrap();
+        tx.send(Some(t.clone())).unwrap();
+        assert_eq!(parked.await.unwrap().unwrap(), t.raw);
+        // The notifications socket does not park: no token, no connect.
+        tx.send(None).unwrap();
+        assert!(a.clone().held_token().is_err());
+    }
+
+    /// The cloud's own error bodies, against what a proxy or portal sends.
+    #[test]
+    fn cloud_errors_are_told_from_proxies() {
+        assert!(cloud_error("text/plain; charset=utf-8", "invalid Authorization header\n"));
+        assert!(cloud_error("application/problem+json", r#"{"status":401,"title":"Missing authentication token","type":"https://errors.cloud.remarkable.com/auth/missing-token"}"#));
+        assert!(cloud_error("application/json", r#"{"message":"missing authentication token"}"#));
+        assert!(!cloud_error("text/html", "<html><body>Access denied</body></html>"));
+        assert!(!cloud_error("text/plain", "Forbidden"));
+        assert!(!cloud_error("", ""));
+        assert!(!cloud_error("application/json", r#"{"type":"https://example.com/x"}"#));
+    }
+
+    /// The token calls' bearer goes through QHttpHeaders, which trims: an empty device token
+    /// is sent as `Authorization: Bearer`.
+    #[tokio::test]
+    async fn an_empty_device_token_is_sent_as_a_bare_bearer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}", l.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = c.read(&mut buf).await.unwrap();
+            c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        });
+        let mut a = Api::new(Cloud::Bench(base), "d".into(), None).unwrap();
+        a.device_delete("").await.unwrap();
+        let head = server.await.unwrap();
+        assert!(head.starts_with("POST /token/json/3/device/delete "), "{head}");
+        assert!(head.contains("\r\nauthorization: Bearer\r\n"), "{head}");
+        assert_eq!(bearer("tok"), "Bearer tok");
+    }
+
     /// The sync checker's internet check: any status outside 400-599 passes; a 4xx or 5xx
     /// fails with no http::Error; no server is a transport error (10). (A 5xx is retried by the
     /// Manager first, sync-cloud.md row 13, so it is left out here.)
@@ -963,7 +1132,7 @@ mod tests {
         });
         let mut a = Api::new(Cloud::Bench(base), "d".into(), None).unwrap();
         let out = a.device_new("abcdefgh", "desktop-windows").await;
-        assert!(matches!(&out, Pairing::Failed { result: LoginResult::Ok, message } if message == "Redirection error"), "{out:?}");
+        assert!(matches!(&out, Pairing::Failed { result: LoginResult::Ok, message, .. } if message == "Redirection error"), "{out:?}");
         assert!(!server.join().unwrap(), "the client followed the redirect");
     }
 

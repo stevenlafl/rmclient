@@ -28,7 +28,9 @@ pub mod error {
     pub const UNABLE_TO_LOAD_TREE: u8 = 13;
     pub const UNABLE_TO_SAVE_TREE: u8 = 14;
     pub const SCHEMA_DOWNGRADE: u8 = 15;
+    pub const SCHEMA_HASH_MISMATCH: u8 = 16;
     pub const SCHEMA_MISSING: u8 = 17;
+    pub const SCHEMA_MISMATCH_COUNT: u8 = 18;
     pub const SCHEMA_MISMATCH_SIZE: u8 = 19;
 }
 

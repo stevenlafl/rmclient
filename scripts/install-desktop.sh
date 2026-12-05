@@ -3,6 +3,8 @@
 # user, so KDE and other Wayland compositors show the reMarkable logo in the title bar and
 # taskbar. Wayland ignores icons set by the program; the compositor finds them through the
 # window's app id (rmclient, set in main.rs and ui.rs) and the matching .desktop file.
+# The entry also offers rmclient in "Open with" for PDF and EPUB files: %F passes them on the
+# command line, which imports them as the app's "open with" does (src/openwith.rs).
 # The icons are the ones reMarkable.exe itself carries (resource IDI_ICON1, 16 to 64 px; the
 # same mark as the Android app's launcher icon), read with ../scripts/exe-icon.py from
 # ../extracted/<version>/app (../scripts/extract.sh). reMarkable's logo is not committed here.
@@ -41,8 +43,9 @@ cat > "$entry" <<DESKTOP
 Type=Application
 Name=reMarkable
 Comment=Linux client for reMarkable tablets
-Exec=$here/target/release/rmclient
+Exec=$here/target/release/rmclient %F
 Icon=rmclient
+MimeType=application/pdf;application/epub+zip;
 StartupWMClass=rmclient
 Categories=Office;
 DESKTOP

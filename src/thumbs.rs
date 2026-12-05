@@ -60,13 +60,10 @@ pub(crate) fn scaled(w: usize, h: usize, tw: usize, th: usize, expand: bool) -> 
 pub fn generate(doc: &scene::Doc, index: usize) -> Result<PathBuf> {
     // The GenerateThumbnail job first needs the document's renderer (processJob, job types
     // above 0xf: ensureDocumentRendererAvailable with NotIfPreviouslyFailed, 0x14056715a); with
-    // none it logs "no document renderer!" and draws nothing, cover included. APPROX: an
-    // initialize that fails does not stop the job here, since rmclient's failures there are
-    // mostly port gaps; the drawing below meets them again.
-    match crate::docload::ensure(&doc.dir, &doc.id, doc.is_epub, crate::docload::LoadType::NotIfPreviouslyFailed) {
-        Err(crate::docload::Failure::Init(e)) => log::debug!("renderer of {}: {e:#}", doc.id),
-        Err(e) => anyhow::bail!("no document renderer! ({e})"),
-        Ok(()) => {}
+    // none it logs "no document renderer!" and draws nothing, cover included. A failed
+    // initialize is one of those: it also sets load error 15 (docload::ensure).
+    if let Err(e) = crate::docload::ensure(&doc.dir, &doc.id, doc.is_epub, crate::docload::LoadType::NotIfPreviouslyFailed) {
+        anyhow::bail!("no document renderer! ({e})");
     }
     // A PDF's renderer is a PdfRenderer whose initialize fails when pdfium cannot load the file
     // (FPDF_ERR_PASSWORD without the password among them, pdf-password.md 2): the worker then

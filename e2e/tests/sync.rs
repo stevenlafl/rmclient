@@ -51,6 +51,12 @@ impl Writer {
     /// `bad_file`: that file's size in its entry schema is one byte too many, and so is the
     /// entry's size in the root, so only the per-file record is off.
     async fn publish_skewed(&mut self, docs: &BTreeMap<String, Vec<(String, Vec<u8>)>>, bad_size: Option<&str>, bad_file: Option<&str>) -> String {
+        self.publish_full(docs, bad_size, bad_file, None).await
+    }
+
+    /// `foreign`: that entry's schema is stored and listed under the sha256 of its text, not the
+    /// v3 hash of its children, as a writer that hashes differently would leave it.
+    async fn publish_full(&mut self, docs: &BTreeMap<String, Vec<(String, Vec<u8>)>>, bad_size: Option<&str>, bad_file: Option<&str>, foreign: Option<&str>) -> String {
         // Someone else (rmclient) may have moved the root since.
         let cur = self.c.get(format!("{}/sync/v4/root", self.base)).bearer_auth(&self.token).send().await.unwrap();
         if cur.status().is_success() {
@@ -62,7 +68,10 @@ impl Writer {
             let mut schema = String::from("3\n");
             let mut raw = Vec::new();
             let mut size = 0;
-            for (name, body) in files {
+            // Name order, as every node keeps its children (the tablet's code is the app's).
+            let mut files: Vec<&(String, Vec<u8>)> = files.iter().collect();
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, body) in files.iter().map(|f| (&f.0, &f.1)) {
                 let h = sha(body);
                 self.put(&h, name, body).await;
                 let len = body.len() + usize::from(bad_file == Some(name.as_str()));
@@ -70,7 +79,7 @@ impl Writer {
                 raw.extend(hex::decode(&h).unwrap());
                 size += len;
             }
-            let eh = sha(&raw);
+            let eh = if foreign == Some(id.as_str()) { sha(schema.as_bytes()) } else { sha(&raw) };
             self.put(&eh, &format!("{id}.docSchema"), schema.as_bytes()).await;
             let size = size + usize::from(bad_size == Some(id.as_str()));
             index.push_str(&format!("{eh}:80000000:{id}:{}:{size}\n", files.len()));
@@ -487,9 +496,11 @@ async fn local_edits_upload() {
     assert_eq!(read(&m.library, &format!("{doc}.content")), read(&lib, &format!("{doc}.content")));
     docs.get_mut(doc).unwrap()[0].1 = read(&lib, &format!("{doc}.content"));
 
-    // Resources: one under page p1 comes down; one with no page (no zz.rm) is removed locally,
-    // so the entry's schema goes up without it and the server drops it (handleResolution case 4
-    // leaves no final hash). The next run is clean.
+    // Resources: one under page p1 comes down; one with no page (no zz.rm) is removed locally
+    // (handleResolution case 4 leaves no final hash). The entry is then ForDownload |
+    // ForLocalRemove, so it is rehashed without the orphan, but neither marker starts a schema
+    // job: markSchemaViolatingEntries rolls it back and marks it ForceSchemaUpload, and the next
+    // run sends its schema without the orphan, so the server drops it. The run after is clean.
     // Resource names are `<uuid>.<ext>`: the app's listing keeps no other (FUN_1408426e0).
     let img = "0b5f5c3e-0a3e-4c47-9a36-3a1ae8a3a6d1.png";
     let (owned, orphan) = (format!("{doc}/p1/{img}"), format!("{doc}/zz/{img}"));
@@ -497,9 +508,11 @@ async fn local_edits_upload() {
     docs.get_mut(doc).unwrap().push((orphan.clone(), b"stray".to_vec()));
     w.publish(&docs).await;
     let o = a.run(&user).await.unwrap();
-    assert_eq!((o.files_fetched, o.files_uploaded, o.entries_uploaded), (1, 0, 1), "{o:?}");
+    assert_eq!((o.files_fetched, o.files_uploaded, o.entries_uploaded, o.schema_rollbacks.clone()), (1, 0, 0, vec![doc.to_string()]), "{o:?}");
     assert_eq!(read(&lib, &owned), b"image");
     assert!(!lib.join(&orphan).exists());
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.entries_uploaded), (0, 1), "{o:?}");
     let o = a.run(&user).await.unwrap();
     assert_eq!((o.files_fetched, o.files_uploaded, o.entries_uploaded), (0, 0, 0), "{o:?}");
     m.run(&user).await.unwrap();
@@ -1033,6 +1046,37 @@ async fn a_stale_resource_marker_rolls_the_entry_back() {
     std::fs::remove_dir_all(&tmp).ok();
 }
 
+/// EntryLocker::tryLockChecked (FUN_14026eb70): an entry with `<id>.failure` beside its
+/// `.metadata` is not locked, so beginEntry rolls it back: its local edit waits, with no report,
+/// until the failure file goes.
+#[tokio::test]
+async fn a_failure_file_keeps_the_entry_unlocked() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-L", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-l", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("failure-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let doc = "56565656-5656-4565-8565-565656565656";
+    let mut docs = BTreeMap::new();
+    docs.insert(doc.to_owned(), vec![(format!("{doc}.content"), br#"{"fileType":"notebook"}"#.to_vec()), (format!("{doc}.metadata"), meta("Notes", "DocumentType", ""))]);
+    w.publish(&docs).await;
+    a.run(&user).await.unwrap();
+    std::fs::create_dir_all(a.library.join(doc)).unwrap();
+    std::fs::write(a.library.join(format!("{doc}/p2.rm")), b"page two").unwrap();
+    std::fs::write(a.library.join(format!("{doc}.failure")), "Entry has unresolved conflict").unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.entries_uploaded), (0, 0), "{o:?}");
+
+    std::fs::remove_file(a.library.join(format!("{doc}.failure"))).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.files_uploaded, o.entries_uploaded), (1, 1), "{o:?}");
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
 /// onEntrySchemaMissing (docs/app/sync-reports.md, SchemaMissing): a 404 on an
 /// entry schema reports SchemaMissing; with a previous record the entry goes up whole as a local
 /// one (SchemaReupload) and the run goes on, without one the run fails.
@@ -1111,6 +1155,79 @@ async fn a_size_mismatch_forces_a_schema_upload() {
     // And it settles: the next run sends nothing.
     let o = a.run(&user).await.unwrap();
     assert_eq!(o.entries_uploaded, 0, "{o:?}");
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
+/// markSchemaViolatingEntries (FUN_1402863d0): an entry whose server hash is not the one the
+/// app's writer gives its files, with nothing to upload, is rolled back when the root goes up,
+/// reported (SchemaMismatchCount on ".", SchemaHashMismatch on the entry) and marked
+/// ForceSchemaUpload, so the next run sends its schema. The root that goes up lists it at the
+/// server's hash and, unlike the app's (UX-FIX in sync.rs), is named by the hash of that listing.
+#[tokio::test]
+async fn a_foreign_entry_hash_is_rolled_back_then_reuploaded() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-V", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-v", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("violate-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let mut a = Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join("library"), tree_file: tmp.join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (doc, other) = ("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", "ffffffff-ffff-4fff-8fff-ffffffffffff");
+    let file = format!("{doc}.metadata");
+    let body = meta("Foreign", "DocumentType", "");
+    let mut docs = BTreeMap::new();
+    docs.insert(doc.to_owned(), vec![(file.clone(), body.clone())]);
+    docs.insert(other.to_owned(), vec![(format!("{other}.metadata"), meta("Other", "DocumentType", ""))]);
+    let foreign = sha(format!("3\n{}:80000000:{file}:0:{}\n", sha(&body), body.len()).as_bytes());
+    let ours = sha(&hex::decode(sha(&body)).unwrap());
+    let c = reqwest::Client::new();
+    let reports = || async {
+        let r: Vec<Value> = reqwest::Client::new().get(base.join("/bench/v1/sync/reports").unwrap()).send().await.unwrap().json().await.unwrap();
+        serde_json::to_string(&r).unwrap()
+    };
+    let token = w.token.clone();
+    let index = || async {
+        let root: Value = c.get(base.join("/sync/v4/root").unwrap()).bearer_auth(token.as_str()).send().await.unwrap().json().await.unwrap();
+        let hash = root["hash"].as_str().unwrap().to_owned();
+        let text = c.get(base.join(&format!("/sync/v3/files/{hash}")).unwrap()).bearer_auth(token.as_str()).send().await.unwrap().text().await.unwrap();
+        (hash, text)
+    };
+    // Run 1 downloads the entry: exactly ForDownload takes the server's final, nothing to say.
+    w.publish_full(&docs, None, None, Some(doc)).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.entries_uploaded, o.schema_rollbacks.len()), (0, 0), "{o:?}");
+    assert!(!reports().await.contains("SchemaHashMismatch"));
+
+    // Run 2: another entry moves the root; doc's file is Either, so its final is the local hash,
+    // which is not the server's, and no schema job runs.
+    docs.insert(other.to_owned(), vec![(format!("{other}.metadata"), meta("Other 2", "DocumentType", ""))]);
+    w.publish_full(&docs, None, None, Some(doc)).await;
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.entries_uploaded, o.files_uploaded, o.schema_rollbacks.clone()), (0, 0, vec![doc.to_string()]), "{o:?}");
+    let text = reports().await;
+    assert!(text.contains("SchemaMismatchCount") && text.contains("1 entry node(s) mismatch between server and final without schema upload"), "{text}");
+    assert!(text.contains(&format!("final=SchemaVersion::hashOfHashesV3:{ours}, server=SchemaVersion::hashOfHashesV3:{foreign}")), "{text}");
+    let (hash, listing) = index().await;
+    assert!(listing.lines().any(|l| l.starts_with(&format!("{foreign}:")) && l.contains(doc)), "rolled back to the server's hash: {listing}");
+    let raw: Vec<u8> = listing.lines().skip(1).filter(|l| !l.is_empty()).flat_map(|l| hex::decode(&l[..64]).unwrap()).collect();
+    assert_eq!(hash, sha(&raw), "the root is named by the hash of its listing");
+    let tree: Value = serde_json::from_slice(&std::fs::read(tmp.join("tree.json")).unwrap()).unwrap();
+    assert_eq!(tree["entries"][doc]["force_schema"], true, "ForceSchemaUpload is saved");
+
+    // Run 3: the saved mark sends the schema; the root lists our hash.
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.entries_uploaded, o.files_uploaded, o.schema_rollbacks.len()), (1, 0, 0), "{o:?}");
+    let (_, listing) = index().await;
+    assert!(listing.lines().any(|l| l.starts_with(&format!("{ours}:")) && l.contains(doc)), "{listing}");
+    assert_eq!(reports().await.matches("SchemaHashMismatch").count(), text.matches("SchemaHashMismatch").count());
+    let tree: Value = serde_json::from_slice(&std::fs::read(tmp.join("tree.json")).unwrap()).unwrap();
+    assert!(tree["entries"][doc].get("force_schema").is_none(), "the mark is gone");
+
+    // Run 4 settles.
+    let o = a.run(&user).await.unwrap();
+    assert_eq!((o.entries_uploaded, o.schema_rollbacks.len()), (0, 0), "{o:?}");
     std::fs::remove_dir_all(&tmp).ok();
 }
 

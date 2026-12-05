@@ -2,7 +2,10 @@
 //!
 //!   rmclient [--bench URL] pair <one-time code>   pair this computer with the account
 //!   rmclient [--bench URL] sync                   one download-only sync of the library
-//!   rmclient [--bench URL]                        run the app; unpaired, it shows the login
+//!   rmclient [--bench URL] [FILE...]              run the app; unpaired, it shows the login.
+//!                                                 FILEs import into My files as the app's
+//!                                                 "open with" does; with the app already
+//!                                                 running they go to it (openwith.rs)
 //!
 //! Without --bench it talks to the real reMarkable cloud. Pairing adds a "desktop-windows"
 //! entry to the account, the same as installing the official app.
@@ -17,7 +20,7 @@ use rmclient::{auth, store, ui};
 use tokio::sync::mpsc;
 
 fn usage() -> ! {
-    eprintln!("usage: rmclient [--bench URL] [pair <code> | sync]");
+    eprintln!("usage: rmclient [--bench URL] [pair <code> | sync | FILE...]");
     std::process::exit(2);
 }
 
@@ -39,8 +42,7 @@ fn main() -> Result<()> {
             rt.block_on(pair(cloud, &code))
         }
         Some("sync") => rt.block_on(sync_once(cloud)),
-        None => run_app(rt, cloud),
-        _ => usage(),
+        _ => run_app(rt, cloud, &args),
     }
 }
 
@@ -98,7 +100,13 @@ async fn sync_once(cloud: Cloud) -> Result<()> {
     Ok(())
 }
 
-fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
+fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Result<()> {
+    let data = store::data_dir(&cloud)?;
+    // FileImporterWindows: one app per profile; a second start hands its files over and exits.
+    let _instance = match rmclient::openwith::start(&data, files)? {
+        rmclient::openwith::Start::First(i) => i,
+        rmclient::openwith::Start::Handed => return Ok(()),
+    };
     let p = store::load(&cloud)?;
     if p.device_token.is_none() {
         // Keep the generated device id: the app keeps its deviceID across logins.
@@ -168,7 +176,6 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
             }
         }
     });
-    let data = store::data_dir(&cloud)?;
     let writable = rmclient::sync::writes_allowed(&cloud);
     let (efb, eev, sev, sdata) = (fb.clone(), engine_tx, ev_tx.clone(), data.clone());
     let sync_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
@@ -249,7 +256,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud) -> Result<()> {
             ui::use_windows_wheel(&cc.egui_ctx);
             ctx_tx.send(cc.egui_ctx.clone()).ok();
             ctx2_tx.send(cc.egui_ctx.clone()).ok();
-            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library")).with_sync_kick(ui_kick).with_writable(writable).with_client_id(&client_id)))
+            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library")).with_sync_kick(ui_kick).with_writable(writable).with_client_id(&client_id).with_open_with(data.clone())))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;

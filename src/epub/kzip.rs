@@ -33,6 +33,8 @@ pub struct Meta {
     pub mode: u32,
     /// symLinkTarget: set only for a Unix S_IFLNK entry whose bytes the local pass kept (`open`).
     pub symlink: Option<String>,
+    /// The central directory's CRC-32. KZip keeps it but nothing in the app checks it.
+    pub crc: u32,
 }
 
 fn le16(b: &[u8], i: usize) -> u32 {
@@ -223,8 +225,8 @@ pub fn open(bytes: &[u8]) -> Result<HashMap<String, Node>, String> {
         } else if sig == CENTRAL {
             let start = p - 4;
             let h = bytes.get(p..p + 42).ok_or("Invalid ZIP file, central entry too short (not long enough for valid entry)")?;
-            let (made_by, method, csize, usize_, nlen, elen, clen, ext, offset) =
-                (le16(h, 0) >> 8, le16(h, 6), le32(h, 16), le32(h, 20), le16(h, 24) as usize, le16(h, 26) as usize, le16(h, 28) as usize, le32(h, 34), le32(h, 38));
+            let (made_by, method, crc, csize, usize_, nlen, elen, clen, ext, offset) =
+                (le16(h, 0) >> 8, le16(h, 6), le32(h, 12), le32(h, 16), le32(h, 20), le16(h, 24) as usize, le16(h, 26) as usize, le16(h, 28) as usize, le32(h, 34), le32(h, 38));
             p += 42;
             if nlen == 0 {
                 return Err("Invalid ZIP file, file path name length smaller or equal to zero".into());
@@ -263,7 +265,7 @@ pub fn open(bytes: &[u8]) -> Result<HashMap<String, Node>, String> {
                     log::warn!("directory  {parent:?} has entry {own:?} already");
                 } else {
                     let symlink = (mode & 0xf000 == 0xa000 && !saved.is_empty()).then(|| from_local_8bit(saved));
-                    let meta = Meta { path: name.clone(), pos, mode, symlink };
+                    let meta = Meta { path: name.clone(), pos, mode, symlink, crc };
                     dir.insert(own.to_string(), Node::File(data, usize_, meta));
                 }
             }
@@ -379,6 +381,10 @@ pub fn copy_to(root: &HashMap<String, Node>, dest: &Path) -> Result<(), String> 
             );
             cur = dest_dir.clone();
         }
+        // QDir::mkpath on Windows fails for a folder name Windows cannot create.
+        if let Some(bad) = cur.strip_prefix(&dest_dir).and_then(|rest| rest.split('/').find(|c| !c.is_empty() && !windows_can_create(c))) {
+            return Err(format!("{cur}: {bad:?} is not a name Windows can create"));
+        }
         std::fs::create_dir_all(&cur).map_err(|e| format!("{cur}: {e}"))?;
         for name in names(dir) {
             match &dir[name] {
@@ -405,14 +411,23 @@ pub fn copy_to(root: &HashMap<String, Node>, dest: &Path) -> Result<(), String> 
 /// uncompressed size) in 1 MiB chunks, each written whole whatever the read returned, so a
 /// short stream leaves the buffer's earlier bytes in the tail; no CRC is checked. Write errors
 /// are ignored, as the app ignores QFile::write's result.
-/// APPROX(uninitialised buffer): the app's QByteArray is resized without being filled, so the
-/// first chunk's tail is whatever the heap held; zero stands in for it.
+/// UX-FIX(FUN_14072c120 0x14072c2e0): app resizes its QByteArray without filling it, so a
+/// short member's first chunk ends in whatever the heap held; we zero-fill because stale heap
+/// bytes in a user's file help nobody and cannot be reproduced anyway. The .rmdoc import
+/// refuses such a member before this by its CRC (crc_mismatch).
 /// The exec bits of the entry's mode go through QFile::setPermissions, which on Windows only
 /// maps the write bits to the read-only attribute, so they change nothing there; rmclient
 /// leaves the file's permissions as created.
+/// A name Windows cannot create makes QFile::open fail there, and copyTo returns false at
+/// once, failing the whole copy (FUN_14072c120 0x14072c1e0: open false -> return 0; the
+/// directory copy FUN_14072b200 returns 0 on the first file that fails); files written before
+/// it stay. Linux accepts these names, so rmclient refuses them itself.
 fn copy_file(dir: &str, name: &str, data: Option<&[u8]>, size: u32) -> Result<(), String> {
     const CHUNK: usize = 1 << 20;
     let path = format!("{dir}/{name}");
+    if !windows_can_create(name) {
+        return Err(format!("{path}: {name:?} is not a name Windows can create"));
+    }
     let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).map_err(|e| format!("{path}: {e}"))?;
     let Some(data) = data else {
         drop(f);
@@ -430,6 +445,58 @@ fn copy_file(dir: &str, name: &str, data: Option<&[u8]>, size: u32) -> Result<()
         left -= n;
     }
     Ok(())
+}
+
+/// The first file, in data-position order, whose bytes as copyTo writes them (the decoded
+/// data cut or zero-padded to the stored size) do not match its CRC-32. Not in the app:
+/// KArchiveFile::copyTo (FUN_14072c120) never checks a CRC; the .rmdoc import uses this to
+/// refuse a damaged bundle (library.rs import_rmdoc, UX-FIX there). Members with an
+/// unsupported method are skipped: copy_to fails on them anyway.
+pub fn crc_mismatch(root: &HashMap<String, Node>) -> Option<String> {
+    fn walk<'a>(dir: &'a HashMap<String, Node>, out: &mut Vec<(&'a Meta, &'a [u8], u32)>) {
+        for n in dir.values() {
+            match n {
+                Node::File(Some(d), size, m) if m.symlink.is_none() => out.push((m, d, *size)),
+                Node::File(..) => {}
+                Node::Dir(d) => walk(d, out),
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, &mut files);
+    files.sort_by_key(|f| f.0.pos);
+    files.into_iter().find_map(|(m, d, size)| {
+        let n = size as usize;
+        let mut crc = flate2::Crc::new();
+        crc.update(&d[..n.min(d.len())]);
+        if n > d.len() {
+            crc.update(&vec![0; n - d.len()]);
+        }
+        (crc.sum() != m.crc).then(|| format!("{}: CRC {:08x}, stored {:08x}", m.path, crc.sum(), m.crc))
+    })
+}
+
+/// Whether Windows can create a file or folder with this name (one KZip path component, which
+/// may hold backslashes: KZip splits on '/' only). Inferred from Microsoft's "Naming Files,
+/// Paths, and Namespaces" rules, not from a run of the app: no `< > : " / \ | ? *`, no
+/// character below 0x20, no trailing dot or space, and not a reserved device name (CON, PRN,
+/// AUX, NUL, COM0-9, LPT0-9 and their superscript-digit forms, alone or before a dot), case
+/// ignored. Open: Qt opens through GetFullPathName and the `\\?\` prefix, which could instead
+/// redirect a trailing dot, a backslash path or a `:` stream rather than fail; only a Windows
+/// run can say.
+pub fn windows_can_create(name: &str) -> bool {
+    if name.is_empty() || name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    if name.chars().any(|c| (c as u32) < 0x20 || "<>:\"/\\|?*".contains(c)) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.chars().count() == 4
+            && stem.chars().nth(3).is_some_and(|c| c.is_ascii_digit() || "\u{b9}\u{b2}\u{b3}".contains(c)));
+    !reserved
 }
 
 /// The MS-DOS time and date fields (FUN_140738c70): `second>>1 | minute<<5 | hour<<11` and
@@ -488,10 +555,14 @@ impl<W: Write> Writer<W> {
 
     /// writeFile / addLocalFile through doPrepareWriting (FUN_140734ea0). `mode` goes into the
     /// central record's external attributes; `mtime` None is an invalid QDateTime, which the
-    /// DOS conversion replaces with now, here and again at `finish`. The name's bytes are
-    /// written as given (APPROX: QFile::encodeName is the ANSI code page on Windows; every
-    /// name the exporter makes is ASCII). An earlier entry with the same name is dropped from
-    /// the central directory, its bytes left in the file.
+    /// DOS conversion replaces with now, here and again at `finish`. An earlier entry with the
+    /// same name is dropped from the central directory, its bytes left in the file.
+    /// UX-FIX(FUN_14072a3ad area, addLocalFile FUN_140729ed0): app writes names and opens the
+    /// files through QFile::encodeName, the ANSI code page on Windows, so a library path the
+    /// code page cannot encode (a non-Latin user name) makes every `_stat64` fail and the
+    /// bundle drops every file; we write and open names as UTF-8, because dropping a user's
+    /// files for their user name's script is a defect. Every name the exporter makes is ASCII,
+    /// so the bytes match the app's wherever its export works.
     pub fn add(&mut self, name: &str, data: &[u8], mode: u32, mtime: Option<SystemTime>) -> std::io::Result<()> {
         let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
         e.write_all(data)?;
@@ -577,7 +648,7 @@ pub mod tests {
     pub type Entry<'a> = (&'a [u8], &'a [u8], u16, Option<u32>, Option<u32>);
 
     /// `zip` with, per entry, a Unix mode (made-by 3, the mode in the external attributes'
-    /// high half) and a stored uncompressed size other than the data's. The CRC is always 0.
+    /// high half) and a stored uncompressed size other than the data's. The CRC is the data's.
     pub fn zip_with(entries: &[Entry]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();
@@ -590,7 +661,9 @@ pub mod tests {
             } else {
                 data.to_vec()
             };
-            let crc = 0u32;
+            let mut c = flate2::Crc::new();
+            c.update(data);
+            let crc = c.sum();
             let mut h = Vec::new();
             h.extend_from_slice(&20u16.to_le_bytes());
             h.extend_from_slice(&0u16.to_le_bytes());
@@ -817,8 +890,8 @@ pub mod tests {
         assert_eq!(&s[1 << 20..], b"0123456789\0\0\0\0\0\0\0\0\0\0");
         let t = std::fs::read(d.join("dir/t.bin")).unwrap();
         assert_eq!((t.len(), &t[..3]), (5000, &b"abc"[..]));
-        // A corrupt deflate keeps its decoded prefix and is usize long; the CRC (0 in these
-        // fixtures) is never checked.
+        // A corrupt deflate keeps its decoded prefix and is usize long; copyTo never checks
+        // the CRC.
         let text: Vec<u8> = (0..20000u32).map(|i| b"abcdefghij"[(i * 7 % 10) as usize] ^ (i / 997) as u8).collect();
         let mut z = zip(&[(b"c.txt", &text, 8)]);
         let mid = 36 + (z.len() - 36) / 2;

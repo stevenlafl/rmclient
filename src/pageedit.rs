@@ -317,19 +317,12 @@ pub(crate) fn set_stale_marker(library: &std::path::Path, page: &str) -> bool {
     marker.exists() || std::fs::write(&marker, b"").map_err(|e| log::error!("Failed to set stale resource marker for {}: {e}", marker.display())).is_ok()
 }
 
-/// deletePageFiles FUN_14083f0d0. First the stale resource marker for `<id>/<pageId>`: the
-/// empty file `<id>/<pageId>.staleresources` (setStaleResourceMarker FUN_14084c220, name from
-/// FUN_14084c510: a `.rm` suffix chopped, `.staleresources` added), written when absent. Then
-/// the page's thumbnail, metadata and lines files. Only when the marker was set and the `.rm`
-/// removal did not fail does the resource folder go, and then the marker is removed
-/// (clearStaleResourceMarker FUN_14084a9e0); otherwise both stay.
 /// cleanupIntermediateFiles (FUN_1404cb810), run once from the load timer before the library
 /// loads (library.md 2 step 3): regular files directly in the library ending in
 /// `.zip`, `.glyphs`, `.downloading` or `.uploading` go; a `*.failure` goes only when the entry
 /// its name up to the first dot names has no `.metadata`; then workAreaCleanup (FUN_1404d7380)
-/// recovers interrupted document and page copies from `.workarea` and removes it.
-/// Not built: directoryCleanup (FUN_1404cee30), which recursively removes every non-dot folder
-/// whose first-dot name has no `.metadata` (ISSUES.md Library).
+/// recovers interrupted document and page copies from `.workarea` and removes it; then
+/// directoryCleanup (`directory_cleanup`).
 pub fn cleanup_intermediate_files(dir: &Path) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let files: Vec<String> = rd
@@ -351,6 +344,42 @@ pub fn cleanup_intermediate_files(dir: &Path) {
             let _ = std::fs::remove_file(dir.join(n));
         }
     }
+    work_area_cleanup(dir);
+    directory_cleanup(dir);
+}
+
+/// directoryCleanup (FUN_1404cee30, library-metadata.cpp:0x106): every folder directly in the
+/// library (FileSystem list flags 0xa: directories, full paths, not hidden, which on Windows is
+/// the hidden attribute, so dot-names are listed) whose name up to the first dot has no
+/// `<base>.metadata` is removed recursively ("Removing folder {} due to missing metadata
+/// file"), the removal's result ignored. A listing error logs "Failed listing orphaned
+/// directories: {}. Will not cleanup {:?}". This takes a removed entry's `<id>.thumbnails/`,
+/// a half-downloaded entry's folders, and any folder rmclient did not make. An interrupted
+/// rmclient sync loses nothing to it: sync saves its tree only at the end of a run that
+/// succeeded, so the next run downloads again whatever it had written (docs/traces/library.md
+/// section 2, step 3).
+pub fn directory_cleanup(dir: &Path) {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            log::warn!("Failed listing orphaned directories: {e}. Will not cleanup {:?}", dir.display().to_string());
+            return;
+        }
+    };
+    let mut folders: Vec<std::path::PathBuf> = rd.flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_dir())).map(|f| f.path()).collect();
+    folders.sort();
+    for p in folders {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let base = name.split('.').next().unwrap_or_default();
+        if !dir.join(format!("{base}.metadata")).exists() {
+            log::warn!("Removing folder {} due to missing metadata file", p.display());
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+/// workAreaCleanup (FUN_1404d7380).
+fn work_area_cleanup(dir: &Path) {
     let work = dir.join(".workarea");
     if !work.exists() {
         return;
@@ -423,6 +452,12 @@ fn walk_files(p: &Path) -> Option<Vec<std::path::PathBuf>> {
     Some(out)
 }
 
+/// deletePageFiles FUN_14083f0d0. First the stale resource marker for `<id>/<pageId>`: the
+/// empty file `<id>/<pageId>.staleresources` (setStaleResourceMarker FUN_14084c220, name from
+/// FUN_14084c510: a `.rm` suffix chopped, `.staleresources` added), written when absent. Then
+/// the page's thumbnail, metadata and lines files. Only when the marker was set and the `.rm`
+/// removal did not fail does the resource folder go, and then the marker is removed
+/// (clearStaleResourceMarker FUN_14084a9e0); otherwise both stay.
 fn delete_page_files(lib: &Library, doc: &str, page: &str) -> Result<()> {
     let page = safe(page)?;
     let folder = lib.dir.join(doc);
@@ -545,22 +580,32 @@ fn clean_page(folder: &Path, doc: &str, page: &str) -> bool {
     }
     candidates.sort();
     candidates.dedup();
+    let rm = |p: &Path| !p.exists() || std::fs::remove_file(p).is_ok();
     // The names the page's first SceneImagesTable lists (resourcesFromLockedPage
-    // FUN_14056e9e0); a `.rm` that is missing or does not parse lists none, so every candidate
-    // goes.
-    let referenced: Vec<String> = std::fs::read(folder.join(format!("{page}.rm")))
-        .ok()
-        .and_then(|b| crate::lines::File::read(&b).ok())
-        .and_then(|f| {
-            f.blocks.into_iter().find_map(|b| match b.body {
-                crate::lines::BlockBody::Raw(body) if b.tag == crate::lines::tag::SCENE_IMAGES_TABLE => Some(body),
-                _ => None,
-            })
+    // FUN_14056e9e0).
+    // UX-FIX(FUN_14056e9e0, FUN_140556210): app treats a `.rm` that is missing or does not
+    // parse as listing no images, so it deletes every image in the page's folder and the
+    // tombstones then delete them on the server; we delete nothing on such a page and only
+    // clear its marker, because a damaged or missing page file is no evidence the images are
+    // unused (Steven, 2026-12-04). Deletions that do happen keep the app's exact tombstones.
+    // The marker goes so sync stops rolling the document back (beginEntry skips a document
+    // with a marker).
+    let Some(page_file) = std::fs::read(folder.join(format!("{page}.rm"))).ok().and_then(|b| crate::lines::File::read(&b).ok()) else {
+        log::warn!("Page {page} of doc={doc} has no readable lines file, keeping its {} resource(s)", candidates.len());
+        let cleared = rm(&marker);
+        log::info!("Clearing stale marker for page={page}: {cleared}");
+        return cleared;
+    };
+    let referenced: Vec<String> = page_file
+        .blocks
+        .into_iter()
+        .find_map(|b| match b.body {
+            crate::lines::BlockBody::Raw(body) if b.tag == crate::lines::tag::SCENE_IMAGES_TABLE => Some(body),
+            _ => None,
         })
         .and_then(|body| crate::lines::images_table(&body).ok())
         .map(|t| t.into_iter().map(|(_, n)| n).collect())
         .unwrap_or_default();
-    let rm = |p: &Path| !p.exists() || std::fs::remove_file(p).is_ok();
     let mut ok = true;
     for c in &candidates {
         let path = res.join(c);
@@ -926,6 +971,27 @@ mod tests {
         assert!(!d.join("A/N.rm").exists(), "the unfinished page is removed");
         assert!(!d.join(".workarea").exists());
     }
+
+    /// directoryCleanup (FUN_1404cee30): a folder whose name up to the first dot has no
+    /// `.metadata` goes with everything in it, dot-names included; files are left alone.
+    #[test]
+    fn folders_without_metadata_are_removed() {
+        let t = tempdir::Dir::new();
+        let d = &t.0;
+        std::fs::write(d.join("a.metadata"), b"{}").unwrap();
+        std::fs::write(d.join("loose.txt"), b"x").unwrap();
+        for f in ["a", "a.thumbnails", "a.x.y", "b", "b.thumbnails", "b.highlights", "junk", ".hidden", "a.metadata.d"] {
+            std::fs::create_dir_all(d.join(f).join("sub")).unwrap();
+            std::fs::write(d.join(f).join("sub/f"), b"x").unwrap();
+        }
+        cleanup_intermediate_files(d);
+        for f in ["a", "a.thumbnails", "a.x.y", "a.metadata.d", "loose.txt", "a.metadata"] {
+            assert!(d.join(f).exists(), "{f} removed");
+        }
+        for f in ["b", "b.thumbnails", "b.highlights", "junk", ".hidden"] {
+            assert!(!d.join(f).exists(), "{f} kept");
+        }
+    }
     use serde_json::json;
 
     #[test]
@@ -1021,10 +1087,18 @@ mod tests {
         cleanup_stale_resources(&t.0, &crate::library::load(&t.0));
         assert!(t.0.join(d).join(a).join(u2).exists() && t.0.join(d).join(format!("{a}.staleresources")).exists());
 
-        // A .rm that does not parse lists no images, so every candidate goes (as in the app).
-        let t = setup(Some(b"garbage".to_vec()));
-        cleanup_stale_resources(&t.0, &crate::library::load(&t.0));
-        assert!(!t.0.join(d).join(a).join(u1).exists() && !t.0.join(d).join(a).join(u2).exists());
+        // UX-FIX: a .rm that does not parse, or is missing, deletes nothing (the app deletes
+        // every image); the images, their markers and tombstones stay, and the marker goes.
+        for rm in [Some(b"garbage".to_vec()), None] {
+            let t = setup(rm);
+            cleanup_stale_resources(&t.0, &crate::library::load(&t.0));
+            let res = t.0.join(d).join(a);
+            for f in [u1.to_owned(), format!("{u1}.tombstone"), u2.to_owned(), format!("{u2}.deleted")] {
+                assert!(res.join(&f).exists(), "{f} kept");
+            }
+            assert!(!res.join(format!("{u2}.tombstone")).exists(), "no new tombstone");
+            assert!(!t.0.join(d).join(format!("{a}.staleresources")).exists(), "marker cleared");
+        }
 
         // A marker under a collection that sorts first stops the chain before D.
         let t = setup(None);

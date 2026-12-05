@@ -86,8 +86,9 @@ impl Wizard {
     }
 
     /// handleErrorMessage (lines 41-73), after loggedInChanged with loginResult not Ok.
-    /// Returns a toast to show for 8000 ms, if any.
-    pub fn handle_error(&mut self, result: LoginResult, message: &str) -> Option<String> {
+    /// `detail` is the failure as the request saw it (api.rs Pairing::Failed). Returns a toast
+    /// to show for 8000 ms, if any.
+    pub fn handle_error(&mut self, result: LoginResult, message: &str, detail: &str) -> Option<String> {
         let message = message.trim();
         match result {
             LoginResult::SslCertificateTimeError => {
@@ -108,19 +109,34 @@ impl Wizard {
             }
             _ => {
                 self.page = Page::Login;
-                // UX-FIX(authentication.cpp onDeviceTokenReceived FUN_14007cfb0, LoginWizard.qml:
-                // 41-73): a 409 or a transport failure leaves loginErrorMessage empty, so the app
-                // shows an empty toast. We name the failure instead.
-                Some(if !message.is_empty() {
-                    message.to_owned()
-                } else {
-                    match result {
-                        LoginResult::DeviceAlreadyConnected => "This computer is already paired with an account.".into(),
-                        _ => "Could not reach the reMarkable cloud. Check your connection and try again.".into(),
-                    }
-                })
+                // UX-FIX(qml/client/dialogs/LoginWizard.qml:41-73, onDeviceTokenReceived
+                // FUN_14007cfb0): a 409 leaves loginErrorMessage empty, so the app shows an empty
+                // toast. We show the request's error instead (Steven, 2026-12-04), since an
+                // empty bar tells the user nothing.
+                Some(if message.is_empty() { detail.to_owned() } else { message.to_owned() })
             }
         }
+    }
+
+    /// A generic pairing failure: an HTTP error with a body, a 5xx, a transport error the app
+    /// does not map (loginResult stays Ok, so loggedInChanged calls nothing).
+    /// UX-FIX(qml/client/dialogs/LoginWizard.qml:123-131, onDeviceTokenReceived FUN_14007cfb0):
+    /// the app never calls handleErrorMessage and stays on "Pairing your device." until it is
+    /// quit. We toast the request's error for 8000 ms and go back to the code page, as its
+    /// other failures do (Steven, 2026-12-04), so the user can try again.
+    pub fn generic_failure(&mut self, detail: &str) -> String {
+        self.page = Page::Login;
+        detail.to_owned()
+    }
+
+    /// userTokenErrorMessageReceived(body), a failed user/new reply with a body.
+    /// UX-FIX(qml/client/dialogs/LoginWizard.qml:140-146): the app calls handleErrorMessage,
+    /// which ignores the body and reads the (empty) loginErrorMessage: an empty 8000 ms toast,
+    /// and the state goes to `login` even when the wizard is hidden. We toast the reply's body
+    /// and leave the page alone (Steven, 2026-12-04): moving a hidden wizard has no use, and on
+    /// the missing-device page it would swap in the code page while logged in.
+    pub fn user_token_error(&self, body: &str) -> String {
+        body.trim().to_owned()
     }
 
     /// handleErrorMessage for an InvalidOneTimeCode result (lines 41-73).
@@ -377,17 +393,26 @@ mod tests {
     fn login_results_map_as_handle_error_message() {
         let mut w = Wizard::new(false);
         w.page = Page::Waiting;
-        assert_eq!(w.handle_error(LoginResult::InvalidOneTimeCode, ""), None);
+        assert_eq!(w.handle_error(LoginResult::InvalidOneTimeCode, "", ""), None);
         assert_eq!((w.page, w.help_title.as_str()), (Page::Help, "Unable to verify account"));
-        w.handle_error(LoginResult::SslHandshakeError, "");
+        w.handle_error(LoginResult::SslHandshakeError, "", "");
         assert_eq!((w.page, w.help_content.as_str()), (Page::Help, SSL_HANDSHAKE));
         // The rM-device message wins over the result, and goes back to the code page.
-        let t = w.handle_error(LoginResult::NetworkError, " You must connect a rM device ");
+        let t = w.handle_error(LoginResult::NetworkError, " You must connect a rM device ", "");
         assert_eq!((w.page, t.as_deref()), (Page::Login, Some("You must pair a reMarkable paper\u{a0}tablet with your account.")));
-        // Other failures toast the trimmed message; UX-FIX: never an empty toast.
-        assert_eq!(w.handle_error(LoginResult::Ok, "  Bad request \n").as_deref(), Some("Bad request"));
-        assert!(!w.handle_error(LoginResult::DeviceAlreadyConnected, "").unwrap().is_empty());
-        assert!(!w.handle_error(LoginResult::NetworkError, "").unwrap().is_empty());
+        // Other failures toast the trimmed message; UX-FIX: an empty one gives the request's error.
+        assert_eq!(w.handle_error(LoginResult::NetworkError, "  Could not receive hostname: NetworkError \n", "x").as_deref(), Some("Could not receive hostname: NetworkError"));
+        w.page = Page::Waiting;
+        assert_eq!(w.handle_error(LoginResult::DeviceAlreadyConnected, "", "HTTP 409").as_deref(), Some("HTTP 409"));
+        assert_eq!(w.page, Page::Login);
+        // UX-FIX: a generic failure leaves the waiting page with the request's error.
+        w.page = Page::Waiting;
+        assert_eq!(w.generic_failure("HTTP 500: oops"), "HTTP 500: oops");
+        assert_eq!(w.page, Page::Login);
+        // UX-FIX: a user-token error toasts its body and moves no page.
+        w.page = Page::MissingDevice;
+        assert_eq!(w.user_token_error(" You must connect a rM device \n"), "You must connect a rM device");
+        assert_eq!(w.page, Page::MissingDevice);
     }
 
     #[test]

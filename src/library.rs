@@ -331,6 +331,219 @@ pub fn page_count(c: &Value) -> i64 {
     }
 }
 
+/// What LoadWorker::loadLibrary's LibraryCache (buildCache FUN_14069b7e0) knows of each id:
+/// whether any file keys to it, and whether a `.remote` or a `.failure` does.
+#[derive(Default)]
+struct CacheEntry {
+    conflict: bool,
+    fail: bool,
+}
+
+/// buildCache FUN_14069b7e0 (docs/traces/library.md, Cache and enumeration): every regular file under the
+/// library, recursively, as a path relative to it, leaving out any path whose first character
+/// is '.'; the first suffix of `.rm`, `.remote`, `.failure`, `.staleresources`, `.deleted` it
+/// ends with (case-sensitive) names the id it belongs to.
+fn build_cache(dir: &Path) -> std::collections::HashMap<String, CacheEntry> {
+    fn walk(root: &Path, p: &Path, out: &mut Vec<String>) {
+        for f in std::fs::read_dir(p).into_iter().flatten().flatten() {
+            let path = f.path();
+            let Some(rel) = path.strip_prefix(root).ok().and_then(|r| r.to_str()).map(str::to_owned) else { continue };
+            if rel.starts_with('.') {
+                continue;
+            }
+            match f.file_type() {
+                Ok(t) if t.is_dir() => walk(root, &path, out),
+                Ok(t) if t.is_file() => out.push(rel),
+                _ => {}
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, dir, &mut files);
+    let mut cache: std::collections::HashMap<String, CacheEntry> = std::collections::HashMap::new();
+    let file_name = |rel: &str| rel.rsplit('/').next().unwrap_or_default().to_owned();
+    // QFileInfo(path).dir().dirName(): the parent folder's name, "." at the top.
+    let dir_name = |rel: &str| rel.rsplit_once('/').map_or(".".to_owned(), |(p, _)| p.rsplit('/').next().unwrap_or_default().to_owned());
+    let base_name = |rel: &str| file_name(rel).split('.').next().unwrap_or_default().to_owned();
+    for rel in files {
+        if rel.ends_with(".rm") {
+            cache.entry(dir_name(&rel)).or_default();
+        } else if rel.ends_with(".remote") {
+            // FUN_14069bf70: a page file (`<doc>/<page>.rm.remote`, `<doc>/<page>-metadata.json.remote`)
+            // keys to its folder, anything else with two dots to its base name; fewer than two
+            // dots gives the empty key, which is still inserted.
+            let name = file_name(&rel);
+            let key = if name.matches('.').count() < 2 {
+                String::new()
+            } else {
+                let inner = name[..name.len() - ".remote".len()].rsplit_once('.').map_or("", |(_, e)| e);
+                if inner == "rm" || (inner == "json" && name.contains("-metadata.json")) { dir_name(&rel) } else { base_name(&rel) }
+            };
+            cache.entry(key).or_default().conflict = true;
+        } else if rel.ends_with(".failure") {
+            cache.entry(base_name(&rel)).or_default().fail = true;
+        } else if rel.ends_with(".staleresources") {
+            // FUN_14069caa0: the name before the last dot must be a UUID; key the folder.
+            let name = file_name(&rel);
+            let stem = name.rsplit_once('.').map_or("", |(s, _)| s);
+            if crate::content::parse_uuid(stem).is_some() {
+                let k = dir_name(&rel);
+                if !k.is_empty() {
+                    cache.entry(k).or_default();
+                }
+            }
+        } else if rel.ends_with(".deleted") {
+            // FUN_14069c1f0: `<doc uuid>/<page uuid>/...`, the last '/' at index 73.
+            if rel.rfind('/') == Some(73) && rel.is_char_boundary(36) && rel.is_char_boundary(73) && crate::content::parse_uuid(&rel[..36]).is_some() && crate::content::parse_uuid(&rel[37..73]).is_some() {
+                cache.entry(rel[..36].to_owned()).or_default();
+            }
+        }
+    }
+    cache
+}
+
+/// Whether QJsonDocument::fromJson would give a document: an object or an array at the top
+/// (Qt's parser takes nothing else), after an optional UTF-8 byte order mark (Parser::eatBOM).
+/// APPROX: serde_json stands in for Qt's parser; they differ at nesting past 128 levels
+/// (serde's limit; Qt's is 1024).
+fn qt_json_parses(b: &[u8]) -> bool {
+    let b = b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b);
+    matches!(serde_json::from_slice::<Value>(b), Ok(Value::Object(_) | Value::Array(_)))
+}
+
+/// The `.content` the app writes for a Document whose `.content` never loaded
+/// (loadOrCreateContentMetadata FUN_140661bc0 -> storeContentMetadataFile FUN_140668cc0 ->
+/// FUN_14065b300 = the stored extra JSON +0x470, `tags` (FUN_1406cef10), then
+/// fillContentFromDocument FUN_1406ce210), from the Document constructor's state
+/// (FUN_14064f3c0, docs/traces/library.md 2): fileType +0x238 = 0 is written as "notebook"
+/// ("File type is undefined, falling back to Notebook"), but redirectionPageMap is written
+/// because the writer tests +0x238 != 1; `pages` is left out while the page list is empty;
+/// originalPageCount +0x408 = -1, pageCount +0x24c = 0, coverPageNumber +0x250 = -1,
+/// orientation +0x2a8 = 2 (portrait), zoomMode +0x2ac = 0 (bestFit), textAlignment +0x278 =
+/// 8 (justify), textScale 1, lineHeight 100, fontName "", sizeInBytes +0x240 = 0 as a string,
+/// customZoom* from QRectF(-702, 0, 1404, 1872), documentMetadata and extraMetadata empty;
+/// margins, lockedByPassword, keyboardMetadata and viewBackgroundFilter are not written.
+/// QJsonDocument::toJson(Indented) (content::qt_json).
+pub fn fresh_content() -> Vec<u8> {
+    let v = serde_json::json!({
+        "coverPageNumber": -1,
+        "customZoomCenterX": 0,
+        "customZoomCenterY": 936,
+        "customZoomOrientation": "portrait",
+        "customZoomPageHeight": 1872,
+        "customZoomPageWidth": 1404,
+        "customZoomScale": 1,
+        "documentMetadata": {},
+        "extraMetadata": {},
+        "fileType": "notebook",
+        "fontName": "",
+        "formatVersion": 1,
+        "lineHeight": 100,
+        "orientation": "portrait",
+        "originalPageCount": -1,
+        "pageCount": 0,
+        "pageTags": [],
+        "redirectionPageMap": [],
+        "sizeInBytes": "0",
+        "tags": [],
+        "textAlignment": "justify",
+        "textScale": 1,
+        "zoomMode": "bestFit",
+    });
+    crate::content::qt_json(&v)
+}
+
+/// The writes loadLibrary's per-entry load makes (loadEntryWithCache FUN_1404b6d50 ->
+/// Entry::load, internalLoad FUN_140682b30 with mode 1), run once at startup before `load`,
+/// for every entry whose `.metadata` loads with a known type (docs/traces/library.md,
+/// Cache and enumeration, and 2a):
+/// - a Document whose `.content` is missing, empty or not JSON gets `fresh_content()`
+///   (loadContentMetadataFile FUN_1406618b0: "Required content file missing for {}", "Empty
+///   content file for {}", "Could not parse info: "; then "failed to load content metadata -
+///   create it"). A `.content` that parses always loads (setContentMetadata returns true), so
+///   it is never rewritten. Since `.content` syncs, the new file goes up on the next sync;
+///   a PDF or EPUB whose `.content` was lost becomes a notebook with no pages, as in the app.
+/// - setDownloadErrorOnConflict FUN_140683d90: when the entry has no failure and has a
+///   conflict copy, `<id>.failure` is written, if missing, with tr("Entry has unresolved
+///   conflict") in Latin-1. Both tests read the cache when it knows the id, else the disk:
+///   `<id>.failure`, and `*.remote` files in `<id>/` (QDir filter, case ignored) or
+///   `<id><ext>.remote` for the nine entry suffixes (erroneousFileFinder FUN_14083fae0).
+/// - removeDirtyToken FUN_140683990: `<id>.dirty` is removed ("Removing dirty token during
+///   load: {}").
+pub fn load_entry_writes(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let cache = build_cache(dir);
+    let mut seen = std::collections::HashSet::new();
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|f| f.file_name().to_str().map(str::to_owned))
+        .filter(|n| n.ends_with(".metadata"))
+        .collect();
+    names.sort();
+    for name in names {
+        let id = name.split('.').next().unwrap_or_default().to_owned();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let bytes = std::fs::read(dir.join(format!("{id}.metadata"))).ok().filter(|b| !b.is_empty() && b.len() <= 10 << 20);
+        let Some(kind) = bytes.and_then(|b| parse_metadata(&id, &b)).map(|e| e.kind).filter(|k| *k != Kind::Unknown) else { continue };
+        if kind == Kind::Document {
+            let cp = dir.join(format!("{id}.content"));
+            let bad = match std::fs::read(&cp) {
+                Err(_) => {
+                    log::info!("Required content file missing for {id}");
+                    true
+                }
+                Ok(b) if b.is_empty() => {
+                    log::info!("Empty content file for {id}");
+                    true
+                }
+                Ok(b) => {
+                    let ok = qt_json_parses(&b);
+                    if !ok {
+                        log::warn!("Could not parse info: {}", cp.display());
+                    }
+                    !ok
+                }
+            };
+            if bad {
+                log::warn!("failed to load content metadata - create it");
+                if let Err(e) = crate::sync::write_atomic(&cp, &fresh_content()) {
+                    log::error!("failed to create content metadata: {e:#}");
+                }
+            }
+        }
+        let failure = dir.join(format!("{id}.failure"));
+        let (failed, conflict) = match cache.get(&id) {
+            Some(c) => (c.fail, c.conflict),
+            None => {
+                const FILES: [&str; 9] = [".content", ".pagedata", ".metadata", ".pdf", ".epub", ".epubindex", ".crdt", ".local", ".template"];
+                let in_folder = std::fs::read_dir(dir.join(&id)).into_iter().flatten().flatten().any(|f| {
+                    f.file_type().is_ok_and(|t| t.is_file()) && f.file_name().to_str().is_some_and(|n| n.len() >= 7 && n.is_char_boundary(n.len() - 7) && n[n.len() - 7..].eq_ignore_ascii_case(".remote"))
+                });
+                (failure.exists(), in_folder || FILES.iter().any(|x| dir.join(format!("{id}{x}.remote")).exists()))
+            }
+        };
+        if !failed && conflict {
+            log::warn!("setting download error: {id}");
+            if !failure.exists() {
+                log::info!("writing missing failure file");
+                if let Err(e) = std::fs::write(&failure, b"Entry has unresolved conflict") {
+                    log::warn!("Failed to write failure file: {}: {e}", failure.display());
+                }
+            }
+        }
+        let dirty = dir.join(format!("{id}.dirty"));
+        if dirty.exists() {
+            log::warn!("Removing dirty token during load: {id}");
+            if std::fs::remove_file(&dirty).is_err() {
+                log::warn!("Failed to remove dirty token: {}", dirty.display());
+            }
+        }
+    }
+}
+
 /// Every entry in the library folder; unreadable or malformed metadata is skipped with a log
 /// line.
 pub fn load(dir: &Path) -> Vec<Entry> {
@@ -617,13 +830,11 @@ pub mod edit {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()).to_string()
     }
 
-    /// The app writes .metadata with QJsonDocument::Indented: keys sorted, four-space indent.
+    /// The app writes .metadata and .content with QJsonDocument::Indented: keys sorted,
+    /// four-space indent, and an empty array or object opened and closed on two lines
+    /// (content::qt_json; serde's pretty printer wrote `[]` and `{}`).
     pub(crate) fn write_json(path: &Path, v: &Map<String, Value>) -> Result<()> {
-        let mut out = Vec::new();
-        let mut ser = serde_json::Serializer::with_formatter(&mut out, serde_json::ser::PrettyFormatter::with_indent(b"    "));
-        serde::Serialize::serialize(v, &mut ser)?;
-        out.push(b'\n');
-        crate::sync::write_atomic(path, &out)
+        crate::sync::write_atomic(path, &crate::content::qt_json(&Value::Object(v.clone())))
     }
 
     fn read_meta(dir: &Path, id: &str) -> Result<Map<String, Value>> {
@@ -892,12 +1103,15 @@ pub mod edit {
                 log::debug!(" - adding {id}{suffix} with size: {}", data.len());
                 z.add(&format!("{id}{suffix}"), &data, 0o100644, None)?;
             }
-            // addFile (FUN_14057c0c0) -> addLocalFile: a file _stat64 or open refuses is left
-            // out with no entry (KArchive only sets its errorString, which nothing reads).
+            // UX-FIX(FUN_140729ed0): app's addLocalFile leaves out a file _stat64 or open
+            // refuses, with no entry (KArchive only sets its errorString, which nothing reads),
+            // so the bundle silently lacks it; we fail the export naming the file, because a
+            // bundle missing a page looks complete until it is imported.
             let mut add = |rel: &str| -> Result<()> {
                 let p = dir.join(rel);
                 log::debug!(" - adding {} as '{rel}'", p.display());
-                let (Ok(md), Ok(data)) = (std::fs::metadata(&p), std::fs::read(&p)) else { return Ok(()) };
+                let read = std::fs::metadata(&p).and_then(|md| std::fs::read(&p).map(|d| (md, d)));
+                let (md, data) = read.map_err(|e| anyhow::Error::new(Unreadable(p.clone(), e.to_string())))?;
                 // APPROX(Windows st_mode): MSVC's _stat64 gives 0100666, or 0100444 for a
                 // read-only file, the owner bits copied to group and other (not seen in a run).
                 let mode = if md.permissions().readonly() { 0o100444 } else { 0o100666 };
@@ -936,6 +1150,18 @@ pub mod edit {
             }
         }
     }
+
+    /// A file the bundle export could not read (its path and the error).
+    #[derive(Debug)]
+    pub struct Unreadable(pub std::path::PathBuf, pub String);
+
+    impl std::fmt::Display for Unreadable {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Unable to read {}: {}", self.0.display(), self.1)
+        }
+    }
+
+    impl std::error::Error for Unreadable {}
 
     /// QDirIterator(path, filters, QDir::Files | NoDotAndDotDot): the files of one folder
     /// (symlinks to files included, not recursive), names matching `keep`. Without QDir::Hidden
@@ -987,22 +1213,48 @@ pub mod edit {
                 log::warn!("unsupported file type: {}", f.display());
                 continue;
             }
-            if !crate::pageedit::enough_space(dir) {
-                log::warn!("Not enough free space to download");
-                out.push(Err(anyhow::anyhow!("Not enough free space to download")));
-                continue;
-            }
-            let rmdoc = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmdoc"));
-            let pdf = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-            out.push(if rmdoc {
-                import_rmdoc(dir, f, parent).inspect_err(|e| log::warn!("Something went wrong when importing {}: {e:#}", f.display()))
-            } else if pdf {
-                import_pdf(dir, f, parent, "").inspect_err(|e| log::warn!("Something went wrong when importing {}: {e:#}", f.display()))
-            } else {
-                import_epub(dir, f, parent, "").inspect_err(|e| log::warn!("Something went wrong when importing {}: {e:#}", f.display()))
-            });
+            out.push(import_job(dir, f, parent, ""));
         }
         out
+    }
+
+    /// EntitySource 0 as FUN_14074a1e0 formats it: "com.remarkable." + "windows" (table at
+    /// 0x140d2d2a0). The app's table has no Linux value; rmclient writes the Windows one, as the
+    /// app does (Steven, 2026-12-04).
+    pub const SOURCE_WINDOWS: &str = "com.remarkable.windows";
+
+    /// PlatformHelpers::handleDocumentAccepted (FUN_1400f6350 -> FUN_1400f6680, the file dialog
+    /// and "open with"): each file goes straight to the import queue with options present, so
+    /// there is no isSupportedFormat check and a PDF or EPUB gets `source`
+    /// "com.remarkable.windows" (FUN_140684310; `new` stays false, options index 0). A
+    /// `.rmdoc` goes to importBundle, which takes no options. Any other suffix has no renderer:
+    /// "No renderer available to import document of type:" and the import fails. scanned is
+    /// never read and deleteLater is false for both callers. The caller waits for the library
+    /// to be ready first (rmclient loads it before the first frame).
+    pub fn document_accepted(dir: &Path, files: &[std::path::PathBuf], parent: &str) -> Vec<Result<String>> {
+        files.iter().map(|f| import_job(dir, f, parent, SOURCE_WINDOWS)).collect()
+    }
+
+    /// The import job (FUN_14049dd90): the free-space check (FUN_14049f9f0, import.md 1; that
+    /// the path asked is the library folder is inferred), then importBundle for a `.rmdoc` and
+    /// FUN_14049e600 with the suffix's renderer otherwise. `source` is what present options
+    /// write ("" when the caller passes none).
+    fn import_job(dir: &Path, f: &Path, parent: &str, source: &str) -> Result<String> {
+        if !crate::pageedit::enough_space(dir) {
+            log::warn!("Not enough free space to download");
+            return Err(anyhow::anyhow!("Not enough free space to download"));
+        }
+        let suffix = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        match suffix.as_str() {
+            "rmdoc" => import_rmdoc(dir, f, parent),
+            "pdf" => import_pdf(dir, f, parent, "", source),
+            "epub" => import_epub(dir, f, parent, "", source),
+            _ => {
+                log::warn!("No renderer available to import document of type: {suffix}");
+                Err(anyhow::anyhow!("Failed to import document {}", f.display()))
+            }
+        }
+        .inspect_err(|e| log::warn!("Something went wrong when importing {}: {e:#}", f.display()))
     }
 
     /// cloneEntry(docId, collectionId) (FUN_1404dc640, Document::clone FUN_14065a590): a new
@@ -1063,10 +1315,11 @@ pub mod edit {
     /// (ensureDocumentRendererAvailable FUN_140560130), and the writer falls back to the v1
     /// fields, whose constructor default for originalPageCount is -1 (FUN_14064f3c0 +0x408,
     /// FUN_140663050). Its pages come with the first unlocked load (`set_pdf_pages`). Any other
-    /// failure removes the copy ("Failed to read imported document"). `source` stays "" (the file dialog and drops pass no options). The
-    /// free-space check (FUN_14049f9f0) runs first, in import_files. documentMetadata is
+    /// failure removes the copy ("Failed to read imported document"). `source` is "" for a drop
+    /// (no options) and "com.remarkable.windows" for the file dialog and "open with"
+    /// (document_accepted). The free-space check (FUN_14049f9f0) runs first, in import_job. documentMetadata is
     /// written as `{}` when the PDF has neither title nor author (inferred).
-    pub fn import_pdf(dir: &Path, file: &Path, parent: &str, visual_name: &str) -> Result<String> {
+    pub fn import_pdf(dir: &Path, file: &Path, parent: &str, visual_name: &str, source: &str) -> Result<String> {
         ensure!(file.exists(), "Dropped non-existent file");
         let id = uuid::Uuid::new_v4().to_string();
         let dst = dir.join(format!("{id}.pdf"));
@@ -1139,7 +1392,7 @@ pub mod edit {
             "new": false,
             "parent": parent,
             "pinned": false,
-            "source": "",
+            "source": source,
             "type": "DocumentType",
             "visibleName": name,
         });
@@ -1164,7 +1417,7 @@ pub mod edit {
     /// page count stored as the worker's first load would. Not like the app: a book qtext cannot
     /// lay out the way Qt would (an unported layout feature), or no app fonts to lay out with,
     /// fails the import instead of storing a page count that would differ.
-    pub fn import_epub(dir: &Path, file: &Path, parent: &str, visual_name: &str) -> Result<String> {
+    pub fn import_epub(dir: &Path, file: &Path, parent: &str, visual_name: &str, source: &str) -> Result<String> {
         use crate::epub::{book, rebuild};
         ensure!(file.exists(), "Dropped non-existent file");
         let id = uuid::Uuid::new_v4().to_string();
@@ -1247,7 +1500,7 @@ pub mod edit {
             "new": false,
             "parent": parent,
             "pinned": false,
-            "source": "",
+            "source": source,
             "type": "DocumentType",
             "visibleName": name,
         });
@@ -1328,10 +1581,11 @@ pub mod edit {
         let mut keys: Vec<&String> = root.keys().collect();
         keys.sort();
         let id = keys.iter().find_map(|n| n.strip_suffix(".metadata")).ok_or_else(|| fail("bundle doesn't contain an rM Document..".into()))?.to_owned();
-        // The app's folder is `<TempLocation>/remarkable-imports`; rmclient keeps it beside the
-        // library (off a RAM-backed /tmp, on the library's disk) under the app's name, with
-        // the app's life: cleared first, a failure there only logged, kept after a failed load,
-        // removed after success.
+        // UX-FIX(FUN_14049fbf0 0x1404a0021): app uses `<TempLocation>/remarkable-imports`; we
+        // use `remarkable-imports` beside the library because /tmp is tmpfs (RAM) here and a
+        // large bundle would sit in memory until the clone (Steven, 2026-12-04). Local only, no
+        // wire effect. Same life as the app's: cleared first, a failure there only logged,
+        // kept after a failed unpack or load, removed after success.
         let work = dir.with_file_name("remarkable-imports");
         if work.exists()
             && let Err(e) = std::fs::remove_dir_all(&work)
@@ -1340,6 +1594,14 @@ pub mod edit {
         }
         if let Err(e) = std::fs::create_dir_all(&work) {
             log::warn!("Failed to create directory {}: {e}", work.display());
+        }
+        // UX-FIX(FUN_14072c120): app never checks a member's CRC-32, so a damaged bundle is
+        // imported with damaged pages; we fail the import as the app's unpack failure does,
+        // because a corrupt page imported silently is worse than no import. Local only: the
+        // bundle never reaches the cloud as is.
+        if let Some(bad) = kzip::crc_mismatch(&root) {
+            log::debug!("copyTo: {bad}");
+            return Err(fail(format!("Failed to unpack  QUrl({url:?})")));
         }
         kzip::copy_to(&root, &work).map_err(|e| {
             log::debug!("copyTo: {e}");
@@ -1546,6 +1808,97 @@ pub mod edit {
 mod tests {
     use super::*;
 
+    /// loadEntryWithCache's writes: a fresh `.content` for a Document whose `.content` is
+    /// missing, empty or not JSON (byte for byte), `.failure` on a conflict copy by the cache's
+    /// keys or the disk fallback, and `.dirty` removed.
+    #[test]
+    fn load_time_writes_follow_the_app() {
+        let dir = std::env::temp_dir().join(format!("rmclient-loadwrites-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = |n: &str, b: &[u8]| {
+            let p = dir.join(n);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b).unwrap();
+        };
+        let doc = br#"{"type":"DocumentType","visibleName":"x"}"#;
+        for id in ["A", "B", "C", "D", "E", "G", "H", "J", "K", "L", "P"] {
+            w(&format!("{id}.metadata"), doc);
+        }
+        w("F.metadata", br#"{"type":"CollectionType","visibleName":"f"}"#);
+        w("T.metadata", br#"{"type":"TemplateType","visibleName":"t"}"#);
+        w("U.metadata", br#"{"type":"Weird","visibleName":"u"}"#);
+        w("B.content", b"");
+        w("C.content", b"{ nope");
+        w("D.content", b"[]");
+        w("E.content", b"\xef\xbb\xbf{}");
+        w("P.content", b"{}");
+        w("P.pdf", b"%PDF");
+        std::fs::remove_file(dir.join("P.content")).unwrap();
+        for id in ["G", "H", "J", "K", "L"] {
+            w(&format!("{id}.content"), b"{}");
+        }
+        w("G/p.rm", b"x");
+        w("G/p.rm.remote", b"x");
+        w("H.content.remote", b"x");
+        w("H.failure", b"other");
+        // No cache key for J or K: the fallback lists `<id>/*.remote`.
+        w("J/foo.png.remote", b"x");
+        w("K/x.REMOTE", b"x");
+        for id in ["L", "T", "U"] {
+            w(&format!("{id}.dirty"), b"");
+        }
+        load_entry_writes(&dir);
+        let want = "{\n    \"coverPageNumber\": -1,\n    \"customZoomCenterX\": 0,\n    \"customZoomCenterY\": 936,\n    \"customZoomOrientation\": \"portrait\",\n    \"customZoomPageHeight\": 1872,\n    \"customZoomPageWidth\": 1404,\n    \"customZoomScale\": 1,\n    \"documentMetadata\": {\n    },\n    \"extraMetadata\": {\n    },\n    \"fileType\": \"notebook\",\n    \"fontName\": \"\",\n    \"formatVersion\": 1,\n    \"lineHeight\": 100,\n    \"orientation\": \"portrait\",\n    \"originalPageCount\": -1,\n    \"pageCount\": 0,\n    \"pageTags\": [\n    ],\n    \"redirectionPageMap\": [\n    ],\n    \"sizeInBytes\": \"0\",\n    \"tags\": [\n    ],\n    \"textAlignment\": \"justify\",\n    \"textScale\": 1,\n    \"zoomMode\": \"bestFit\"\n}\n";
+        for id in ["A", "B", "C", "P"] {
+            assert_eq!(String::from_utf8(std::fs::read(dir.join(format!("{id}.content"))).unwrap()).unwrap(), want, "{id}");
+        }
+        assert_eq!(std::fs::read(dir.join("D.content")).unwrap(), b"[]");
+        assert_eq!(std::fs::read(dir.join("E.content")).unwrap(), b"\xef\xbb\xbf{}");
+        assert!(!dir.join("F.content").exists() && !dir.join("T.content").exists(), "only documents");
+        // A PDF whose .content was lost is now a notebook, as in the app.
+        assert_eq!(load(&dir).iter().find(|e| e.id == "P").unwrap().file_type, FileType::Notebook);
+        for id in ["G", "J", "K"] {
+            assert_eq!(std::fs::read(dir.join(format!("{id}.failure"))).unwrap(), b"Entry has unresolved conflict", "{id}");
+        }
+        assert_eq!(std::fs::read(dir.join("H.failure")).unwrap(), b"other", "an existing failure stays");
+        for id in ["A", "L"] {
+            assert!(!dir.join(format!("{id}.failure")).exists());
+        }
+        assert!(!dir.join("L.dirty").exists() && !dir.join("T.dirty").exists());
+        assert!(dir.join("U.dirty").exists(), "an entry that does not load is not touched");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// UX-FIX(FUN_140729ed0): a file the export cannot read fails it, naming the file, and no
+    /// bundle is left behind (the app leaves the file out silently).
+    #[test]
+    fn an_unreadable_file_fails_the_export() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rmclient-export-unreadable-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let id = "33333333-3333-4333-8333-333333333333";
+        std::fs::create_dir_all(dir.join(id)).unwrap();
+        std::fs::write(dir.join(format!("{id}.metadata")), br#"{"visibleName":"D","type":"DocumentType"}"#).unwrap();
+        std::fs::write(dir.join(format!("{id}.content")), b"{}").unwrap();
+        let page = dir.join(id).join("p.rm");
+        std::fs::write(&page, b"x").unwrap();
+        std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&page).is_ok() {
+            // Running as root: permissions do not stop the read, so there is nothing to test.
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let out = dir.join("D.rmdoc");
+        let err = edit::export_rmdoc(&dir, id, &out).unwrap_err();
+        let u = err.downcast_ref::<edit::Unreadable>().expect("an Unreadable error");
+        assert_eq!(u.0, page);
+        assert!(!out.exists() && !dir.join("D.rmdoc.part").exists());
+        std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o644)).unwrap();
+        edit::export_rmdoc(&dir, id, &out).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// enumerateUnderLock and loadEntryWithCache: the id is the name up to the first dot with
     /// no UUID check, an unknown type makes no entry, and toInt takes 3.0 but not "3".
     #[test]
@@ -1604,7 +1957,7 @@ mod tests {
         std::fs::write(&src, crate::pdf::tests::square_pdf()).unwrap();
         let lib = dir.join("lib");
         std::fs::create_dir_all(&lib).unwrap();
-        let id = edit::import_pdf(&lib, &src, "", "").unwrap();
+        let id = edit::import_pdf(&lib, &src, "", "", "").unwrap();
         let read = |x: &str| serde_json::from_slice::<Value>(&std::fs::read(lib.join(format!("{id}{x}"))).unwrap()).unwrap();
         assert_eq!(std::fs::read(lib.join(format!("{id}.pdf"))).unwrap(), std::fs::read(&src).unwrap(), "copied byte for byte");
         let m = read(".metadata");
@@ -1624,7 +1977,7 @@ mod tests {
         assert!(!lib.join(&id).exists(), "no page folder");
         // A wrong-password PDF is kept, locked, with no pages or thumbnail until unlocked.
         let locked = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pdf/locked-secret.pdf");
-        let lid = edit::import_pdf(&lib, Path::new(locked), "", "").unwrap();
+        let lid = edit::import_pdf(&lib, Path::new(locked), "", "", "").unwrap();
         let c = serde_json::from_slice::<Value>(&std::fs::read(lib.join(format!("{lid}.content"))).unwrap()).unwrap();
         assert_eq!(c["lockedByPassword"], true);
         assert!(c.get("pages").is_none());
@@ -1638,7 +1991,7 @@ mod tests {
         let bad = dir.join("in/bad.pdf");
         std::fs::write(&bad, b"not a pdf").unwrap();
         let before = std::fs::read_dir(&lib).unwrap().count();
-        assert!(edit::import_pdf(&lib, &bad, "", "").is_err());
+        assert!(edit::import_pdf(&lib, &bad, "", "", "").is_err());
         assert_eq!(std::fs::read_dir(&lib).unwrap().count(), before);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1670,7 +2023,7 @@ mod tests {
             }
             z.finish().unwrap();
         }
-        let id = edit::import_epub(&lib, &src, "", "").unwrap();
+        let id = edit::import_epub(&lib, &src, "", "", "").unwrap();
         let read = |x: &str| serde_json::from_slice::<Value>(&std::fs::read(lib.join(format!("{id}{x}"))).unwrap()).unwrap();
         assert_eq!(std::fs::read(lib.join(format!("{id}.epub"))).unwrap(), std::fs::read(&src).unwrap());
         assert_eq!(read(".metadata")["visibleName"], "The Title");
@@ -1711,7 +2064,7 @@ mod tests {
         let bad = dir.join("in/bad.epub");
         std::fs::write(&bad, b"not a zip").unwrap();
         let before = std::fs::read_dir(&lib).unwrap().count();
-        assert!(edit::import_epub(&lib, &bad, "", "").is_err());
+        assert!(edit::import_epub(&lib, &bad, "", "", "").is_err());
         assert_eq!(std::fs::read_dir(&lib).unwrap().count(), before);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2120,6 +2473,22 @@ mod tests {
         assert!(import(z).unwrap_err().starts_with("Could not open bundle "));
         // An unsupported method anywhere fails the unpack.
         assert!(import(kzip::tests::zip(&[(b"foo.metadata", b"{}", 0), (b"junk.bin", b"x", 12)])).unwrap_err().starts_with("Failed to unpack "));
+        // A file or folder name Windows cannot create fails the unpack as copyTo does there.
+        for bad in [&b"foo/a:b.rm"[..], b"foo/con.rm", b"NUL", b"foo/p.rm.", b"foo/p.rm ", b"foo\\p.rm", b"COM1.txt", b"x?y", b"bad|dir/p.rm", b"lpt\xc2\xb9"] {
+            let r = import(kzip::tests::zip(&[(b"foo.metadata", br#"{"visibleName":"Foo"}"#, 0), (bad, b"x", 0)]));
+            assert!(r.as_ref().is_err_and(|e| e.starts_with("Failed to unpack ")), "{}: {r:?}", String::from_utf8_lossy(bad));
+        }
+        // UX-FIX: a member whose bytes do not match its CRC fails the unpack (the app imports it).
+        let mut z = kzip::tests::zip(&[(b"foo.metadata", br#"{"visibleName":"Foo"}"#, 0), (b"foo/p.rm", b"page-bytes", 0)]);
+        let at = z.windows(10).position(|w| w == b"page-bytes").unwrap();
+        z[at] ^= 1;
+        assert!(import(z).unwrap_err().starts_with("Failed to unpack "));
+        assert_eq!(load(&dir).len(), 1, "nothing imported");
+        // Names Windows does take: the import goes through.
+        let ok = import(kzip::tests::zip(&[(b"foo.metadata", br#"{"visibleName":"Ok"}"#, 0), (b"foo/console.rm", b"x", 0), (b"foo/a.b c.rm", b"x", 0), (b"COM10", b"x", 0)])).unwrap();
+        assert!(dir.join(format!("{ok}/console.rm")).exists());
+        edit::trash(&dir, std::slice::from_ref(&ok)).unwrap();
+        edit::delete(&dir, &load(&dir), &[ok]).unwrap();
         // A document that does not load: the import folder stays until the next import.
         assert!(import(kzip::tests::zip(&[(b"foo.metadata", b"not json", 0)])).unwrap_err().starts_with("Failed to load import "));
         assert!(base.join("remarkable-imports/foo.metadata").exists());

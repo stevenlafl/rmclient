@@ -147,6 +147,11 @@ struct Engine {
     /// join-active replies (loud, result): room requests run as tasks, since the app's are
     /// asynchronous and the http Manager may retry one for a minute or more.
     joins: UnboundedSender<(bool, anyhow::Result<Room>)>,
+    /// The notifications socket is connected (Notifications::connected, until it drops).
+    notifications_up: bool,
+    /// A request-offer waiting for the notifications socket: the room it is for (see the
+    /// UX-FIX in start_negotiation).
+    held_offer: Option<String>,
 }
 
 fn timer() -> Interval {
@@ -202,6 +207,8 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
         last_ping: Instant::now(),
         hwc: None,
         joins,
+        notifications_up: false,
+        held_offer: None,
     };
 
     let mut tokens = e.api.token_changes();
@@ -216,7 +223,12 @@ pub async fn run(api: Api, fb: SharedFb, mut cmds: UnboundedReceiver<Cmd>, event
                 None => break,
             },
             Some(n) = nrx.recv() => match n {
-                Note::Connected => e.emit(Event::NotificationsConnected),
+                Note::Connected => {
+                    e.notifications_up = true;
+                    e.emit(Event::NotificationsConnected);
+                    e.release_offer();
+                }
+                Note::Disconnected => e.notifications_up = false,
                 Note::Received(n) => e.notification(n).await,
             },
             Some((id, pe)) = prx.recv() => e.peer_event(id, pe).await,
@@ -355,12 +367,40 @@ impl Engine {
         self.negotiation_timer = Some(timer());
         self.last_signal = Some(Instant::now());
         self.signal_room = Some(room.id.clone());
-        let (mut api, id) = (self.share.clone(), room.id.clone());
+        // UX-FIX(negotiateRoom FUN_14005d610, docs/screenshare-ui.md sections 3 and 9): the app
+        // broadcasts request-offer at once, even when the notifications socket's first connect,
+        // which runs beside the login join, is not up yet. The cloud delivers only to connected
+        // sockets, so the tablet's offer is lost and the session ends silently at the 10 s
+        // negotiation timer. We hold the request (byte for byte the app's) until the socket
+        // is connected, and the negotiation timeout counts from when it goes out, because an
+        // Accept that silently does nothing is broken client logic (Steven, 2026-12-04). With
+        // the socket up, as in every normal Accept, nothing differs.
+        if self.notifications_up {
+            self.request_offer(room.id);
+        } else {
+            log::info!("holding request-offer for room {} until the notifications socket connects", room.id);
+            self.held_offer = Some(room.id);
+        }
+    }
+
+    /// The request-offer broadcast negotiateRoom sends.
+    fn request_offer(&self, id: String) {
+        let mut api = self.share.clone();
         tokio::spawn(async move {
             if let Err(err) = api.broadcast(&id, json!({"type": "request-offer"})).await {
                 log::warn!("request-offer failed: {err:#}");
             }
         });
+    }
+
+    /// The notifications socket connected: a held request-offer goes out now, and the
+    /// negotiation timeout starts over from it.
+    fn release_offer(&mut self) {
+        if let Some(id) = self.held_offer.take() {
+            log::info!("notifications socket up, sending the held request-offer for room {id}");
+            self.last_signal = Some(Instant::now());
+            self.request_offer(id);
+        }
     }
 
     async fn notification(&mut self, n: Notification) {
@@ -580,6 +620,7 @@ impl Engine {
     /// handleNegotiationTimerEvent.
     fn negotiation_tick(&mut self) {
         if self.state != State::Active
+            && self.held_offer.is_none()
             && let Some(t) = self.last_signal
             && t.elapsed() >= NEGOTIATION_TIMEOUT
         {
@@ -604,6 +645,7 @@ impl Engine {
         let held = self.conn.clone();
         self.set_state(State::Stopped);
         self.stop_negotiation_timer();
+        self.held_offer = None;
         // stopped: the broker clears its room id.
         self.room = None;
         if let Some(id) = held {
@@ -625,6 +667,8 @@ impl Engine {
 enum Note {
     /// Notifications::connected (signal 8).
     Connected,
+    /// The connected socket dropped or was closed.
+    Disconnected,
     Received(Notification),
 }
 
@@ -679,6 +723,7 @@ async fn notifications(mut api: Api, tx: UnboundedSender<Note>) {
                         },
                     }
                 }
+                tx.send(Note::Disconnected).ok();
             }
             Ok(Err(err)) => {
                 log::info!("notifications connect failed: {err:#}");

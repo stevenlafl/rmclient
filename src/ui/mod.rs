@@ -212,12 +212,10 @@ impl ExportReq {
         doc.pending = self.held.clone();
         // doExportDocument first needs the renderer (ensureDocumentRendererAvailable with
         // NotIfPreviouslyFailed, 0x14055b44a); with none: "Failed to get document renderer
-        // while exporting..", and exportFinished with no files. APPROX: a failing initialize
-        // goes on, as in thumbs::generate.
-        match crate::docload::ensure(&self.dir, &self.id, doc.is_epub, crate::docload::LoadType::NotIfPreviouslyFailed) {
-            Err(crate::docload::Failure::Init(e)) => log::debug!("renderer of {}: {e:#}", self.id),
-            Err(e) => anyhow::bail!("Failed to get document renderer while exporting.. ({e})"),
-            Ok(()) => {}
+        // while exporting..", and exportFinished with no files. A failed initialize is one of
+        // those (load error 15, docload::ensure).
+        if let Err(e) = crate::docload::ensure(&self.dir, &self.id, doc.is_epub, crate::docload::LoadType::NotIfPreviouslyFailed) {
+            anyhow::bail!("Failed to get document renderer while exporting.. ({e})");
         }
         let landscape = crate::export::is_landscape(&self.dir, &self.id);
         let pages = (!self.pages.is_empty()).then_some(self.pages.as_slice());
@@ -364,6 +362,10 @@ pub struct App {
     tag_popup: sheets::TagPopup,
     /// Files picked in FileImportDialog, delivered from its thread.
     picked: Arc<Mutex<Option<Vec<std::path::PathBuf>>>>,
+    /// The profile's data folder, where "open with" hands files over (openwith.rs), and when
+    /// FileImporterWindows' 1000 ms timer next fires.
+    open_with: Option<std::path::PathBuf>,
+    open_with_due: f64,
     /// exportAsRmBundle: the ids, and the folder its dialog returns.
     export_ids: Vec<String>,
     /// ExportDialog's format while its folder dialog is open; None for exportAsRmBundle.
@@ -482,6 +484,8 @@ impl App {
             document: None,
             auto_open: std::env::var("RMCLIENT_OPEN_DOCUMENT").ok(),
             picked: Arc::default(),
+            open_with: None,
+            open_with_due: 0.0,
             export_ids: Vec::new(),
             export_format: None,
             export_dialog: (crate::export::Format::Pdf, true),
@@ -805,7 +809,13 @@ impl App {
             let res = crate::library::edit::export_rmdoc(&dir, &id, &out);
             if let Err(err) = res {
                 log::warn!("Unable to export {} as Bundle: {err:#}", e.name);
-                self.toast = Some((format!("Unable to export {} as Bundle", e.name), 0.0));
+                // UX-FIX(FUN_140729ed0): see export_rmdoc; the toast names the file it could
+                // not read.
+                let text = match err.downcast_ref::<crate::library::edit::Unreadable>() {
+                    Some(u) => format!("Unable to export {} as Bundle: cannot read {}", e.name, u.0.display()),
+                    None => format!("Unable to export {} as Bundle", e.name),
+                };
+                self.toast = Some((text, 0.0));
                 self.toast_pending = true;
             }
         }
@@ -829,18 +839,27 @@ impl App {
         let parent = self.library.dir.clone();
         let mut failed = Vec::new();
         self.edit("importFromUrls", |d, _| {
-            for r in crate::library::edit::import_files(d, &files, &parent) {
+            // import_files skips unsupported files without a result.
+            let supported = files.iter().filter(|f| crate::library::edit::is_supported_format(f));
+            for (f, r) in supported.zip(crate::library::edit::import_files(d, &files, &parent)) {
                 if let Err(e) = r {
-                    failed.push(format!("{e:#}"));
+                    failed.push((f.clone(), format!("{e:#}")));
                 }
             }
             Ok(())
         });
-        // The app tells the user nothing when an import fails: the failure is a log line and
-        // DocumentImporter.failed only drops the item from ImportProgress (FUN_1404a0710,
-        // docs/traces/library.md 11).
-        for e in &failed {
+        // UX-FIX(FUN_1404a0710, ImportProgress.qml:76): app tells the user nothing when an
+        // import fails (a log line, and DocumentImporter.failed only drops the item from
+        // ImportProgress, docs/traces/library.md 11); we show a toast in the app's toast style
+        // naming the file, because a silent failure looks like a lost file.
+        for (_, e) in &failed {
             log::warn!("import failed: {e}");
+        }
+        if let Some((f, _)) = failed.first() {
+            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let text = if failed.len() == 1 { format!("Unable to import {name}") } else { format!("Unable to import {name} and {} more", failed.len() - 1) };
+            self.toast = Some((text, 0.0));
+            self.toast_pending = true;
         }
     }
 
@@ -851,6 +870,53 @@ impl App {
 
     /// The client id the authorId derives from: UUIDv5 in the X.500 namespace (setDeviceId
     /// FUN_1404d6290).
+    pub fn with_open_with(mut self, data: std::path::PathBuf) -> Self {
+        self.open_with = Some(data);
+        self
+    }
+
+    /// PlatformHelpers::handleDocumentAccepted (the file dialog and "open with"): every file
+    /// to the import queue into `parent`, with no format check and `source`
+    /// "com.remarkable.windows" (library.rs edit::document_accepted). The app waits for the
+    /// library to be ready; rmclient's is loaded before the first frame.
+    fn document_accepted(&mut self, files: Vec<std::path::PathBuf>, parent: String) {
+        let mut failed = Vec::new();
+        self.edit("documentAccepted", |d, _| {
+            for r in crate::library::edit::document_accepted(d, &files, &parent) {
+                if let Err(e) = r {
+                    failed.push(format!("{e:#}"));
+                }
+            }
+            Ok(())
+        });
+        for e in &failed {
+            log::warn!("import failed: {e}");
+        }
+    }
+
+    /// Files the import dialog picked and files "open with" handed over, per frame.
+    fn take_imports(&mut self, ctx: &egui::Context, now: f64) {
+        // FileImportDialog's accept: selection.clear(), then documentAccepted(url, "",
+        // currentDirectoryId, false, false) per file (desktop/FileImportDialog.qml:14-18).
+        let picked = self.picked.lock().unwrap().take();
+        if let Some(files) = picked {
+            self.library.selection.clear();
+            let parent = self.library.dir.clone();
+            self.document_accepted(files, parent);
+        }
+        // FileImporterWindows' timer: the files "open with" handed over go to My files.
+        if let Some(data) = self.open_with.clone() {
+            if now >= self.open_with_due {
+                self.open_with_due = now + 1.0;
+                let files = crate::openwith::take(&data);
+                if !files.is_empty() {
+                    self.document_accepted(files, String::new());
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((self.open_with_due - now).max(0.0)));
+        }
+    }
+
     pub fn with_client_id(mut self, id: &str) -> Self {
         self.author = crate::pageedit::uuid_v5(&crate::pageedit::X500, id.as_bytes());
         self
@@ -1076,21 +1142,24 @@ impl App {
 
     fn auth_event(&mut self, ctx: &egui::Context, e: AuthEvent) {
         match e {
-            AuthEvent::LoginFinished { result, message } => {
-                if result == crate::api::LoginResult::Ok && message.is_empty() {
-                    // loggedIn: the wizard hides unless the account has no tablet.
-                    self.logged_in = true;
-                } else {
-                    // UX-FIX(authentication.cpp onDeviceTokenReceived FUN_14007cfb0,
-                    // LoginWizard.qml:123-131): a generic failure (an HTTP error with a body,
-                    // a 5xx) sets loginErrorMessage but leaves loginResult Ok, so the app never
-                    // calls handleErrorMessage and hangs on "Pairing your device." until it is
-                    // quit. We handle it like any other failure: toast the message, back to the
-                    // code page.
-                    if let Some(t) = self.wizard.handle_error(result, &message) {
+            AuthEvent::LoginFinished { result, message, error } => match error {
+                // loggedIn: the wizard hides unless the account has no tablet.
+                None => self.logged_in = true,
+                // loggedInChanged with loginResult not Ok: handleErrorMessage.
+                Some(detail) if result != crate::api::LoginResult::Ok => {
+                    if let Some(t) = self.wizard.handle_error(result, &message, &detail) {
                         self.toast(ctx, &t, LOGIN_TOAST_SECS);
                     }
                 }
+                // loginResult Ok: the app does nothing here (UX-FIX in login.rs generic_failure).
+                Some(detail) => {
+                    let t = self.wizard.generic_failure(&detail);
+                    self.toast(ctx, &t, LOGIN_TOAST_SECS);
+                }
+            },
+            AuthEvent::UserTokenErrorMessage(body) => {
+                let t = self.wizard.user_token_error(&body);
+                self.toast(ctx, &t, LOGIN_TOAST_SECS);
             }
             AuthEvent::DeviceMissing(m) => {
                 self.device_missing = m;
@@ -1145,10 +1214,6 @@ impl App {
                 self.dialog = None;
             }
         }
-        // UX-FIX(LoginWizard.qml:140-146): the app routes every user-token error body to
-        // handleErrorMessage, which reads the (empty) login message and so shows an empty 8 s
-        // toast and moves even a hidden wizard to the code page. We show nothing for those; the
-        // missing-tablet case still arrives as DeviceMissing.
     }
 
     fn send(&self, c: Cmd) {
@@ -1292,7 +1357,7 @@ impl App {
             A::WhatsNew => self.dialog = Some(Dialog::WhatsNew),
             // onTag: Library.tagLabels(), the tags of every selected entry, show().
             // FileImportDialog (desktop/FileImportDialog.qml:8-9): the portal's file picker, then
-            // importFromUrls(urls, current folder).
+            // documentAccepted per file into the current folder (document_accepted).
             A::ImportFiles => {
                 let (slot, ctx) = (self.picked.clone(), ctx.clone());
                 std::thread::spawn(move || {
@@ -1447,6 +1512,8 @@ impl App {
     pub fn with_library(mut self, dir: std::path::PathBuf) -> Self {
         // The load timer's cleanupIntermediateFiles, before requestLoadLibrary.
         crate::pageedit::cleanup_intermediate_files(&dir);
+        // loadLibrary's per-entry writes (loadEntryWithCache), then the entries themselves.
+        crate::library::load_entry_writes(&dir);
         self.entries = crate::library::load(&dir);
         // Postload sets the library state to ready before the stale cleanup starts.
         crate::ready::set_ready();
@@ -1697,9 +1764,17 @@ impl App {
             return;
         }
         // requestOpenDocument (main.qml:147-169): a load error other than PotentiallyUnstable
-        // shows a dialog instead of opening; PotentiallyUnstable is the one rmclient records
-        // (crate::docload), and it opens. A locked document shows the password dialog first,
-        // on every open (the flag is never cleared, pdf-password.md 3).
+        // shows unableToViewDialog with its description instead of opening, before the password
+        // check. rmclient records 5 and 15 (crate::docload); 5 opens, and 15 (a failed
+        // initialize) keeps the book closed until the error goes with the process, as in the
+        // app, where nothing else loads it Unconditional. A locked document shows the password
+        // dialog first, on every open (the flag is never cleared, pdf-password.md 3).
+        if let Some(t) = self.library_dir.as_deref().and_then(|d| crate::docload::load_error(d, id))
+            && t != crate::docload::LoadErrorType::PotentiallyUnstable
+        {
+            self.dialog = Some(Dialog::UnableToView(t));
+            return;
+        }
         if e.locked_by_password {
             self.password = Some(PasswordDialog { id: id.into(), page, name: e.name.clone(), text: String::new(), show: false, invalid: false, fresh: true });
             return;
@@ -3009,10 +3084,7 @@ impl eframe::App for App {
         if !self.exports.is_empty() || !self.library.export_checks.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        let picked = self.picked.lock().unwrap().take();
-        if let Some(files) = picked {
-            self.import(files);
-        }
+        self.take_imports(ctx, now);
 
         while let Ok(e) = self.events.try_recv() {
             self.event(ctx, e);
@@ -3096,18 +3168,27 @@ mod tests {
         let mut app = App::new(tx, rx, SharedFb::default(), false);
         app.wizard.page = login::Page::Waiting;
 
-        // UX-FIX: Ok with a message (a generic failure) goes back to the code page with a toast.
-        app.auth_event(&ctx, AuthEvent::LoginFinished { result: LoginResult::Ok, message: "Bad request".into() });
+        // UX-FIX: Ok with an error (a generic failure) goes back to the code page and toasts
+        // the request's error for 8 s.
+        app.auth_event(&ctx, AuthEvent::LoginFinished { result: LoginResult::Ok, message: "Bad request".into(), error: Some("HTTP 400: Bad request".into()) });
         assert!(!app.logged_in);
         assert_eq!(app.wizard.page, login::Page::Login);
-        assert_eq!(app.toast.as_ref().unwrap().0, "Bad request");
+        assert_eq!(app.toast.as_ref().unwrap().0, "HTTP 400: Bad request");
+        // Even an empty loginErrorMessage (a whitespace body) is a failure, not a login.
+        app.wizard.page = login::Page::Waiting;
+        app.auth_event(&ctx, AuthEvent::LoginFinished { result: LoginResult::Ok, message: String::new(), error: Some("HTTP 500:".into()) });
+        assert!(!app.logged_in);
+        assert_eq!(app.wizard.page, login::Page::Login);
 
-        app.auth_event(&ctx, AuthEvent::LoginFinished { result: LoginResult::DeviceAlreadyConnected, message: String::new() });
-        assert!(!app.toast.as_ref().unwrap().0.is_empty());
+        app.auth_event(&ctx, AuthEvent::LoginFinished { result: LoginResult::DeviceAlreadyConnected, message: String::new(), error: Some("HTTP 409".into()) });
+        assert_eq!(app.toast.as_ref().unwrap().0, "HTTP 409");
 
-        app.auth_event(&ctx, AuthEvent::LoginFinished { result: LoginResult::Ok, message: String::new() });
+        app.auth_event(&ctx, AuthEvent::LoginFinished { result: LoginResult::Ok, message: String::new(), error: None });
         assert!(app.logged_in && app.ctx().active, "wizard gone, actions live");
 
+        // A user-token error toasts its body; the wizard's page does not move.
+        app.auth_event(&ctx, AuthEvent::UserTokenErrorMessage("You must connect a rM device".into()));
+        assert_eq!(app.toast.as_ref().unwrap().0, "You must connect a rM device");
         app.auth_event(&ctx, AuthEvent::DeviceMissing(true));
         assert_eq!(app.wizard.page, login::Page::MissingDevice);
         assert!(!app.ctx().active);
@@ -3817,6 +3898,83 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// An EPUB whose renderer fails to initialize gets load error 15: thumbnails and export are
+    /// refused, the tile shows "Unable to view", and every open shows unableToViewDialog with
+    /// error 15's description without opening (requestOpenDocument, main.qml:147-156).
+    #[test]
+    fn a_failed_initialize_is_error_15_and_keeps_the_book_closed() {
+        const C: &str = "6f0d6a6e-0000-4000-8000-0000000000e3";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-error15-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = serde_json::json!({"fileType": "epub", "formatVersion": 1, "pageCount": 1, "pages": ["p"], "redirectionPageMap": [0]});
+        std::fs::write(dir.join(format!("{C}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{C}.metadata")), br#"{"visibleName":"c","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        // Not a book: the EPubRenderer's initialize fails.
+        std::fs::write(dir.join(format!("{C}.epub")), b"not a zip").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        use crate::docload::{LoadErrorType, load_error};
+
+        let e = crate::thumbs::generate(&crate::scene::Doc::open(&dir, C), 0).unwrap_err().to_string();
+        assert!(e.starts_with("no document renderer!"), "{e}");
+        assert_eq!(load_error(&dir, C), Some(LoadErrorType::Unspecified));
+        let ec = app.entries.iter().find(|e| e.id == C).unwrap().clone();
+        assert!(app.library.covers.borrow().load_error(&ec));
+        let req = ExportReq { id: C.into(), name: "c".into(), dir: dir.clone(), format: crate::export::Format::Pdf, target: dir.join("out.pdf"), pages: Vec::new(), password: None, keep: false, held: Default::default() };
+        assert!(req.run(&mut |_| true).unwrap_err().to_string().starts_with("Failed to get document renderer while exporting.."));
+        for _ in 0..2 {
+            app.open_document(&ctx, C, None);
+            assert!(app.document.is_none());
+            assert_eq!(app.dialog, Some(Dialog::UnableToView(LoadErrorType::Unspecified)));
+            assert_eq!(LoadErrorType::Unspecified.description(), "Something seems to be wrong. Please try to restart.");
+            app.dialog = None;
+        }
+        assert_eq!(load_error(&dir, C), Some(LoadErrorType::Unspecified));
+        assert!(!dir.join(format!("{C}.pdf.temp")).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// documentAccepted (the file dialog and "open with") imports with `source`
+    /// "com.remarkable.windows" and no format check; a drop (importFromUrls) passes no options.
+    /// "Open with" files go to My files, the dialog's to the current folder.
+    #[test]
+    fn document_accepted_sets_the_windows_source() {
+        use crate::library::edit;
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("rmclient-accepted-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("library");
+        let f = edit::create_collection(&dir, "", "In").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_open_with(base.clone());
+        app.library.navigate_to(&f);
+        for n in ["picked", "dropped", "opened"] {
+            std::fs::write(base.join(format!("{n}.pdf")), crate::pdf::tests::square_pdf()).unwrap();
+        }
+        std::fs::write(base.join("a.txt"), b"x").unwrap();
+        let meta = |app: &App, name: &str| {
+            let e = app.entries.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("{name} imported"));
+            let m: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{}.metadata", e.id))).unwrap()).unwrap();
+            (m["source"].as_str().unwrap().to_owned(), m["parent"].as_str().unwrap().to_owned())
+        };
+        app.library.selection = vec![f.clone()];
+        *app.picked.lock().unwrap() = Some(vec![base.join("picked.pdf"), base.join("a.txt")]);
+        app.import(vec![base.join("dropped.pdf")]);
+        std::fs::write(base.join(crate::openwith::FILE_IMPORTED), format!("{};", base.join("opened.pdf").display())).unwrap();
+        app.take_imports(&ctx, 0.0);
+        assert_eq!(meta(&app, "picked"), (edit::SOURCE_WINDOWS.to_owned(), f.clone()));
+        assert!(app.library.selection.is_empty(), "the dialog's accept clears the selection");
+        assert_eq!(meta(&app, "dropped"), (String::new(), f.clone()));
+        assert_eq!(meta(&app, "opened"), (edit::SOURCE_WINDOWS.to_owned(), String::new()));
+        assert_eq!(std::fs::read_to_string(base.join(crate::openwith::FILE_IMPORTED)).unwrap(), "");
+        assert_eq!(app.entries.len(), 4, "the .txt has no renderer and adds nothing");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     /// The worker's deferred thumbnails (DocumentWorker +0x6f8): an added page joins the set,
     /// a page request flushes it first and synchronously, and a document that was only viewed
     /// has nothing to flush at close.
@@ -4086,7 +4244,8 @@ mod tests {
         let e = app.entries.iter().find(|e| e.name == "From bundle").expect("imported");
         assert_eq!(e.parent, f);
         assert_eq!(app.entries.len(), 2, "the .txt and the unreadable PDF add nothing");
-        assert!(app.toast.is_none(), "a failed import shows nothing, as in the app");
+        // UX-FIX: a failed import shows a toast naming the file (the app shows nothing).
+        assert_eq!(app.toast.take().map(|t| t.0).as_deref(), Some("Unable to import a.pdf"));
         // Export as rM file into a folder: one <name>.rmdoc, never over an existing file.
         let id = app.entries.iter().find(|e| e.name == "From bundle").unwrap().id.clone();
         std::fs::write(dir.join(format!("{id}.content")), b"{}").unwrap();

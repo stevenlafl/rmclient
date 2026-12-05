@@ -2,13 +2,20 @@
 //! owns the device token and the user token, as the app's Authentication object does; the UI
 //! sends it requests and gets events back. The Screen Share engine starts once a user token is
 //! in hand and stops on log out.
+//!
+//! user/new, device/delete and the internet check run as the app's transactions do: sent from
+//! here, answered later, while other requests go on. Their replies come back through `Inner`.
+//! A logout does not cancel a pending user/new in the app (abortLogin covers only the
+//! device-token request, +0x50); rmclient lets the request run but drops its reply (UX-FIX in
+//! on_user_token_reply).
 
 use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until};
+use url::Url;
 
-use crate::api::{Api, Cloud, DEVICE_DESC, LoginResult, Pairing, UserToken};
+use crate::api::{Api, Cloud, DEVICE_DESC, LoginResult, Pairing, UserNewReply, UserToken};
 use crate::store::{self, Profile};
 
 /// What the UI asks of Authentication.
@@ -27,12 +34,18 @@ pub enum Request {
 /// What Authentication tells the UI.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// loggedInChanged after a login attempt, with loginResult and loginErrorMessage. A device
-    /// token was stored when the result is Ok and the message is empty.
-    LoginFinished { result: LoginResult, message: String },
+    /// loggedInChanged after a login attempt, with loginResult and loginErrorMessage. `error` is
+    /// None when a device token was stored, else the failure as the request saw it (api.rs
+    /// Pairing::Failed detail).
+    LoginFinished { result: LoginResult, message: String, error: Option<String> },
+    /// userTokenErrorMessageReceived(body): a failed user/new reply with a non-empty body,
+    /// emitted before the reply's other handling (FUN_14007e700).
+    UserTokenErrorMessage(String),
     /// deviceMissingChanged.
     DeviceMissing(bool),
-    /// A new user token (UserInfo reads its claims).
+    /// A new user token, as UserInfo reads it on authTokenChanged (FUN_1400cf050 through
+    /// Authentication's getter FUN_14007c390): only while a device token is held, since with
+    /// none the getter is an error and UserInfo stays empty.
     UserToken(String),
     /// loggedInChanged on log out, asked for or after a 401/403 on user/new.
     LoggedOut,
@@ -51,6 +64,16 @@ const RETRY_MS: [u64; 5] = [2000, 4000, 8000, 32000, 64000];
 /// UserToken schedules the refresh 5 minutes before expiry.
 const REFRESH_AHEAD: Duration = Duration::from_secs(300);
 
+/// Replies to the requests auth sends without waiting.
+enum Inner {
+    /// The `webapp` host for user/new (fetchUserToken's lambda, FUN_14007eb10), and the host a
+    /// discovery resolved, to cache.
+    /// Each carries the session it was asked in (Auth::session).
+    UserHost(u64, anyhow::Result<Url>, Option<String>),
+    /// The user/new reply (the lambda FUN_140082de0: clear +0x5c, onUserTokenReplyFinished).
+    UserReply(u64, anyhow::Result<UserNewReply>),
+}
+
 struct Auth {
     cloud: Cloud,
     profile: Profile,
@@ -64,12 +87,25 @@ struct Auth {
     refreshing: bool,
     /// +0x1f0, not reset on success (dialogs.md 2.9).
     retry_count: usize,
-    /// When the next fetchUserToken runs: a retry or the refresh before expiry.
-    next_fetch: Option<Instant>,
-    /// The shared user token (the app's one UserToken): the engine and sync read it.
+    /// +0x5c: a user/new request is in flight. Set when it is sent, cleared when its reply
+    /// lands, and (UX-FIX, auth_logout) at logout.
+    user_in_flight: bool,
+    /// Counts logouts: a reply to a request asked before the last logout is dropped.
+    session: u64,
+    /// UserToken's timer: the refresh before expiry. clearUserToken stops it.
+    refresh_at: Option<Instant>,
+    /// tryRetry's QTimer::singleShot calls: each runs fetchUserToken once, and nothing stops
+    /// them.
+    retries: Vec<Instant>,
+    /// AuthProvider's value (+0x20): Authentication's getter (FUN_14007c390) as it last read
+    /// it, the token only while a device token is held. The engine and sync read it.
     tokens: tokio::sync::watch::Sender<Option<UserToken>>,
+    /// Whether a device token is held, for the Manager's choice between parking a request and
+    /// failing it (api.rs user_token).
+    logged_in: tokio::sync::watch::Sender<bool>,
     /// Refresh requests from the engine (AuthProvider::refreshAuthToken).
-    refresh_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    refresh_tx: UnboundedSender<()>,
+    inner: UnboundedSender<Inner>,
 }
 
 pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver<Request>, events: UnboundedSender<Event>, engine: EngineSwitch) {
@@ -81,7 +117,27 @@ pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver
         }
     };
     let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut a = Auth { cloud, profile, api, events, engine, engine_running: false, starting: false, refreshing: false, retry_count: 0, next_fetch: None, tokens: tokio::sync::watch::channel(None).0, refresh_tx };
+    let (inner, mut inner_rx) = tokio::sync::mpsc::unbounded_channel();
+    let logged_in = tokio::sync::watch::channel(api.device_token.is_some()).0;
+    let mut a = Auth {
+        cloud,
+        profile,
+        api,
+        events,
+        engine,
+        engine_running: false,
+        starting: false,
+        refreshing: false,
+        retry_count: 0,
+        user_in_flight: false,
+        session: 0,
+        refresh_at: None,
+        retries: Vec::new(),
+        tokens: tokio::sync::watch::channel(None).0,
+        logged_in,
+        refresh_tx,
+        inner,
+    };
     // The constructor reads QSettings `UserToken` and sets it (FUN_14007c630, setUserToken
     // FUN_140089710); setDeviceId (FUN_14007c0c0) then fetches one only when none was stored.
     // A stored token that is close to expiry is refreshed at once by its timer.
@@ -92,30 +148,46 @@ pub async fn run(cloud: Cloud, profile: Profile, mut requests: UnboundedReceiver
             a.set_user_token(t);
             a.starting = false;
         }
-        None if a.api.device_token.is_some() => a.refresh_auth_token().await,
+        None if a.api.device_token.is_some() => a.refresh_auth_token(),
         None => {}
     }
     loop {
-        let wake = a.next_fetch;
+        let wake = a.refresh_at.into_iter().chain(a.retries.iter().copied()).min();
         tokio::select! {
             r = requests.recv() => match r {
                 Some(Request::Login(code)) => a.legacy_login(&code).await,
-                Some(Request::RefreshToken) => a.refresh_auth_token().await,
-                Some(Request::Logout) => a.logout().await,
+                Some(Request::RefreshToken) => a.refresh_auth_token(),
+                Some(Request::Logout) => a.logout(),
                 Some(Request::InternetCheck) => {
-                    let r = a.api.internet_check().await;
-                    a.events.send(Event::InternetCheck(r)).ok();
+                    let (api, events) = (a.api.clone(), a.events.clone());
+                    tokio::spawn(async move {
+                        events.send(Event::InternetCheck(api.internet_check().await)).ok();
+                    });
                 }
                 None => break,
             },
+            Some(m) = inner_rx.recv() => match m {
+                Inner::UserHost(session, r, webapp) => {
+                    a.api.set_webapp(webapp);
+                    if session == a.session {
+                        a.on_user_token_host(r);
+                    } else {
+                        log::info!("Dropping a user token hostname asked before logout");
+                    }
+                }
+                Inner::UserReply(session, r) => a.on_user_token_reply(session, r),
+            },
             // AuthProvider invokes refreshAuthToken queued on Authentication (FUN_140073ea0,
             // the thunk at 0x140077968 jumps to vtable +0x70).
-            Some(()) = refresh_rx.recv() => {
-                a.refresh_auth_token().await;
-            }
+            Some(()) = refresh_rx.recv() => a.refresh_auth_token(),
             _ = async { sleep_until(wake.unwrap()).await }, if wake.is_some() => {
-                a.next_fetch = None;
-                a.fetch_user_token().await;
+                let now = Instant::now();
+                if a.refresh_at.is_some_and(|t| t <= now) {
+                    a.refresh_at = None;
+                } else if let Some(i) = a.retries.iter().position(|t| *t <= now) {
+                    a.retries.remove(i);
+                }
+                a.fetch_user_token();
             }
         }
     }
@@ -137,16 +209,18 @@ impl Auth {
                 if let Err(e) = store::save(&self.cloud, &self.profile) {
                     log::error!("cannot store the device token: {e:#}");
                 }
-                self.emit(Event::LoginFinished { result: LoginResult::Ok, message: String::new() });
+                // loggedInChanged: AuthProvider re-reads the getter (FUN_140075de0).
+                self.publish();
+                self.emit(Event::LoginFinished { result: LoginResult::Ok, message: String::new(), error: None });
                 log::info!("New device token triggers a new user token");
-                self.refresh_auth_token().await;
+                self.refresh_auth_token();
             }
-            Pairing::Failed { result, message } => self.emit(Event::LoginFinished { result, message }),
+            Pairing::Failed { result, message, detail } => self.emit(Event::LoginFinished { result, message, error: Some(detail) }),
         }
     }
 
     /// refreshAuthToken (FUN_14007c520).
-    async fn refresh_auth_token(&mut self) {
+    fn refresh_auth_token(&mut self) {
         if self.api.device_token.is_none() {
             log::warn!("Can't fetch a user token without a device token");
             self.clear_user_token();
@@ -158,7 +232,25 @@ impl Auth {
         }
         log::info!("Requesting user token");
         self.refreshing = true;
-        self.fetch_user_token().await;
+        self.fetch_user_token();
+    }
+
+    /// AuthProvider's slots (FUN_140075cd0 on authTokenChanged, FUN_140075de0 on
+    /// loggedInChanged): read Authentication's getter (FUN_14007c390: error 1 without a device
+    /// token, error 0 without a user token, else the token) and emit IAuthProvider's
+    /// authTokenChanged only when it differs from the value held (FUN_140073fe0). Two errors of
+    /// the same kind compare equal, so a user token stored with no device token reaches no one.
+    fn publish(&mut self) {
+        let held = self.api.device_token.is_some();
+        self.logged_in.send_if_modified(|l| std::mem::replace(l, held) != held);
+        let view = if held { self.api.user.clone() } else { None };
+        self.tokens.send_if_modified(|t| {
+            let changed = t.as_ref().map(|t| &t.raw) != view.as_ref().map(|t| &t.raw);
+            if changed {
+                *t = view.clone();
+            }
+            changed
+        });
     }
 
     /// FUN_14007c630: save QSettings `UserToken`, then UserToken::setUserToken (parse the
@@ -172,26 +264,24 @@ impl Auth {
         }
         self.schedule_refresh(&token);
         self.api.set_user_token(Some(token.clone()));
-        // AuthProvider (FUN_140075cd0) re-reads the token and emits IAuthProvider's
-        // authTokenChanged only when it differs from the one it holds (+0x20), though
-        // setUserToken signals even for the same token.
-        self.tokens.send_if_modified(|t| {
-            let changed = t.as_ref().map(|t| &t.raw) != Some(&token.raw);
-            if changed {
-                *t = Some(token.clone());
-            }
-            changed
-        });
+        // authTokenChanged: AuthProvider and UserInfo read the getter, which is an error while
+        // no device token is held (a token stored without one, read at startup): then nothing
+        // changes for them.
+        self.publish();
+        if self.api.device_token.is_none() {
+            return;
+        }
         self.emit(Event::UserToken(token.raw.clone()));
         if !self.engine_running {
-            let mut api = self.api.clone().with_shared_token(self.tokens.subscribe(), self.refresh_tx.clone());
+            let mut api = self.api.clone().with_shared_token(self.tokens.subscribe(), self.refresh_tx.clone()).with_login_state(self.logged_in.subscribe());
             api.set_user_token(Some(token));
             (self.engine)(Some(api), self.starting);
             self.engine_running = true;
         }
     }
 
-    /// clearUserToken (FUN_14007c270): when a token is held, the setting goes too.
+    /// clearUserToken (FUN_14007c270): when a token is held, the setting goes too, and
+    /// UserToken's timer stops (FUN_14008a040). tryRetry's single shots are not stopped.
     fn clear_user_token(&mut self) {
         log::info!("Clearing user token");
         if self.profile.user_token.take().is_some()
@@ -200,20 +290,86 @@ impl Auth {
             log::error!("cannot clear the stored user token: {e:#}");
         }
         self.api.set_user_token(None);
-        self.tokens.send_if_modified(|t| t.take().is_some());
-        self.next_fetch = None;
+        self.refresh_at = None;
+        self.publish();
     }
 
-    /// fetchUserToken and onUserTokenReplyFinished (FUN_14007e590, FUN_14007e700).
-    async fn fetch_user_token(&mut self) {
-        let reply = match self.api.user_new().await {
+    /// fetchUserToken (FUN_14007e590): with no device token, stop; otherwise resolve `webapp`.
+    fn fetch_user_token(&mut self) {
+        if self.api.device_token.is_none() {
+            log::debug!("need device token to create user token");
+            return;
+        }
+        match self.api.cached_token_base() {
+            Some(u) => self.on_user_token_host(Ok(u)),
+            None => {
+                let (mut api, tx, session) = (self.api.clone(), self.inner.clone(), self.session);
+                tokio::spawn(async move {
+                    let r = api.token_base().await;
+                    tx.send(Inner::UserHost(session, r, api.webapp())).ok();
+                });
+            }
+        }
+    }
+
+    /// onUserTokenHostNameReceived (FUN_14007eb10): a failed discovery retries; a request in
+    /// flight (+0x5c) stops this one; otherwise POST user/new with the device token as it is
+    /// now (FUN_14007c140).
+    fn on_user_token_host(&mut self, r: anyhow::Result<Url>) {
+        let base = match r {
+            Ok(u) => u,
+            Err(e) => {
+                log::warn!("No hostname received for the user token request: {e:#}");
+                return self.try_retry();
+            }
+        };
+        log::info!("userTokenHostname received: {}", base.host_str().unwrap_or_default());
+        if self.user_in_flight {
+            log::warn!("User token request already in flight");
+            return;
+        }
+        let device_token = self.api.device_token.clone().unwrap_or_default();
+        log::info!("POSTing user/new request");
+        self.user_in_flight = true;
+        let (api, tx, session) = (self.api.clone(), self.inner.clone(), self.session);
+        tokio::spawn(async move {
+            let r = api.post_user_new(base, &device_token).await;
+            tx.send(Inner::UserReply(session, r)).ok();
+        });
+    }
+
+    /// The lambda FUN_140082de0 (clear +0x5c) and onUserTokenReplyFinished (FUN_14007e700).
+    fn on_user_token_reply(&mut self, session: u64, reply: anyhow::Result<UserNewReply>) {
+        // UX-FIX(FUN_140082de0, onUserTokenReplyFinished FUN_14007e700): the app handles a
+        // user/new reply that lands after logout against the logged-out state: a 200 stores the
+        // token again with no device token, and a 401/403 runs logout again, sending
+        // device/delete with an empty bearer (or, after a new pairing, logs that session out and
+        // deletes its device). We drop the reply, because it belongs to a session that is gone
+        // (Steven, 2026-12-04: when the client sends is client logic; requests stay the app's).
+        if session != self.session {
+            log::info!("Dropping a user/new reply asked before logout");
+            return;
+        }
+        self.user_in_flight = false;
+        let reply = match reply {
             Ok(r) => r,
             Err(e) => {
                 log::warn!("User token error: {e:#}");
                 return self.try_retry();
             }
         };
-        let (status, body, migrate) = reply;
+        let UserNewReply { status, body, migrate, content_type } = reply;
+        // UX-FIX(onUserTokenReplyFinished FUN_14007e700): the app logs out and deletes the
+        // device on any 401/403, whoever sent it. We do so only when the reply is the cloud's
+        // own error (api::cloud_error); a 401/403 from a proxy, captive portal or CDN rule is
+        // handled as a network error (no status, no body: tryRetry), because unpairing on it
+        // loses the pairing for nothing (Steven, 2026-12-04; ../cloud/docs/rmfakecloud-fork.md
+        // has a CDN 403 on user/new unpairing tablets).
+        // A body naming a missing tablet still sets deviceMissing first, as in the app.
+        if matches!(status, 401 | 403) && !body.contains("You must connect a rM device") && !crate::api::cloud_error(&content_type, &body) {
+            log::warn!("User token error: {status} not from the cloud ({content_type}), handled as a network error");
+            return self.try_retry();
+        }
         if (200..300).contains(&status) {
             let token = match UserToken::parse(&body) {
                 Ok(t) => t,
@@ -249,21 +405,19 @@ impl Auth {
             return;
         }
         log::warn!("User token error: {status}, {body}");
+        if !body.is_empty() {
+            self.emit(Event::UserTokenErrorMessage(body.clone()));
+        }
         if body.contains("You must connect a rM device") {
             self.emit(Event::DeviceMissing(true));
             self.refreshing = false;
-        } else if (status == 401 || status == 403) && matches!(self.cloud, Cloud::Production) {
-            // The app logs out here, which sends device/delete. On the real cloud that changes
-            // the account without a click, so it waits for Steven's go-ahead (ISSUES.md).
-            log::warn!("Device token rejected ({status}); the app would log out and delete this device. Not done on the real cloud.");
-            self.refreshing = false;
         } else if status == 401 || status == 403 {
             // ILogout::logout on +0x10 (FUN_14007e700, vtable 0x140ffb798 slot 1): only
-            // Authentication::logout. The library, the sync helper and Screen Share stay, as
-            // loggedOutFromCloud has no handler (sync-cloud.md row 12).
+            // Authentication::logout, on the real cloud as on the bench. The library, the sync
+            // helper and Screen Share stay, as loggedOutFromCloud has no handler (sync-cloud.md
+            // row 12).
             log::info!("Device token timed out");
-            self.auth_logout().await;
-            self.refreshing = false;
+            self.auth_logout();
         } else {
             self.try_retry();
         }
@@ -273,7 +427,7 @@ impl Auth {
     fn schedule_refresh(&mut self, t: &UserToken) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let left = Duration::from_secs(t.exp.saturating_sub(now).max(0) as u64);
-        self.next_fetch = Some(Instant::now() + left.saturating_sub(REFRESH_AHEAD));
+        self.refresh_at = Some(Instant::now() + left.saturating_sub(REFRESH_AHEAD));
     }
 
     /// tryRetry (FUN_14007efe0).
@@ -283,7 +437,7 @@ impl Auth {
             let ms = RETRY_MS[self.retry_count] + jitter;
             self.retry_count += 1;
             log::info!("Retrying fetching user token in {ms}, retry count: {}", self.retry_count);
-            self.next_fetch = Some(Instant::now() + Duration::from_millis(ms));
+            self.retries.push(Instant::now() + Duration::from_millis(ms));
         } else {
             self.refreshing = false;
             self.retry_count = 0;
@@ -295,7 +449,7 @@ impl Auth {
     /// docs/traces/sync-cloud.md row 12): stop sync and Screen Share, clear the library (memory
     /// and files), then the tokens and device/delete. No logout sync: the desktop never calls
     /// LogoutHandler::checkReadyForLogout, the only way to request one.
-    async fn logout(&mut self) {
+    fn logout(&mut self) {
         log::info!("Logout requested");
         if self.engine_running {
             (self.engine)(None, false);
@@ -312,30 +466,38 @@ impl Auth {
             }
             Err(e) => log::warn!("{e:#}"),
         }
-        self.auth_logout().await;
+        self.auth_logout();
     }
 
-    /// Authentication::logout (FUN_14007cde0): the tokens, loggedInChanged and device/delete.
-    async fn auth_logout(&mut self) {
-        let old = self.api.device_token.take();
+    /// Authentication::logout (FUN_14007cde0): abortLogin (nothing to abort here: legacy_login
+    /// awaits device/new), copy and clear the device token, clearUserToken, loggedInChanged,
+    /// then device/delete with the copy as Bearer (onLogoutHostNameReceived FUN_14007e1d0).
+    fn auth_logout(&mut self) {
+        let old = self.api.device_token.take().unwrap_or_default();
         self.profile.device_token = None;
         if let Err(e) = store::save(&self.cloud, &self.profile) {
             log::error!("cannot clear the device token: {e:#}");
         }
         self.clear_user_token();
         // UX-FIX(authentication.cpp logout FUN_14007cde0, tryRetry FUN_14007efe0): the app's
-        // logout leaves the refreshing flag (+0x1e9) set when it happens during a retry
-        // backoff; the pending retry then finds no device token and stops without clearing
-        // it, so after the next pairing refreshAuthToken says "Already refreshing user
-        // token" and no user token ever comes. We end the refresh with the session.
+        // logout leaves the refreshing flag (+0x1e9), the retry count, tryRetry's pending
+        // single shots and the in-flight flag (+0x5c) of a pending user/new as they are. Left
+        // set, the next pairing's refreshAuthToken says "Already refreshing user token" (or
+        // its fetch "User token request already in flight") and no user token comes unless the
+        // old reply clears it. We end the user-token fetch with the session: its reply is
+        // dropped (on_user_token_reply), the flags reset and the retries cancelled.
+        self.session += 1;
+        self.user_in_flight = false;
         self.refreshing = false;
         self.retry_count = 0;
+        self.retries.clear();
         self.emit(Event::LoggedOut);
-        if let Some(t) = old {
-            match self.api.device_delete(&t).await {
+        let mut api = self.api.clone();
+        tokio::spawn(async move {
+            match api.device_delete(&old).await {
                 Ok(()) => log::info!("Logged out successfully"),
                 Err(e) => log::warn!("{e:#}"),
             }
-        }
+        });
     }
 }

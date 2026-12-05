@@ -693,6 +693,13 @@ pub struct Entry {
     /// Limited mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inactive: bool,
+    /// ForceSchemaUpload (0x8000) as the saved tree keeps it (SerializationLoadMask 0x82c0):
+    /// set by markSchemaViolatingEntries (FUN_1402863d0) on an entry it rolled back, so the next
+    /// run rehashes the entry's files and uploads its schema. Any other rollback clears it
+    /// (FUN_1402ba7b0, FUN_140232100's setMarkers), and so does a schema job (createSchemaJob
+    /// FUN_140276f20).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_schema: bool,
 }
 
 impl Entry {
@@ -1090,6 +1097,9 @@ pub struct Outcome {
     /// The files this run removed locally, by entry: removeLocalFiles' pathDeleted, which the
     /// app gathers and hands to onPathsDeleted when the run finishes (thumbs::paths_deleted).
     pub deleted: Vec<(String, Vec<String>)>,
+    /// Entries markSchemaViolatingEntries rolled back this run (SchemaHashMismatch); their
+    /// schema goes up on the next run.
+    pub schema_rollbacks: Vec<String>,
 }
 
 /// A sync request, as the app's DocumentSyncInterfaceHelper builds one (requestEntrySync
@@ -1390,9 +1400,31 @@ fn is_inactive_error(e: &anyhow::Error) -> bool {
 /// rather than reading the absent local files as removals.
 fn inactive_record(p: Option<&Entry>, s: Option<&Entry>) -> Entry {
     match p {
-        Some(p) => Entry { inactive: true, ..p.clone() },
-        None => Entry { hash: String::new(), version: s.map_or(3, |e| e.version), hints: s.map_or(0, |e| e.hints), files: Vec::new(), inactive: true },
+        Some(p) => Entry { inactive: true, force_schema: false, ..p.clone() },
+        None => Entry { hash: String::new(), version: s.map_or(3, |e| e.version), hints: s.map_or(0, |e| e.hints), files: Vec::new(), inactive: true, force_schema: false },
     }
+}
+
+/// The record a rolled-back entry keeps in the saved tree: SavePreviousTree's Rollback branch
+/// (FUN_140284790 -> FUN_140284ba0) copies previous into final, for an entry never synced
+/// before an empty one. The resolver's rollback (FUN_1402ba7b0) unmarks ForceSchemaUpload.
+fn rollback_record(p: Option<&Entry>, s: Option<&Entry>) -> Entry {
+    Entry { inactive: false, ..inactive_record(p, s) }
+}
+
+/// SchemaVersion as magic_enum names it in "{}::{}" (FUN_1401b5050, names table 0x14100a520).
+fn schema_version_name(v: u32) -> &'static str {
+    if v >= 4 { "SchemaVersion::hashOfSchemaV4" } else { "SchemaVersion::hashOfHashesV3" }
+}
+
+/// An entry markSchemaViolatingEntries rolls back: its final record before the rollback, the
+/// server's, the previous one, and its local hash, for the log and the reports.
+struct Violation {
+    id: String,
+    fin: Entry,
+    server: Entry,
+    prev: Option<Entry>,
+    local: String,
 }
 
 /// Blobs, each holding a queue slot while it runs, results in the given order.
@@ -1553,8 +1585,12 @@ impl Syncer {
         };
         out.generation = generation;
         out.root = Some(root.clone());
-        if prev.root.as_deref() == Some(&root) && prev.entries.values().all(|e| !e.hash.is_empty()) {
-            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries: prev.entries.clone(), has_missing, deleted_immutable_action: dia, forced: BTreeSet::new(), force_schema: BTreeSet::new() });
+        // A record markSchemaViolatingEntries rolled back (ForceSchemaUpload) is the previous
+        // one, not what the root lists, so the index is read again as checkSchemaDownloadNeeded
+        // compares each line with the previous record.
+        if prev.root.as_deref() == Some(&root) && prev.entries.values().all(|e| !e.hash.is_empty() && !e.force_schema) {
+            let entries = prev.entries.iter().map(|(id, e)| (id.clone(), Entry { force_schema: false, ..e.clone() })).collect();
+            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries, has_missing, deleted_immutable_action: dia, forced: BTreeSet::new(), force_schema: BTreeSet::new() });
         }
         let index = self.schema(&root, "root.docSchema", out).await?;
         let mut t = ServerTree {
@@ -1601,7 +1637,7 @@ impl Syncer {
         for e in &index.children {
             if let Some(p) = prev.entries.get(&e.name).filter(|_| reuse(e)) {
                 t.order.push(e.name.clone());
-                t.entries.insert(e.name.clone(), Entry { hints: e.hints, inactive: false, ..p.clone() });
+                t.entries.insert(e.name.clone(), Entry { hints: e.hints, inactive: false, force_schema: false, ..p.clone() });
                 continue;
             }
             let s = match fetched.remove(&e.name).expect("fetched above") {
@@ -1638,7 +1674,7 @@ impl Syncer {
                 safe_name(&f.name)?;
                 files.push(FileRec { name: f.name.clone(), hash: f.hash.clone(), size: f.size, hints: f.hints });
             }
-            t.entries.insert(e.name.clone(), Entry { hash: e.hash.clone(), version: s.version, hints: e.hints, files, inactive: false });
+            t.entries.insert(e.name.clone(), Entry { hash: e.hash.clone(), version: s.version, hints: e.hints, files, inactive: false, force_schema: false });
         }
         Ok(t)
     }
@@ -1810,7 +1846,16 @@ impl Syncer {
         }
         std::fs::create_dir_all(&self.library)?;
         let mut out = Outcome::default();
-        let server = self.server_tree(&prev, &mut out).await?;
+        let mut server = self.server_tree(&prev, &mut out).await?;
+        // The saved tree's ForceSchemaUpload marks (markSchemaViolatingEntries in an earlier
+        // run) join checkSchemaDownloadNeeded's: the entry's files are rehashed and its schema
+        // goes up (FUN_1402cf690, the 0x8009 gate in TransfersAndRemoval FUN_140274ab0).
+        for (id, e) in &prev.entries {
+            if e.force_schema {
+                server.force_schema.insert(id.clone());
+            }
+        }
+        let server = server;
         let missing = self.missing_hashes(&server, req).await?;
         let client_version = server.schema.max(3);
         self.reports.info.schema_version = client_version;
@@ -1844,6 +1889,9 @@ impl Syncer {
         // server lacks (rm-recovered-missing-hash).
         let mut uploads: Vec<(FileRec, Option<String>, bool)> = Vec::new();
         let mut schema_uploads: Vec<(String, String, String, bool)> = Vec::new();
+        // Entries whose final hash differs from the server's with no schema upload this run:
+        // markSchemaViolatingEntries rolls them back when the root goes up.
+        let mut violations: Vec<Violation> = Vec::new();
         // progressCounts.scheduled (FUN_140273f80): the entries this run changes on either
         // side, counted before the transfers. The app counts entries with a file marked for
         // upload or download, or whose final hash differs from the server's; rmclient counts
@@ -1913,9 +1961,10 @@ impl Syncer {
             let p = if server.forced.contains(id) { None } else { prev.entries.get(id) };
             // beginEntry (local-tree-builder.cpp FUN_1402d0490): an entry whose folder holds a
             // `*.staleresources` file (FUN_140840700, regular files only) is not locked, reports
-            // syncinfo:StaleResourceMarker and is marked Rollback (0x100), so the resolver
-            // restores its previous hashes (FUN_1402ba7b0) as for the missing-file rollback
-            // below. The app reports it while building the local tree, before any resolution
+            // syncinfo:StaleResourceMarker and is marked Rollback (0x100). The resolver's
+            // rollback (FUN_1402ba7b0) copies the server hashes (+0x40) into final and the saved
+            // tree keeps the previous record; rmclient puts the previous record in the root too
+            // (open, ISSUES.md Sync: the saved-tree shortcut in server_tree relies on it). The app reports it while building the local tree, before any resolution
             // report; rmclient reports it here, in entry order. It is the first test of
             // beginEntry (0x1402d05d7, before the lock and the tombstone deletion), so a stale
             // document keeps its resource tombstones. Whether the app tests inactivity before
@@ -1925,7 +1974,29 @@ impl Syncer {
                 self.reports.log(crate::sync_report::Kind::Info(crate::sync_report::info::STALE_RESOURCE_MARKER), id, "Document has stale resources and will be rolled back".to_string());
                 if let Some(e) = p {
                     final_entries.push((id.clone(), e.clone()));
-                    tree_entries.push((id.clone(), e.clone()));
+                    tree_entries.push((id.clone(), Entry { force_schema: false, ..e.clone() }));
+                }
+                if let Some(e) = s {
+                    kept_entries.push((id.clone(), e.clone()));
+                }
+                if changed.remove(id) {
+                    self.progress.finish(1, self.t.session.throttled());
+                }
+                continue;
+            }
+            // beginEntry's lock (the local tree builder's lock callback, FUN_140269710 ->
+            // EntryLocker::tryLockChecked FUN_14026eb70, entry-locker.cpp): an entry with both
+            // `<id>.failure` (FUN_140840b10, suffix 0x140c96070) and `<id>.metadata` is not
+            // locked ("document {} has failure, not locking", warning), and an entry beginEntry
+            // cannot lock is marked Rollback (0x1402d0b8d) with no report, as the stale one
+            // above. The library load writes `.failure` for an entry with a `.remote` conflict
+            // copy (library.rs). rmclient has no lock files, so the rest of tryLockChecked (the
+            // `<id>.lock` QLockFile, the lock count) has no counterpart.
+            if self.library.join(format!("{id}.failure")).exists() && self.library.join(format!("{id}.metadata")).exists() {
+                log::warn!("document {id} has failure, not locking");
+                if let Some(e) = p {
+                    final_entries.push((id.clone(), e.clone()));
+                    tree_entries.push((id.clone(), Entry { force_schema: false, ..e.clone() }));
                 }
                 if let Some(e) = s {
                     kept_entries.push((id.clone(), e.clone()));
@@ -2027,7 +2098,9 @@ impl Syncer {
                         };
                         if let Some(e) = keep {
                             final_entries.push((id.clone(), e.clone()));
-                            tree_entries.push((id.clone(), e.clone()));
+                            // The rollback (2) unmarks ForceSchemaUpload (FUN_1402ba7b0); `s`
+                            // (1) never carries it.
+                            tree_entries.push((id.clone(), Entry { force_schema: false, ..e.clone() }));
                         }
                         if let Some(e) = s {
                             kept_entries.push((id.clone(), e.clone()));
@@ -2178,7 +2251,13 @@ impl Syncer {
             // through softDeleteEntryResources, in name order.
             let soft: Vec<&str> = res.iter().filter(|(n, r)| *r == Res::RemoveLocally && is_resource(n)).map(|(n, _)| n.as_str()).collect();
             if !soft.is_empty() {
-                soft_delete_entry_resources(&self.library, id, &soft);
+                let gone = soft_delete_entry_resources(&self.library, id, &soft);
+                if !gone.is_empty() {
+                    match out.deleted.iter_mut().find(|(e, _)| e == id) {
+                        Some((_, v)) => v.extend(gone),
+                        None => out.deleted.push((id.clone(), gone)),
+                    }
+                }
             }
             // removeLocalFiles' tail: when nothing in the entry keeps a final hash (handleResolution
             // sets one for Upload, Download, Either and Conflict only; inferred mapping), the
@@ -2189,6 +2268,10 @@ impl Syncer {
             // onEntryUpdate reads the cover page's coverPageInfo before it reloads a document
             // that was already in the library (FUN_140135fe0, call at 0x140136563).
             let cover_before = local_entry.then(|| crate::thumbs::cover_info(&self.library, id));
+            // The files' markers as handleResolution (FUN_1402b9210) sets them, ORed into the
+            // entry within PropagationMask 0x807f (FUN_1402b8e70): ForUpload 1, ForDownload 2,
+            // ForLocalRemove 4, ForServerRemove 8, Conflict 0x22, the size fix-up 0x8010.
+            let mut marks: u32 = 0;
             for i in order {
                 let (n, r) = &res[i];
                 let sf = s.and_then(|e| e.get(n));
@@ -2208,6 +2291,7 @@ impl Syncer {
                             log::info!(" - found missing hash in server entry {n}");
                             uploads.push((l.clone(), None, true));
                             recover = true;
+                            marks |= 1;
                         }
                         *final_slot = sf.cloned();
                         *server_slot = sf.cloned();
@@ -2234,11 +2318,13 @@ impl Syncer {
                                 format!("finalHash size differs from local/server for same hash (sizes: final={}, local={}, server={}, forced={forced}; hash={})", l.size, l.size, f.size, f.hash),
                             );
                             *final_slot = Some(FileRec { size: forced, ..l.clone() });
+                            marks |= 0x8010;
                         }
                     }
                     Res::Upload => {
                         let f = lf.clone().unwrap();
                         log::info!(" - resolve: upload needed: {n}");
+                        marks |= 1;
                         uploads.push((f.clone(), parent.clone(), sf.is_some_and(|f| missing.contains(&f.hash))));
                         *final_slot = Some(f);
                         *server_slot = sf.cloned();
@@ -2251,6 +2337,7 @@ impl Syncer {
                     Res::Conflict if !crdt_merged(n) => {
                         let f = sf.cloned().unwrap();
                         log::warn!(" - resolve: conflict in file: {n}, taking the server's copy");
+                        marks |= 0x22;
                         out.conflicts.push(n.clone());
                         let data = self.take_blob(&mut prefetched, &f.name)?;
                         write_atomic(&self.library.join(n), &data)?;
@@ -2262,6 +2349,7 @@ impl Syncer {
                     Res::Download => {
                         let f = sf.cloned().unwrap();
                         log::info!(" - resolve: download needed: {n}");
+                        marks |= 2;
                         let data = self.take_blob(&mut prefetched, &f.name)?;
                         write_atomic(&self.library.join(n), &data)?;
                         cache.remove(n);
@@ -2271,6 +2359,7 @@ impl Syncer {
                     }
                     Res::RemoveLocally => {
                         log::info!(" - resolve: remove locally: {n}");
+                        marks |= 4;
                         // A resource was soft-deleted above. Another file is removed; a failure
                         // is logged and the run goes on (transfers-and-removal.cpp:272).
                         if !is_resource(n) {
@@ -2291,10 +2380,12 @@ impl Syncer {
                     }
                     Res::RemoveOnServer => {
                         log::info!(" - resolve: remove on server: {n}");
+                        marks |= 8;
                         *server_slot = sf.cloned();
                     }
                     Res::Conflict => {
                         log::warn!(" - resolve: conflict in file: {n}");
+                        marks |= 0x22;
                         out.conflicts.push(n.clone());
                         let f = sf.cloned().unwrap();
                         // The app downloads their copy and runs the type's resolver with choice
@@ -2431,14 +2522,45 @@ impl Syncer {
             if migrate {
                 log::info!("Entry={id} local version {client_version} != server version {}. Force upload", s.map_or(0, |s| s.version));
             }
-            let unchanged = !migrate && !recover && !server.force_schema.contains(id) && s.is_some_and(|s| s.files == final_files);
-            let e = if unchanged {
-                s.cloned().unwrap()
-            } else {
-                let version = client_version.max(read_version);
-                let (text, hash) = node(version, id, hints, file_children(&final_files));
-                schema_uploads.push((format!("{id}.docSchema"), hash.clone(), text, entry_missing));
-                Entry { hash, version, hints, files: final_files, inactive: false }
+            // The entry's markers: its own (a saved or root-line ForceSchemaUpload 0x8000, a
+            // missing schema blob's ForUpload) ORed with its files'. FUN_1402ba890 then sets its
+            // final hash: exactly ForDownload (2) or ForLocalRemove (4) takes the server's;
+            // none, ForUpload or ForServerRemove alone (0, 1, 8) take the local hash; anything
+            // else is Rehash, the hash of the children's finals. Both of the last two are the
+            // app's writer over the files in name order (every node keeps its children sorted,
+            // ../cloud/docs/api/sync.md, Child order). checkSchemaMigration's ForUpload | Rehash
+            // comes after (0x1402b8f..), so a migrated entry is rehashed.
+            let own = (if server.force_schema.contains(id) { 0x8000 } else { 0 }) | u32::from(recover);
+            let marks = marks | own;
+            let version = client_version.max(read_version);
+            let mut sorted = final_files.clone();
+            sorted.sort_by(|a, b| a.name.cmp(&b.name));
+            let (text, hash) = node(version, id, hints, file_children(&sorted));
+            let takes_server = !migrate && (marks == 2 || marks == 4);
+            // The 0x8009 gate (ForceSchemaUpload, ForServerRemove, ForUpload; TransfersAndRemoval
+            // FUN_140274ab0) starts the entry's schema job; a new entry always has uploads.
+            let schema_job = migrate || marks & 0x8009 != 0 || s.is_none();
+            let e = match s {
+                Some(sv) if !schema_job && (takes_server || hash == sv.hash) && sv.files == final_files => sv.clone(),
+                // final != server with no schema job: UpdateServerRootSchema's scan
+                // (0x1402857f0) collects it for markSchemaViolatingEntries, which runs when the
+                // root goes up. Until then the entry's final record stands.
+                Some(sv) if !schema_job && !takes_server && hash != sv.hash => {
+                    let mut lf: Vec<FileRec> = local.iter().map(|(n, (h, size))| FileRec { name: n.clone(), hash: h.clone(), size: *size, hints: 0 }).collect();
+                    lf.sort_by(|a, b| a.name.cmp(&b.name));
+                    let fin = Entry { hash, version, hints, files: sorted, inactive: false, force_schema: false };
+                    violations.push(Violation { id: id.clone(), fin: fin.clone(), server: sv.clone(), prev: p.cloned(), local: node(client_version, id, hints, file_children(&lf)).1 });
+                    fin
+                }
+                // Otherwise the schema goes up. A final hash equal to the server's with other
+                // sizes is the resolver tail's 0x8010 (0x1402b9004-0x1402b9032). APPROX: an
+                // entry that is exactly ForLocalRemove whose files differ from the server's (a
+                // resource with no page that the server still holds) keeps the server's final
+                // in the app and sends nothing; rmclient uploads its schema.
+                _ => {
+                    schema_uploads.push((format!("{id}.docSchema"), hash.clone(), text, entry_missing));
+                    Entry { hash, version, hints, files: sorted, inactive: false, force_schema: false }
+                }
             };
             final_entries.push((id.clone(), e.clone()));
             tree_entries.push((id.clone(), e));
@@ -2550,8 +2672,24 @@ impl Syncer {
                     return self.finish_run(next, flag, out, batch_start);
                 }
                 let root_version = client_version.max(server.root_version);
-                let root_lines: Vec<Child> = lines.iter().map(|c| Child { hints: if root_version >= 4 { c.hints } else { 0x8000_0000 }, ..c.clone() }).collect();
-                let (text, root_hash) = node(root_version, ".", server.root_hints, root_lines);
+                let root_line = |c: &Child| Child { hints: if root_version >= 4 { c.hints } else { 0x8000_0000 }, ..c.clone() };
+                let root_lines: Vec<Child> = lines.iter().map(root_line).collect();
+                let (mut text, mut root_hash) = node(root_version, ".", server.root_hints, root_lines);
+                // UpdateServerRootSchemaAction::execute (FUN_140285290) computes the root hash
+                // first (0x1402853d8, on Rehash), then markSchemaViolatingEntries rolls the
+                // collected entries back, then writes the root text from the children's finals
+                // as they now stand (FUN_1401e78e0 at 0x140285ec2).
+                // UX-FIX(FUN_140285290): app uploads that text under the root hash computed before
+                // the rollback (r9 = &root.final into FUN_140286aa0 at 0x140285f40; the rollback's
+                // Rehash mark on the root is never acted on), so the root blob's name does not
+                // match its listing; we rehash the root after the rollback because a root whose
+                // hash does not cover its listing is a client bug, and the requests stay ones the
+                // app sends (Steven 2026-12-04).
+                if !violations.is_empty() {
+                    self.mark_schema_violating_entries(&violations, &mut final_entries, &mut tree_entries, &mut out);
+                    let lines = root_lines_of(&final_entries);
+                    (text, root_hash) = node(root_version, ".", server.root_hints, lines.iter().map(root_line).collect());
+                }
                 put_file(&self.t, &root_hash, "root.docSchema", text.into_bytes(), None, false).await?;
                 let generation = self.put_root(&root_hash, server.generation).await?;
                 log::info!(" - uploaded new root hash {root_hash}, got generation {generation}");
@@ -2606,6 +2744,43 @@ impl Syncer {
         }
         self.reports.info.current_generation = out.generation;
         Ok(out)
+    }
+
+    /// markSchemaViolatingEntries (FUN_1402863d0, update-server-root-schema.cpp), for the entries
+    /// UpdateServerRootSchemaAction::execute collected (final != server, final not empty, not
+    /// SchemaUploaded 0x4000): a warning and SchemaMismatchCount on ".", then per entry a warning,
+    /// SchemaHashMismatch on its id, the rollback FUN_140232100 (every child's final and the
+    /// entry's := server; the saved tree keeps the previous record, SavePreviousTree's Rollback
+    /// branch) and ForceSchemaUpload, which the saved tree carries to the next run.
+    /// The app walks an unordered_map keyed by id; rmclient goes in id order (APPROX for more
+    /// than one entry). abortArchivingForEntry (FUN_140231d60) has nothing to abort on the
+    /// desktop, which never archives (docs/traces/sync-cloud.md row 3).
+    fn mark_schema_violating_entries(&mut self, violations: &[Violation], final_entries: &mut [(String, Entry)], tree_entries: &mut [(String, Entry)], out: &mut Outcome) {
+        use crate::sync_report::{Kind, error};
+        let n = violations.len();
+        log::warn!("Refusing schema upload: {n} entry/ies yield different final hash than expected");
+        self.reports.log(Kind::Error(error::SCHEMA_MISMATCH_COUNT), ".", format!("{n} entry node(s) mismatch between server and final without schema upload"));
+        for v in violations {
+            // The app prints the four whole hash records; rmclient prints their hashes.
+            let prev = v.prev.as_ref().map_or("", |e| e.hash.as_str());
+            log::warn!("Hash mismatch for entry {}: prev={prev}, server={}, local={}, final={}", v.id, v.server.hash, v.local, v.fin.hash);
+            self.reports.log(
+                Kind::Error(error::SCHEMA_HASH_MISMATCH),
+                &v.id,
+                format!("final={}:{}, server={}:{}", schema_version_name(v.fin.version), v.fin.hash, schema_version_name(v.server.version), v.server.hash),
+            );
+            for (id, e) in final_entries.iter_mut() {
+                if *id == v.id {
+                    *e = v.server.clone();
+                }
+            }
+            for (id, e) in tree_entries.iter_mut() {
+                if *id == v.id {
+                    *e = Entry { force_schema: true, ..rollback_record(v.prev.as_ref(), Some(&v.server)) };
+                }
+            }
+            out.schema_rollbacks.push(v.id.clone());
+        }
     }
 
     /// PUT /sync/v3/root (UploadRootHashJob): compare-and-swap on the generation, broadcast on
@@ -2882,12 +3057,6 @@ fn resource_tombstones(library: &Path, id: &str) -> Vec<String> {
     v
 }
 
-/// softDeleteEntryResources FUN_1402745d0 (from removeLocalFiles): each resource keeps its
-/// file and gets an empty `<name>.deleted` (setDeletedMarker FUN_14084bed0), so the local
-/// listing drops it (entry_files). Each page's writes are bracketed by its stale resource
-/// marker, set when absent and cleared after only if set here; failures are logged and passed
-/// over. The library-load cleanup later deletes or restores what the page's `.rm` does not or
-/// does reference (page-edits.md 10).
 /// removeLocalFiles' directory removal (FUN_1402740a0, table 0x141013620).
 fn remove_entry_dirs(library: &Path, id: &str) {
     if safe_name(id).is_err() || id.contains('/') {
@@ -2910,7 +3079,17 @@ fn remove_entry_dirs(library: &Path, id: &str) {
     }
 }
 
-fn soft_delete_entry_resources(library: &Path, id: &str, names: &[&str]) {
+/// softDeleteEntryResources FUN_1402745d0 (from removeLocalFiles): each resource keeps its
+/// file and gets an empty `<name>.deleted` (setDeletedMarker FUN_14084bed0), so the local
+/// listing drops it (entry_files). Each page's writes are bracketed by its stale resource
+/// marker, set when absent and cleared after only if set here; failures are logged and passed
+/// over. The library-load cleanup later deletes or restores what the page's `.rm` does not or
+/// does reference (page-edits.md 10).
+/// Returns the resource paths it handled, each a pathDeleted.
+fn soft_delete_entry_resources(library: &Path, id: &str, names: &[&str]) -> Vec<String> {
+    // pathDeleted (signal 7, 0x1402748ec) for each resource handled, whether or not its
+    // marker could be written.
+    let mut deleted = Vec::new();
     let clear = |page: &str| {
         log::debug!("clear stale resource marker for page: {page}");
         let m = library.join(id).join(format!("{page}.staleresources"));
@@ -2954,12 +3133,14 @@ fn soft_delete_entry_resources(library: &Path, id: &str, names: &[&str]) {
         {
             log::error!("Failed to set deleted marker for {}: {e}", d.display());
         }
+        deleted.push(n.to_owned());
     }
     if let Some(c) = cur
         && !had
     {
         clear(c);
     }
+    deleted
 }
 
 /// An entry's local files, as findFilesInEntry (FUN_1402d3510) gathers them, sorted by
@@ -3294,12 +3475,46 @@ mod tests {
         }
     }
 
+    /// ForceSchemaUpload outlives the run in the saved tree (SerializationLoadMask 0x82c0) and
+    /// is left out when unset; a rollback record never carries it or INACTIVE.
+    #[test]
+    fn force_schema_upload_is_saved_and_rollbacks_clear_it() {
+        let e = Entry { hash: h("e"), version: 3, hints: 0, files: vec![], inactive: false, force_schema: true };
+        let j = serde_json::to_value(&e).unwrap();
+        assert_eq!(j["force_schema"], true);
+        assert_eq!(serde_json::from_value::<Entry>(j).unwrap(), e);
+        let plain = Entry { force_schema: false, ..e.clone() };
+        assert!(serde_json::to_value(&plain).unwrap().get("force_schema").is_none());
+        let r = rollback_record(Some(&Entry { inactive: true, ..e.clone() }), None);
+        assert!(!r.force_schema && !r.inactive && r.hash == e.hash);
+        let fresh = rollback_record(None, Some(&e));
+        assert!(fresh.hash.is_empty() && fresh.files.is_empty() && !fresh.force_schema);
+        assert_eq!(schema_version_name(3), "SchemaVersion::hashOfHashesV3");
+        assert_eq!(schema_version_name(4), "SchemaVersion::hashOfSchemaV4");
+    }
+
+    /// softDeleteEntryResources keeps each resource with a `.deleted` marker inside its page's
+    /// stale bracket and reports every valid path as deleted (pathDeleted); an invalid one is
+    /// skipped.
+    #[test]
+    fn soft_delete_keeps_files_and_reports_paths() {
+        let dir = std::env::temp_dir().join(format!("rmclient-soft-{}", uuid::Uuid::new_v4()));
+        let res = "d/p/0b5f5c3e-0a3e-4c47-9a36-3a1ae8a3a6d1.png";
+        std::fs::create_dir_all(dir.join("d/p")).unwrap();
+        std::fs::write(dir.join(res), b"x").unwrap();
+        let gone = soft_delete_entry_resources(&dir, "d", &[res, "other/p/x.png"]);
+        assert_eq!(gone, vec![res.to_string()]);
+        assert!(dir.join(res).exists() && dir.join(format!("{res}.deleted")).exists());
+        assert!(!dir.join("d/p.staleresources").exists(), "the bracket's marker is cleared");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn tree_is_per_user() {
         let dir = std::env::temp_dir().join(format!("rmclient-tree-{}", std::process::id()));
         let f = dir.join("tree.json");
         let mut t = Tree { version: TREE_VERSION, user: "u1".into(), generation: 3, root: Some(h("r")), ..Default::default() };
-        t.entries.insert("e".into(), Entry { hash: h("e"), version: 3, hints: 0, files: vec![FileRec { name: "e.metadata".into(), hash: h("m"), size: 2, hints: 0 }], inactive: false });
+        t.entries.insert("e".into(), Entry { hash: h("e"), version: 3, hints: 0, files: vec![FileRec { name: "e.metadata".into(), hash: h("m"), size: 2, hints: 0 }], inactive: false, force_schema: false });
         t.save(&f).unwrap();
         assert_eq!(Tree::load(&f, "u1"), (t.clone(), Ok(())));
         assert_eq!(Tree::load(&f, "u2").0, Tree { version: TREE_VERSION, user: "u2".into(), ..Default::default() });
@@ -3534,7 +3749,7 @@ mod tests {
     fn parent_hash_is_the_server_schema_of_a_document() {
         let dir = std::env::temp_dir().join(format!("rmclient-parent-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let e = |hash: &str| Entry { hash: hash.into(), version: 3, hints: 0, files: vec![], inactive: false };
+        let e = |hash: &str| Entry { hash: hash.into(), version: 3, hints: 0, files: vec![], inactive: false, force_schema: false };
         std::fs::write(dir.join("d.metadata"), br#"{"type":"DocumentType","visibleName":"x"}"#).unwrap();
         std::fs::write(dir.join("c.metadata"), br#"{"type":"CollectionType","visibleName":"x"}"#).unwrap();
         assert_eq!(parent_hash(&dir, "d", Some(&e(&h("s")))), Some(h("s")));

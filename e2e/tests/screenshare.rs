@@ -341,3 +341,63 @@ async fn a_room_call_requeues_a_401_with_a_new_token() {
     drop(probe);
     assert_eq!(auth.await.unwrap(), 1, "one token refresh");
 }
+
+/// A loopback proxy in front of the bench that holds every notifications socket connect until
+/// `until`, so the login join's dialog comes before the socket is up.
+async fn slow_socket_proxy(bench: &Url, until: tokio::time::Instant) -> Url {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = format!("{}:{}", bench.host_str().unwrap(), bench.port().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut down, _)) = listener.accept().await else { return };
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let mut first = vec![0u8; 4096];
+                let Ok(n) = down.read(&mut first).await else { return };
+                first.truncate(n);
+                if String::from_utf8_lossy(&first).contains("/notifications/") {
+                    tokio::time::sleep_until(until).await;
+                }
+                let Ok(mut up) = tokio::net::TcpStream::connect(&upstream).await else { return };
+                if tokio::io::AsyncWriteExt::write_all(&mut up, &first).await.is_err() {
+                    return;
+                }
+                tokio::io::copy_bidirectional(&mut down, &mut up).await.ok();
+            });
+        }
+    });
+    Url::parse(&format!("http://{addr}")).unwrap()
+}
+
+/// UX-FIX (engine.rs start_negotiation): an Accept pressed before the notifications socket is
+/// up holds its request-offer until the socket connects, so the tablet's offer reaches the
+/// viewer and the session goes live, where the app's would end silently at the 10 s timer.
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_before_the_notifications_socket_still_gets_the_session() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let base = bench().await;
+    let tablet = pair_on_bench(&base, "SIM-11", "remarkable").await.unwrap();
+    let paired = pair_on_bench(&base, "viewer-11", "desktop-windows").await.unwrap();
+    let script = Script { width: 64, height: 96, updates: 3, rotation: 0, cursor: (1, 1), ..Default::default() };
+    let offers = script.offers.clone();
+    let room_ready = script.room.clone();
+    tokio::spawn(run_tablet(tablet, script));
+    tokio::time::timeout(Duration::from_secs(10), room_ready.notified()).await.expect("the tablet made no room");
+
+    let held = Duration::from_secs(4);
+    let proxy = slow_socket_proxy(&base, tokio::time::Instant::now() + held).await;
+    let viewer = Api::new(rmclient::api::Cloud::Bench(proxy), "viewer-11".into(), paired.device_token.clone()).unwrap();
+    let mut c = start(viewer);
+    c.wait(10, |e| *e == Event::ServerAvailable).await;
+    assert!(!c.seen.contains(&Event::NotificationsConnected), "the socket must still be held: {:?}", c.seen);
+    c.send(Cmd::Accept);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(offers.load(Ordering::SeqCst), 0, "request-offer went out before the socket was up");
+    c.wait(10, |e| *e == Event::NotificationsConnected).await;
+    c.wait(15, |e| *e == Event::Active(true)).await;
+    assert_eq!(offers.load(Ordering::SeqCst), 1);
+    let end = c.wait(20, |e| matches!(e, Event::Disconnected { .. })).await;
+    assert_eq!(end, Event::Disconnected { reason: "Server is shutting down".into(), code: 1 });
+}
