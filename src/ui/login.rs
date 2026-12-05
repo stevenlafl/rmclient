@@ -207,7 +207,7 @@ impl Wizard {
                     ui.add_space(10.0);
                     // Cosmetic: fills over 10 s and nothing happens when full (dialogs.md 2.6).
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(183.0, 4.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(0xd6, 0xd2, 0xcd));
+                    ui.painter().rect_filled(rect, 4.0, pal().divider);
                     let f = ((now - start) / 10.0).min(1.0) as f32;
                     let mut bar = rect;
                     bar.set_width(rect.width() * f);

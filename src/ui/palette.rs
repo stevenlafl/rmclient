@@ -88,3 +88,23 @@ pub fn follow(ctx: &Context) {
 pub fn pal() -> Palette {
     if IS_DARK.load(Ordering::Relaxed) { DARK } else { LIGHT }
 }
+
+#[cfg(test)]
+mod tests {
+    /// A colour written into a UI file shows in one theme only (a light hover under light
+    /// text in dark mode, seen 2026-12-04); UI colours come from the palette.
+    #[test]
+    fn ui_files_take_colours_from_the_palette() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+        for f in std::fs::read_dir(&dir).unwrap() {
+            let p = f.unwrap().path();
+            if p.file_name().is_some_and(|n| n == "palette.rs") || p.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let s = std::fs::read_to_string(&p).unwrap();
+            for (i, l) in s.lines().enumerate() {
+                assert!(!l.contains("from_rgb(0x") && !l.contains("from_hex("), "{}:{}: use pal()", p.display(), i + 1);
+            }
+        }
+    }
+}

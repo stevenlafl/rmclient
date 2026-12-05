@@ -524,8 +524,13 @@ impl Library {
                         }
                     };
                     click(ui, Slot::MyFiles, &mut out);
+                    // SidebarLabel (ark.md 4.13): label.sm_subtle 12 px, padding left 8, top 8,
+                    // bottom 4.
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Filters").size(12.0).color(pal().dark));
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Filters").size(12.0).color(pal().dark));
+                    });
                     ui.add_space(4.0);
                     for s in [Slot::Notebooks, Slot::Pdfs, Slot::Ebooks, Slot::Favorites, Slot::Tags] {
                         click(ui, s, &mut out);

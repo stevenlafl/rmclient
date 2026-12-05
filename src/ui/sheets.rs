@@ -308,7 +308,7 @@ fn legal_text() -> String {
 fn cell_row(ui: &mut egui::Ui, label: &str, status: &str) -> bool {
     let w = ui.available_width().min(500.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), egui::Sense::click());
-    let fill = if resp.hovered() { Color32::from_rgb(0xe7, 0xe1, 0xd5) } else { pal().gray6 };
+    let fill = if resp.hovered() { pal().item_hover } else { pal().gray6 };
     ui.painter().rect_filled(rect, 4.0, fill);
     let font = egui::FontId::proportional(16.0);
     let label_rect = ui.painter().text(rect.left_center() + Vec2::new(16.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), pal().dark);
