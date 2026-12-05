@@ -1868,7 +1868,7 @@ impl App {
             self.run(&ctx, A::CreateNew);
         } else if let Some(h) = hook {
             let (mode, id) = match h.split_once(':') {
-                Some((m @ ("export" | "select" | "view-export" | "overview" | "overview-dup" | "overview-delete" | "convert" | "convert-overview"), i)) => (m, i.to_owned()),
+                Some((m @ ("export" | "select" | "view-export" | "overview" | "overview-dup" | "overview-delete" | "convert" | "convert-overview" | "layers" | "select-all" | "text" | "zoom"), i)) => (m, i.to_owned()),
                 _ => ("open", h.clone()),
             };
             if self.entries.iter().any(|e| e.id == id) {
@@ -1899,6 +1899,25 @@ impl App {
                     self.open_document(&ctx, &id, None);
                     let page = self.document.as_ref().map_or(0, |d| d.current);
                     self.start_convert(ctx.input(|i| i.time), vec![page]);
+                } else if matches!(mode, "layers" | "select-all" | "text" | "zoom") {
+                    // Screenshot views of the document view (scripts/document-shot.sh).
+                    self.open_document(&ctx, &id, None);
+                    let now = ctx.input(|i| i.time);
+                    match mode {
+                        "text" => self.enter_text_mode(now),
+                        _ => {
+                            if let Some(d) = self.document.as_mut() {
+                                match mode {
+                                    "layers" => d.layers = Some(Default::default()),
+                                    "select-all" => {
+                                        d.set_selection_mode(true);
+                                        d.add_selection_rect((-100_000, -100_000, 200_000, 200_000), false);
+                                    }
+                                    _ => d.scale_factor = 2.5,
+                                }
+                            }
+                        }
+                    }
                 } else if mode == "view-export" {
                     self.open_document(&ctx, &id, None);
                     self.run(&ctx, A::Export);
