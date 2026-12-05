@@ -76,6 +76,9 @@ pub struct DocumentView {
     /// when the button is hidden).
     pub layers: Option<super::layers::Foldout>,
     pub layers_button: Option<Rect>,
+    /// Pages the foldout has read from their file since the document opened: the worker reads
+    /// a page once and keeps its scene, so PageStats loads goes up once per open.
+    pub layers_loaded: std::collections::HashSet<String>,
 }
 
 impl DocumentView {
@@ -118,6 +121,7 @@ impl DocumentView {
             overview: None,
             layers: None,
             layers_button: None,
+            layers_loaded: Default::default(),
         };
         // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
         // then not a page and setLastOpenedPage clamps on close.
@@ -400,8 +404,10 @@ impl DocumentView {
     }
 
     fn input(&mut self, ui: &mut egui::Ui, resp: &egui::Response, view: Rect, scale: f64, now: f64, out: &mut Vec<Out>) {
+        // A focused text field (the layers foldout's rename) takes the keys.
+        let typing = ui.ctx().text_edit_focused();
         let (wheel, ctrl, keys) = ui.input(|i| {
-            let k = |key| i.key_pressed(key);
+            let k = |key| !typing && i.key_pressed(key);
             // Wheel in Windows angle units, 120 per notch (super::angle_delta_y); scroll()
             // receives +angleDelta.
             let mut w = Vec2::ZERO;

@@ -447,6 +447,10 @@ impl Page {
         if !live(item(&self.file, k)) {
             return;
         }
+        // The order is taken while the item is live: crdt::order emits a run that integrate
+        // joins with the one before it only once, so a deleted item that chains would vanish
+        // from it.
+        let seq: Vec<usize> = sequence(&self.file, parent).into_iter().filter(|x| !self.dead.contains(x)).collect();
         {
             let b = &mut self.file.blocks[k];
             b.tag = lines::tag::TOMBSTONE_ITEM;
@@ -456,7 +460,6 @@ impl Page {
             i.deleted_length = Some(1);
             i.value = None;
         }
-        let seq: Vec<usize> = sequence(&self.file, parent).into_iter().filter(|x| !self.dead.contains(x)).collect();
         let Some(p) = seq.iter().position(|&x| x == k) else { return };
         let chains = |a: &Item, b: &Item| {
             let la = last_id(a);

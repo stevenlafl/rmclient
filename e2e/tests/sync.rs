@@ -1958,7 +1958,16 @@ async fn layer_edits_on_a_tablet_page_sync_to_another_desktop() {
     for bl in &old.blocks {
         match &bl.body {
             BlockBody::TreeMove(_) | BlockBody::RootText(_) => assert!(f.blocks.contains(bl), "{bl:?}"),
-            BlockBody::Item(i) => assert!(f.items().any(|(_, j)| j.id == i.id && j.parent == i.parent), "{i:?}"),
+            // A deleted run may have joined the run before it (FUN_1408ce450), so the ID is
+            // looked up in the runs.
+            BlockBody::Item(i) => {
+                let id = i.id.unwrap();
+                let held = f.items().any(|(_, j)| {
+                    let (s, n) = (j.id.unwrap(), u64::from(j.deleted_length.unwrap_or(0).max(1)));
+                    j.parent == i.parent && s.author == id.author && (s.counter..s.counter + n).contains(&id.counter)
+                });
+                assert!(held, "{i:?}");
+            }
             _ => {}
         }
     }
@@ -1971,10 +1980,22 @@ async fn layer_edits_on_a_tablet_page_sync_to_another_desktop() {
             assert!(id.author == ours && id.counter > top, "{id}");
         }
     }
-    // Layer 1 is hidden, so the second desktop draws only Desk, which holds Layer 2's strokes.
-    let desk = f.items().filter(|(_, i)| i.parent == Some(ls[1].node) && i.deleted_length.unwrap_or(0) == 0).count();
-    let mut n = 0;
-    rmclient::scene::Scene::from_file(&f).walk(&mut |_, _| n += 1);
-    assert!(desk > 0);
-    assert_eq!(n, desk);
+    // Layer 1 is hidden, so the second desktop draws only Desk, which holds Layer 2's strokes:
+    // as many as the tablet's Layer 2 drew.
+    let drawn = |f: &File| {
+        let mut n = 0;
+        rmclient::scene::Scene::from_file(f).walk(&mut |_, _| n += 1);
+        n
+    };
+    let mut only2 = old.clone();
+    for b in &mut only2.blocks {
+        if let BlockBody::TreeNode(n) = &mut b.body
+            && n.id == Some(layers::layers(&old)[0].node)
+            && let Some(v) = n.visible.as_mut()
+        {
+            v.value = Some(0);
+        }
+    }
+    assert!(drawn(&only2) > 0);
+    assert_eq!(drawn(&f), drawn(&only2));
 }

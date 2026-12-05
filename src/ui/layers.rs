@@ -90,9 +90,12 @@ impl Foldout {
         p.rect_filled(rect, 4.0, pal().surface);
         // Blocks clicks through to the page under it.
         ui.interact(rect, ui.scope_id().with("layers-bg"), Sense::click_and_drag());
-        if self.selected != Some(s.current) {
+        // onSelectedChanged hides the renamed row's field when that row's selection changes.
+        if let Some(prev) = self.selected.replace(s.current)
+            && prev != s.current
+            && self.rename.as_ref().is_some_and(|r| r.0 == prev || r.0 == s.current)
+        {
             self.rename = None;
-            self.selected = Some(s.current);
         }
         let count = s.layers.len();
         let mut y = rect.min.y;
@@ -165,8 +168,14 @@ impl Foldout {
         if selected {
             ui.painter().rect_filled(row, 0.0, pal().item_selected);
         }
-        // onPressed anywhere on the row: setCurrentLayer.
+        // LayerComponent (ark/controls/LayerComponent.qml) is a button whose eye, name and
+        // action buttons each take their own presses, so the row's onPressed fires only on the
+        // rest of the row, at the press (setCurrentLayer, which ticks even on the current
+        // layer, FUN_1408aa470).
         let whole = ui.interact(row, ui.scope_id().with(("layers-row", i)), Sense::click());
+        if whole.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+            out.push(Out::Op(Op::SetCurrentLayer(i)));
+        }
         if eye(ui, row, &format!("layer {i}"), l.visible) {
             out.push(Out::Op(Op::SetLayerVisible(i, !l.visible)));
         }
@@ -226,7 +235,8 @@ impl Foldout {
         if r.is_pointer_button_down_on() {
             let (_, t0) = *self.press.get_or_insert((i, now));
             if now - t0 >= HOLD {
-                // onTextPressAndHold: the field shows the name, all selected.
+                // The name's MouseArea onPressAndHold -> onTextPressAndHold: the field shows
+                // the name, all selected, without selecting the layer; no click follows.
                 self.press = None;
                 self.rename = Some((i, l.name.clone(), false));
                 return;
@@ -234,10 +244,8 @@ impl Foldout {
         } else if self.press.is_some_and(|(p, _)| p == i) {
             self.press = None;
         }
-        // onPressed and onTextClicked call setCurrentLayer, also on the current layer, where
-        // it still ticks (FUN_1408aa470). APPROX: once per click here; a press on the name
-        // fires both handlers in the app (inferred, LayerComponent not traced).
-        if r.clicked() || whole.clicked() {
+        // The name's MouseArea onClicked -> onTextClicked: setCurrentLayer.
+        if r.clicked() {
             out.push(Out::Op(Op::SetCurrentLayer(i)));
         }
     }
@@ -261,7 +269,7 @@ type Key = (String, Option<usize>, Option<std::time::SystemTime>);
 
 impl super::App {
     /// The current page's scene as the controller holds it: the held scene when there is one,
-    /// else the page file (counted as a load), else a new scene (FUN_1408a6080 gives an empty
+    /// else the page file (counted as a load the first time since the document opened), else a new scene (FUN_1408a6080 gives an empty
     /// scene "Layer 1"; APPROX: at the default paper size, as template_task does). A legacy page
     /// file is not built here: the app migrates it on load (lines_legacy::scene_file).
     fn layer_page(&self) -> Option<crate::layers::Page> {
@@ -282,7 +290,7 @@ impl super::App {
                 log::info!("layers: legacy page {pid}: editing its layers is not built");
                 None
             }
-            Ok(b) => open(&b, true),
+            Ok(b) => open(&b, !d.layers_loaded.contains(pid)),
             Err(_) => open(&crate::pageedit::blank_page_layout(&self.author, "Layer 1", crate::pageedit::DEFAULT_PAPER, 1), false),
         }
     }
@@ -379,6 +387,7 @@ impl super::App {
         let bytes = page.bytes();
         let Some(d) = self.document.as_mut() else { return };
         let Some(pid) = d.doc.pages.get(d.current).map(|p| p.0.clone()) else { return };
+        d.layers_loaded.insert(pid.clone());
         d.doc.pending.insert(pid, bytes);
         d.page_edited();
         if let Some(f) = d.layers.as_mut() {
@@ -480,6 +489,9 @@ mod tests {
         let s = state(3);
         let (_, texts) = frame_in(&ctx, &mut f, &s, 1.0, vec![]);
         assert_eq!(click(&ctx, &mut f, &s, 2.0, at(&texts, "Layer 1")), [Out::Op(Op::SetCurrentLayer(0))]);
+        // A press on the row outside its buttons and name: onPressed, at the press.
+        let row = Pos2::new(3.0, at(&texts, "Layer 1").y);
+        assert_eq!(click(&ctx, &mut f, &s, 2.5, row), [Out::Op(Op::SetCurrentLayer(0))]);
         // The template name emits chooseTemplateSelected, which nothing handles.
         assert!(click(&ctx, &mut f, &s, 3.0, at(&texts, "Template")).is_empty());
         // Row "Layer 2" (index 1): its trash and merge buttons.
@@ -520,5 +532,60 @@ mod tests {
         let (outs, _) = frame_in(&ctx, &mut f, &s, 2.5, vec![key(egui::Key::Enter, true)]);
         assert_eq!(outs, [Out::Op(Op::SetLayerName(1, "Ink".into()))]);
         assert!(f.rename.is_none());
+    }
+
+    /// The shell: an op holds the page and joins the store set, the store writes it, a later op
+    /// reads the stored file without counting a second load, and View > Hide template runs
+    /// setBackgroundVisible with the QML's text and state.
+    #[test]
+    fn a_layer_op_holds_the_page_and_the_store_set_writes_it() {
+        use crate::layers as L;
+        use crate::lines::{BlockBody, File};
+        use crate::ui::actions::{A, props};
+        const D: &str = "6f0d6a6e-0000-4000-8000-00000000a7e1";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-layers-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{D}.pagedata")), "Lines\n").unwrap();
+        let mut app = super::super::App::new(tx, rx, crate::engine::SharedFb::default(), true).with_library(dir.clone());
+        app.open_document(&ctx, D, None);
+        app.client_edit = true;
+        let p = props(A::HideTemplate, &app.ctx());
+        assert_eq!((p.text, p.visible, p.enabled), ("Hide template", true, true));
+
+        app.layer_op(Op::AddLayer, 1.0);
+        let d = app.document.as_ref().unwrap();
+        let held = File::read(&d.doc.pending["A"]).unwrap();
+        assert_eq!(L::layers(&held).len(), 2);
+        assert_eq!(d.stores, ["A".to_string()]);
+        let rm = dir.join(D).join("A.rm");
+        assert!(!rm.exists(), "held for the store set");
+        app.document_timers(&ctx, 1000.0);
+        let loads = |f: &File| {
+            f.blocks.iter().find_map(|b| match &b.body {
+                BlockBody::PageStats(s) => s.fields[0],
+                _ => None,
+            })
+        };
+        let stored = File::read(&std::fs::read(&rm).unwrap()).unwrap();
+        assert_eq!(L::layers(&stored).len(), 2);
+        assert!(app.document.as_ref().unwrap().doc.pending.is_empty());
+
+        app.layer_op(Op::SetLayerName(1, "Ink".into()), 1001.0);
+        let d = app.document.as_ref().unwrap();
+        let held = File::read(&d.doc.pending["A"]).unwrap();
+        assert_eq!(L::layers(&held)[1].name, "Ink");
+        assert_eq!(loads(&held), loads(&stored), "one load per open");
+
+        app.run(&ctx, A::HideTemplate);
+        let held = File::read(&app.document.as_ref().unwrap().doc.pending["A"]).unwrap();
+        assert!(!L::background_visible(&held));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -331,3 +331,26 @@ fn the_store_sets_reread_of_the_page_file_keeps_the_edit() {
     let mut a = Page::from_file(m, &ME, false, false).unwrap();
     assert_eq!(a.bytes(), edited, "the merge adds nothing");
 }
+
+/// The same re-read after a delete and a merge that leave joined deleted runs: no stroke of
+/// the file comes back.
+#[test]
+fn the_reread_keeps_joined_deleted_runs_deleted() {
+    let (mut p, _, _) = three();
+    let top = p.layers()[2].node;
+    let mid = p.layers()[1].node;
+    for n in [top, top, mid, mid] {
+        let k = p.tick();
+        p.insert(n, None, k, ItemValue::Line(lines::Line { tool: Some(2), color: Some(0), thickness_scale: None, starting_length: None, points: None, last_change_id: None, move_id: None, argb: None, source_id: None }), LINE);
+    }
+    let disk = p.bytes();
+    let mut p = Page::open(&disk, &ME, true, false).unwrap();
+    p.delete_layer(2);
+    p.merge_down(1);
+    let edited = p.bytes();
+    let e = File::read(&edited).unwrap();
+    assert!(e.items().any(|(_, i)| i.deleted_length.unwrap_or(0) > 1), "a joined run");
+    let merged = crate::lines::merge::read_into(&edited, &disk).unwrap();
+    let mut a = Page::from_file(File::read(&merged).unwrap(), &ME, false, false).unwrap();
+    assert_eq!(a.bytes(), edited);
+}
