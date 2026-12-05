@@ -4732,7 +4732,8 @@ mod tests {
         assert!(deleted < before, "{deleted} of {before}");
         let stored = crate::lines::File::read(&std::fs::read(&file).unwrap()).unwrap();
         assert!(stored.authors().any(|a| a.uuid == app.author));
-        assert!(stored.blocks.iter().any(|b| b.tag == crate::lines::tag::TOMBSTONE_ITEM));
+        // A deleted line keeps its block type with no value (selection.md 3).
+        assert!(stored.items().any(|(b, i)| b.tag == crate::lines::tag::LINE_ITEM && i.deleted_length.unwrap_or(0) > 0 && i.value.is_none()));
         app.run(&ctx, A::Undo);
         assert!(actions::props(A::Redo, &app.ctx()).enabled);
         app.document_timers(&ctx, 2e9);

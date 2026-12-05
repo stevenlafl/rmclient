@@ -16,9 +16,10 @@
 //! Writing follows FUN_140a094e0 (docs/app/lines-format.md, block order): Uuid2Index,
 //! Conversion, PageStats, SceneInfo, SceneImagesTable, every tree move sorted by ID, RootText,
 //! every tree node sorted by ID (root first), then each node's items sorted by item ID with
-//! FUN_140a98550, deleted runs as tag 0x08 version 1. Items keep the version they were read
-//! with. APPROX: the header blocks and tree blocks are written from the fields as read, not
-//! from the app's in-memory scene (the same bytes for a page the app wrote; a tablet page may
+//! FUN_140a98550, a deleted run as the block type of the item heading it with no value, or as
+//! tag 0x08 version 1 when it has no value object (Node::to_block). Items keep the version they
+//! were read with. APPROX: the header blocks and tree blocks are written from the fields as
+//! read, not from the app's in-memory scene (the same bytes for a page the app wrote; a tablet page may
 //! differ in fields the desktop writer adds or drops), and blocks this reader keeps raw (other
 //! than the images table) are written after the items, where the app would not write them.
 
@@ -27,6 +28,9 @@ use crate::lines::{self, Block, BlockBody, File, Id, Item, ItemValue, Sub};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// A group item's block header (layers.rs add_node).
+const GROUP_HEADER: (u8, u8, u8) = (lines::tag::GROUP_ITEM, 1, 1);
 
 /// The item value kind of an image (SceneItemType 7).
 pub const IMAGE_KIND: u8 = 7;
@@ -96,8 +100,35 @@ impl Node {
     pub fn live(&self) -> bool {
         self.deleted == 0
     }
+    /// A group item (tag 0x04, version 1) with no value yet.
+    fn group_item() -> Node {
+        Node { id: Id::default(), left: Id::default(), right: Id::default(), deleted: 0, value: None, extra: Vec::new(), tag: GROUP_HEADER.0, version: GROUP_HEADER.1, min_version: GROUP_HEADER.2, image: None }
+    }
+
+    /// A deleted run of no value: the second half of a split run (FUN_1408d0ee0 builds it with
+    /// the value slot +0x18 empty) is written as tag 0x08.
+    fn tail_of(id: Id, left: Id, right: Id, deleted: u32) -> Node {
+        Node { id, left, right, deleted, value: None, extra: Vec::new(), tag: lines::tag::TOMBSTONE_ITEM, version: 1, min_version: 1, image: None }
+    }
+
+    /// The item's block. The writer (FUN_140a094e0, 0x140a0a8xx) takes the kind from the item's
+    /// value object and writes field 6 only for a live item. A delete (FUN_1408ce450) sets the
+    /// deleted length and leaves the value object in place, and a join keeps the earlier run's
+    /// object, so a deleted run goes out as the block type of the item that heads it (a deleted
+    /// line as tag 0x05, as the tablets' pages hold them) with no value; only a run with no
+    /// value object (read from tag 0x08, or a split tail) goes out as 0x08 version 1. A deleted
+    /// line read as version 1 goes out as 2 (the line reader sets 2 once its points are
+    /// converted, lines/store.rs).
     fn to_block(&self, parent: Id) -> Block {
-        let (tag, version, min_version) = if self.live() { (self.tag, self.version, self.min_version) } else { (lines::tag::TOMBSTONE_ITEM, 1, 1) };
+        let (tag, version, min_version) = if self.live() {
+            (self.tag, self.version, self.min_version)
+        } else if self.tag == lines::tag::TOMBSTONE_ITEM {
+            (lines::tag::TOMBSTONE_ITEM, 1, 1)
+        } else if self.tag == lines::tag::LINE_ITEM && self.version == 1 {
+            (self.tag, 2, self.min_version)
+        } else {
+            (self.tag, self.version, self.min_version)
+        };
         let item = Item {
             parent: Some(parent),
             id: Some(self.id),
@@ -233,6 +264,10 @@ impl PageScene {
                 let left = if s.off > 0 { Id { author: id0.author, counter: id.counter - 1 } } else { i.left.unwrap_or_default() };
                 let deleted = if entries[s.entry].deleted { s.len as u32 } else { 0 };
                 clock = clock.max(id.counter + s.len - 1);
+                if s.off > 0 {
+                    seq.push(Node::tail_of(id, left, i.right.unwrap_or_default(), deleted));
+                    continue;
+                }
                 seq.push(Node {
                     id,
                     left,
@@ -382,7 +417,7 @@ impl PageScene {
             let at = if run.last() != old {
                 // Split after `old`: the second half keeps the run's right, its left is `old`.
                 let cut = (old.counter - run.id.counter + 1) as u32;
-                let tail = Node { id: Id { author: old.author, counter: old.counter + 1 }, left: old, deleted: run.deleted - cut, ..run.clone() };
+                let tail = Node::tail_of(Id { author: old.author, counter: old.counter + 1 }, old, run.right, run.deleted - cut);
                 seq[r].deleted = cut;
                 seq.insert(r + 1, tail);
                 r + 1
@@ -507,6 +542,51 @@ impl PageScene {
     /// The File view of the scene as written, for drawing.
     pub fn file(&self) -> Result<File> {
         File::read(&self.write()).context("re-reading the edited page")
+    }
+
+    /// The root text laid out as the anchor manager (scene +0x370) sees it: None when the page
+    /// has no root text (the manager is made with it, FUN_1408a61f0) or the app's fonts are
+    /// missing (no layout, so no anchor positions).
+    pub fn text_layout(&self) -> Option<(crate::text::Doc, crate::text::Layout)> {
+        let doc = match &self.text {
+            Some(t) if t.has_root() => t.doc(),
+            Some(_) => return None,
+            None => {
+                let rt = self.rest.iter().find_map(|b| match &b.body {
+                    BlockBody::RootText(t) => Some(t),
+                    _ => None,
+                })?;
+                // Inferred: a text the editor refused still anchors; its inline pictures are
+                // not loaded here, so an object lays out at the no-handler size.
+                crate::text::Doc::from_root(rt, &|a| self.uuid(a)).with_layout(crate::text::layout_of(self.rest.iter()))
+            }
+        };
+        let lay = doc.layout()?;
+        Some((doc, lay))
+    }
+
+    /// Each anchored group's offset (SceneTreeNode +0x1f0/+0x1f8) as scene.rs draws it.
+    pub fn offsets(&self) -> HashMap<Id, (f64, f64)> {
+        let Some((doc, lay)) = self.text_layout() else { return HashMap::new() };
+        self.offsets_in(&doc, &lay)
+    }
+
+    fn offsets_in(&self, doc: &crate::text::Doc, lay: &crate::text::Layout) -> HashMap<Id, (f64, f64)> {
+        self.rest
+            .iter()
+            .filter_map(|b| match &b.body {
+                BlockBody::TreeNode(n) => {
+                    let a = crate::scene::anchor_of(n)?;
+                    Some((n.id?, crate::scene::anchor_offset(doc, lay, &a)?))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Node `id`'s offset (0, 0 when it is not anchored).
+    pub fn offset(&self, id: Id) -> (f64, f64) {
+        self.offsets().get(&id).copied().unwrap_or((0.0, 0.0))
     }
 }
 
@@ -699,9 +779,8 @@ fn never_inserted(v: &Option<Sub<ItemValue>>) -> bool {
     matches!(v.as_ref().map(|v| &v.v), Some(ItemValue::Line(l)) if matches!(l.tool, Some(8 | 9 | 10 | 11 | 22)))
 }
 
-/// A line's boundingRect (FUN_140b3d760): its points' box grown by half the tool width on each
-/// side, the width FUN_140b3e5f0: thickness_scale times a factor per tool, plus 2. Per-point
-/// widths are not used. None with no points.
+/// A line's boundingRect (FUN_140b3d760): its points' box grown by half the tool width
+/// (`tool_width` at scale 1) on each side. Per-point widths are not used. None with no points.
 pub fn line_rect(l: &lines::Line) -> Option<RectF> {
     let pts = l.points.as_ref()?.v.v2();
     let first = pts.first()?;
@@ -709,15 +788,23 @@ pub fn line_rect(l: &lines::Line) -> Option<RectF> {
     for p in &pts {
         (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y));
     }
+    let h = 0.5 * f64::from(tool_width(l, 1.0));
+    let (x0, y0, x1, y1) = (f64::from(x0) - h, f64::from(y0) - h, f64::from(x1) + h, f64::from(y1) + h);
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// FUN_140b3e5f0(line, s), all in f32: (f32)thicknessScale * factor(tool) * s + 2. Tools 6 and
+/// 22 take (f32)(thicknessScale * 10.0) as the factor (0x140b3e641), so the scale enters
+/// twice; tools outside the table take 1.
+pub fn tool_width(l: &lines::Line, s: f32) -> f32 {
     let ts = f64::from(l.thickness_scale.unwrap_or(0.0));
-    let factor = match l.tool.unwrap_or(0) {
+    let factor: f32 = match l.tool.unwrap_or(0) {
         0 | 1 => 50.0,
         2 | 15 | 19 | 20 => 2.0,
         3 | 16 => 20.0,
         4 | 7 | 8 | 11 | 17 => 3.0,
         5 | 18 => 30.0,
-        // Inferred: "thicknessScale * 10" read as the factor 10.
-        6 | 22 => 10.0,
+        6 | 22 => (ts * 10.0) as f32,
         10 | 23 => 10.0,
         12 => 15.0,
         13 => 4.0,
@@ -725,9 +812,7 @@ pub fn line_rect(l: &lines::Line) -> Option<RectF> {
         21 => 6.0,
         _ => 1.0,
     };
-    let h = 0.5 * (ts * factor + 2.0);
-    let (x0, y0, x1, y1) = (f64::from(x0) - h, f64::from(y0) - h, f64::from(x1) + h, f64::from(y1) + h);
-    Some((x0, y0, x1 - x0, y1 - y0))
+    ts as f32 * factor * s + 2.0
 }
 
 /// FUN_140b3df90, the rect test addSelectionRect uses (vtable +0x40): any point, rounded to an
@@ -794,11 +879,14 @@ impl PageScene {
     /// the selectable live items that meet `r` (FUN_1408c9250): a line with a point in it, an
     /// image whose mapped rect meets it (FUN_140442e80). Initial selection takes the hits;
     /// toggle flips each hit against `prev`. A node with nothing selected keeps what `prev` had
-    /// there (FUN_1408cdb10 is not called for it).
+    /// there (FUN_1408cdb10 is not called for it). An anchored node's region is moved by minus
+    /// its offset rounded to a point (FUN_1408c9250: QPointF::toPoint, QRegion::translate).
     pub fn select_area(&self, layer: Id, r: (i64, i64, i64, i64), toggle: bool, prev: &[Selected]) -> Vec<Selected> {
         let mut out = Vec::new();
+        let offsets = self.offsets();
         for node in self.layer_nodes(layer) {
             let was: &[Id] = prev.iter().find(|s| s.parent == node).map_or(&[], |s| &s.ids);
+            let r = shifted(r, offsets.get(&node), -1);
             let ids: Vec<Id> = self
                 .live(node)
                 .filter_map(|n| {
@@ -816,14 +904,21 @@ impl PageScene {
         out
     }
 
-    /// The union of the selected items' bounding rects (areaSelected's rect).
+    /// The union of the selected items' bounding rects (areaSelected's rect): per node the
+    /// union (FUN_1408c3df0) moved by the node's offset (FUN_1408a7f50, QRectF::translated).
     pub fn bounds(&self, sel: &[Selected]) -> Option<RectF> {
+        let offsets = self.offsets();
         let mut r = None;
         for s in sel {
+            let mut n = None;
             for id in &s.ids {
                 if let Some(b) = self.item(s.parent, *id).and_then(item_rect) {
-                    r = unite(r, b);
+                    n = unite(n, b);
                 }
+            }
+            if let Some(b) = n {
+                let (ox, oy) = offsets.get(&s.parent).copied().unwrap_or((0.0, 0.0));
+                r = unite(r, (b.0 + ox, b.1 + oy, b.2, b.3));
             }
         }
         r
@@ -838,29 +933,33 @@ impl PageScene {
     /// getLineBoundingRectsToBeSelected (FUN_14043f390): per node of the layer, its selected
     /// items, or with `area` the items selectArea would select there (the hits when the node has
     /// no selection, else each hit flipped against it, inferred from the set combination);
-    /// each item's boundingRect as QRectF::toRect. Without an area the selected items are taken
-    /// through `pending`, the preview's edit (the app's scene holds the previewed items).
+    /// each item's boundingRect as QRectF::toRect, moved by the node's offset rounded to a
+    /// point (the area moved by minus it for the hits, FUN_1408c7f40). Without an area the
+    /// selected items are taken through `pending`, the preview's edit (the app's scene holds
+    /// the previewed items).
     pub fn rects_to_be_selected(&self, layer: Id, sel: &[Selected], area: Option<(i64, i64, i64, i64)>, pending: [f64; 6]) -> Vec<(i64, i64, i64, i64)> {
         let mut out = Vec::new();
+        let offsets = self.offsets();
         for node in self.layer_nodes(layer) {
             let was: &[Id] = sel.iter().find(|s| s.parent == node).map_or(&[], |s| &s.ids);
+            let g = offsets.get(&node);
             for n in self.live(node) {
                 let on = match area {
                     None => was.contains(&n.id),
-                    Some(r) => item_hits(n, r).is_some_and(|hit| if was.is_empty() { hit } else { hit != was.contains(&n.id) }),
+                    Some(r) => item_hits(n, shifted(r, g, -1)).is_some_and(|hit| if was.is_empty() { hit } else { hit != was.contains(&n.id) }),
                 };
                 if !on {
                     continue;
                 }
                 let r = if area.is_none() && pending != place::IDENTITY {
                     let mut c = n.clone();
-                    transform(&mut c, pending);
+                    transform(&mut c, in_frame(pending, g));
                     item_rect(&c)
                 } else {
                     item_rect(n)
                 };
                 if let Some(b) = r {
-                    out.push(place::to_rect([b.0, b.1, b.2, b.3]));
+                    out.push(shifted(place::to_rect([b.0, b.1, b.2, b.3]), g, 1));
                 }
             }
         }
@@ -1127,12 +1226,16 @@ impl PageScene {
     /// originals deleted; the clones added untransformed (source IDs remapped, one tick each);
     /// those deleted again; then each clone transformed by `m` (FUN_140b3d4d0; the change ID
     /// stays) and added once more after a second remap. So each final copy costs two ticks and
-    /// leaves a tombstone run of the untransformed copies before it. Returns the action, already
-    /// applied, and the new selection (the final copies).
-    pub fn commit_transform(&mut self, sel: &[Selected], m: [f64; 6]) -> Option<(SwapItems, Vec<Selected>)> {
+    /// leaves a tombstone run of the untransformed copies before it. The edit is taken into the
+    /// node's frame: T = translate(g) * m * translate(-g) with g the node's offset (0x1408c3590:
+    /// QTransform::fromTranslate and operator*). Returns the action, already applied, and the
+    /// new selection (the final copies).
+    pub fn commit_transform(&mut self, sel: &[Selected], m: [f64; 6]) -> Option<(Vec<anchor::Step>, Vec<Selected>)> {
         let mut entries = Vec::new();
         let mut now = Vec::new();
+        let offsets = self.offsets();
         for s in sel {
+            let m = in_frame(m, offsets.get(&s.parent));
             let clones = self.clones(s);
             if clones.is_empty() {
                 continue;
@@ -1153,7 +1256,31 @@ impl PageScene {
             now.push(Selected { parent: s.parent, ids: fin.iter().map(|n| n.id).collect() });
             entries.push(Swap { parent: s.parent, deleted, inserted: fin });
         }
-        (!entries.is_empty()).then(|| (SwapItems::new("scene-delete-append-items-crdt", entries), now))
+        if entries.is_empty() {
+            return None;
+        }
+        let mut steps: Vec<anchor::Step> = vec![Box::new(SwapItems::new("scene-delete-append-items-crdt", entries))];
+        // The anchor manager exists with the root text (FUN_1408a61f0); its positions need the
+        // layout. APPROX(0x1409b5159): without the app's fonts there is no layout, so the copies
+        // stay where the commit put them and the page differs from the app's.
+        let has_root = self.text.as_ref().map_or_else(|| self.rest.iter().any(|b| matches!(b.body, BlockBody::RootText(_))), |t| t.has_root());
+        if has_root {
+            match self.text_layout() {
+                Some((doc, lay)) => {
+                    let t = anchor::Text { doc: &doc, lay: &lay };
+                    let mut placed = Vec::new();
+                    for s in &now {
+                        placed.extend(self.reanchor(s, &t, &mut steps));
+                    }
+                    // UX-FIX(FUN_140975b10): app clears the node selections (FUN_1408c46d0), so
+                    // a Shift-toggle after a move no longer sees the moved items; we keep the
+                    // re-anchored copies as the selection, as a page without text does.
+                    now = placed;
+                }
+                None => log::warn!("no text layout (app fonts missing): selection not re-anchored"),
+            }
+        }
+        Some((steps, now))
     }
 
     /// cloneAddAndSelectItems (FUN_14043a060, then FUN_1409af310 on the scene): the clipboard
@@ -1193,6 +1320,21 @@ impl PageScene {
     }
 }
 
+/// A scene-space edit in a node's frame: translate(g) * m * translate(-g) (Qt order), g the
+/// node's offset.
+fn in_frame(m: [f64; 6], g: Option<&(f64, f64)>) -> [f64; 6] {
+    let (gx, gy) = g.copied().unwrap_or((0.0, 0.0));
+    place::mul(&place::mul(&[1.0, 0.0, 0.0, 1.0, gx, gy], &m), &[1.0, 0.0, 0.0, 1.0, -gx, -gy])
+}
+
+/// `r` moved by `sign` times the offset `g` rounded to a point (QPointF::toPoint).
+fn shifted(r: (i64, i64, i64, i64), g: Option<&(f64, f64)>, sign: i64) -> (i64, i64, i64, i64) {
+    match g {
+        Some(&(x, y)) => (r.0 + sign * place::q_round(x), r.1 + sign * place::q_round(y), r.2, r.3),
+        None => r,
+    }
+}
+
 /// An item's boundingRect (slot +0x18): a line's (FUN_140b3d760), an image's mapped rect.
 pub fn item_rect(n: &Node) -> Option<RectF> {
     if let Some(i) = &n.image {
@@ -1221,10 +1363,27 @@ pub fn transform(n: &mut Node, m: [f64; 6]) {
     n.edit_image(|i| i.apply(&m, None));
 }
 
-/// Slot +0x48: a line's float points moved (FUN_140b3ffd0), an image's transform times a
-/// translation (FUN_140449940).
+/// Slot +0x48: a line's float points moved in f32, `x + (float)dx` (FUN_1405b8440 ->
+/// FUN_140b3ffd0: cvtpd2ps then addss), an image's transform times a translation
+/// (FUN_140449940).
 fn translate(n: &mut Node, off: (f64, f64)) {
-    transform(n, [1.0, 0.0, 0.0, 1.0, off.0, off.1]);
+    let (dx, dy) = (off.0 as f32, off.1 as f32);
+    if let Some(Sub { v: ItemValue::Line(l), .. }) = &mut n.value {
+        match l.points.as_mut().map(|p| &mut p.v) {
+            Some(lines::Points::V2(pts)) => {
+                for q in pts.iter_mut() {
+                    (q.x, q.y) = (q.x + dx, q.y + dy);
+                }
+            }
+            Some(lines::Points::V1(pts)) => {
+                for q in pts.iter_mut() {
+                    (q[0], q[1]) = (q[0] + dx, q[1] + dy);
+                }
+            }
+            None => {}
+        }
+    }
+    n.edit_image(|i| i.apply(&[1.0, 0.0, 0.0, 1.0, off.0, off.1], None));
 }
 
 /// The pictures of the image items, from `get` (a clone carries its decoded picture, as
@@ -1274,6 +1433,9 @@ pub fn paste_pos(items: &[Node], bounds: RectF, pos: (f64, f64), at_cursor: bool
     let dy = if c.1 < bounds.1 { bounds.1 - c.1 } else { 0.0 };
     (p.0 + dx, p.1 + dy)
 }
+
+pub mod anchor;
+pub mod cluster;
 
 #[cfg(test)]
 mod tests;

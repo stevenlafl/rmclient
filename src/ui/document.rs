@@ -1520,14 +1520,14 @@ impl DocumentView {
             return;
         }
         let Some(e) = self.editor() else { return };
-        let Some((action, sel)) = e.scene.commit_transform(&h.sel, h.pending) else { return };
-        // After a paste, the paste and its first commit are one step (FUN_1408f3920 merging
-        // into a SceneMacroAction).
-        if h.from_paste {
-            e.stack.push_and_merge(Box::new(action), &mut e.scene);
-        } else {
-            e.stack.push(Box::new(action), &mut e.scene);
+        let Some((steps, sel)) = e.scene.commit_transform(&h.sel, h.pending) else { return };
+        // The commit and the re-anchor's actions are one step (FUN_1409b48a0 folding from the
+        // depth before its push, FUN_1408f3920); after a paste the paste joins it too.
+        let mark = e.stack.mark().saturating_sub(usize::from(h.from_paste));
+        for a in steps {
+            e.stack.push(a, &mut e.scene);
         }
+        e.stack.fold(mark);
         let rect = e.scene.bounds(&sel).unwrap_or(h.rect);
         self.tool.handler = Some(super::selection::Handler { sel, rect, pending: super::selection::IDENTITY, from_paste: false, ..h });
         self.stored();

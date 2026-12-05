@@ -354,6 +354,8 @@ pub struct Doc {
     fmt: Vec<(bool, bool)>,
     /// ID to its visual index (deleted IDs: the count of live units before their run).
     pos: HashMap<Id, usize>,
+    /// Each live unit's own ID.
+    ids: Vec<Id>,
     /// Block starts (index of the first unit) and each block's paragraph format.
     blocks: Vec<(usize, Option<Para>)>,
     pub text_pos: (f64, f64),
@@ -652,7 +654,7 @@ impl Doc {
         // Width 0: the scene's layout decides (`with_layout`); Narrow's 936 until it is set.
         let text_width = if width > 0.0 { width } else { 936.0 };
         let text_pos = rt.pos.as_ref().map(|p| (p.v[0], p.v[1])).unwrap_or((0.0, 0.0));
-        Doc { units, fmt, pos, blocks, text_pos, width, text_width, keys: obj_keys, pics: HashMap::new() }
+        Doc { units, fmt, pos, ids, blocks, text_pos, width, text_width, keys: obj_keys, pics: HashMap::new() }
     }
 
     /// The pictures behind the inline objects, as the load replay's image callback
@@ -687,6 +689,18 @@ impl Doc {
             0xfffffffffffe => Some(-1),
             0xffffffffffff => Some(self.units.len() as i64),
             _ => self.pos.get(&id).map(|&p| p as i64),
+        }
+    }
+
+    /// FUN_140972ed0: the anchor ID for index `i`: -1 is 0xfffffffffffe, the length
+    /// 0xffffffffffff, else the ID of the live character there (FUN_140aaca90).
+    pub fn id_at(&self, i: i64) -> Id {
+        if i < 0 {
+            Id { author: 0, counter: 0xfffffffffffe }
+        } else if i as usize >= self.units.len() {
+            Id { author: 0, counter: 0xffffffffffff }
+        } else {
+            self.ids[i as usize]
         }
     }
 
@@ -957,6 +971,133 @@ impl Doc {
             }
         }
         bl.start + best
+    }
+
+    /// The text item's box as FUN_14092e220 gives it, (x, y, w, h): the origin, textWidth wide,
+    /// the document's height tall, an empty text included.
+    pub fn item_rect(&self, lay: &Layout) -> (f64, f64, f64, f64) {
+        let (x0, y0) = self.origin();
+        (x0, y0, self.text_width, lay.height)
+    }
+
+    /// charPos (FUN_1409342a0, mode 0) at `i` in [0, len]: the caret's x and the baseline of
+    /// its line; len is the end of the last line.
+    pub fn caret_pos(&self, lay: &Layout, i: i64) -> (f64, f64) {
+        let len = self.units.len() as i64;
+        if i >= len && len > 0 {
+            let (x0, y0) = self.origin();
+            if let Some(bl) = lay.blocks.last()
+                && let Some(l) = bl.lines.last()
+            {
+                let x: f64 = bl.adv[l.ls.min(bl.adv.len())..l.le.min(bl.adv.len())].iter().sum();
+                return (x0 + l.x + x, y0 + l.top + l.ascent);
+            }
+        }
+        self.char_pos(lay, i)
+    }
+
+    /// The scene item's line pitch (SceneTextItem +0x4e8, FUN_1409247b0): the plain style's
+    /// lineHeight(QTextLine::height(), 1) plus the larger of its bottom (0) and top (24)
+    /// margins. None without the fonts.
+    pub fn line_pitch(&self) -> Option<f64> {
+        let face = &PaintFont::get("reMarkableSans-Regular.ttf")?.face;
+        let h = face.height(32.0);
+        let raw = (h + face.leading(32.0)).ceil();
+        let st = style(None, h);
+        let dist = match st.line {
+            LineHeight::Distance(d) => d,
+            LineHeight::Single => 0.0,
+        };
+        Some(raw + dist + st.top.max(0.0))
+    }
+
+    /// QTextDocumentLayout::hitTest with Qt::FuzzyHit at the scene point (x, y), clamped to
+    /// [0, len] (Qt 6.10 qtextdocumentlayout.cpp): blocks top down; a point above a block's
+    /// top margin stops at that block's start, one below its last line passes on (the
+    /// position after the block); in a block, lines above the point push the position to
+    /// their end, the first line below it caps it at its start, and the line under it gives
+    /// xToCursor (the line start left of it, the line end right of it, one less on a wrapped
+    /// line, else the nearest character edge).
+    pub fn hit_fuzzy(&self, lay: &Layout, x: f64, y: f64) -> usize {
+        let (x0, y0) = self.origin();
+        let (lx, ly) = (x - x0, y - y0);
+        let len = self.units.len();
+        let mut pos = 0usize;
+        for bl in &lay.blocks {
+            let Some(first) = bl.lines.first() else { continue };
+            let last = bl.lines.last().expect("lines");
+            if ly < first.top - bl.st.top {
+                return bl.start.min(len);
+            }
+            if ly > last.top + last.step {
+                pos = bl.start + bl.adv.len() + 1;
+                continue;
+            }
+            let mut off = 0;
+            for (n, l) in bl.lines.iter().enumerate() {
+                if l.top > ly {
+                    off = off.min(l.ls);
+                } else if l.top + l.step <= ly {
+                    off = off.max(l.le);
+                } else {
+                    off = self.x_to_cursor(bl, l, n + 1 == bl.lines.len(), lx);
+                    break;
+                }
+            }
+            return (bl.start + off).min(len);
+        }
+        pos.min(len)
+    }
+
+    /// QTextLine::xToCursor(x, CursorBetweenCharacters) on a laid-out line.
+    fn x_to_cursor(&self, bl: &BlockL, l: &LineL, last: bool, lx: f64) -> usize {
+        if lx <= l.x {
+            return l.ls;
+        }
+        let width: f64 = bl.adv[l.ls..l.le].iter().sum();
+        if lx >= l.x + width {
+            return if last { l.le } else { l.le.saturating_sub(1).max(l.ls) };
+        }
+        let mut edge = l.x;
+        for k in l.ls..l.le {
+            if lx <= edge + bl.adv[k] * 0.5 {
+                return k;
+            }
+            edge += bl.adv[k];
+        }
+        l.le
+    }
+
+    /// The line rects FUN_1409741d0 walks (FUN_1409243f0 from the line holding `i`, stepped by
+    /// FUN_140938700): each line (x + cursorToX(textStart) on a wrapped line, its top,
+    /// naturalTextWidth less that, QTextLine::height), in scene units, to the last line.
+    pub fn line_rects_from(&self, lay: &Layout, i: usize) -> Vec<(f64, f64, f64, f64)> {
+        let (x0, y0) = self.origin();
+        let mut out = Vec::new();
+        let mut started = false;
+        for (b, bl) in lay.blocks.iter().enumerate() {
+            let end = lay.blocks.get(b + 1).map(|n| n.start - 1).unwrap_or(self.units.len());
+            for (n, l) in bl.lines.iter().enumerate() {
+                if !started {
+                    let j = i.wrapping_sub(bl.start);
+                    let holds = i >= bl.start && i <= end && j >= l.ls && (j < l.le || n + 1 == bl.lines.len());
+                    if !holds {
+                        continue;
+                    }
+                    started = true;
+                }
+                // naturalTextWidth: trailing spaces do not count.
+                let mut e = l.le;
+                while e > l.ls && matches!(self.units[bl.start + e - 1], 0x20 | 0x09) {
+                    e -= 1;
+                }
+                let natural: f64 = bl.adv[l.ls..e].iter().sum();
+                let indent = l.x - MARGIN;
+                let shift = if l.ls >= 1 { indent } else { 0.0 };
+                out.push((x0 + l.x + shift, y0 + l.top, natural - shift, l.step));
+            }
+        }
+        out
     }
 
     /// The selection highlight for [a, b), one rectangle (x, y, w, h) per line it touches, in
@@ -1305,8 +1446,12 @@ fn wrap_lines(text: &[u16], adv: &[f64], width: f64) -> Vec<(usize, usize)> {
 /// timestamp's 48-bit counter is not 0 and its value is not -1, else scene +0x330, which is 1
 /// (anchors.md 5; that nothing on the desktop changes +0x330 is inferred).
 pub fn scene_layout(f: &lines::File) -> i32 {
-    f.blocks
-        .iter()
+    layout_of(f.blocks.iter())
+}
+
+/// scene_layout over a scene's blocks.
+pub fn layout_of<'a>(mut blocks: impl Iterator<Item = &'a lines::Block>) -> i32 {
+    blocks
         .find_map(|b| match &b.body {
             lines::BlockBody::SceneInfo(si) => si.preferred_layout.as_ref(),
             _ => None,
@@ -1521,7 +1666,7 @@ mod tests {
         let text: String = paras.iter().map(|_| "x").collect::<Vec<_>>().join("\n");
         let units: Vec<u16> = text.encode_utf16().collect();
         let blocks = paras.iter().enumerate().map(|(i, p)| (i * 2, *p)).collect();
-        let doc = Doc { fmt: vec![(false, false); units.len()], units, pos: HashMap::new(), blocks, text_pos: (-468.0, 234.0), width: 936.0, text_width: 936.0, keys: HashMap::new(), pics: HashMap::new() };
+        let doc = Doc { fmt: vec![(false, false); units.len()], units, pos: HashMap::new(), ids: Vec::new(), blocks, text_pos: (-468.0, 234.0), width: 936.0, text_width: 936.0, keys: HashMap::new(), pics: HashMap::new() };
         let lay = doc.layout().unwrap();
         assert_eq!(lay.blocks.iter().map(|b| b.number).collect::<Vec<_>>(), [1, 2, 1, 2, 3, -1, 1]);
         let labels: Vec<String> = doc

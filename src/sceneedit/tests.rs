@@ -81,7 +81,9 @@ fn deleting_neighbouring_strokes_joins_their_runs() {
     }
     let f = File::read(&s.write()).unwrap();
     let tomb = f.blocks.iter().find(|bl| matches!(&bl.body, BlockBody::Item(i) if i.id == Some(a))).unwrap();
-    assert_eq!((tomb.tag, tomb.version, tomb.min_version), (lines::tag::TOMBSTONE_ITEM, 1, 1));
+    // The delete keeps the line's value object, so the run goes out as a line block with no
+    // value (FUN_1408ce450, the writer's kind from the object).
+    assert_eq!((tomb.tag, tomb.version), (lines::tag::LINE_ITEM, 2));
     match &tomb.body {
         BlockBody::Item(i) => assert!(i.value.is_none() && i.deleted_length.unwrap() >= 1),
         _ => unreachable!(),
@@ -308,7 +310,9 @@ fn a_commit_deletes_the_originals_and_adds_each_copy_twice() {
     assert_eq!(fin.left, Id { author: 1, counter: clock + 3 }, "after the copies' tombstone run");
     // Undo puts the originals back (new IDs) and deletes the copies; redo the reverse.
     let mut stack: Stack<PageScene> = Stack::new();
-    stack.push(Box::new(action), &mut s);
+    for a in action {
+        stack.push(a, &mut s);
+    }
     stack.undo(&mut s);
     let xs: Vec<f32> = s.live(layer).filter_map(|n| match &n.value.as_ref()?.v {
         ItemValue::Line(l) => Some(l.points.as_ref()?.v.v2()[0].x),
@@ -474,7 +478,9 @@ fn a_moved_image_keeps_its_key_and_gets_a_move_id() {
     assert_eq!(lines::image_ids(bytes).unwrap().2, Some(id), "field 5");
     // Undo brings the original back with its key.
     let mut stack: Stack<PageScene> = Stack::new();
-    stack.push(Box::new(action), &mut s);
+    for a in action {
+        stack.push(a, &mut s);
+    }
     stack.undo(&mut s);
     let back: Vec<&Node> = s.live(layer).filter(|n| n.image.is_some()).collect();
     assert_eq!(back.len(), 1);
@@ -532,4 +538,114 @@ fn a_paper_size_stamps_a_loaded_scene_once() {
     assert!(!s.set_paper_size((1620, 2160)), "the page's own lwwPaperSizeF");
     assert!(s.set_paper_size(crate::pageedit::DEFAULT_PAPER));
     assert_eq!(s.clock, clock + 1);
+}
+
+#[test]
+fn deleted_runs_keep_their_block_type_and_split_tails_are_tombstones() {
+    // Tablet 3.15: 1:239 (0x05, deleted) and 1:240 (0x08) join on load, and 1:241 splits the
+    // run after 1:239. The second half has no value object and goes out as 0x08; the deleted
+    // lines stay 0x05. Every item's tag and version comes back as the tablet wrote it.
+    let bytes = fixture("More_color_highlight_shader_v3.15.4.2.rm");
+    let s = PageScene::load(&bytes, &ME).unwrap();
+    let tags = |f: &File| {
+        let mut v: Vec<(Option<Id>, u8, u8, Option<u32>)> = f.items().map(|(b, i)| (i.id, b.tag, b.version, i.deleted_length)).collect();
+        v.sort();
+        v
+    };
+    let before = File::read(&bytes).unwrap();
+    let after = File::read(&s.write()).unwrap();
+    assert_eq!(tags(&after), tags(&before));
+    let t240 = tags(&after).into_iter().find(|t| t.0 == Some(Id { author: 1, counter: 240 })).unwrap();
+    assert_eq!(t240.1, lines::tag::TOMBSTONE_ITEM);
+}
+
+#[test]
+fn a_reinsert_that_splits_a_deleted_run_leaves_a_tombstone_tail() {
+    let bytes = fixture("Color_and_tool_v3.14.4.rm");
+    let mut s = PageScene::load(&bytes, &ME).unwrap();
+    let (layer, ids) = strokes(&s);
+    let (a, b) = (ids[0], ids[1]);
+    let ga = s.delete(layer, a).unwrap();
+    s.delete(layer, b).unwrap();
+    let run = s.seqs[&layer].iter().find(|n| n.holds(a)).unwrap().clone();
+    if run.last() == a {
+        return; // not joined on this page
+    }
+    s.reinsert(layer, &mut [ga]);
+    let seq = &s.seqs[&layer];
+    let tail = seq.iter().find(|n| n.id == Id { author: a.author, counter: a.counter + 1 }).unwrap();
+    assert!(!tail.live());
+    let blk = tail.to_block(layer);
+    assert_eq!((blk.tag, blk.version, blk.min_version), (lines::tag::TOMBSTONE_ITEM, 1, 1));
+    let head = seq.iter().find(|n| n.id == run.id).unwrap().to_block(layer);
+    assert_eq!(head.tag, run.tag);
+}
+
+/// Group offsets (anchors.md): the edit's scene matches what scene.rs draws, a rect in scene
+/// units selects the ink where it is drawn, the box is in scene units, and a commit's edit is
+/// taken into the node's frame. Needs the app's fonts for the text layout.
+#[test]
+fn anchored_groups_select_and_commit_where_they_are_drawn() {
+    let bytes = fixture("Normal_A_stroke_2_layers_v3.3.2.rm");
+    let mut s = PageScene::load(&bytes, &ME).unwrap();
+    if crate::text::fonts().is_none() {
+        assert!(s.offsets().is_empty(), "no layout, no offsets");
+        return;
+    }
+    let drawn = crate::scene::Scene::from_file(&File::read(&bytes).unwrap());
+    let offs = s.offsets();
+    assert!(!offs.is_empty());
+    // A node holding a line, anchored somewhere off the origin.
+    let (node, g) = offs.iter().map(|(n, g)| (*n, *g)).find(|(n, g)| g.0.abs() > 1.0 && s.live(*n).any(|x| line_of(x).is_some())).expect("an anchored node with ink");
+    let mut seen = None;
+    drawn.walk(&mut |v, o| {
+        if let ItemValue::Line(_) = v {
+            seen.get_or_insert(o);
+        }
+    });
+    assert!(seen.is_some());
+    let line = s.live(node).find(|x| line_of(x).is_some()).unwrap().clone();
+    let r = item_rect(&line).unwrap();
+    let layer = *s.layers().iter().find(|l| s.layer_nodes(**l).contains(&node)).unwrap();
+    // The rect around the line where it is drawn (scene units) selects it ...
+    let at = |x: f64, y: f64| (place::q_round(x) - 2, place::q_round(y) - 2, place::q_round(r.2) + 4, place::q_round(r.3) + 4);
+    let sel = s.select_area(layer, at(r.0 + g.0, r.1 + g.1), false, &[]);
+    assert!(sel.iter().any(|x| x.parent == node && x.ids.contains(&line.id)), "{sel:?}");
+    // ... and the box is in scene units.
+    let one = vec![Selected { parent: node, ids: vec![line.id] }];
+    let b = s.bounds(&one).unwrap();
+    assert!((b.0 - (r.0 + g.0)).abs() < 1e-9 && (b.1 - (r.1 + g.1)).abs() < 1e-9, "{b:?} {r:?} {g:?}");
+    // A scale by 2 about the scene origin, in the node's frame; the copy is then re-anchored
+    // (FUN_140975b10) and must be drawn where the edit put it.
+    let tree_before = s.rest.len();
+    let clock = s.clock;
+    let (steps, now) = s.commit_transform(&one, [2.0, 0.0, 0.0, 2.0, 0.0, 0.0]).unwrap();
+    assert!(steps.len() > 2, "the commit, the node's delete and the anchoring");
+    assert!(s.item(node, line.id).is_none() && s.live(node).all(|x| x.id.counter <= clock), "the copy left its node");
+    let to = now[0].parent;
+    let id = now[0].ids[0];
+    let fin = item_rect(s.item(to, id).unwrap()).unwrap();
+    let go = s.offset(to);
+    let cx = |r: RectF| (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5);
+    let (a, c) = (cx(r), cx(fin));
+    let want = (2.0 * (a.0 + g.0), 2.0 * (a.1 + g.1));
+    assert!((c.0 + go.0 - want.0).abs() < 0.5 && (c.1 + go.1 - want.1).abs() < 0.5, "{c:?} + {go:?} vs {want:?}");
+    // One undo step puts the page back as it was drawn; redo brings the copy back.
+    let mut stack: Stack<PageScene> = Stack::new();
+    let mark = stack.mark();
+    for a in steps {
+        stack.push(a, &mut s);
+    }
+    stack.fold(mark);
+    stack.undo(&mut s);
+    // The group made for the copy is detached again (deleteNode: a move to 0:0).
+    assert!(s.rest.len() > tree_before);
+    if to.counter > clock {
+        assert_eq!(s.parents_now().get(&to), Some(&Id::default()));
+    }
+    let back: Vec<RectF> = s.live(node).filter(|x| line_of(x).is_some()).filter_map(item_rect).collect();
+    assert!(back.iter().any(|b| (b.0 - r.0).abs() < 1e-3 && (b.1 - r.1).abs() < 1e-3), "{back:?}");
+    assert!(stack.redo(&mut s));
+    let drawn: Vec<(f64, f64)> = s.offsets().iter().flat_map(|(n, o)| s.live(*n).filter(|x| line_of(x).is_some()).filter_map(item_rect).map(|b| (cx(b).0 + o.0, cx(b).1 + o.1)).collect::<Vec<_>>()).collect();
+    assert!(drawn.iter().any(|d| (d.0 - want.0).abs() < 0.5 && (d.1 - want.1).abs() < 0.5), "{drawn:?}");
 }

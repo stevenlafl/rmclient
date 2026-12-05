@@ -61,10 +61,37 @@ impl RootText {
 }
 
 /// A tree node's anchor: ID, type, and origin_x when its LWW has a timestamp.
-struct Anchor {
-    id: Id,
-    kind: u8,
-    origin_x: Option<f32>,
+pub struct Anchor {
+    pub id: Id,
+    pub kind: u8,
+    pub origin_x: Option<f32>,
+}
+
+/// A tree node's anchor as FUN_1409f4b50 reads it: the new form (fields 7 to 10) only when
+/// field 4 is absent or zero; the old form has no origin_x.
+pub fn anchor_of(n: &crate::lines::TreeNode) -> Option<Anchor> {
+    match n.anchor_old.filter(|a| *a != Id::default()) {
+        Some(a) => Some(Anchor { id: a, kind: n.anchor_type_old.unwrap_or(0), origin_x: None }),
+        None => n.anchor_id.as_ref().and_then(|l| l.value).filter(|a| *a != Id::default()).map(|a| Anchor {
+            id: a,
+            kind: n.anchor_type.as_ref().and_then(|l| l.value).unwrap_or(0),
+            origin_x: n.anchor_origin_x.as_ref().filter(|l| l.timestamp.is_some_and(|t| t.counter != 0)).and_then(|l| l.value),
+        }),
+    }
+}
+
+/// An anchored group's offset (SceneTreeNode +0x1f0/+0x1f8): its character's position;
+/// Type 2 (Vertical) keeps its origin_x, and without one the app falls back to the
+/// character's x (and stores it, in memory only here). None when the text does not hold the
+/// ID: the entry is dropped and the offset stays (0, 0).
+pub fn anchor_offset(doc: &crate::text::Doc, lay: &crate::text::Layout, a: &Anchor) -> Option<(f64, f64)> {
+    let i = doc.index_of(a.id)?;
+    let (px, py) = doc.char_pos(lay, i);
+    let x = match (a.kind, a.origin_x) {
+        (2, Some(ox)) => f64::from(ox),
+        _ => px,
+    };
+    Some((x, py))
 }
 
 /// The paper size a SceneInfo block gives the scene, as the reader FUN_1409ef220 resolves it:
@@ -133,22 +160,7 @@ impl Scene {
                     if let Some(id) = n.id {
                         let v = n.visible.as_ref().and_then(|l| l.value).map(|v| v != 0).unwrap_or(true);
                         visible.insert(id, v);
-                        // FUN_1409f4b50: the new form (fields 7 to 10) only when field 4 is
-                        // absent or zero; the old form has no origin_x.
-                        let old = n.anchor_old.filter(|a| *a != Id::default());
-                        let a = match old {
-                            Some(a) => Some(Anchor { id: a, kind: n.anchor_type_old.unwrap_or(0), origin_x: None }),
-                            None => n.anchor_id.as_ref().and_then(|l| l.value).filter(|a| *a != Id::default()).map(|a| Anchor {
-                                id: a,
-                                kind: n.anchor_type.as_ref().and_then(|l| l.value).unwrap_or(0),
-                                origin_x: n
-                                    .anchor_origin_x
-                                    .as_ref()
-                                    .filter(|l| l.timestamp.is_some_and(|t| t.counter != 0))
-                                    .and_then(|l| l.value),
-                            }),
-                        };
-                        if let Some(a) = a {
+                        if let Some(a) = anchor_of(n) {
                             anchors.insert(id, a);
                         }
                     }
@@ -210,16 +222,9 @@ impl Scene {
             // A failed integrate leaves the anchor manager disconnected: every anchored group
             // stays at (0, 0) for this load.
             for (node, a) in anchors.into_iter().filter(|_| !integrate_failed) {
-                // An ID the text does not hold drops the entry: the offset stays (0, 0).
-                let Some(i) = doc.index_of(a.id) else { continue };
-                let (px, py) = doc.char_pos(&lay, i);
-                // Type 2 (Vertical) keeps its origin_x; without one the app falls back to
-                // the character's x (and stores it, in memory only here).
-                let x = match (a.kind, a.origin_x) {
-                    (2, Some(ox)) => f64::from(ox),
-                    _ => px,
-                };
-                offsets.insert(node, (x, py));
+                if let Some(o) = anchor_offset(&doc, &lay, &a) {
+                    offsets.insert(node, o);
+                }
             }
         }
         let parents = crate::layers::parents(f);

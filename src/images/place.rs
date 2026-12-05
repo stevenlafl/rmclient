@@ -431,7 +431,7 @@ impl Item {
 }
 
 /// qRound for a double.
-fn q_round(d: f64) -> i64 {
+pub fn q_round(d: f64) -> i64 {
     if d >= 0.0 { (d + 0.5).floor() as i64 } else { (d - 0.5).ceil() as i64 }
 }
 

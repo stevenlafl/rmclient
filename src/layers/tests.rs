@@ -166,7 +166,7 @@ fn delete_layer_unlinks_the_node_tombstones_its_items_and_steps_the_current_laye
     assert_eq!(current_stamp(&f), Some((id(1, c + 2), ls[1].node)));
     assert_eq!(p.clock, c + 2, "deleting items does not tick");
     let t = f.items().find(|(_, i)| i.id == Some(b)).unwrap();
-    assert_eq!((t.0.tag, t.1.deleted_length, t.1.value.is_none()), (lines::tag::TOMBSTONE_ITEM, Some(1), true));
+    assert_eq!((t.0.tag, t.1.deleted_length, t.1.value.is_none()), (lines::tag::LINE_ITEM, Some(1), true));
     // The group item stays live in the root, unlinked.
     assert_eq!(live_items(&f, ROOT).len(), 3);
 }

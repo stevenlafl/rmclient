@@ -164,7 +164,9 @@ async fn a_placed_and_moved_image_syncs_intact_to_a_second_desktop() {
 
     // Move it 100 right: a new item with the old one's ID as its move ID, same key and file.
     let (action, moved) = scene.commit_transform(&[Selected { parent: layer, ids: sel[0].ids.clone() }], [1.0, 0.0, 0.0, 1.0, 100.0, 0.0]).unwrap();
-    stack.push(Box::new(action), &mut scene);
+    for x in action {
+        stack.push(x, &mut scene);
+    }
     rmclient::pageedit::store_lines(&lib, doc, &[(pid.into(), scene.write())]).unwrap();
     a.run(&user).await.unwrap();
     let o = b.run(&user).await.unwrap();
