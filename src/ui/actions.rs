@@ -33,6 +33,8 @@ pub struct DocCtx {
     pub redo_available: bool,
     /// Clipboard.hasItems.
     pub clipboard_items: bool,
+    /// Clipboard.hasText (the system clipboard's text, HTML, image or urls).
+    pub clipboard_text: bool,
     /// sceneController.backgroundVisible.
     pub background_visible: bool,
     /// templateForPage(currentPage) !== Strings.defaultTemplateName.
@@ -306,7 +308,8 @@ fn props_default(a: A, c: &Ctx) -> Props {
         match a {
             Copy => return p("Copy", true, d.selection_visible),
             Cut => return p("Cut", true, d.selection_visible),
-            Paste => return p("Paste", true, c.can_edit_documents && d.clipboard_items),
+            // canEditDocuments && ((Clipboard.hasText && notePage) || Clipboard.hasItems).
+            Paste => return p("Paste", true, c.can_edit_documents && ((d.clipboard_text && d.note_page) || d.clipboard_items)),
             Undo => return p("Undo", true, d.undo_available),
             Redo => return p("Redo", true, d.redo_available),
             DeleteSelection => return p("Delete", true, d.selection_mode && d.selection_visible),

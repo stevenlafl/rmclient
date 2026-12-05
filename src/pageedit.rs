@@ -263,6 +263,13 @@ pub fn store_lines(lib: &Library, id: &str, pages: &[(String, Vec<u8>)]) -> Resu
         };
         crate::sync::write_atomic(&folder.join(format!("{}.rm", safe(page)?)), &bytes)?;
         log::debug!("   page stored with size {}", bytes.len());
+        // storePage's resource step (FUN_1405a95e0): for a page with a stale marker (a placed
+        // or pasted picture sets one, FUN_14094c420), checkResourcesForPage (FUN_1405b0a10) and,
+        // once the `.rm` is written, the marker cleared (FUN_14083e9e0), so sync no longer
+        // holds the document back.
+        if folder.join(format!("{}.staleresources", safe(page)?)).exists() && !(check_resources(&folder, page, &bytes) && clear_stale(&folder, page)) {
+            log::warn!("Failed to clear stale marker for page {page}");
+        }
         // pageStored's handler: lastModified and the page's modifed from one clock reading.
         let now = now_ms();
         d.meta.insert("lastModified".into(), Value::String(now.to_string()));
@@ -642,6 +649,55 @@ fn clean_page(folder: &Path, doc: &str, page: &str) -> bool {
         log::warn!("Some resource operations failed on page={page}. Keeping stale marker");
     }
     ok
+}
+
+/// checkResourcesForPage (FUN_1405b0a10, _global.c:981800-981835): three sorted lists, the
+/// page's `<uuid>.<ext>` files (FUN_1408403c0), the names the scene references (the resource
+/// handler's slot +0x10) and the names with a `.deleted` marker (FUN_140840620). With no
+/// marker and the first two equal it only clears the stale marker (FUN_1405b1310). Otherwise
+/// FUN_1405b2120 gives every file the scene does not reference `<name>.deleted`
+/// (FUN_140842810 -> setDeletedMarker FUN_14084bed0) and FUN_1405b11a0 clears the marker of
+/// every referenced name that has one (FUN_14083e8b0, clearDeletedMarker). Nothing is removed
+/// or tombstoned here (the worker's exit pass deletes marked files, formats.md). Inferred: the
+/// handler's names are the images table's, read here from the bytes just written. False when a
+/// marker operation failed, or when the page or its table does not parse (nothing is marked
+/// then, so an unreadable page never condemns its pictures).
+fn check_resources(folder: &Path, page: &str, written: &[u8]) -> bool {
+    let Ok(file) = crate::lines::File::read(written) else { return false };
+    let table = file.blocks.into_iter().find_map(|b| match b.body {
+        crate::lines::BlockBody::Raw(body) if b.tag == crate::lines::tag::SCENE_IMAGES_TABLE => Some(body),
+        _ => None,
+    });
+    let referenced: Vec<String> = match table.map(|t| crate::lines::images_table(&t)) {
+        None => Vec::new(),
+        Some(Ok(t)) => t.into_iter().map(|(_, n)| n).collect(),
+        Some(Err(_)) => return false,
+    };
+    let res = folder.join(page);
+    let files: Vec<String> = std::fs::read_dir(&res)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|f| f.path().is_file())
+        .filter_map(|f| f.file_name().to_str().map(str::to_owned))
+        .filter(|n| n.rfind('.') == Some(36) && crate::content::parse_uuid(&n[..36]).is_some())
+        .collect();
+    let mut ok = true;
+    for f in files.iter().filter(|f| !referenced.contains(f)) {
+        let marker = res.join(format!("{f}.deleted"));
+        ok &= marker.exists() || std::fs::write(&marker, b"").is_ok();
+    }
+    for r in &referenced {
+        let marker = res.join(format!("{r}.deleted"));
+        ok &= !marker.exists() || std::fs::remove_file(&marker).is_ok();
+    }
+    ok
+}
+
+/// clearStaleResourceMarker for `<folder>/<page>.staleresources`.
+fn clear_stale(folder: &Path, page: &str) -> bool {
+    let m = folder.join(format!("{page}.staleresources"));
+    !m.exists() || std::fs::remove_file(&m).is_ok()
 }
 
 /// The first layer's label, `tr("Layer %1").arg(1)` in rmclient's one language.
@@ -1286,6 +1342,31 @@ mod tests {
         assert_eq!((a.current, a.bytes), (2, blank_scene_layout(&author, "Layer 1", DEFAULT_PAPER, 1)));
         assert_eq!(template_for_page(&lib, "D", 1), "Lines");
         assert_eq!(template_for_page(&lib, "D", 2), "Blank");
+    }
+
+    /// storePage on a page with a stale marker: unlisted resources get `.deleted` (nothing is
+    /// removed or tombstoned), listed ones lose it, and the marker goes.
+    #[test]
+    fn a_stored_page_marks_its_unlisted_resources_and_clears_the_stale_marker() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        let a = add_sized(&lib, "D", 1, DEFAULT_PAPER, &Held::new()).unwrap();
+        let (used, unused) = ("0b5f5c3e-0a3e-4c47-9a36-3a1ae8a3a6d1.png", "1c6f6d4f-1b4f-4d58-8b47-4b2bf9b4b7e2.jpg");
+        let res = t.0.join("D").join(&a.page);
+        std::fs::create_dir_all(&res).unwrap();
+        for n in [used, unused] {
+            std::fs::write(res.join(n), b"x").unwrap();
+        }
+        std::fs::write(res.join(format!("{used}.deleted")), b"").unwrap();
+        assert!(set_stale_marker(&t.0, &format!("D/{}", a.page)));
+        let mut f = crate::lines::File::read(&a.bytes).unwrap();
+        let table = crate::lines::images_table_add(None, [3; 16], used, crate::lines::Id { author: 1, counter: 99 }).unwrap();
+        f.blocks.push(crate::lines::Block { tag: crate::lines::tag::SCENE_IMAGES_TABLE, version: 3, min_version: 3, extra_header: vec![], body: crate::lines::BlockBody::Raw(table) });
+        store_lines(&lib, "D", &[(a.page.clone(), f.write())]).unwrap();
+        assert!(!t.0.join("D").join(format!("{}.staleresources", a.page)).exists());
+        assert!(res.join(used).exists() && !res.join(format!("{used}.deleted")).exists());
+        assert!(res.join(unused).exists() && res.join(format!("{unused}.deleted")).exists());
+        assert!(!res.join(format!("{unused}.tombstone")).exists());
     }
 
     #[test]

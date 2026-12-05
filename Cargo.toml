@@ -42,12 +42,13 @@ harfrust = "0.15"
 tiny-skia = "0.11"
 # Already in the tree through egui: SVG path data for the onboarding images (src/ui/onboarding.rs).
 kurbo = "0.13"
+# Already in the tree through egui-winit: the system clipboard, for text/html from the
+# selection conversion (docs/traces/handwriting-selection.md 2), which egui cannot set, and
+# for pasting pictures onto a page: images, HTML and file lists (docs/traces/images.md 5).
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 # Already in the tree through eframe; jpeg for pictures on pages (docs/traces/images.md 2).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "pnm"] }
 ab_glyph = "0.2"
-# Already in the tree through eframe (egui-winit): text/html on the system clipboard for the
-# selection conversion (docs/traces/handwriting-selection.md 2), which egui cannot set.
-arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 skrifa = "0.49"
 # Already in the tree: statvfs for the page edits' free-space checks, SHA-1 for the
 # library authorId (QUuid::createUuidV5).

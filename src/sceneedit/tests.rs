@@ -170,6 +170,7 @@ fn a_reinsert_inside_a_longer_run_splits_it() {
         tag: lines::tag::LINE_ITEM,
         version: 2,
         min_version: 2,
+        image: None,
     };
     let a = s.append(layer, line(1.0));
     let b = s.append(layer, line(2.0));
@@ -256,6 +257,7 @@ fn three_lines() -> (PageScene, Id, Vec<Id>) {
         tag: lines::tag::LINE_ITEM,
         version: 2,
         min_version: 2,
+        image: None,
     };
     let src = Some(Id { author: 0, counter: 5 });
     let ids = vec![s.append(layer, mk(0.0, src)), s.append(layer, mk(100.0, src)), s.append(layer, mk(500.0, None))];
@@ -329,7 +331,7 @@ fn paste_centres_the_items_and_selects_them() {
     assert_eq!(l.move_id, None);
     assert_eq!(l.points.as_ref().unwrap().v.v2()[1].x, 20.0, "scaled by defaultScale");
     let clock = s.clock;
-    let (action, sel) = s.paste(layer, &clip, 0.5, (300.0, 300.0)).unwrap();
+    let (action, sel) = s.paste(layer, &clip, 0.5, (300.0, 300.0), &mut |_| anyhow::bail!("no images")).unwrap();
     assert_eq!(s.clock, clock + 2, "one source ID, one item");
     let r = s.bounds(&sel).unwrap();
     assert!(((r.0 + r.2 / 2.0) - 300.0).abs() < 1e-3 && ((r.1 + r.3 / 2.0) - 300.0).abs() < 1e-3);
@@ -384,4 +386,128 @@ fn text_edits_write_the_same_through_the_scene() {
 
 fn ed_clock_before(bytes: &[u8], held: bool) -> Id {
     crate::textedit::Editor::open_page(Some(bytes), held, &ME).unwrap().clock
+}
+
+/// A blank page with one picture placed on its layer at (100, 200).
+fn placed_page(dir: &std::path::Path, w: u32, h: u32) -> (PageScene, Id, Id, Persisted) {
+    let mut s = PageScene::load(&crate::pageedit::blank_page_layout(&ME, "Layer 1", crate::pageedit::DEFAULT_PAPER, 1), &ME).unwrap();
+    let layer = s.current_layer().unwrap();
+    // Opaque on the left half, clear on the right.
+    let rgba = (0..w * h).flat_map(|i| [9, 9, 9, if i % w < w / 2 { 255 } else { 0 }]).collect();
+    let pic = Picture { w, h, rgba, alpha: true };
+    let p = place::persist(dir, "doc", "pg", &pic).unwrap();
+    let clock = s.clock;
+    let (_, sel) = s.place_image(layer, &p, (100.0, 200.0)).unwrap();
+    assert_eq!(s.clock, clock + 4, "table entry, field 2, key, insert");
+    (s, layer, sel[0].ids[0], p)
+}
+
+fn tmpdir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("rmclient-sceneedit-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn a_placed_image_is_written_as_the_app_writes_it() {
+    let dir = tmpdir("place");
+    let (s, layer, id, p) = placed_page(&dir, 40, 20);
+    let n = s.item(layer, id).unwrap();
+    assert_eq!((n.tag, n.version, n.min_version), (lines::tag::IMAGE_ITEM, 2, 2));
+    let img = n.image.as_ref().unwrap();
+    let c = s.clock;
+    assert_eq!((img.change.counter, img.key_ts.counter, id.counter), (c - 2, c - 1, c));
+    assert_eq!(img.key, p.key);
+    // Read back from the written page: the table entry and the item's vertices, centred.
+    let f = File::read(&s.write()).unwrap();
+    let table = f.blocks.iter().find(|b| b.tag == lines::tag::SCENE_IMAGES_TABLE).unwrap();
+    assert_eq!((table.version, table.min_version), (3, 3));
+    let BlockBody::Raw(t) = &table.body else { panic!() };
+    assert_eq!(lines::images_table(t).unwrap(), vec![(p.key, p.name.clone())]);
+    let (_, it) = f.items().find(|(_, i)| i.id == Some(id)).unwrap();
+    let Some(ItemValue::Raw { kind: 7, bytes }) = it.value.as_ref().map(|v| &v.v) else { panic!() };
+    let v = lines::ImageValue::read(bytes).unwrap();
+    assert_eq!(v.verts, vec![[80.0, 190.0, 0.0, 0.0], [120.0, 190.0, 1.0, 0.0], [120.0, 210.0, 1.0, 1.0], [80.0, 210.0, 0.0, 1.0]]);
+    assert_eq!(lines::image_ids(bytes).unwrap().2, None, "no move ID");
+    // The app's store writer takes it unchanged.
+    assert!(crate::lines::store::store_bytes(&s.write()).is_ok());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn images_are_selected_by_area_and_by_point() {
+    let dir = tmpdir("select");
+    let (s, layer, id, _) = placed_page(&dir, 40, 20);
+    let one = vec![Selected { parent: layer, ids: vec![id] }];
+    // The box (80, 190, 40, 20) meets a rect touching its last column.
+    assert_eq!(s.select_area(layer, (119, 0, 10, 500), false, &[]), one);
+    assert!(s.select_area(layer, (120, 0, 10, 500), false, &[]).is_empty());
+    assert_eq!(s.bounds(&one), Some((80.0, 190.0, 40.0, 20.0)));
+    assert!(!s.contains_stroke(&one));
+    assert_eq!(s.rects_to_be_selected(layer, &one, None, place::IDENTITY), vec![(80, 190, 40, 20)]);
+    assert_eq!(s.rects_to_be_selected(layer, &one, None, [1.0, 0.0, 0.0, 1.0, 10.0, 0.0]), vec![(90, 190, 40, 20)]);
+    assert_eq!(s.rects_to_be_selected(layer, &[], Some((0, 0, 500, 500)), place::IDENTITY), vec![(80, 190, 40, 20)]);
+    // The opaque half selects; the clear half and outside do not.
+    let none = |_: &[u8; 16]| None;
+    assert_eq!(s.select_image_at_point(layer, (85.0, 200.0), none), Some(one[0].clone()));
+    assert_eq!(s.select_image_at_point(layer, (115.0, 200.0), none), None);
+    assert_eq!(s.select_image_at_point(layer, (130.0, 200.0), none), None);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_moved_image_keeps_its_key_and_gets_a_move_id() {
+    let dir = tmpdir("move");
+    let (mut s, layer, id, p) = placed_page(&dir, 40, 20);
+    let before = s.item(layer, id).unwrap().image.clone().unwrap();
+    let rot = [0.0, 1.0, -1.0, 0.0, 0.0, 0.0];
+    let m = crate::images::place::mul(&crate::images::place::mul(&[1.0, 0.0, 0.0, 1.0, -100.0, -200.0], &rot), &[1.0, 0.0, 0.0, 1.0, 100.0, 200.0]);
+    let (action, sel) = s.commit_transform(&[Selected { parent: layer, ids: vec![id] }], m).unwrap();
+    let n = s.item(layer, sel[0].ids[0]).unwrap();
+    let img = n.image.as_ref().unwrap();
+    assert_eq!((img.key, img.key_ts, img.change), (p.key, before.key_ts, before.change));
+    assert_eq!(img.move_id, Some(id));
+    assert_eq!(s.bounds(&sel).map(|r| (r.0.round(), r.1.round(), r.2.round(), r.3.round())), Some((90.0, 180.0, 20.0, 40.0)));
+    let f = File::read(&s.write()).unwrap();
+    let (_, it) = f.items().find(|(_, i)| i.id == Some(sel[0].ids[0])).unwrap();
+    let Some(ItemValue::Raw { bytes, .. }) = it.value.as_ref().map(|v| &v.v) else { panic!() };
+    assert_eq!(lines::image_ids(bytes).unwrap().2, Some(id), "field 5");
+    // Undo brings the original back with its key.
+    let mut stack: Stack<PageScene> = Stack::new();
+    stack.push(Box::new(action), &mut s);
+    stack.undo(&mut s);
+    let back: Vec<&Node> = s.live(layer).filter(|n| n.image.is_some()).collect();
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].image.as_ref().unwrap().key, p.key);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_pasted_image_is_stored_again_under_a_new_key() {
+    let dir = tmpdir("paste");
+    let (mut s, layer, id, p) = placed_page(&dir, 40, 20);
+    let mut clip = s.clone_selected(&[Selected { parent: layer, ids: vec![id] }], 2.0);
+    assert_eq!(clip[0].image.as_ref().unwrap().move_id, None);
+    // Without its picture the item is dropped.
+    clip[0].image.as_mut().unwrap().pic = None;
+    assert!(s.paste(layer, &clip, 1.0, (0.0, 0.0), &mut |_| anyhow::bail!("unused")).is_none());
+    fill_pictures(&mut clip, |_| Some(Arc::new(p.pic.clone())));
+    let clock = s.clock;
+    let mut stored = Vec::new();
+    let (_, sel) = s
+        .paste(layer, &clip, 0.5, (300.0, 400.0), &mut |pic| {
+            let q = place::persist(&dir, "doc", "pg", pic)?;
+            stored.push(q.name.clone());
+            Ok(q)
+        })
+        .unwrap();
+    assert_eq!(s.clock, clock + 2, "table entry, insert");
+    let img = s.item(layer, sel[0].ids[0]).unwrap().image.clone().unwrap();
+    assert_ne!(img.key, p.key);
+    assert_eq!(s.bounds(&sel), Some((280.0, 390.0, 40.0, 20.0)), "scaled 2 then 0.5, centred");
+    let table = lines::images_table(s.images_table().unwrap()).unwrap();
+    assert_eq!(table.len(), 2);
+    assert_eq!(table[1], (img.key, stored[0].clone()));
+    assert!(dir.join("doc/pg").join(&stored[0]).is_file());
+    std::fs::remove_dir_all(&dir).ok();
 }

@@ -526,8 +526,10 @@ impl TextMode {
     }
 
     /// onReleased: a second click selects the word (SelectToken), a third the paragraph
-    /// (SelectBlock).
-    pub fn release(&mut self) {
+    /// (SelectBlock). Returns whether it was a single click without a drag (where the app
+    /// then tries selectImageAtPoint).
+    pub fn release(&mut self) -> bool {
+        let single = self.clicks.0 == 1 && !self.dragging;
         let units = self.ed.as_ref().map(|e| e.units()).unwrap_or_default();
         match self.clicks.0 {
             2 => {
@@ -544,6 +546,13 @@ impl TextMode {
             }
             _ => {}
         }
+        self.dragging = false;
+        single
+    }
+
+    /// resetClickState: the click count starts again.
+    pub fn reset_clicks(&mut self) {
+        self.clicks.0 = 0;
         self.dragging = false;
     }
 

@@ -1,6 +1,9 @@
 //! Image items on a page (scene item kind 7): geometry, loading and drawing as
 //! docs/traces/images.md gives them (SceneImageItem paint FUN_1409a8d90, loader FUN_140a27e50).
 
+pub mod clip;
+pub mod place;
+
 use crate::ink::{Canvas, Xform};
 use crate::lines::ImageValue;
 use anyhow::{Result, bail, ensure};
