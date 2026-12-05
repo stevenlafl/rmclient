@@ -137,8 +137,19 @@ impl Onboarding {
 
     /// The overlay takes the focus while it shows (OnboardingClientEdit.qml:26-27), so keys never
     /// reach the view under it: Escape does not close the notebook behind the tutorial.
-    pub fn take_keys(&self, ctx: &egui::Context) {
+    /// UX-FIX(OnboardingDialog.qml): the app handles no keys here; Left and Right go back and
+    /// forward (Right on the last page does not close it) and Escape skips, as a carousel does
+    /// (Steven, 2026-12-05).
+    pub fn take_keys(&mut self, ctx: &egui::Context) {
         if self.visible {
+            let pressed = |k| ctx.input(|i| i.key_pressed(k));
+            if pressed(egui::Key::ArrowLeft) {
+                self.back();
+            } else if pressed(egui::Key::ArrowRight) && self.page + 1 < PAGES.len() {
+                self.next();
+            } else if pressed(egui::Key::Escape) {
+                self.skip();
+            }
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))));
         }
     }
@@ -174,34 +185,65 @@ impl Onboarding {
         let last = self.page == PAGES.len() - 1;
         // Skip: Ark tertiary, 8 from the top right, hidden on the last page.
         let skip = Rect::from_min_size(Pos2::new(r.max.x - 8.0 - 80.0, r.min.y + 8.0), Vec2::new(80.0, 40.0));
-        if !last && text_button(ui, skip, "Skip", Kind::Tertiary) {
+        if !last && text_button(ui, skip, "Skip", Kind::Tertiary, None) {
             self.skip();
             return;
         }
         // Bottom: the 60 px page indicator strip, then the buttons (40 above, 215 wide, 16
         // apart, 2 px side margins).
         let strip = Rect::from_min_max(Pos2::new(r.min.x, r.max.y - 2.0 - 60.0), Pos2::new(r.max.x, r.max.y - 2.0));
+        let mut go = None;
         for i in 0..PAGES.len() {
             // PageIndicator: radius 4, 16 apart, 2 px border, filled for the current page.
             let c = Pos2::new(strip.center().x + (i as f32 - 1.0) * (8.0 + 16.0), strip.center().y);
+            // UX-FIX(OnboardingDialog.qml:160-167): the app's PageIndicator only shows the page;
+            // each dot here is also a button to its page (Steven, 2026-12-05).
+            let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(20.0)), ui.scope_id().with(("onboarding-dot", i)), Sense::click());
+            if resp.hovered() && i != self.page {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                p.circle_filled(c, 9.0, pal().gray4);
+            }
             if i == self.page {
                 p.circle_filled(c, 4.0, pal().dark);
             } else {
                 p.circle_stroke(c, 3.0, Stroke::new(2.0, pal().dark));
             }
+            if resp.on_hover_text(format!("Page {}", i + 1)).clicked() {
+                go = Some(i);
+            }
+        }
+        if let Some(i) = go {
+            self.page = i;
+            return;
+        }
+        // UX-FIX(OnboardingDialog.qml): side arrows, as a carousel has, outside the card on the
+        // dimmed overlay (inside they would cover the text): back on the left from the second
+        // page, forward on the right up to the last (Steven, 2026-12-05).
+        let side = |x: f32| Rect::from_center_size(Pos2::new(x, r.center().y), Vec2::splat(48.0));
+        if self.page > 0 && icon_button(ui, side(r.min.x - 16.0 - 24.0), "chevron_left") {
+            self.back();
+            return;
+        }
+        if self.page + 1 < PAGES.len() && icon_button(ui, side(r.max.x + 8.0 + 16.0 + 24.0), "chevron_right") {
+            self.next();
+            return;
         }
         let by = strip.min.y - 40.0;
         let both = self.page != 0;
         let total = if both { 215.0 * 2.0 + 16.0 } else { 215.0 };
         let mut x = r.center().x - total / 2.0;
         if both {
-            if text_button(ui, Rect::from_min_size(Pos2::new(x, by), Vec2::new(215.0, 40.0)), "Back", Kind::Secondary) {
+            if text_button(ui, Rect::from_min_size(Pos2::new(x, by), Vec2::new(215.0, 40.0)), "Back", Kind::Secondary, Some("arrow_left")) {
                 self.back();
                 return;
             }
             x += 215.0 + 16.0;
         }
-        if text_button(ui, Rect::from_min_size(Pos2::new(x, by), Vec2::new(215.0, 40.0)), self.primary_text(), Kind::Primary) {
+        // UX-FIX(OnboardingDialog.qml:140-146): "Learn more" is the app's Next; an arrow after it
+        // (and after Next) says it moves on, where the label alone reads like a link
+        // (Steven, 2026-12-05). Close has none.
+        let arrow = (!last).then_some("arrow_right");
+        if text_button(ui, Rect::from_min_size(Pos2::new(x, by), Vec2::new(215.0, 40.0)), self.primary_text(), Kind::Primary, arrow) {
             self.next();
             return;
         }
@@ -285,8 +327,9 @@ enum Kind {
     Tertiary,
 }
 
-/// An Ark button: primary filled dark, secondary outlined, tertiary text only.
-fn text_button(ui: &mut egui::Ui, r: Rect, text: &str, kind: Kind) -> bool {
+/// An Ark button: primary filled dark, secondary outlined, tertiary text only. `arrow`, an ark
+/// icon, goes after the text (`arrow_right`) or before it (`arrow_left`).
+fn text_button(ui: &mut egui::Ui, r: Rect, text: &str, kind: Kind, arrow: Option<&str>) -> bool {
     let resp = ui.interact(r, ui.scope_id().with(("onboarding-btn", text)), Sense::click());
     let p = ui.painter();
     let (fill, fg) = match kind {
@@ -297,7 +340,30 @@ fn text_button(ui: &mut egui::Ui, r: Rect, text: &str, kind: Kind) -> bool {
     if let Kind::Secondary = kind {
         p.rect_stroke(r, 4.0, Stroke::new(1.0, pal().dark), egui::StrokeKind::Inside);
     }
-    p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(15.0), fg);
+    let Some(icon) = arrow else {
+        p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(15.0), fg);
+        return resp.clicked();
+    };
+    // Text and a 16 px icon 8 apart, centred together.
+    let g = p.layout_no_wrap(text.into(), FontId::proportional(15.0), fg);
+    let w = g.size().x + 8.0 + 16.0;
+    let x0 = r.center().x - w / 2.0;
+    let (tx, ix) = if icon == "arrow_left" { (x0 + 24.0, x0 + 8.0) } else { (x0, x0 + g.size().x + 8.0 + 8.0) };
+    p.galley(Pos2::new(tx, r.center().y - g.size().y / 2.0), g, fg);
+    super::icons::paint(ui, icon, Pos2::new(ix, r.center().y), 16.0, fg);
+    resp.clicked()
+}
+
+/// A 48 px round button on the overlay: a 32 px ark icon in the card's colour, on a faint disc
+/// that brightens on hover.
+fn icon_button(ui: &mut egui::Ui, r: Rect, icon: &str) -> bool {
+    let resp = ui.interact(r, ui.scope_id().with(("onboarding-side", icon)), Sense::click());
+    let disc = if resp.hovered() { 0.3 } else { 0.12 };
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    ui.painter().circle_filled(r.center(), 24.0, pal().light.gamma_multiply(disc));
+    super::icons::paint(ui, icon, r.center(), 32.0, pal().light);
     resp.clicked()
 }
 
@@ -386,6 +452,57 @@ mod tests {
         o.next();
         o.skip();
         assert!(!o.visible && o.completed && o.page == 0, "Skip is navDone");
+    }
+
+    /// The UX-FIX navigation (Steven, 2026-12-05): Left and Right move between pages without
+    /// closing on the last, Escape skips, a dot goes to its page, the side arrows go back and on.
+    #[test]
+    fn keys_dots_and_side_arrows_move_between_pages() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0));
+        let frame = |o: &mut Onboarding, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                o.take_keys(ui.ctx());
+                o.ui(ui.ctx());
+            })
+            .textures_delta
+            .clear();
+        };
+        let key = |k| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let click = |at: Pos2| {
+            vec![
+                vec![egui::Event::PointerMoved(at)],
+                vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+                vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            ]
+        };
+        let mut o = Onboarding::default();
+        o.show();
+        frame(&mut o, vec![]);
+        frame(&mut o, vec![key(egui::Key::ArrowRight)]);
+        assert_eq!(o.page, 1);
+        frame(&mut o, vec![key(egui::Key::ArrowRight)]);
+        frame(&mut o, vec![key(egui::Key::ArrowRight)]);
+        assert!(o.visible && o.page == 2, "Right on the last page does not close it");
+        frame(&mut o, vec![key(egui::Key::ArrowLeft)]);
+        assert_eq!(o.page, 1);
+        // The dialog is 512 x 686, centred; the dots sit 32 px above its bottom, 24 apart.
+        let r = Rect::from_center_size(screen.center(), Vec2::new(512.0, 686.0));
+        for ev in click(Pos2::new(r.center().x - 24.0, r.max.y - 32.0)) {
+            frame(&mut o, ev);
+        }
+        assert_eq!(o.page, 0, "the first dot");
+        for ev in click(Pos2::new(r.max.x + 48.0, r.center().y)) {
+            frame(&mut o, ev);
+        }
+        assert_eq!(o.page, 1, "the right arrow");
+        for ev in click(Pos2::new(r.min.x - 40.0, r.center().y)) {
+            frame(&mut o, ev);
+        }
+        assert_eq!(o.page, 0, "the left arrow");
+        frame(&mut o, vec![key(egui::Key::Escape)]);
+        assert!(!o.visible && o.completed, "Escape skips");
     }
 
     #[test]
