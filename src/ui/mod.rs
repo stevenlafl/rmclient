@@ -10,6 +10,7 @@ pub mod actions;
 mod covers;
 mod document;
 mod hwc;
+mod imports;
 mod library;
 mod login;
 mod menu;
@@ -383,6 +384,8 @@ pub struct App {
     /// NamingDialog's coverPageNumber (NewNotebook): -1 or 0.
     naming_cover: i64,
     tag_popup: sheets::TagPopup,
+    /// DocumentImporter's queue and ImportProgress (ui/imports.rs).
+    importer: imports::Importer,
     /// The page overview's Tag: the document id and the pages the popup tags.
     page_tag_target: (String, Vec<usize>),
     /// Files picked in FileImportDialog, delivered from its thread.
@@ -506,6 +509,7 @@ impl App {
             naming_fresh: false,
             naming_cover: -1,
             tag_popup: sheets::TagPopup::default(),
+            importer: Default::default(),
             page_tag_target: Default::default(),
             document: None,
             auto_open: std::env::var("RMCLIENT_OPEN_DOCUMENT").ok(),
@@ -861,28 +865,65 @@ impl App {
         }
     }
 
+    /// importFromUrls (FUN_1404a0b30): each unsupported file logs "unsupported file type: {}"
+    /// and is skipped, each supported one goes to the import queue with no options (`source`
+    /// "") into the current folder.
     fn import(&mut self, files: Vec<std::path::PathBuf>) {
+        if !self.import_allowed() {
+            return;
+        }
         let parent = self.library.dir.clone();
-        let mut failed = Vec::new();
-        self.edit("importFromUrls", |d, _| {
-            // import_files skips unsupported files without a result.
-            let supported = files.iter().filter(|f| crate::library::edit::is_supported_format(f));
-            for (f, r) in supported.zip(crate::library::edit::import_files(d, &files, &parent)) {
-                if let Err(e) = r {
-                    failed.push((f.clone(), format!("{e:#}")));
-                }
+        for f in files {
+            if !crate::library::edit::is_supported_format(&f) {
+                log::warn!("unsupported file type: {}", f.display());
+                continue;
             }
-            Ok(())
-        });
+            self.importer.enqueue(imports::Job { file: f, parent: parent.clone(), source: "", dropped: true }, self.ui_time);
+        }
+    }
+
+    /// The edit gate for imports, which run on the queue's thread.
+    fn import_allowed(&mut self) -> bool {
+        if self.library_dir.is_none() {
+            return false;
+        }
+        if !self.writable {
+            // Not the app's behaviour: rmclient's own gate until cloud writes are turned on.
+            log::warn!("import: refused, cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            self.toast = Some(("Editing is off until cloud writes are turned on".into(), 0.0));
+            self.toast_pending = true;
+            return false;
+        }
+        true
+    }
+
+    /// The import queue once per frame: ImportProgress' timers, the next job, and a drained
+    /// queue's documents handed to the library together (Library::onImported for each), which
+    /// reloads it and asks for an entry sync. `block` runs the queue dry (tests).
+    fn poll_imports(&mut self, ctx: &egui::Context, now: f64, block: bool) {
+        let Some(dir) = self.library_dir.clone() else { return };
+        let drained = self.importer.poll(&dir, now, block);
+        if let Some(t) = self.importer.progress.tick(now) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((t - now).max(0.0)));
+        }
+        if self.importer.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let Some(d) = drained else { return };
+        if !d.imported.is_empty() {
+            self.edit("imported", |_, _| Ok(()));
+        }
         // UX-FIX(FUN_1404a0710, ImportProgress.qml:76): app tells the user nothing when an
         // import fails (a log line, and DocumentImporter.failed only drops the item from
         // ImportProgress, docs/traces/library.md 11); we show a toast in the app's toast style
-        // naming the file, because a silent failure looks like a lost file.
-        for (_, e) in &failed {
-            log::warn!("import failed: {e}");
+        // naming the file, because a silent failure looks like a lost file. Drops only; a
+        // failed pick or "open with" is logged.
+        let failed: Vec<&imports::Job> = d.failed.iter().map(|f| &f.0).filter(|j| j.dropped).collect();
+        for (j, e) in &d.failed {
+            log::warn!("import failed: {}: {e}", j.file.display());
         }
-        if let Some((f, _)) = failed.first() {
-            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(j) = failed.first() {
+            let name = j.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let text = if failed.len() == 1 { format!("Unable to import {name}") } else { format!("Unable to import {name} and {} more", failed.len() - 1) };
             self.toast = Some((text, 0.0));
             self.toast_pending = true;
@@ -906,17 +947,12 @@ impl App {
     /// "com.remarkable.windows" (library.rs edit::document_accepted). The app waits for the
     /// library to be ready; rmclient's is loaded before the first frame.
     fn document_accepted(&mut self, files: Vec<std::path::PathBuf>, parent: String) {
-        let mut failed = Vec::new();
-        self.edit("documentAccepted", |d, _| {
-            for r in crate::library::edit::document_accepted(d, &files, &parent) {
-                if let Err(e) = r {
-                    failed.push(format!("{e:#}"));
-                }
-            }
-            Ok(())
-        });
-        for e in &failed {
-            log::warn!("import failed: {e}");
+        if !self.import_allowed() {
+            return;
+        }
+        for f in files {
+            let job = imports::Job { file: f, parent: parent.clone(), source: crate::library::edit::SOURCE_WINDOWS, dropped: false };
+            self.importer.enqueue(job, self.ui_time);
         }
     }
 
@@ -1783,6 +1819,11 @@ impl App {
             // WinSparkle's window is its own top-level window over the app.
             self.updater.draw(ui);
             self.paint_toast(ui);
+            // ImportProgress (main.qml:448-458): z 1 after the notifications, from the sidebar's
+            // edge while the navigator shows (navigatorVisible: no wizard, dialog or document).
+            let navigator = self.logged_in && self.dialog.is_none() && self.document.is_none() && !self.settings.open();
+            let left = if navigator { self.library.sidebar_width } else { 0.0 };
+            imports::draw(ui, left, &self.importer.progress);
         });
     }
 
@@ -3207,6 +3248,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.take_imports(ctx, now);
+        self.poll_imports(ctx, now, false);
 
         while let Ok(e) = self.events.try_recv() {
             self.event(ctx, e);
@@ -4175,6 +4217,7 @@ mod tests {
         app.import(vec![base.join("dropped.pdf")]);
         std::fs::write(base.join(crate::openwith::FILE_IMPORTED), format!("{};", base.join("opened.pdf").display())).unwrap();
         app.take_imports(&ctx, 0.0);
+        app.poll_imports(&ctx, 0.0, true);
         assert_eq!(meta(&app, "picked"), (edit::SOURCE_WINDOWS.to_owned(), f.clone()));
         assert!(app.library.selection.is_empty(), "the dialog's accept clears the selection");
         assert_eq!(meta(&app, "dropped"), (String::new(), f.clone()));
@@ -4528,6 +4571,8 @@ mod tests {
         std::fs::write(base.join("a.pdf"), b"%PDF").unwrap();
         std::fs::write(base.join("a.txt"), b"x").unwrap();
         app.import(vec![bundle, base.join("a.txt"), base.join("a.pdf")]);
+        assert!(app.entries.is_empty() || !app.entries.iter().any(|e| e.name == "From bundle"), "the queue runs off the UI thread");
+        app.poll_imports(&egui::Context::default(), 0.0, true);
         let e = app.entries.iter().find(|e| e.name == "From bundle").expect("imported");
         assert_eq!(e.parent, f);
         assert_eq!(app.entries.len(), 2, "the .txt and the unreadable PDF add nothing");
@@ -4578,6 +4623,7 @@ mod tests {
             ..Default::default()
         };
         ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest())).textures_delta.clear();
+        app.poll_imports(&ctx, 0.0, true);
         assert_eq!(app.entries.len(), before + 1);
         std::fs::remove_dir_all(&base).ok();
     }

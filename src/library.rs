@@ -1269,7 +1269,7 @@ pub mod edit {
     /// the path asked is the library folder is inferred), then importBundle for a `.rmdoc` and
     /// FUN_14049e600 with the suffix's renderer otherwise. `source` is what present options
     /// write ("" when the caller passes none).
-    fn import_job(dir: &Path, f: &Path, parent: &str, source: &str) -> Result<String> {
+    pub fn import_job(dir: &Path, f: &Path, parent: &str, source: &str) -> Result<String> {
         if !crate::pageedit::enough_space(dir) {
             log::warn!("Not enough free space to download");
             return Err(anyhow::anyhow!("Not enough free space to download"));
