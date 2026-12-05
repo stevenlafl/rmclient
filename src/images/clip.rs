@@ -198,9 +198,13 @@ pub fn scan(formats: &[String], mut data: impl FnMut(&str) -> Option<Vec<u8>>) -
 /// The clipboard's formats. APPROX(FUN_140606a80): Qt's QMimeData lists the platform's
 /// formats through its own converters (Windows clipboard formats in the app); here wl-paste
 /// --list-types on Wayland or xclip's TARGETS on X11, with X11's own targets dropped and its
-/// text targets named text/plain as Qt's xcb plugin does. Empty when neither tool runs.
+/// text targets named text/plain as Qt's xcb plugin does. Empty when neither tool runs, and on
+/// Windows and macOS, where only what arboard reads (text, HTML, an image, files) is offered.
 #[cfg(not(test))]
 fn system_formats() -> Vec<String> {
+    if cfg!(any(windows, target_os = "macos")) {
+        return Vec::new();
+    }
     let out = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         run_tool("wl-paste", &["--list-types"])
     } else {

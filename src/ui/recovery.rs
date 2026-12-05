@@ -345,20 +345,15 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn discover_then_reset_with_a_fake_tool() {
         // A shell script standing in for the tool; it touches no device.
         let dir = std::env::temp_dir().join(format!("rmclient-recovery-ui-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let tool = dir.join("fake_recover");
-        std::fs::write(
-            &tool,
+        let tool = crate::testutil::fake_program(
+            &dir,
+            "fake_recover",
             "#!/bin/sh\necho '{\"fields\":{\"command\":\"'$2'\",\"progress\":100,\"task\":\"Done\",\"status\":\"OK\"}}'\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let ctx = egui::Context::default();
         let mut r = Recovery::with_tool(tool.clone());
         r.discover(&ctx);
@@ -368,8 +363,7 @@ mod tests {
         r.proceed(&ctx);
         assert_eq!((r.popup, r.kind), (PopupState::FlashInProgress, Kind::All));
         wait(&mut r);
-        std::fs::remove_file(&tool).ok();
-        std::fs::remove_dir(&dir).ok();
+        std::fs::remove_dir_all(&dir).ok();
         assert_eq!(r.popup, PopupState::Success);
         assert_eq!((r.state.progress, r.state.last_task.as_str()), (100.0, "Done"));
         r.hide();

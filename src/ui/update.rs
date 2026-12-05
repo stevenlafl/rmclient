@@ -21,8 +21,11 @@ enum Phase {
     /// StateUpdateAvailable without auto-install (the hourly check found one).
     Available(Item),
     Downloading(u64, Option<u64>),
-    /// "Ready to install." Installing is not built: what an install is on Linux waits on Steven.
-    Ready(std::path::PathBuf),
+    /// StateUpdateDownloaded: "Ready to install." with Install update; `failed` once an
+    /// install failed ("Failed to launch the installer.", a message box in WinSparkle).
+    Ready { path: std::path::PathBuf, failed: bool },
+    /// OnRunInstaller: "Launching the installer..." while the package is put in place.
+    Installing,
 }
 
 /// The updater behind Help > Check for updates. None of it runs without a feed
@@ -111,7 +114,9 @@ impl Updater {
             let Ok(http) = update::http() else { return };
             match update::check(&http, &feed, Checker::Manual).await {
                 Ok(Found::UpToDate) => me.set(g, Phase::UpToDate, &ctx),
-                Ok(Found::Available(item)) => me.download(g, http, item, ctx).await,
+                // ui_and_install: installAutomatically, so the update downloads at once and
+                // installs when downloaded (StateUpdateAvailable, StateUpdateDownloaded).
+                Ok(Found::Available(item)) => me.download(g, http, item, ctx, true).await,
                 Err(err) => {
                     log::warn!("update check failed: {err:#}");
                     me.set(g, Phase::Error(ERROR_CHECK.into()), &ctx)
@@ -120,14 +125,18 @@ impl Updater {
         });
     }
 
-    async fn download(&self, g: u64, http: reqwest::Client, item: Item, ctx: egui::Context) {
+    async fn download(&self, g: u64, http: reqwest::Client, item: Item, ctx: egui::Context, automatically: bool) {
         let dir = match update::download_dir() {
             Ok(d) => d,
             Err(err) => return self.set(g, Phase::Error(format!("{err:#}")), &ctx),
         };
         let r = update::download(&http, &item, &dir, |got, total| self.set(g, Phase::Downloading(got, total), &ctx)).await;
         match r {
-            Ok(path) => self.set(g, Phase::Ready(path), &ctx),
+            Ok(path) if automatically => {
+                self.set(g, Phase::Ready { path: path.clone(), failed: false }, &ctx);
+                self.run_installer(path, &ctx);
+            }
+            Ok(path) => self.set(g, Phase::Ready { path, failed: false }, &ctx),
             Err(err) => {
                 log::warn!("update download failed: {err:#}");
                 self.set(g, Phase::Error(ERROR_CHECK.into()), &ctx)
@@ -142,7 +151,31 @@ impl Updater {
         *self.phase.lock().unwrap() = Phase::Downloading(0, item.length);
         spawn(async move {
             let Ok(http) = update::http() else { return };
-            me.download(g, http, item, ctx).await;
+            me.download(g, http, item, ctx, false).await;
+        });
+    }
+
+    /// OnRunInstaller: WinSparkle runs the downloaded installer and asks the app to quit. Ours
+    /// puts the package in place (update::install), then quits; main starts the new build once
+    /// the window is gone (update::take_relaunch). A failure stays on Ready to install.
+    fn run_installer(&self, path: std::path::PathBuf, ctx: &egui::Context) {
+        let g = self.generation();
+        *self.phase.lock().unwrap() = Phase::Installing;
+        ctx.request_repaint();
+        let (me, ctx) = (self.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| update::install(&path, &exe, std::env::consts::OS).map(|()| exe));
+            match r {
+                Ok(exe) => {
+                    update::request_relaunch(exe);
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    log::warn!("installing the update failed: {err:#}");
+                    me.set(g, Phase::Ready { path, failed: true }, &ctx);
+                }
+            }
         });
     }
 
@@ -230,10 +263,21 @@ impl Updater {
                         }
                         close |= ui.button("Cancel").clicked();
                     }
-                    Phase::Ready(path) => {
-                        heading(ui, "Ready to install.");
-                        text(ui, &format!("The update was saved to {}.", path.display()));
-                        close |= ui.button("Close").clicked();
+                    Phase::Ready { path, failed } => {
+                        text(ui, "Ready to install.");
+                        ui.add(egui::ProgressBar::new(1.0));
+                        if *failed {
+                            text(ui, "Failed to launch the installer.");
+                        }
+                        // Only Install update shows here (HIDE(m_closeButtonSizer)); Escape
+                        // still closes the window.
+                        if ui.button("Install update").clicked() {
+                            self.run_installer(path.clone(), ui.ctx());
+                        }
+                    }
+                    Phase::Installing => {
+                        text(ui, "Launching the installer...");
+                        ui.add(egui::Spinner::new());
                     }
                 }
             });

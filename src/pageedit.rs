@@ -34,6 +34,21 @@ pub(crate) fn enough_space(p: &Path) -> bool {
     free_space(p).is_some_and(|f| f > MIN_FREE)
 }
 
+/// The bytes free to this user on `p`'s volume: statvfs's f_bavail on Unix, as QStorageInfo's
+/// bytesAvailable is; GetDiskFreeSpaceExW's FreeBytesAvailableToCaller on Windows, which is
+/// what the app's QStorageInfo reads there.
+#[cfg(windows)]
+fn free_space(p: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: w is a NUL-terminated wide path and free a writable u64; the other outputs are
+    // optional and null.
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(unix)]
 fn free_space(p: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;

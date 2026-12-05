@@ -79,12 +79,14 @@ pub enum Event {
 }
 
 /// The app runs `applicationDirPath() + "/rm_recover.exe"`. Ours: `RMCLIENT_RECOVERY_TOOL`, or
-/// `rm_recover` next to the rmclient binary.
+/// `rm_recover` (`rm_recover.exe` on Windows) next to the rmclient binary, which in a macOS
+/// app bundle is Contents/MacOS.
 pub fn tool_path() -> PathBuf {
     if let Some(p) = std::env::var_os("RMCLIENT_RECOVERY_TOOL") {
         return p.into();
     }
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("rm_recover"))).unwrap_or_else(|| "rm_recover".into())
+    let name = format!("rm_recover{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(&name))).unwrap_or_else(|| name.into())
 }
 
 /// The second argument: `discover-device`, `restore` (keep user data) or `reset`.
@@ -102,13 +104,16 @@ pub fn command(discover: bool, keep_user_data: bool) -> &'static str {
 /// stdout only and parses each read as one chunk, so lines that arrive together are lost; we
 /// read stdout and stderr line by line because a lost progress line leaves the page stale.
 pub async fn run(tool: PathBuf, command: &'static str, events: UnboundedSender<Event>) {
-    let child = Command::new(&tool)
-        .args(["--trace-json", command])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn();
+    let mut cmd = Command::new(&tool);
+    cmd.args(["--trace-json", command]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    // QProcess on Windows starts a console program with CREATE_NO_WINDOW when the app has no
+    // console (qprocess_win.cpp), so rm_recover runs without a console window of its own.
+    #[cfg(windows)]
+    // SAFETY: GetConsoleWindow takes nothing and only reads.
+    if unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null() {
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    let child = cmd.spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
@@ -252,28 +257,22 @@ mod tests {
         assert_eq!(rx.recv().await, Some(Event::Finished));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_fake_tool_reports_its_lines() {
         // A shell script standing in for the tool; it touches no device.
         let dir = std::env::temp_dir().join(format!("rmclient-recovery-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let tool = dir.join("fake_recover");
-        std::fs::write(
-            &tool,
+        let tool = crate::testutil::fake_program(
+            &dir,
+            "fake_recover",
             "#!/bin/sh\n[ \"$1\" = --trace-json ] || exit 2\necho 'starting'\necho '{\"fields\":{\"command\":\"'$2'\",\"progress\":50,\"task\":\"Flash\"}}'\necho '{\"fields\":{\"command\":\"'$2'\",\"status\":\"OK\"}}' >&2\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         run(tool.clone(), "restore", tx).await;
         let mut got = Vec::new();
         while let Ok(e) = rx.try_recv() {
             got.push(e);
         }
-        std::fs::remove_file(&tool).ok();
-        std::fs::remove_dir(&dir).ok();
+        std::fs::remove_dir_all(&dir).ok();
         assert_eq!(got.last(), Some(&Event::Finished));
         let traces: Vec<_> = got.iter().filter_map(|e| if let Event::Trace(t) = e { Some(t.clone()) } else { None }).collect();
         assert_eq!(traces.len(), 2);

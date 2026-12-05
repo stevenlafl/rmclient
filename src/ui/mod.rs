@@ -1496,8 +1496,13 @@ impl App {
     }
 
     fn open_url(&self, url: &str) {
-        // PlatformHelpers.openUrl: QDesktopServices::openUrl, the system browser.
-        if let Err(e) = std::process::Command::new("xdg-open").arg(url).spawn() {
+        // PlatformHelpers.openUrl: QDesktopServices::openUrl, the system browser: xdg-open on
+        // Linux, as Qt's does; the system's handler (ShellExecute, NSWorkspace) elsewhere.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let r = std::process::Command::new("xdg-open").arg(url).spawn().map(drop);
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let r = webbrowser::open(url);
+        if let Err(e) = r {
             log::warn!("cannot open {url}: {e}");
         }
     }

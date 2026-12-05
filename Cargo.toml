@@ -66,6 +66,10 @@ qtext = { path = "qtext" }
 # every OS. Only enumeration; no device is opened. libusb is built in, so nothing is needed at
 # run time.
 rusb = { version = "0.9.4", features = ["vendored"] }
+# The updater unpacks the Windows and macOS release zips (src/update.rs install); tests use it
+# for fixtures and as an independent reader of the bundle export (the app's zip code is
+# src/epub/kzip.rs).
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # datachannel builds libdatachannel itself. Linux and Windows link OpenSSL 3 dynamically, as
 # the app does on Windows (it ships libssl-3-x64.dll and libcrypto-3-x64.dll beside
@@ -77,6 +81,8 @@ datachannel = { version = "0.16", features = ["vendored-libdatachannel", "log"] 
 
 [target.'cfg(target_os = "macos")'.dependencies]
 datachannel = { version = "0.16", features = ["vendored", "log"] }
+# The system language on macOS (i18n::os_system_language). Already in the tree through eframe.
+sys-locale = "0.3"
 
 # The file dialogs go through the XDG desktop portal on Linux (native dialogs elsewhere), and
 # the clipboard speaks Wayland's data-control protocol there.
@@ -84,14 +90,17 @@ datachannel = { version = "0.16", features = ["vendored", "log"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 
-# Windows: free disk space (GetDiskFreeSpaceExW) and the console of a GUI-subsystem build.
-# Already in the tree through tokio, mio and eframe.
+# Opening links in the system browser off Linux (ShellExecute on Windows, NSWorkspace on
+# macOS). Already in the tree through egui-winit.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+webbrowser = "1"
+
+# Windows: free disk space (GetDiskFreeSpaceExW), the console of a GUI-subsystem build,
+# starting rm_recover with no console window, and the user's locale. Already in the tree
+# through tokio, mio and eframe.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading", "Win32_Globalization"] }
 
 [dev-dependencies]
 # A paused clock for timer tests (tokio::test(start_paused)).
 tokio = { version = "1", features = ["test-util"] }
-# Test fixtures, and an independent reader of the bundle export (the app's zip code is
-# src/epub/kzip.rs).
-zip = { version = "2", default-features = false, features = ["deflate"] }

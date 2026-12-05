@@ -51,13 +51,16 @@ case $target in
   *) echo "no pinned pdfium for $target" >&2; exit 1 ;;
 esac
 
+# macOS has shasum rather than sha256sum.
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+
 out="$here/vendor/pdfium/$target"
 mkdir -p "$out"
 tgz="$out/pdfium-$asset.tgz"
-if ! { [[ -f $tgz ]] && echo "$sum  $tgz" | sha256sum -c --status; }; then
+if ! { [[ -f $tgz ]] && echo "$sum  $tgz" | sha256 -c --status; }; then
   tmp=$(mktemp -p "$out" .part.XXXXXX)
   curl -sfL --retry 3 -o "$tmp" "https://github.com/bblanchon/pdfium-binaries/releases/download/$tag/pdfium-$asset.tgz"
-  if ! echo "$sum  $tmp" | sha256sum -c --status; then
+  if ! echo "$sum  $tmp" | sha256 -c --status; then
     rm -f -- "$tmp"
     echo "hash mismatch for pdfium-$asset.tgz" >&2
     exit 1

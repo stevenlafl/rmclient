@@ -10,6 +10,10 @@
 //! Without --bench it talks to the real reMarkable cloud. Pairing adds a "desktop-windows"
 //! entry to the account, the same as installing the official app.
 
+// A release build on Windows is a GUI program, as reMarkable.exe is, so starting it opens no
+// console window; main attaches to the console of a shell that started it, for pair and sync.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +29,11 @@ fn usage() -> ! {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    // SAFETY: no arguments to check; it fails harmlessly when there is no parent console.
+    unsafe {
+        windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,datachannel=warn,wgpu_hal=warn,wgpu_core=warn,egui_wgpu=warn,zbus=warn,tracing=warn,egui_system_font_provider=error")).init();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let cloud = match args.iter().position(|a| a == "--bench") {
@@ -49,7 +58,7 @@ fn main() -> Result<()> {
 async fn pair(cloud: Cloud, code: &str) -> Result<()> {
     let mut p = store::load(&cloud)?;
     if p.device_token.is_some() {
-        bail!("already paired ({}); remove its file under ~/.config/rmclient to pair again", store::profile_name(&cloud));
+        bail!("already paired ({}); remove {} to pair again", store::profile_name(&cloud), store::profile_path(&cloud)?.display());
     }
     let mut api = Api::new(cloud.clone(), p.device_id.clone(), None)?;
     p.device_token = Some(api.pair(code).await?);
@@ -103,9 +112,16 @@ async fn sync_once(cloud: Cloud) -> Result<()> {
 fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Result<()> {
     let data = store::data_dir(&cloud)?;
     // FileImporterWindows: one app per profile; a second start hands its files over and exits.
-    let _instance = match rmclient::openwith::start(&data, files)? {
+    let instance = match rmclient::openwith::start(&data, files)? {
         rmclient::openwith::Start::First(i) => i,
         rmclient::openwith::Start::Handed => return Ok(()),
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        rmclient::update::remove_leftovers(&exe, std::env::consts::OS);
+    }
+    let bench = match &cloud {
+        Cloud::Bench(u) => vec!["--bench".to_owned(), u.to_string()],
+        Cloud::Production => vec![],
     };
     let p = store::load(&cloud)?;
     if p.device_token.is_none() {
@@ -244,7 +260,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Resul
 
     // LanguageSettings: the stored LanguageCode, else the system language, else en.
     let translations = rmclient::i18n::app_dirs();
-    let system = rmclient::i18n::system_language(|k| std::env::var(k).ok());
+    let system = rmclient::i18n::os_system_language();
     rmclient::i18n::start(store::load_settings().language_code.as_deref(), &system, &translations);
 
     let opts = eframe::NativeOptions {
@@ -273,6 +289,15 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Resul
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     rt.shutdown_timeout(Duration::from_secs(1));
+    // An installed update: the new build starts once this one has let go of the instance lock
+    // (WinSparkle's installer is started before the app quits; a second rmclient would hand
+    // over to this one and exit).
+    drop(instance);
+    if let Some(exe) = rmclient::update::take_relaunch() {
+        if let Err(e) = std::process::Command::new(&exe).args(&bench).spawn() {
+            log::error!("starting the updated {}: {e}", exe.display());
+        }
+    }
     Ok(())
 }
 
