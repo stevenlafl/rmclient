@@ -547,7 +547,7 @@ pub fn svg_page(page: &Page, landscape: bool, name: &str) -> Result<String> {
             t.draw(&mut c, xf, page.scene.as_ref().map_or(crate::scene::DEFAULT_PAPER, |s| s.paper()));
         }
         if let Some(t) = page.scene.as_ref().and_then(|s| s.text.as_ref()) {
-            crate::template::raster(&mut c, xf, &t.prims);
+            t.draw(&mut c, xf);
         }
         let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes(&c)?);
         s += &format!("<image x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" xlink:href=\"data:image/png;base64,{b64}\"/>\n");
@@ -732,6 +732,11 @@ pub fn pdf_document(doc: &Doc, landscape: bool, pages: Option<&[usize]>, keep_pa
                 if src.is_none()
                     && let Some(t) = page.scene.as_ref().and_then(|s| s.text.as_ref())
                 {
+                    // The inline pictures go through QPdfWriter's drawPixmap as image objects
+                    // (images.md 3), before the glyphs as the layout draws them.
+                    for (pic, r) in &t.images {
+                        add_image(b, target, pg, pic, &crate::images::rect_geometry(*r), &xf);
+                    }
                     add_template(b, target, pg, &t.prims, &xf, &mut fonts);
                 }
                 if let Some(sc) = &page.scene {

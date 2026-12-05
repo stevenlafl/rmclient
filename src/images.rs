@@ -106,6 +106,90 @@ impl Store {
     }
 }
 
+impl Store {
+    /// FUN_140a3de80's lookup for an inline picture: the table entry ("Image description not
+    /// found" without one, and nothing changes), then the shared loader (get).
+    pub fn inline(&self, key: &[u8; 16]) -> Option<Arc<Pixmap>> {
+        if !self.names.contains_key(key) {
+            log::warn!("Image description not found");
+            return None;
+        }
+        self.get(key)
+    }
+}
+
+/// scene::utils::pruneImageTable FUN_140a30d10 as the writer FUN_140a094e0 runs it on its copy
+/// of the table before writing it (G:1718828): the keys still referenced are those of the live
+/// image items (kind 7, deleted length 0, FUN_1408c7e50) of every node the tree walk reaches
+/// (FUN_1408d1670: live group items from the root down, visibility not checked; lambda_1
+/// FUN_140a2f810) and the live inline objects of the root text (lambda_2 FUN_140a2f940 over
+/// FUN_140aac020); every other entry is dropped (FUN_140a30390). The same pruned names are
+/// what checkResourcesForPage counts as referenced (SceneResourcesAccessImpl slot +0x10,
+/// FUN_1405b16d0 -> FUN_1408a4150), so a picture only an inline object uses keeps its file.
+/// Returns the table body to write. Inferred: the walk follows a group item's node ID (the
+/// app follows the item's node pointer, +0x50).
+/// UX-FIX(FUN_140a30d10): app reads every item's key from memory, so it never meets an item it
+/// cannot read; we keep the whole table when an image item's value or the table does not
+/// parse, because pruning from a partial view would mark a picture still in use `.deleted`
+/// and the worker's exit pass would delete it.
+pub fn prune_table(f: &crate::lines::File, table: &[u8]) -> Vec<u8> {
+    match referenced_keys(f).and_then(|keep| crate::lines::images_table_retain(table, &|k| keep.contains(k))) {
+        Ok(t) => t,
+        Err(e) => {
+            log::warn!("image table kept whole: {e:#}");
+            table.to_vec()
+        }
+    }
+}
+
+/// The keys pruneImageTable keeps (prune_table).
+fn referenced_keys(f: &crate::lines::File) -> Result<std::collections::HashSet<[u8; 16]>> {
+    use crate::lines::{BlockBody, Id, ItemValue};
+    let mut by_parent: HashMap<Id, Vec<&crate::lines::Item>> = HashMap::new();
+    let mut root_text = None;
+    for b in &f.blocks {
+        match &b.body {
+            BlockBody::Item(i) if i.deleted_length.unwrap_or(0) == 0 => {
+                if let Some(p) = i.parent {
+                    by_parent.entry(p).or_default().push(i);
+                }
+            }
+            BlockBody::RootText(t) if root_text.is_none() => root_text = Some(t),
+            _ => {}
+        }
+    }
+    let mut keep = std::collections::HashSet::new();
+    // The walk visits the nodes below the root, not the root itself.
+    let mut todo: Vec<Id> = by_parent.get(&crate::scene::ROOT).into_iter().flatten().filter_map(|i| match i.value.as_ref().map(|v| &v.v) {
+        Some(ItemValue::Group(g)) => g.node_id,
+        _ => None,
+    }).collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        for i in by_parent.get(&n).into_iter().flatten() {
+            match i.value.as_ref().map(|v| &v.v) {
+                Some(ItemValue::Group(g)) => todo.extend(g.node_id),
+                Some(ItemValue::Raw { kind: 7, bytes }) => {
+                    let v = ImageValue::read(bytes)?;
+                    if v.key == [0; 16] {
+                        log::warn!("Null image references found");
+                    }
+                    keep.insert(v.key);
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(rt) = root_text {
+        let uuids: HashMap<u16, [u8; 16]> = f.authors().map(|a| (a.index, a.uuid)).collect();
+        keep.extend(crate::text::Doc::from_root(rt, &|a| uuids.get(&a).copied().unwrap_or([0; 16])).image_keys());
+    }
+    Ok(keep)
+}
+
 /// The folder a page's pictures are read from and written to: resourceDirectoryPath
 /// FUN_1408424c0, `<library>/<doc id>/<page id>` (SceneResourceIOManager, images.md 2.1).
 pub fn resource_dir(library: &std::path::Path, doc: &str, page: &str) -> PathBuf {
@@ -298,6 +382,68 @@ pub fn page_with(table: &[([u8; 16], String)], items: &[ImageValue]) -> Vec<u8> 
     f.write()
 }
 
+/// A test page: a blank page with a SceneImagesTable holding `table` and a root text of
+/// `items` (string, format code), typed in order by author 1 from counter 40, with each
+/// paragraph format (index of the "\n" item whose newline keys it, old code). The items get
+/// the shape SceneInlineImageInsertAction's FUN_140aae5a0 gives an inline picture: its string
+/// is `QUuid::toString(WithBraces)` of the key and its code -1. Built with rmclient's own
+/// writer: no page the app wrote with an inline picture is in the repo.
+#[cfg(test)]
+pub(crate) fn page_with_text(table: &[([u8; 16], String)], items: &[(&str, i32)], formats: &[(usize, u8)]) -> Vec<u8> {
+    let mut f = crate::lines::File::read(&page_with(table, &[])).expect("page reads");
+    add_root_text(&mut f, items, formats);
+    f.write()
+}
+
+/// page_with_text's root text, added to `f` after its tree moves.
+#[cfg(test)]
+pub(crate) fn add_root_text(f: &mut crate::lines::File, items: &[(&str, i32)], formats: &[(usize, u8)]) {
+    use crate::lines::{Block, BlockBody, FormatEntry, Formats, Id, RootText, Str, Sub, Text, TextItem, TextItems, TextValue};
+    let mut c = 40u64;
+    let mut left = Id::default();
+    let mut out = Vec::new();
+    let mut ends = Vec::new();
+    for &(t, code) in items {
+        let n = if code == 0 { t.encode_utf16().count() as u64 } else { 1 };
+        let id = Id { author: 1, counter: c };
+        out.push(TextItem {
+            tag: 0x0c,
+            id: Some(id),
+            left: Some(left),
+            right: Some(Id::default()),
+            deleted_length: Some(0),
+            value: Some(TextValue { text: Str { encoding: 1, bytes: t.as_bytes().to_vec() }, format: (code != 0).then_some(code as u32), extra: vec![] }),
+            extra: vec![],
+        });
+        left = Id { author: 1, counter: c + n - 1 };
+        ends.push(left);
+        c += n;
+    }
+    let entries = formats
+        .iter()
+        .map(|&(i, code)| FormatEntry { char_id: ends[i], timestamp: Some(Id { author: 1, counter: 90 + i as u64 }), format: Some(crate::lines::Format { style: Some(code), field2: None, field3: None, extra: vec![] }) })
+        .collect();
+    let rt = RootText {
+        id: Some(Id::default()),
+        text: Some(Text { items: Some(TextItems { items: out, inner_extra: vec![], extra: vec![] }), formats: Some(Formats { entries, inner_extra: vec![], extra: vec![] }), extra: vec![] }),
+        pos: Some(Sub { v: [-468.0, 234.0], extra: vec![] }),
+        width: Some(936.0),
+        field5: None,
+        extra: vec![],
+    };
+    let at = f.blocks.iter().rposition(|b| b.tag == crate::lines::tag::SCENE_TREE_MOVE).map_or(f.blocks.len(), |i| i + 1);
+    f.blocks.insert(at, Block { tag: crate::lines::tag::ROOT_TEXT, version: 1, min_version: 1, extra_header: vec![], body: BlockBody::RootText(rt) });
+}
+
+/// `QUuid::toString(WithBraces)` of a key held in stored order (the canonical bytes reversed):
+/// the string FUN_140aae5a0 gives an inline object's item.
+pub fn braced(key: &[u8; 16]) -> String {
+    let mut c = *key;
+    c.reverse();
+    let h: String = c.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{{{}-{}-{}-{}-{}}}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
 /// The item's bounding rect: the transform's mapRect of the unit rect (left, top, right,
 /// bottom).
 pub fn bounds(g: &Geometry) -> (f64, f64, f64, f64) {
@@ -331,13 +477,41 @@ pub fn draw(tile: &mut Canvas, xf: Xform, item: &Geometry, pic: Option<&Pixmap>)
 
 /// QPainter::drawImage(QRectF, QImage): the whole picture stretched over `r`.
 fn image_rect(pm: &mut PixmapMut, world: Transform, r: Rect, p: &Pixmap) {
+    image_rect_aa(pm, world, r, p, true);
+}
+
+fn image_rect_aa(pm: &mut PixmapMut, world: Transform, r: Rect, p: &Pixmap, aa: bool) {
     let s = Transform::from_row(r.width() / p.width() as f32, 0.0, 0.0, r.height() / p.height() as f32, r.x(), r.y());
     let paint = Paint {
         shader: Pattern::new(p.as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, 1.0, s),
-        anti_alias: true,
+        anti_alias: aa,
         ..Default::default()
     };
     pm.fill_rect(r, &paint, world, None);
+}
+
+/// A root text inline picture (images.md 4) onto `tile`: QTextImageHandler::drawObject's
+/// drawPixmap(rect, pixmap, pixmap.rect()) over the object rect (x, y, w, h) in scene units,
+/// under the scene-to-tile `xf`. FUN_14093bb80 turns on SmoothPixmapTransform before the
+/// layout draws and Antialiasing only afterwards for the list markers, so the picture is
+/// filtered and its edges are not antialiased.
+pub fn draw_inline(tile: &mut Canvas, xf: Xform, rect: (f64, f64, f64, f64), pic: &Pixmap) {
+    let Some(r) = Rect::from_xywh(rect.0 as f32, rect.1 as f32, rect.2 as f32, rect.3 as f32) else { return };
+    let mut bytes: Vec<u8> = tile.px.iter().flat_map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xff]).collect();
+    {
+        let Some(mut pm) = PixmapMut::from_bytes(&mut bytes, tile.w as u32, tile.h as u32) else { return };
+        let world = Transform::from_row(xf.m11 as f32, 0.0, 0.0, xf.m22 as f32, xf.dx as f32, xf.dy as f32);
+        image_rect_aa(&mut pm, world, r, pic, false);
+    }
+    for (o, c) in tile.px.iter_mut().zip(bytes.chunks_exact(4)) {
+        *o = 0xff000000 | u32::from(c[0]) << 16 | u32::from(c[1]) << 8 | u32::from(c[2]);
+    }
+}
+
+/// An inline picture's rect (x, y, w, h) as an item geometry (the unit square mapped onto it),
+/// for the exporters' image paths.
+pub fn rect_geometry(r: (f64, f64, f64, f64)) -> Geometry {
+    [r.2, 0.0, 0.0, r.3, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0]
 }
 
 fn placeholder(pm: &mut PixmapMut, world: Transform, item: &Geometry) {
@@ -414,6 +588,128 @@ mod tests {
         assert_eq!(ImageValue::read(&v.write(id, id)).unwrap(), v);
         let t = vec![([5u8; 16], "abc.png".to_string())];
         assert_eq!(crate::lines::images_table(&crate::lines::write_images_table(&t, id)).unwrap(), t);
+    }
+
+    fn stored_table(bytes: &[u8]) -> Vec<[u8; 16]> {
+        let f = crate::lines::File::read(&crate::lines::store::write(&crate::lines::File::read(bytes).unwrap()).unwrap()).unwrap();
+        f.blocks
+            .iter()
+            .find_map(|b| match &b.body {
+                crate::lines::BlockBody::Raw(t) if b.tag == crate::lines::tag::SCENE_IMAGES_TABLE => Some(crate::lines::images_table(t).unwrap().into_iter().map(|e| e.0).collect()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// pruneImageTable in the writer: entries an image item or an inline object references
+    /// stay, others go; a table the prune empties is still written (the writer tests
+    /// FUN_140a27710's optional, G:1718828).
+    #[test]
+    fn the_store_drops_unreferenced_table_entries() {
+        let (a, b, c) = ([0xa; 16], [0xb; 16], [0xc; 16]);
+        let table: Vec<_> = [a, b, c].iter().map(|k| (*k, format!("{:02x}.png", k[0]))).collect();
+        let mut f = crate::lines::File::read(&page_with(&table, &[value(a, 0.0, 0.0, 10.0, 10.0)])).unwrap();
+        crate::images::add_root_text(&mut f, &[("x", 0), (&braced(&b), -1), ("y", 0)], &[]);
+        assert_eq!(stored_table(&f.write()), [a, b]);
+        // A deleted inline object does not keep its entry.
+        if let Some(crate::lines::BlockBody::RootText(rt)) = f.blocks.iter_mut().map(|b| &mut b.body).find(|b| matches!(b, crate::lines::BlockBody::RootText(_))) {
+            rt.text.as_mut().unwrap().items.as_mut().unwrap().items[1].deleted_length = Some(1);
+        }
+        assert_eq!(stored_table(&f.write()), [a]);
+        // Nothing referenced: an empty table.
+        let empty = crate::lines::File::read(&crate::lines::store::write(&crate::lines::File::read(&page_with(&table, &[])).unwrap()).unwrap()).unwrap();
+        assert!(empty.blocks.iter().any(|b| b.tag == crate::lines::tag::SCENE_IMAGES_TABLE));
+        assert_eq!(stored_table(&page_with(&table, &[])), Vec::<[u8; 16]>::new());
+    }
+
+    /// The prune works on what is written; the scene keeps its table, so undoing a delete after
+    /// a store writes the entry again (the app prunes a copy, G:1718828).
+    #[test]
+    fn delete_store_undo_store_keeps_the_entry() {
+        let a = [0xa; 16];
+        let bytes = page_with(&[(a, "a.png".into())], &[value(a, 0.0, 0.0, 10.0, 10.0)]);
+        let mut s = crate::sceneedit::PageScene::load(&bytes, &[0x22; 16]).unwrap();
+        let (layer, id) = (crate::lines::Id { author: 0, counter: 11 }, crate::lines::Id { author: 1, counter: 30 });
+        let gone = s.delete(layer, id).expect("the image item");
+        assert!(stored_table(&s.write()).is_empty());
+        s.reinsert(layer, &mut [gone]);
+        assert_eq!(stored_table(&s.write()), [a]);
+    }
+
+    /// pasteText's SceneInlineImageInsertAction on a scene: tick A for the object, then B and
+    /// C for the table entry, whose field 2 is the absent rect (FUN_1409fa190); the written
+    /// page keeps the entry because the text references it, and the editor has the picture.
+    #[test]
+    fn a_pasted_inline_picture_enters_text_and_table() {
+        let bytes = page_with_text(&[], &[("ab", 0)], &[]);
+        let mut s = crate::sceneedit::PageScene::load(&bytes, &[0x22; 16]).unwrap();
+        let pic = place::Picture { w: 2, h: 1, rgba: vec![255; 8], alpha: false };
+        let p = place::Persisted { key: [5; 16], name: "x.png".into(), size: (2, 1), pic };
+        let c0 = s.clock;
+        assert!(s.insert_inline_image(1, &p).is_some());
+        assert_eq!(s.clock, c0 + 3);
+        let t = s.images_table().unwrap();
+        assert_eq!(crate::lines::images_table(t).unwrap(), [([5; 16], "x.png".to_string())]);
+        assert!(t.ends_with(&[0x2c, 2, 0, 0, 0, 0x11, 0]), "{t:02x?}");
+        assert_eq!(stored_table(&s.write()), [[5; 16]]);
+        let f = crate::lines::File::read(&s.write()).unwrap();
+        let rt = f.blocks.iter().find_map(|b| match &b.body {
+            crate::lines::BlockBody::RootText(rt) => Some(rt),
+            _ => None,
+        });
+        let d = crate::text::Doc::from_root(rt.unwrap(), &|_| [0x22; 16]);
+        assert_eq!(d.image_keys(), [[5; 16]]);
+        assert!(s.with_text(|t| t.pictures.contains_key(&[5; 16])).unwrap());
+    }
+
+    /// A page whose text has an inline picture on disk: the scene lays it out and draws it
+    /// (the view, thumbnails and exports go through RootText::draw or its images). Needs the
+    /// app's fonts.
+    #[test]
+    fn the_scene_draws_a_loaded_inline_picture() {
+        if crate::text::fonts().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rmclient-inlineimg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let red = image::RgbaImage::from_pixel(4, 2, image::Rgba([255, 0, 0, 255]));
+        red.save(dir.join("r.png")).unwrap();
+        let k = [7; 16];
+        let bytes = page_with_text(&[(k, "r.png".into())], &[("a\n", 0), (&braced(&k), -1)], &[]);
+        let f = crate::lines::File::read(&bytes).unwrap();
+        let sc = crate::scene::Scene::from_file_at(&f, Some(dir.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rt = sc.text.as_ref().expect("text");
+        assert_eq!(rt.images.len(), 1);
+        let (x, y, w, h) = rt.images[0].1;
+        assert_eq!((w, h), (936.0, 468.0));
+        let mut c = crate::ink::Canvas::new(1404, 1872, 0xffffffff);
+        let xf = crate::ink::Xform { m11: 1.0, m22: 1.0, dx: 702.0, dy: 0.0 };
+        rt.draw(&mut c, xf);
+        let px = c.px[((y + h / 2.0) as usize) * 1404 + (x + 702.0 + w / 2.0) as usize];
+        assert_eq!(px & 0xffffff, 0xff0000, "{px:08x}");
+        // Without the folder the object is empty and nothing is drawn.
+        assert!(crate::scene::Scene::from_file(&f).text.unwrap().images.is_empty());
+    }
+
+    /// An item the walk cannot read keeps the whole table (UX-FIX on prune_table).
+    #[test]
+    fn an_unreadable_image_item_keeps_the_table() {
+        let (a, b) = ([0xa; 16], [0xb; 16]);
+        let mut f = crate::lines::File::read(&page_with(&[(a, "a.png".into()), (b, "b.png".into())], &[value(a, 0.0, 0.0, 1.0, 1.0)])).unwrap();
+        for blk in &mut f.blocks {
+            if let crate::lines::BlockBody::Item(i) = &mut blk.body
+                && let Some(crate::lines::Sub { v: crate::lines::ItemValue::Raw { kind: 7, bytes }, .. }) = &mut i.value
+            {
+                bytes.truncate(3);
+            }
+        }
+        let t = f.blocks.iter().find_map(|b| match &b.body {
+            crate::lines::BlockBody::Raw(t) if b.tag == crate::lines::tag::SCENE_IMAGES_TABLE => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(prune_table(&f, &t.clone().unwrap()), t.unwrap());
     }
 
     #[test]

@@ -147,11 +147,13 @@ pub fn write_with(f: &File, buffer: usize, root_max: usize) -> std::result::Resu
     emit(&mut out, &mut w, tag::SCENE_INFO, 1, 0);
 
     // SceneImagesTable, version 3, 3, only when the scene has images (FUN_140a27710). rmclient
-    // keeps the table's payload as read rather than re-serialising it (inferred equal).
+    // keeps the table's payload as read rather than re-serialising it (inferred equal), less
+    // the entries pruneImageTable drops (images::prune_table), written even when the prune
+    // empties it (G:1718828 tests the optional, not the size).
     if let Some(BlockBody::Raw(t)) = f.blocks.iter().find(|b| b.tag == tag::SCENE_IMAGES_TABLE).map(|b| &b.body)
         && !images_table(t).map(|x| x.is_empty()).unwrap_or(false)
     {
-        w.bytes(t);
+        w.bytes(&crate::images::prune_table(f, t));
         emit(&mut out, &mut w, tag::SCENE_IMAGES_TABLE, 3, 3);
     }
 

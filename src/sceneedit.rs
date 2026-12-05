@@ -656,6 +656,7 @@ impl crate::undo::Edit<PageScene> for TextEdit {
             crate::textedit::Action::Paragraph { .. } => "paragraph format",
             crate::textedit::Action::Format { .. } => "range format",
             crate::textedit::Action::Group(_) => "macro",
+            crate::textedit::Action::InlineImage { .. } => "insert inline image",
         }
     }
     fn as_any(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -892,6 +893,50 @@ impl PageScene {
             BlockBody::Raw(t) if b.tag == lines::tag::SCENE_IMAGES_TABLE => Some(&t[..]),
             _ => None,
         })
+    }
+
+    /// The root text's inline pictures read from `dir` (images::resource_dir), as the load
+    /// replay's image callback loads them (FUN_140938d10 -> FUN_140a3de80, images.md 4).
+    pub fn load_inline_pictures(&mut self, dir: std::path::PathBuf) {
+        let names = self.images_table().and_then(|t| lines::images_table(t).ok()).unwrap_or_default();
+        let mut store = crate::images::Store::new(names.into_iter().collect());
+        store.dir = Some(dir);
+        if let Some(t) = &mut self.text {
+            for k in t.doc().image_keys() {
+                if let Some(p) = store.inline(&k) {
+                    t.pictures.insert(k, p);
+                }
+            }
+        }
+    }
+
+    /// SceneInlineImageInsertAction's first redo (FUN_140a46990, built by FUN_14092fa60 in
+    /// pasteText FUN_140952250): tick A and the object at `pos` in the root text, then ticks B
+    /// (the entry's name) and C (its rect) and FUN_140a277d0 enters {name, B, no rect, C} under
+    /// the persisted key. The picture joins the text's loaded pictures. Returns the action,
+    /// already applied; the undo stack runs its CRDT undo and redo (FUN_140a4adf0); the table
+    /// entry stays, as the app's undo leaves it (pruned at the next write if unreferenced).
+    pub fn insert_inline_image(&mut self, pos: usize, p: &Persisted) -> Option<TextEdit> {
+        let key = crate::images::braced(&p.key);
+        let action = self.with_text(|t| t.insert_inline_image(pos, &key))??;
+        let (b, c) = (self.tick(), self.tick());
+        let body = match lines::images_table_add_entry(self.images_table(), p.key, &p.name, b, Some(c)) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("image table not updated: {e:#}");
+                return None;
+            }
+        };
+        match self.rest.iter_mut().find(|b| b.tag == lines::tag::SCENE_IMAGES_TABLE) {
+            Some(blk) => blk.body = BlockBody::Raw(body),
+            None => self.rest.push(Block { tag: lines::tag::SCENE_IMAGES_TABLE, version: 3, min_version: 3, extra_header: Vec::new(), body: BlockBody::Raw(body) }),
+        }
+        if let Some(t) = &mut self.text
+            && let Some(pm) = p.pic.pixmap()
+        {
+            t.pictures.insert(p.key, Arc::new(pm));
+        }
+        Some(TextEdit::new(action))
     }
 
     /// FUN_140a277d0 with the tick FUN_14094c420 takes for it: the persisted picture's key and

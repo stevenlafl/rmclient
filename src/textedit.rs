@@ -28,6 +28,14 @@ pub struct Node {
 
 const NONE: Id = Id { author: 0, counter: 0 };
 
+/// U+FFFC, an inline object's character.
+const OBJECT: u16 = 0xfffc;
+
+/// An inline object's item value: the key string, format -1.
+fn object_value(key: &str) -> TextValue {
+    TextValue { text: Str { encoding: 1, bytes: key.as_bytes().to_vec() }, format: Some(u32::MAX), extra: Vec::new() }
+}
+
 impl Node {
     fn last(&self) -> Id {
         Id { author: self.id.author, counter: self.id.counter + self.len - 1 }
@@ -78,6 +86,9 @@ pub struct Editor {
     pub edited: bool,
     /// Where an undo or redo left the cursor (FUN_140a4a2f0), for the view to take.
     pub cursor_hint: Option<usize>,
+    /// The inline pictures loaded for the text's objects, by table key (FUN_140a3de80 gives
+    /// each object its image format at load), so the layout sizes them (images.md 4).
+    pub pictures: std::collections::HashMap<[u8; 16], std::sync::Arc<tiny_skia::Pixmap>>,
 }
 
 /// The page around the root text.
@@ -154,7 +165,7 @@ impl Editor {
                 f.entries.clear();
             }
         }
-        Editor { nodes, formats, buckets, clock, base: Some(base), page: None, remap: Default::default(), edited: false, cursor_hint: None }
+        Editor { nodes, formats, buckets, clock, base: Some(base), page: None, remap: Default::default(), edited: false, cursor_hint: None, pictures: Default::default() }
     }
 
     /// The RootText the writer (FUN_14091ff90) emits: the nodes in list order, the format map
@@ -345,7 +356,7 @@ impl Editor {
         let loads = stats.unwrap_or(0);
         let mut ed = match &rt {
             Some(rt) => Editor::from_root(rt, &uuid, clock),
-            None => Editor { nodes: Vec::new(), formats: Vec::new(), buckets: 8, clock, base: None, page: None, remap: Default::default(), edited: false, cursor_hint: None },
+            None => Editor { nodes: Vec::new(), formats: Vec::new(), buckets: 8, clock, base: None, page: None, remap: Default::default(), edited: false, cursor_hint: None, pictures: Default::default() },
         };
         // Our UUID joins the table at its new index (getOrAdd) when the file lacks it.
         let mut file = file;
@@ -420,7 +431,7 @@ impl Editor {
         let rt = self.to_root();
         let uuids: std::collections::HashMap<u16, [u8; 16]> = self.page.as_ref().map(|p| p.file.authors().map(|a| (a.index, a.uuid)).collect()).unwrap_or_default();
         let layout = self.page.as_ref().map_or(1, |p| crate::text::scene_layout(&p.file));
-        crate::text::Doc::from_root(&rt, &|a| uuids.get(&a).copied().unwrap_or([0; 16])).with_layout(layout)
+        crate::text::Doc::from_root(&rt, &|a| uuids.get(&a).copied().unwrap_or([0; 16])).with_layout(layout).with_pictures(&|k| self.pictures.get(k).cloned())
     }
 }
 
@@ -586,6 +597,9 @@ pub enum Action {
     Format { pos: usize, len: usize, style: CharStyle, add: bool, added: Vec<(Id, i32)>, removed: Vec<(Id, i32)> },
     /// A SceneMacroAction: several actions undone and redone as one.
     Group(Vec<Action>),
+    /// SceneInlineImageInsertAction's text part: the object `key` (its item string) at `pos`
+    /// under `id` (the latest redo's).
+    InlineImage { pos: usize, id: Id, key: String },
 }
 
 /// A removed stretch of one node: its first ID and units (one U+FFFC for an inline object).
@@ -1601,6 +1615,13 @@ impl Editor {
                     self.undo(x);
                 }
             }
+            // FUN_140a4adf0: the object's ID through the remap (FUN_140abc2b0), deleted
+            // (FUN_140ab90e0), the cursor hint there.
+            Action::InlineImage { id, .. } => {
+                *id = self.resolve(*id);
+                self.delete_run(*id, 1);
+                self.cursor_hint = Some(self.pos_of(*id));
+            }
         }
     }
 
@@ -1651,7 +1672,35 @@ impl Editor {
                     self.redo(x);
                 }
             }
+            // FUN_140a46990, later run: tick A, the old ID through the remap re-inserted under
+            // it (FUN_140ab3340) and old -> new recorded (FUN_140abbe70).
+            Action::InlineImage { pos, id, key } => {
+                let old = self.resolve(*id);
+                let new = self.tick();
+                self.reinsert(old, &[OBJECT], -1, Some(object_value(key)), new);
+                self.record(old, 1, new);
+                *id = new;
+                *pos = self.pos_of(new);
+                self.cursor_hint = Some(*pos + 1);
+            }
         }
+    }
+
+    /// SceneInlineImageInsertAction's first redo on the text (FUN_140a46990 -> FUN_140aae5a0):
+    /// tick A, then one format -1 item whose string is `key` (`QUuid::toString(WithBraces)`)
+    /// linked at `pos` where FUN_140aa5cb0 puts it, "Adding inline image". None without a root
+    /// text or past the end.
+    pub fn insert_inline_image(&mut self, pos: usize, key: &str) -> Option<Action> {
+        if !self.has_root() || pos > self.len() {
+            return None;
+        }
+        let (at, off, _) = self.locate(pos);
+        let id = self.tick();
+        let node = Node { id, left: NONE, right: NONE, len: 1, deleted: false, code: -1, units: vec![OBJECT], orig: Some(object_value(key)), tag: 0x0c };
+        self.link(at, off, node);
+        log::debug!("Adding inline image {key} at idx {pos}");
+        self.cursor_hint = Some(pos + 1);
+        Some(Action::InlineImage { pos, id, key: key.to_owned() })
     }
 
     /// FUN_140aba250, a range format's undo and later redo: the markers it added are deleted
@@ -2144,5 +2193,46 @@ mod tests {
         assert!(merge(&mut g, &ed.insert(end, "x", (false, false)).unwrap()));
         ed.undo(&mut g);
         assert_eq!(text(&ed), "");
+    }
+
+    /// SceneInlineImageInsertAction on the text: one tick, one format -1 item holding the key
+    /// string, linked inside the paragraph at the position; its undo deletes it with no tick,
+    /// its redo takes a new tick and re-inserts it after the old ID; the object is one
+    /// character the cursor steps over and a backspace removes.
+    #[test]
+    fn an_inline_picture_inserts_undoes_and_deletes_as_one_object() {
+        let mut ed = fresh();
+        ed.insert(0, "ab", (false, false)).unwrap();
+        let key = "{00112233-4455-6677-8899-aabbccddeeff}";
+        let before = ed.clock;
+        let mut a = ed.insert_inline_image(1, key).unwrap();
+        assert_eq!(ed.clock.counter, before.counter + 1);
+        assert_eq!(text(&ed), "a\u{fffc}b");
+        assert_eq!(ed.cursor_hint, Some(2));
+        let rt = ed.to_root();
+        let items = &rt.text.as_ref().unwrap().items.as_ref().unwrap().items;
+        let obj = items.iter().find(|i| i.value.as_ref().and_then(|v| v.format) == Some(u32::MAX)).expect("the object item");
+        assert_eq!(obj.value.as_ref().unwrap().text.text(), key);
+        assert_eq!(obj.id, Some(Id { author: ed.clock.author, counter: ed.clock.counter }));
+        assert_eq!(ed.doc().image_keys(), [crate::text::inline_key(key)]);
+        round_trips(&ed);
+        // Undo: no tick, the object gone.
+        let c = ed.clock;
+        ed.undo(&mut a);
+        assert_eq!((text(&ed), ed.clock), ("ab".to_string(), c));
+        // Redo: a new ID, back between a and b.
+        ed.redo(&mut a);
+        assert_eq!(text(&ed), "a\u{fffc}b");
+        assert!(matches!(a, Action::InlineImage { pos: 1, id, .. } if id.counter == c.counter + 1));
+        ed.undo(&mut a);
+        assert_eq!(text(&ed), "ab");
+        ed.redo(&mut a);
+        // A backspace after it takes the whole object.
+        let r = ed.remove_char(1, 2, true).unwrap();
+        assert_eq!(text(&ed), "ab");
+        assert_eq!(r.removed_text(), "\u{fffc}");
+        // Out of range or without a root text: nothing.
+        assert!(ed.insert_inline_image(9, key).is_none());
+        assert!(Editor::open_page(None, true, &[7; 16]).unwrap().insert_inline_image(0, key).is_none());
     }
 }
