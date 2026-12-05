@@ -852,6 +852,32 @@ mod tests {
         assert!(!import.join("templates.json").exists());
     }
 
+    /// The example the Templates editor design would write (agent-reports/templates.md): it
+    /// parses at the three paper sizes in both orientations, passes createEntries' checks,
+    /// carries a PNG icon, keeps under loadTemplate's 0xa00000-byte cap, and is already in
+    /// QJsonDocument's indented form.
+    #[test]
+    fn the_editor_example_template_loads_and_parses() {
+        let bytes = include_bytes!("../tests/data/templates/ruled-margin.template");
+        for paper in [(1404.0, 1872.0), (1620.0, 2160.0), (820.27, 1458.26)] {
+            for landscape in [false, true] {
+                crate::template::parse(bytes, crate::template::Spec::new(paper, landscape)).unwrap_or_else(|e| panic!("{paper:?} {landscape}: {e}"));
+            }
+        }
+        let d = scratch("example");
+        let f = d.join("x.template");
+        std::fs::write(&f, bytes).unwrap();
+        let c = load_custom(&f).expect("createEntries accepts it");
+        assert_eq!((c.name.as_str(), c.orientation, c.categories.as_slice()), ("Ruled with margin", 0, &["Lines".to_owned()][..]));
+        assert!(c.supported_screens.is_empty(), "no supportedScreens: listed as supported on every paper size");
+        let v: Value = serde_json::from_slice(bytes).unwrap();
+        use base64::Engine;
+        let icon = base64::engine::general_purpose::STANDARD.decode(v["iconData"].as_str().unwrap()).unwrap();
+        assert!(icon.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(bytes.len() < 0xa0_0000);
+        assert_eq!(qt_indented(&v), bytes.to_vec());
+    }
+
     #[test]
     fn qt_indented_matches_qjsonwriter() {
         let v = serde_json::json!({"b": [], "a": {"x": "q\"\n\u{1}"}, "c": [1, true]});
