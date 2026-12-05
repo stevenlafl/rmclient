@@ -1709,13 +1709,13 @@ impl Syncer {
                     continue;
                 }
                 // Any other error goes to onNetworkJobFailed (FUN_140203920). ErrorCode 11, a
-                // 402 (InactiveEntryEncountered), does not stop the run: case 0xb releases the
-                // entry's lock (releaseEntryLock FUN_140231f20; in BuildServerTree, outside
-                // states 5-8, that only drops the entry from the run, FUN_140231d60) and marks
-                // the node 0x40, and FUN_1402497a0 takes the job off the pending schema set.
-                // The node keeps the index line's hash and gets no children. rmclient rolls the
-                // entry back and marks it INACTIVE in the run below, in either mode, as for a
-                // 402 on any other request (docs/traces/inactive.md 3.7).
+                // 402 (InactiveEntryEncountered), does not stop the run: case 0xb calls
+                // releaseEntryLock (FUN_140231f20), which finds the entry not locked yet (only
+                // the local tree builder's beginEntry locks) and only logs, then marks the node
+                // 0x40, and FUN_1402497a0 takes the job off the pending schema set. The node
+                // keeps the index line's hash, and its files keep only their previous hashes.
+                // rmclient rolls the entry back and marks it INACTIVE in the run below, in
+                // either mode (docs/traces/inactive.md 3.7; UX-FIX in Full, see there).
                 Err(err) if is_inactive_error(&err) => {
                     log::info!("Inactive entry encountered for '{}.docSchema'", e.name);
                     t.order.push(e.name.clone());
@@ -2020,13 +2020,19 @@ impl Syncer {
             let uploads_before = uploads.len();
             let s = server.entries.get(id);
             let p = if server.forced.contains(id) { None } else { prev.entries.get(id) };
-            // Its schema answered 402 in BuildServerTree (server_tree): the entry was dropped
-            // from the run with its lock released and marked 0x40, so nothing of it is resolved
-            // or transferred. The root keeps the server's line, the saved tree the previous
-            // record, marked INACTIVE (cleared at save outside Limited, as for any 402). In
-            // Limited the local tree step rolls it back anyway (isInactive); in Full what the
-            // app's local builder does with the childless node is not traced, and rolling back
-            // is the reading that never removes local files (inferred).
+            // Its schema answered 402 in BuildServerTree (server_tree): the node is marked 0x40
+            // and keeps the index line's hash, with no server hash on any file. The root keeps
+            // the server's line, the saved tree the previous record, marked INACTIVE (cleared at
+            // save outside Limited, as for any 402). In Limited the app's local tree step rolls
+            // it back too (isInactive, FUN_14025d730), so this is the app's behaviour.
+            // UX-FIX(FUN_1402469a0): in Full the app's local builder visits the entry as usual
+            // and each file resolves against an empty server side: unchanged ones are removed
+            // locally (rule 4), changed and new ones uploaded (rule 1, whose blob PUT the cloud
+            // presumably answers 402 again), and an entry left all ForLocalRemove takes the
+            // server's line (FUN_1402ba890), so the next run reuses that record and never
+            // fetches the schema again: a 402 on a schema GET deletes the document's files
+            // here. rmclient rolls back instead, so the files stay and the next run asks for
+            // the schema again, a GET the app sends whenever a line changes.
             if server.inactive_lines.contains_key(id) {
                 log::info!(" - entry {id} answered 402 on its schema, rolled back and marked inactive");
                 roll_back(id, s, Some(inactive_record(p, s)), &mut final_entries, &mut tree_entries, &mut kept_entries);
