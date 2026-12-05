@@ -239,6 +239,11 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Resul
     rt.spawn_blocking(move || forward(ctx_rx, ev_rx, ui_tx));
     rt.spawn_blocking(move || forward(ctx2_rx, auth_rx, auth_ui_tx));
 
+    // LanguageSettings: the stored LanguageCode, else the system language, else en.
+    let translations = rmclient::i18n::app_dirs();
+    let system = rmclient::i18n::system_language(|k| std::env::var(k).ok());
+    rmclient::i18n::start(store::load_settings().language_code.as_deref(), &system, &translations);
+
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("reMarkable")
@@ -256,7 +261,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Resul
             ui::use_windows_wheel(&cc.egui_ctx);
             ctx_tx.send(cc.egui_ctx.clone()).ok();
             ctx2_tx.send(cc.egui_ctx.clone()).ok();
-            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library")).with_sync_kick(ui_kick).with_writable(writable).with_client_id(&client_id).with_open_with(data.clone())))
+            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_library(data.join("library")).with_sync_kick(ui_kick).with_writable(writable).with_client_id(&client_id).with_open_with(data.clone()).with_translations(translations)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;

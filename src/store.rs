@@ -100,6 +100,10 @@ pub struct Settings {
     /// Windows those fonts are simply installed.
     #[serde(rename = "rmclient/WindowsFontsFolder", default, skip_serializing_if = "Option::is_none")]
     pub windows_fonts: Option<String>,
+    /// PlatformHelpers key 5 `LanguageCode`: the UI language LanguageSettings last activated
+    /// (docs/traces/dialogs-shell.md row 3). Unset, startup uses the system locale's language.
+    #[serde(rename = "LanguageCode", default, skip_serializing_if = "Option::is_none")]
+    pub language_code: Option<String>,
     /// The legacy handwriting conversion key, read before `HandwritingConversion/Language` and
     /// removed by the setter (row 4). Read it with `handwriting_conversion_language()`.
     #[serde(rename = "LanguageHWR", default, skip_serializing_if = "Option::is_none")]
@@ -155,6 +159,7 @@ impl Default for Settings {
             auth_automatic_migrate: None,
             show_inactive_warning: None,
             windows_fonts: None,
+            language_code: None,
             language_hwr: None,
             hwc_language: None,
         }

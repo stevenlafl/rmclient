@@ -366,6 +366,8 @@ pub struct App {
     /// sync::writes_allowed for this cloud. Off, the library is read-only: an edit could not
     /// go up, and would only wait to conflict.
     writable: bool,
+    /// The folders LanguageSettings loads translations from (i18n::translation_dirs).
+    translation_dirs: Vec<std::path::PathBuf>,
     /// A toast set where the frame time is not at hand; its timeout starts when drawn.
     toast_pending: bool,
     /// The naming dialog's text field and whether it just opened (select all, focus).
@@ -490,6 +492,7 @@ impl App {
             sync_kick: None,
             clock: 0.0,
             writable: true,
+            translation_dirs: Vec::new(),
             toast_pending: false,
             naming_text: String::new(),
             naming_fresh: false,
@@ -880,6 +883,27 @@ impl App {
     pub fn with_writable(mut self, w: bool) -> Self {
         self.writable = w;
         self
+    }
+
+    /// Where the Language page's choice loads its translation from (main.rs has already
+    /// started LanguageSettings from them).
+    pub fn with_translations(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
+        self.translation_dirs = dirs;
+        self
+    }
+
+    /// `LanguageSettings.languageCode = code` from the Language page (FUN_14046feb0): on a
+    /// change, the translation is active from the next frame and languageCodeChanged's
+    /// handler (PlatformApp lambda FUN_140047c40) saves `LanguageCode`. A code whose
+    /// translation does not load changes and stores nothing.
+    fn set_language(&mut self, code: &str) {
+        if crate::i18n::set_language_code(code, &self.translation_dirs) == crate::i18n::Set::Changed {
+            let mut st = crate::store::load_settings();
+            st.language_code = Some(code.to_owned());
+            if let Err(e) = crate::store::save_settings(&st) {
+                log::warn!("saving settings: {e:#}");
+            }
+        }
     }
 
     /// The client id the authorId derives from: UUIDv5 in the X.500 namespace (setDeviceId
@@ -2709,12 +2733,13 @@ impl App {
 
     fn library_screen(&mut self, ui: &mut egui::Ui, c: &Ctx) {
         let ctx = ui.ctx().clone();
+        let language = crate::i18n::language_code();
         let values = sheets::Values {
             email: &self.email,
             subscribed: false,
             logged_in: self.logged_in,
             client_edit: self.client_edit,
-            language: "English",
+            language: &language,
             hwc_language: &self.hwc_language.clone(),
             paper: self.paper,
             windows_fonts: &self.windows_fonts.clone(),
@@ -2747,6 +2772,9 @@ impl App {
         grid.active &= self.dialog.is_none();
         self.library.excluded = self.entries.iter().filter(|e| self.inactivity.is_excluded(&e.id)).map(|e| e.id.clone()).collect();
         let outs = self.library.ui(ui, &grid, &self.entries, if open { Some(&mut draw) } else { None });
+        if let Some(code) = self.settings.take_language() {
+            self.set_language(code);
+        }
         self.selected_inactive(ui);
         if self.paper != paper_before {
             // The paperSize setter writes "PaperSize" when the value changes.
@@ -2801,7 +2829,6 @@ impl App {
                 sheets::Out::WhatsNew => self.dialog = Some(Dialog::WhatsNew),
                 sheets::Out::RestartTutorial => log::info!("onboarding: not built yet"),
                 sheets::Out::DiscoverDevice => self.recovery.discover(ui.ctx()),
-                sheets::Out::Todo(what) => log::info!("{what}: not built yet"),
                 sheets::Out::CheckSync => self.start_check(),
                 sheets::Out::SetHwcLanguage(code) => {
                     // The setter writes on every click (docs/traces/dialogs-shell.md row 4).
@@ -4486,6 +4513,54 @@ mod tests {
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let (_, rx) = std::sync::mpsc::channel();
         assert_eq!(App::new(tx, rx, SharedFb::default(), true).hwc_language, "fr_FR");
+    }
+
+    /// LanguagePicker: the four codes in the app's order; a click checks the language, the
+    /// page hides 300 ms later and only then applies it, which stores `LanguageCode` and
+    /// retranslates at once. A language whose translation does not load changes nothing.
+    #[test]
+    fn the_language_page_switches_and_stores_the_language() {
+        use crate::i18n::tests::{qm, translations};
+        let (_t, dirs) = translations(&[
+            ("en", qm(&[])),
+            ("de", qm(&[("GeneralSettings", "Language", "", &[Some("Sprache")]), ("LanguagePicker", "Language", "", &[Some("Sprache")])])),
+        ]);
+        crate::i18n::start(None, "C", &dirs);
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_translations(dirs);
+        app.settings.show();
+        let general = settings_frame(&mut app, &ctx, 1.0, vec![]);
+        let row = general.iter().position(|t| t.0 == "Language").unwrap_or_else(|| panic!("{general:?}"));
+        assert_eq!(general[row + 1].0, "English", "the row's status is the display name");
+        app.settings.stack.push(sheets::Page::Language);
+        let page = settings_frame(&mut app, &ctx, 1.1, vec![]);
+        let names: Vec<&str> = page.iter().map(|t| t.0.as_str()).filter(|t| ["English", "Deutsch", "Fran\u{e7}ais", "Espa\u{f1}ol"].contains(t)).collect();
+        assert_eq!(names, ["English", "Deutsch", "Fran\u{e7}ais", "Espa\u{f1}ol"]);
+        // No reMarkable_fr.qm: nothing changes, nothing is stored.
+        click_setting(&mut app, &ctx, 2.0, "Fran\u{e7}ais");
+        settings_frame(&mut app, &ctx, 2.4, vec![]);
+        assert_eq!(app.settings.stack, vec![sheets::Page::General]);
+        settings_frame(&mut app, &ctx, 2.5, vec![]);
+        assert_eq!((crate::i18n::language_code().as_str(), crate::store::load_settings().language_code), ("en", None));
+        app.settings.stack.push(sheets::Page::Language);
+        click_setting(&mut app, &ctx, 3.0, "Deutsch");
+        assert_eq!(crate::i18n::language_code(), "en", "pending until the page closes");
+        settings_frame(&mut app, &ctx, 3.2, vec![]);
+        assert_eq!(app.settings.stack.len(), 2, "still up before 300 ms");
+        settings_frame(&mut app, &ctx, 3.35, vec![]);
+        let general = settings_frame(&mut app, &ctx, 3.4, vec![]);
+        assert_eq!(crate::i18n::language_code(), "de");
+        assert_eq!(crate::store::load_settings().language_code.as_deref(), Some("de"));
+        let row = general.iter().position(|t| t.0 == "Sprache").unwrap_or_else(|| panic!("retranslated: {general:?}"));
+        assert_eq!(general[row + 1].0, "Deutsch");
+        // Back before the timer applies it too (onClosed).
+        app.settings.stack.push(sheets::Page::Language);
+        click_setting(&mut app, &ctx, 4.0, "English");
+        app.settings.hide();
+        settings_frame(&mut app, &ctx, 4.05, vec![]);
+        assert_eq!(crate::store::load_settings().language_code.as_deref(), Some("en"));
     }
 
     /// RecoveryPopup ignores Escape, so the Recovery page under it must stay.

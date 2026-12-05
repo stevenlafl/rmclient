@@ -5,6 +5,7 @@ pub mod engine;
 pub mod epub;
 pub mod inactive;
 pub mod hwc;
+pub mod i18n;
 pub mod images;
 pub mod ink;
 pub mod library;
