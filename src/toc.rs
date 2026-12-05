@@ -27,7 +27,8 @@ pub struct Chapter {
 /// `<id>.pdf` beside it (the renderer is chosen by that file, FUN_140560130), pdf::chapters; an
 /// EPUB's own renderer, `epub_index_chapters` of its `.epubindex` (EPubRenderer::chapters
 /// FUN_14058e2e0 copies the layout context's TOC list, toc.md 3.1); a notebook's
-/// DummyDocumentRenderer, an empty list (FUN_1405335a0 copies a list nothing fills, inferred). For "pdf" and "epub" only (FUN_140563770), the pages are remapped.
+/// NotebookBackgroundRenderer, an empty list (FUN_1405335f0). For "pdf" and "epub" only
+/// (FUN_140563770), the pages are remapped.
 /// `epub_page` is the EPUB renderer's page size, which the index must match.
 pub fn load(dir: &Path, id: &str, password: Option<&str>, epub_page: (f64, f64)) -> Vec<Chapter> {
     let content = std::fs::read(dir.join(format!("{id}.content"))).unwrap_or_default();
