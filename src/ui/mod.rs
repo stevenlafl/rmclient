@@ -5358,7 +5358,9 @@ mod tests {
         let out = frame(&mut app, vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "ni".into(), active_range_chars: None })]);
         assert_eq!(text(&app), "Hellox yz");
         assert_eq!(app.document.as_ref().unwrap().text.preedit.as_deref(), Some("ni"));
-        assert!(out.ime.is_some());
+        // The cursor's place needs the text layout, so the app's fonts (absent on CI).
+        assert_eq!(out.ime.is_some(), app.document.as_ref().unwrap().text.ime_cursor().is_some());
+        assert!(out.ime.is_some() || crate::text::resources_dir().is_none(), "the fonts are here but no IME rect");
         frame(&mut app, vec![egui::Event::Ime(egui::ImeEvent::Commit("\u{4f60}\u{597d}".into()))]);
         assert_eq!(text(&app), "Hellox yz\u{4f60}\u{597d}");
         frame(&mut app, vec![key(egui::Key::Z, ctrl)]);
