@@ -25,9 +25,9 @@ pub struct Chapter {
 /// ensureDocumentRendererAvailable come first (docload::ensure), and a failure gives an empty
 /// list. Then the worker's renderer's chapters(): a PdfRenderer for a PDF, and for an EPUB with
 /// `<id>.pdf` beside it (the renderer is chosen by that file, FUN_140560130), pdf::chapters; an
-/// EPUB's own renderer, `epub_index_chapters` of its `.epubindex` (inferred: its chapters() body
-/// was not read); a notebook's DummyDocumentRenderer, an empty list (FUN_1405335a0 copies a list
-/// nothing fills, inferred). For "pdf" and "epub" only (FUN_140563770), the pages are remapped.
+/// EPUB's own renderer, `epub_index_chapters` of its `.epubindex` (EPubRenderer::chapters
+/// FUN_14058e2e0 copies the layout context's TOC list, toc.md 3.1); a notebook's
+/// DummyDocumentRenderer, an empty list (FUN_1405335a0 copies a list nothing fills, inferred). For "pdf" and "epub" only (FUN_140563770), the pages are remapped.
 /// `epub_page` is the EPUB renderer's page size, which the index must match.
 pub fn load(dir: &Path, id: &str, password: Option<&str>, epub_page: (f64, f64)) -> Vec<Chapter> {
     let content = std::fs::read(dir.join(format!("{id}.content"))).unwrap_or_default();
@@ -65,16 +65,20 @@ pub fn epub_index_chapters(b: &[u8], page_size: (f64, f64)) -> Vec<Chapter> {
 }
 
 /// The page remap in doLoadTableOfContents (_global.c:932259-932275), observed: each chapter's
-/// page is looked up in an int-to-int map from the document (FUN_140543090) and replaced when
-/// found with a value >= 0, else kept. Inferred, the map was not traced: it takes a source page
-/// (`redir`) to its index among the live pages, so a page moved, or shifted by an inserted
-/// page, is followed, and a deleted source page keeps its raw number. `pages` is
+/// page is looked up in an int-to-int map and replaced when found with a value >= 0, else kept.
+/// The map is the worker's PageMap index (DocumentWorker second vtable 0x140c9d910 slot +0x20,
+/// FUN_14056a540): for each page i of the worker's PageMap list (+0x168, the live pages) it sets
+/// map[redir of page i] = i (FUN_140876260 reads PageData +0x58), so a later page with the same
+/// `redir` overwrites an earlier one, and a page without `redir` keys -1 (the PageData
+/// constructor's value, formats.md row 7). So a chapter on page -1 (no destination) lands on the
+/// last page without a PDF page behind it, when the document has one. `pages` is
 /// content::pages.
 pub fn remap(mut chapters: Vec<Chapter>, pages: &[(String, Option<i64>)]) -> Vec<Chapter> {
     let mut map = std::collections::HashMap::new();
     for (i, (_, redir)) in pages.iter().enumerate() {
-        if let Some(r) = redir.and_then(|r| i32::try_from(r).ok()) {
-            map.entry(r).or_insert(i as i32);
+        // toInt keeps a redir in int range (formats.md row 7); a missing one is -1.
+        if let Ok(r) = i32::try_from(redir.unwrap_or(-1)) {
+            map.insert(r, i as i32);
         }
     }
     for c in &mut chapters {
@@ -96,7 +100,20 @@ mod tests {
         // An inserted page first, then source pages 1 and 0 swapped; source 2 deleted.
         let pages = [("n".to_owned(), None), ("b".to_owned(), Some(1)), ("a".to_owned(), Some(0))];
         let got: Vec<i32> = remap(vec![ch(0), ch(1), ch(2), ch(-1)], &pages).iter().map(|c| c.page).collect();
-        assert_eq!(got, [2, 1, 2, -1]);
+        // Page -1 lands on the note page (its redir is -1); source 2 keeps its raw number.
+        assert_eq!(got, [2, 1, 2, 0]);
+    }
+
+    #[test]
+    fn the_last_page_with_a_redir_wins() {
+        let ch = |page| Chapter { title: String::new(), href: String::new(), page, level: 0 };
+        // FUN_14056a540 overwrites the value for a repeated key: a copied PDF page (page-edits.md
+        // doCopyPages keeps redir) and two note pages.
+        let pages = [("a".to_owned(), Some(0)), ("n1".to_owned(), None), ("c".to_owned(), Some(0)), ("n2".to_owned(), None), ("b".to_owned(), Some(1))];
+        let got: Vec<i32> = remap(vec![ch(0), ch(-1), ch(1), ch(5)], &pages).iter().map(|c| c.page).collect();
+        assert_eq!(got, [2, 3, 4, 5]);
+        // With no note page, -1 is kept.
+        assert_eq!(remap(vec![ch(-1)], &pages[..1])[0].page, -1);
     }
 
     #[test]
