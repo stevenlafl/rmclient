@@ -2226,7 +2226,6 @@ impl App {
                     self.hide_document(ui.ctx());
                     return;
                 }
-                document::Out::NotBuilt(what) => log::info!("document view: {what} is not built yet"),
                 document::Out::OpenUrl(u) => {
                     self.open_url(&u);
                     return self.hwc_bar_ui(ui, now);
@@ -4482,10 +4481,11 @@ mod tests {
             frame(&mut app, events);
         }
         assert!(app.document.as_ref().unwrap().text.active, "a press on the page");
-        // The header's T (seventh from the right: Search, Add page, Page overview, Layers,
-        // Convert, Selection, Text) toggles it off. Walk down its column as the "+" test does.
+        // The header's Text button (seventh from the right: Search, Add page, Page overview,
+        // Layers, Convert, Selection, Text; 72 wide after 8 px of padding) toggles it off.
+        // Walk down its column as the Add page test does.
         for y in (2..120).step_by(4) {
-            for events in click(Pos2::new(1270.0 - 8.0 - 6.0 * 44.0 - 20.0, y as f32)) {
+            for events in click(Pos2::new(1270.0 - 8.0 - 6.0 * 72.0 - 36.0, y as f32)) {
                 frame(&mut app, events);
             }
             if !app.document.as_ref().unwrap().text.active {
@@ -4496,8 +4496,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The document view's Add page (DocumentViewport.qml:609-624, the "+" button and Ctrl+N
-    /// through createNewAction): a Blank page after the current one with no paper size, the view
+    /// The document view's Add page (DocumentViewport.qml:609-624, the header's page_add
+    /// button and Ctrl+N through createNewAction): a Blank page after the current one with no paper size, the view
     /// on it, its scene held for the store set; the add's own store requests one upload, the
     /// store timer writes the `.rm`, and shutdown stores a page still held. Without clientEdit
     /// nothing happens, and the library's naming dialog never opens.
@@ -4601,7 +4601,7 @@ mod tests {
         };
         frame(&mut app, vec![]);
         for y in (2..120).step_by(4) {
-            for events in click(Pos2::new(1270.0 - 8.0 - 44.0 - 20.0, y as f32)) {
+            for events in click(Pos2::new(1270.0 - 8.0 - 72.0 - 36.0, y as f32)) {
                 frame(&mut app, events);
             }
             if app.document.as_ref().unwrap().doc.pages.len() > 5 {
