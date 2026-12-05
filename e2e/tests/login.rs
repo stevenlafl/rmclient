@@ -239,14 +239,19 @@ const DEVICE_DELETE: &str = "/token/json/3/device/delete";
 async fn a_user_new_reply_after_logout_is_dropped() {
     let base = bench().await;
     let mut s = start(&base, fresh("login-late"));
-    hold_user_new(&base, 1500, true).await;
+    // The hold is long and the bound loose so a loaded box (the logout's own device/delete
+    // round trip took over 1 s there) cannot fail the test; it only shows the logout did not
+    // wait for the held reply.
+    hold_user_new(&base, 5000, true).await;
     s.req.send(Request::Login(otc(&base).await)).unwrap();
     assert!(matches!(s.next().await, Event::LoginFinished { result: LoginResult::Ok, .. }));
     s.req.send(Request::Logout).unwrap();
     let t0 = std::time::Instant::now();
     assert_eq!(s.next().await, Event::LoggedOut);
-    assert!(t0.elapsed() < Duration::from_millis(1000), "the logout waited for user/new");
-    assert!(tokio::time::timeout(Duration::from_millis(2000), s.events.recv()).await.is_err(), "the late reply reached the UI");
+    assert!(t0.elapsed() < Duration::from_millis(4000), "the logout waited for user/new");
+    // Past the hold, so the late reply has landed and been dropped.
+    let rest = Duration::from_millis(6000).saturating_sub(t0.elapsed());
+    assert!(tokio::time::timeout(rest, s.events.recv()).await.is_err(), "the late reply reached the UI");
     let p = store::load(&Cloud::Bench(base.clone())).unwrap();
     assert!(p.device_token.is_none() && p.user_token.is_none(), "the late token was stored");
     assert!(s.switches.lock().unwrap().is_empty(), "no engine start");
