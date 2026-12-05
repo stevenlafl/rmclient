@@ -1212,11 +1212,428 @@ impl Editor {
 /// fragment of plain text (format code 0) with every "\n" removed (handwriting.md 6).
 pub type ClipParagraph = (ParagraphStyle, String);
 
+/// A fragment's format code (FUN_140a3d730): bold, italic, link.
+pub const CODE_BOLD: u32 = 1;
+pub const CODE_ITALIC: u32 = 2;
+pub const CODE_LINK: u32 = 4;
+
+/// One SceneClipboardText paragraph (+0x30, 0x30 bytes): its style and its text fragments,
+/// each with a format code. SEAM(feat/inlineimg): the app's fragments also have an image
+/// variant (tag 1 at +0x50, a QTextImageFormat); rmclient has no inline images here yet, so
+/// the parser skips `<img>` and the paste has no image branch (FUN_14094a070).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipPara {
+    pub style: ParagraphStyle,
+    pub frags: Vec<(String, u32)>,
+}
+
+/// SceneClipboardText as the text clipboard carries it: +0x00 the plain text, +0x18 the page
+/// it was copied from, +0x30 the paragraphs. The links (+0x48), anchored items (+0x60), glyphs
+/// (+0x78) and image (+0x90) are not built.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipText {
+    pub text: String,
+    pub page: String,
+    pub paras: Vec<ClipPara>,
+}
+
+impl ClipText {
+    /// FUN_140443290 (shouldPasteClipboardContentInTextMode): plain text or paragraphs.
+    pub fn has_text(&self) -> bool {
+        !self.text.is_empty() || !self.paras.is_empty()
+    }
+}
+
+impl Editor {
+    /// extractClipboardContent (FUN_140931780) over [a, b): the plain text (QTextCursor's
+    /// selectedText with U+2029 back to "\n", U+2028 kept), and per paragraph the range touches
+    /// its style and its runs of one format (FUN_140a3b5a0 with FUN_140a3a430: same-code
+    /// neighbours merged). A range ending right after a "\n" keeps the empty paragraph after it.
+    pub fn clip_text(&self, a: usize, b: usize) -> ClipText {
+        let units = self.units();
+        let (a, b) = (a.min(units.len()), b.min(units.len()));
+        let mut out = ClipText { text: String::from_utf16_lossy(&units[a..b]), ..ClipText::default() };
+        if a >= b {
+            return out;
+        }
+        let d = self.doc();
+        let nl = u16::from(b'\n');
+        let mut start = a;
+        loop {
+            let end = units[start..b].iter().position(|&u| u == nl).map_or(b, |k| start + k);
+            let style = self.paragraph_style_at(start);
+            let mut frags: Vec<(String, u32)> = Vec::new();
+            let mut i = start;
+            while i < end {
+                let (bold, italic) = d.fmt(i).unwrap_or((false, false));
+                let code = if bold { CODE_BOLD } else { 0 } | if italic { CODE_ITALIC } else { 0 };
+                let mut j = i + 1;
+                while j < end && d.fmt(j).unwrap_or((false, false)) == (bold, italic) {
+                    j += 1;
+                }
+                let t = String::from_utf16_lossy(&units[i..j]);
+                match frags.last_mut() {
+                    Some((s, c)) if *c == code => s.push_str(&t),
+                    _ => frags.push((t, code)),
+                }
+                i = j;
+            }
+            out.paras.push(ClipPara { style, frags });
+            if end >= b {
+                break;
+            }
+            start = end + 1;
+        }
+        out
+    }
+}
+
+/// The current format while reading HTML: font weight, italic, font size, inside a link.
+#[derive(Clone, Copy)]
+struct HtmlFmt {
+    weight: i32,
+    italic: bool,
+    size: Option<f64>,
+    link: bool,
+}
+
+struct HtmlBlock {
+    /// (numbered, nesting depth) for a list item.
+    list: Option<(bool, u32)>,
+    heading: u32,
+    runs: Vec<(String, HtmlFmt)>,
+}
+
+impl HtmlBlock {
+    fn is_empty(&self) -> bool {
+        self.runs.iter().all(|r| r.0.is_empty())
+    }
+    fn ends_open(&self) -> bool {
+        self.runs.iter().rev().find(|r| !r.0.is_empty()).is_none_or(|r| r.0.ends_with([' ', '\u{2028}']))
+    }
+}
+
+fn html_style(style: &str, f: &mut HtmlFmt) {
+    for decl in style.split(';') {
+        let Some((k, v)) = decl.split_once(':') else { continue };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().trim_matches(['"', '\'']).to_ascii_lowercase());
+        match k.as_str() {
+            "font-weight" => {
+                f.weight = match v.as_str() {
+                    "bold" | "bolder" => 700,
+                    "normal" => 400,
+                    "lighter" => 300,
+                    n => n.parse().unwrap_or(f.weight),
+                }
+            }
+            "font-style" => f.italic = v == "italic" || v == "oblique",
+            "font-size" => {
+                let n = v.trim_end_matches("pt").trim_end_matches("px");
+                if (v.ends_with("pt") || v.ends_with("px")) && let Ok(x) = n.trim().parse::<f64>() {
+                    f.size = Some(x);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn html_attr(attrs: &str, name: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(k) = lower[from..].find(name) {
+        let at = from + k;
+        from = at + name.len();
+        if at > 0 && !lower.as_bytes()[at - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let rest = attrs[from..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else { continue };
+        let rest = rest.trim_start();
+        return Some(match rest.chars().next() {
+            Some(q @ ('"' | '\'')) => rest[1..].split(q).next().unwrap_or("").to_string(),
+            _ => rest.split(|c: char| c.is_whitespace() || c == '>').next().unwrap_or("").to_string(),
+        });
+    }
+    None
+}
+
+fn html_entities(t: &str) -> String {
+    let mut o = String::with_capacity(t.len());
+    let mut rest = t;
+    while let Some(k) = rest.find('&') {
+        o.push_str(&rest[..k]);
+        rest = &rest[k..];
+        let end = rest.find(';').filter(|&e| e <= 10);
+        let ch = end.and_then(|e| match &rest[1..e] {
+            "nbsp" => Some('\u{a0}'),
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            n if n.starts_with("#x") || n.starts_with("#X") => u32::from_str_radix(&n[2..], 16).ok().and_then(char::from_u32),
+            n if n.starts_with('#') => n[1..].parse().ok().and_then(char::from_u32),
+            _ => None,
+        });
+        match (ch, end) {
+            (Some(c), Some(e)) => {
+                o.push(c);
+                rest = &rest[e + 1..];
+            }
+            _ => {
+                o.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    o.push_str(rest);
+    o
+}
+
+/// parseHtml (FUN_140a14270): text/html to clipboard paragraphs. The app hands the HTML to
+/// QTextDocument::setHtml and reads the blocks back (FUN_140a3b5a0) with the block style of
+/// FUN_140a14ef0: a list item is a numbered list for a decimal, alpha or roman list
+/// (ListStyle -4..-8, `<ol>`) else a bullet, its indent the list's indent minus one up to 2;
+/// other blocks take their heading level (h1 Title, h2 Subheading, h3 Subheading 2), else
+/// FUN_140a11960's font size test (18-20 Subheading 2, 21-24 Subheading, 25 and up Title),
+/// else Paragraph. Checkboxes are never recognised. A fragment is bold at the paragraph's bold
+/// weight (800 in Subheading 2, else 700), italic, or a link (an underlined anchor with an
+/// href). Blocks holding only line separators are dropped; text with no characters gives no
+/// paragraphs.
+///
+/// APPROX: Qt's HTML reader is not ported. This reads p, div, h1-h6, li inside ul/ol, br
+/// (U+2028), b, strong, i, em, a href, th and the font-weight, font-style and font-size
+/// properties of a style attribute; collapses white space as Qt does for normal text; skips
+/// head, style, script and title; and treats any other tag as transparent. Qt's default sheet
+/// details (pre, tables, blockquote margins) and the px to pt rewrite of a `<style>` block
+/// (FUN_140a14ba0) are not modelled. SEAM(feat/inlineimg): `<img>` is skipped.
+pub fn parse_clip_html(html: &str) -> Vec<ClipPara> {
+    let base = HtmlFmt { weight: 400, italic: false, size: None, link: false };
+    let mut blocks: Vec<HtmlBlock> = Vec::new();
+    let mut open = false;
+    let mut fmts: Vec<(String, HtmlFmt)> = Vec::new();
+    let mut lists: Vec<bool> = Vec::new();
+    let mut skip: Option<String> = None;
+    let mut rest = html;
+    let new_block = |blocks: &mut Vec<HtmlBlock>, list: Option<(bool, u32)>, heading: u32| {
+        blocks.push(HtmlBlock { list, heading, runs: Vec::new() });
+    };
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("<!--") {
+            rest = r.find("-->").map_or("", |k| &r[k + 3..]);
+            continue;
+        }
+        if rest.starts_with('<') && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!') {
+            // A tag, to its '>' outside quotes.
+            let mut q: Option<char> = None;
+            let mut end = rest.len();
+            for (k, c) in rest.char_indices().skip(1) {
+                match (q, c) {
+                    (Some(x), c) if c == x => q = None,
+                    (None, '"' | '\'') => q = Some(c),
+                    (None, '>') => {
+                        end = k;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let inner = &rest[1..end];
+            rest = if end < rest.len() { &rest[end + 1..] } else { "" };
+            let closing = inner.starts_with('/');
+            let inner = inner.trim_start_matches('/').trim_end_matches('/');
+            let name_end = inner.find(|c: char| c.is_whitespace()).unwrap_or(inner.len());
+            let name = inner[..name_end].to_ascii_lowercase();
+            let attrs = &inner[name_end..];
+            if let Some(s) = &skip {
+                if closing && name == *s {
+                    skip = None;
+                }
+                continue;
+            }
+            let cur = fmts.last().map_or(base, |f| f.1);
+            let heading = match name.as_str() {
+                "h1" => 1,
+                "h2" => 2,
+                "h3" => 3,
+                "h4" => 4,
+                "h5" => 5,
+                "h6" => 6,
+                _ => 0,
+            };
+            let block = heading > 0 || matches!(name.as_str(), "p" | "div" | "li" | "blockquote" | "pre" | "dt" | "dd" | "tr");
+            if closing {
+                if let Some(k) = fmts.iter().rposition(|f| f.0 == name) {
+                    fmts.truncate(k);
+                }
+                if block {
+                    open = false;
+                }
+                if matches!(name.as_str(), "ul" | "ol") {
+                    lists.pop();
+                    open = false;
+                }
+                continue;
+            }
+            match name.as_str() {
+                "head" | "style" | "script" | "title" => {
+                    skip = Some(name);
+                    continue;
+                }
+                "br" => {
+                    if !open {
+                        new_block(&mut blocks, None, 0);
+                        open = true;
+                    }
+                    if let Some(b) = blocks.last_mut() {
+                        b.runs.push(("\u{2028}".into(), cur));
+                    }
+                    continue;
+                }
+                "ul" | "ol" => {
+                    lists.push(name == "ol");
+                    open = false;
+                    continue;
+                }
+                // SEAM(feat/inlineimg): an image fragment.
+                "img" | "meta" | "hr" | "input" | "link" => continue,
+                _ => {}
+            }
+            let mut f = cur;
+            match name.as_str() {
+                "b" | "strong" | "th" => f.weight = 700,
+                "i" | "em" | "cite" | "var" | "dfn" => f.italic = true,
+                "a" => f.link = html_attr(attrs, "href").is_some_and(|h| !h.is_empty()),
+                _ => {}
+            }
+            if heading > 0 {
+                // Qt's headings are bold.
+                f.weight = 700;
+            }
+            if let Some(st) = html_attr(attrs, "style") {
+                html_style(&st, &mut f);
+            }
+            fmts.push((name.clone(), f));
+            if block {
+                // A block inside a list item that has no text yet stays that item.
+                let reuse = name != "li" && open && blocks.last().is_some_and(|b| b.list.is_some() && b.is_empty());
+                if !reuse {
+                    let list = (name == "li").then(|| (lists.last().copied().unwrap_or(false), lists.len().max(1) as u32));
+                    new_block(&mut blocks, list, heading);
+                    open = true;
+                } else if let Some(b) = blocks.last_mut() {
+                    b.heading = heading;
+                }
+            }
+            continue;
+        }
+        let k = rest[1..].find('<').map_or(rest.len(), |k| k + 1);
+        let raw = &rest[..k];
+        rest = &rest[k..];
+        if skip.is_some() {
+            continue;
+        }
+        let mut t = String::new();
+        let mut ws = false;
+        for c in raw.chars() {
+            if matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}') {
+                ws = true;
+            } else {
+                if ws {
+                    t.push(' ');
+                    ws = false;
+                }
+                t.push(c);
+            }
+        }
+        if ws {
+            t.push(' ');
+        }
+        let t = html_entities(&t);
+        if !open {
+            if t.trim_matches(' ').is_empty() {
+                continue;
+            }
+            new_block(&mut blocks, None, 0);
+            open = true;
+        }
+        let cur = fmts.last().map_or(base, |f| f.1);
+        let Some(b) = blocks.last_mut() else { continue };
+        let t = if b.ends_open() { t.trim_start_matches(' ').to_string() } else { t };
+        if !t.is_empty() {
+            b.runs.push((t, cur));
+        }
+    }
+    // Qt drops the space at a block's end.
+    for b in &mut blocks {
+        while let Some(r) = b.runs.iter_mut().rev().find(|r| !r.0.is_empty()) {
+            if r.0.ends_with(' ') {
+                r.0.pop();
+            } else {
+                break;
+            }
+        }
+    }
+    // toRawText empty: one empty block (more blocks hold U+2029 separators).
+    if blocks.len() <= 1 && blocks.iter().all(HtmlBlock::is_empty) {
+        return Vec::new();
+    }
+    blocks
+        .into_iter()
+        .filter(|b| !(b.runs.iter().any(|r| !r.0.is_empty()) && b.runs.iter().all(|r| r.0.chars().all(|c| c == '\u{2028}'))))
+        .map(|b| {
+            let style = match b.list {
+                Some((numbered, depth)) => ParagraphStyle { kind: 3, props: (depth - 1).min(2) | if numbered { 2 << 4 } else { 0 } },
+                None => {
+                    let level = if b.heading >= 1 {
+                        b.heading
+                    } else {
+                        match b.runs.iter().find(|r| !r.0.is_empty()).and_then(|r| r.1.size) {
+                            Some(s) if s >= 25.0 => 1,
+                            Some(s) if s >= 21.0 => 2,
+                            Some(s) if s >= 18.0 => 3,
+                            _ => 0,
+                        }
+                    };
+                    match level {
+                        1 => ParagraphStyle::TITLE,
+                        2 => ParagraphStyle::SUBHEADING,
+                        3 => ParagraphStyle::SUBHEADING2,
+                        _ => ParagraphStyle::PARAGRAPH,
+                    }
+                }
+            };
+            let bold_at = if style == ParagraphStyle::SUBHEADING2 { 800 } else { 700 };
+            let mut frags: Vec<(String, u32)> = Vec::new();
+            for (t, f) in b.runs {
+                if t.is_empty() {
+                    continue;
+                }
+                let code = if f.weight >= bold_at { CODE_BOLD } else { 0 } | if f.italic { CODE_ITALIC } else { 0 } | if f.link { CODE_LINK } else { 0 };
+                match frags.last_mut() {
+                    Some((s, c)) if *c == code => s.push_str(&t),
+                    _ => frags.push((t, code)),
+                }
+            }
+            ClipPara { style, frags }
+        })
+        .collect()
+}
+
 /// FUN_140a15d30 with FUN_140a133f0: the text/html form of clipboard paragraphs of plain text
-/// (docs/traces/handwriting-selection.md 2.2-2.3). The text goes in unescaped, as the app
-/// writes it. Inferred: "NumberedListIndented then NumberedList" (FUN_1408b6340's types 10 and
-/// 9) read as a numbered style with an indent followed by one without.
+/// (docs/traces/handwriting-selection.md 2.2-2.3), each one fragment with code 0.
 pub fn clipboard_html(paras: &[ClipParagraph]) -> String {
+    let paras: Vec<ClipPara> = paras.iter().map(|(style, t)| ClipPara { style: *style, frags: vec![(t.clone(), 0)] }).collect();
+    clip_html(&paras)
+}
+
+/// FUN_140a15d30 with FUN_140a133f0 and the run writer FUN_140a11b90: the text/html form of
+/// clipboard paragraphs (docs/traces/handwriting-selection.md 2.2-2.3). The text goes in
+/// unescaped, as the app writes it. Inferred: "NumberedListIndented then NumberedList"
+/// (FUN_1408b6340's types 10 and 9) read as a numbered style with an indent followed by one
+/// without. No `<a href>` is written: rmclient's root text keeps no link annotations (+0x48).
+pub fn clip_html(paras: &[ClipPara]) -> String {
     let mut o = String::from("<html><meta charset=\"utf-8\" />");
     let mut depth = 0u32;
     let mut no_li: Vec<u32> = Vec::new();
@@ -1234,13 +1651,39 @@ pub fn clipboard_html(paras: &[ClipParagraph]) -> String {
             *depth -= 1;
         }
     }
-    let runs = |o: &mut String, t: &str| {
-        o.push_str(&t.replace('\u{2028}', "<br/>"));
-        if t.chars().all(|c| c == '\u{2028}') {
+    // FUN_140a161d0 with FUN_140a11b90 per fragment: a run with bold or italic in a span
+    // (font-weight the paragraph's bold weight, then font-style), closed before the next run
+    // and after the last (inferred: at the paragraph's end); an empty block gets "<br/>".
+    let runs = |o: &mut String, p: &ClipPara| {
+        let weight = if p.style == ParagraphStyle::SUBHEADING2 { 800 } else { 700 };
+        let mut span = false;
+        for (t, code) in &p.frags {
+            if span {
+                o.push_str("</span>");
+                span = false;
+            }
+            if code & (CODE_BOLD | CODE_ITALIC) != 0 {
+                o.push_str("<span style=\"");
+                if code & CODE_BOLD != 0 {
+                    o.push_str(&format!(" font-weight:{weight};"));
+                }
+                if code & CODE_ITALIC != 0 {
+                    o.push_str(" font-style:italic;");
+                }
+                o.push_str("\">");
+                span = true;
+            }
+            o.push_str(&t.replace('\u{2028}', "<br/>"));
+        }
+        if span {
+            o.push_str("</span>");
+        }
+        if p.frags.is_empty() || (p.frags.len() == 1 && p.frags[0].0.chars().all(|c| c == '\u{2028}')) {
             o.push_str("<br/>");
         }
     };
-    for (st, text) in paras {
+    for p in paras {
+        let st = &p.style;
         let (bullet, checkbox, numbered) = (st.is_list() && st.list_kind() == 0, st.is_list() && st.list_kind() == 1, st.is_list() && st.list_kind() == 2);
         if !bullet && !numbered {
             close_lists(&mut o, &mut depth, &mut no_li, &tag);
@@ -1252,7 +1695,7 @@ pub fn clipboard_html(paras: &[ClipParagraph]) -> String {
                     o.push_str("<s>");
                 }
                 o.push_str("&nbsp;");
-                runs(&mut o, text);
+                runs(&mut o, p);
                 if checked {
                     o.push_str("</s>");
                 }
@@ -1271,7 +1714,7 @@ pub fn clipboard_html(paras: &[ClipParagraph]) -> String {
                 let w = if *st == ParagraphStyle::TITLE { 300 } else if *st == ParagraphStyle::SUBHEADING2 { 500 } else { 400 };
                 o.push_str(&format!("<{t} style=\" font-weight:{w};\">"));
             }
-            runs(&mut o, text);
+            runs(&mut o, p);
             o.push_str(&format!("</{t}>"));
             continue;
         }
@@ -1319,7 +1762,7 @@ pub fn clipboard_html(paras: &[ClipParagraph]) -> String {
             }
             o.push_str("<li>");
         }
-        runs(&mut o, text);
+        runs(&mut o, p);
     }
     close_lists(&mut o, &mut depth, &mut no_li, &tag);
     o.push_str("</html>");
@@ -1328,45 +1771,75 @@ pub fn clipboard_html(paras: &[ClipParagraph]) -> String {
 
 impl Editor {
     /// pasteClipboardContent(KeepStyle, MergeWithPreviousAction) of plain paragraphs at `pos`
-    /// (FUN_1409502d0, handwriting.md 6): `over` "\n"s first (the overscroll); a leading "\n"
-    /// when the first paragraph's style differs and `pos` is inside a paragraph; per paragraph
-    /// "\n" before all but the first, then its style where it differs (FUN_14092ffa0(.., 0, 1)),
-    /// then its text with has-format 1 and code 0. Returns the actions, in order, and the
-    /// cursor after. Inferred: each piece is its own action as on the page path, folded by the
-    /// caller into the one merged undo step.
+    /// (FUN_1409502d0, handwriting.md 6): `over` "\n"s first (the overscroll), then
+    /// paste_clip with each paragraph one fragment of code 0, every "\n" removed. Returns the
+    /// actions, in order, and the cursor after. Inferred: each piece is its own action as on
+    /// the page path, folded by the caller into the one merged undo step.
     pub fn paste(&mut self, pos: usize, over: usize, paras: &[ClipParagraph]) -> (Vec<Action>, usize) {
         let mut acts = Vec::new();
         let mut at = pos.min(self.len());
-        let push = |ed: &mut Editor, at: &mut usize, s: &str, acts: &mut Vec<Action>| {
+        if over > 0 {
+            let before = self.len();
+            match self.insert(at, &"\n".repeat(over), (false, false)) {
+                Some(Action::Group(v)) => acts.extend(v),
+                Some(x) => acts.push(x),
+                None => {}
+            }
+            at += self.len() - before;
+        }
+        let paras: Vec<ClipPara> = paras
+            .iter()
+            .map(|(style, t)| {
+                let t: String = t.chars().filter(|&c| c != '\n').collect();
+                ClipPara { style: *style, frags: if t.is_empty() { Vec::new() } else { vec![(t, 0)] } }
+            })
+            .collect();
+        let (more, end) = self.paste_clip(at, &paras, true, (false, false));
+        acts.extend(more);
+        (acts, end)
+    }
+
+    /// FUN_1409502d0's pushes at `pos` (the selection already removed, FUN_14094d710), `keep`
+    /// for KeepStyle: a leading "\n" when keep, the first paragraph's style differs from the
+    /// one at `pos`, `pos` >= 1 and the character at `pos` is not a paragraph end
+    /// (QTextDocument::characterAt != U+2029); per paragraph a typed "\n" before all but the
+    /// first, then with keep its style where it differs (FUN_140952650), then each fragment
+    /// typed (FUN_140952940) with its own format code when keep, else with `cur`, the
+    /// FormatState at the cursor before the paste. The link bit (CODE_LINK) is not written:
+    /// rmclient's text keeps no link markers (docs/untraced.md 9, root-text). Returns the
+    /// actions in order and the cursor after.
+    pub fn paste_clip(&mut self, pos: usize, paras: &[ClipPara], keep: bool, cur: (bool, bool)) -> (Vec<Action>, usize) {
+        let mut acts = Vec::new();
+        let mut at = pos.min(self.len());
+        let push = |ed: &mut Editor, at: &mut usize, s: &str, fmt: (bool, bool), acts: &mut Vec<Action>| {
             let before = ed.len();
-            match ed.insert(*at, s, (false, false)) {
+            match ed.insert(*at, s, fmt) {
                 Some(Action::Group(v)) => acts.extend(v),
                 Some(x) => acts.push(x),
                 None => {}
             }
             *at += ed.len() - before;
         };
-        if over > 0 {
-            push(self, &mut at, &"\n".repeat(over), &mut acts);
-        }
-        if let Some((st, _)) = paras.first() {
+        let mut newline = false;
+        if let Some(first) = paras.first() {
             let units = self.units();
-            let start = at == 0 || units.get(at - 1) == Some(&u16::from(b'\n'));
-            if self.paragraph_style_at(at) != *st && !start {
-                push(self, &mut at, "\n", &mut acts);
-            }
+            let para_end = at >= units.len() || units[at] == u16::from(b'\n');
+            newline = keep && self.paragraph_style_at(at) != first.style && at >= 1 && !para_end;
         }
-        for (k, (st, text)) in paras.iter().enumerate() {
-            if k > 0 {
-                push(self, &mut at, "\n", &mut acts);
+        for p in paras {
+            if newline {
+                // Typed: the FormatState there (inferred, as typing with no pending format).
+                let f = self.format_at(at);
+                push(self, &mut at, "\n", f, &mut acts);
             }
-            if self.paragraph_style_at(at) != *st {
-                acts.extend(self.set_paragraph_style(at, at, *st));
+            if keep && self.paragraph_style_at(at) != p.style {
+                acts.extend(self.set_paragraph_style(at, at, p.style));
             }
-            let t: String = text.chars().filter(|&c| c != '\n').collect();
-            if !t.is_empty() {
-                push(self, &mut at, &t, &mut acts);
+            for (t, code) in &p.frags {
+                let fmt = if keep { (code & CODE_BOLD != 0, code & CODE_ITALIC != 0) } else { cur };
+                push(self, &mut at, t, fmt, &mut acts);
             }
+            newline = true;
         }
         (acts, at)
     }
@@ -2133,6 +2606,99 @@ mod tests {
         ed.undo(&mut rem);
         ed.undo(&mut ins);
         assert_eq!(text(&ed), "");
+    }
+
+    /// The run writer (FUN_140a11b90): a span per bold or italic run, font-weight first at the
+    /// paragraph's bold weight (800 in Subheading 2), closed before the next run and at the end.
+    #[test]
+    fn clip_html_writes_spans_for_formatted_runs() {
+        let para = |style, frags: &[(&str, u32)]| ClipPara { style, frags: frags.iter().map(|(t, c)| (t.to_string(), *c)).collect() };
+        let h = clip_html(&[para(ParagraphStyle::PARAGRAPH, &[("a", 0), ("b", CODE_BOLD), ("c", CODE_BOLD | CODE_ITALIC), ("d", 0)])]);
+        assert_eq!(h, "<html><meta charset=\"utf-8\" /><p>a<span style=\" font-weight:700;\">b</span><span style=\" font-weight:700; font-style:italic;\">c</span>d</p></html>");
+        let h = clip_html(&[para(ParagraphStyle::SUBHEADING2, &[("x", CODE_BOLD)]), para(ParagraphStyle::PARAGRAPH, &[])]);
+        assert_eq!(h, "<html><meta charset=\"utf-8\" /><h3 style=\" font-weight:500;\"><span style=\" font-weight:800;\">x</span></h3><p><br/></p></html>");
+    }
+
+    /// extractClipboardContent: the plain text, then per paragraph its style and its runs; a
+    /// range ending after a "\n" keeps the empty paragraph after it.
+    #[test]
+    fn clip_text_takes_styles_and_runs() {
+        let mut ed = fresh();
+        ed.insert(0, "Ti\nab", (false, false));
+        ed.set_paragraph_style(3, 3, ParagraphStyle::BULLET);
+        ed.toggle_char_style(4, 5, CharStyle::Bold);
+        let c = ed.clip_text(1, 5);
+        assert_eq!(c.text, "i\nab");
+        assert_eq!(
+            c.paras,
+            [
+                ClipPara { style: ParagraphStyle::TITLE, frags: vec![("i".into(), 0)] },
+                ClipPara { style: ParagraphStyle::BULLET, frags: vec![("a".into(), 0), ("b".into(), CODE_BOLD)] },
+            ]
+        );
+        let c = ed.clip_text(0, 3);
+        assert_eq!(c.paras.len(), 2);
+        assert_eq!(c.paras[1], ClipPara { style: ParagraphStyle::BULLET, frags: vec![] });
+    }
+
+    /// parseHtml reads our own HTML back to the same paragraphs (checkboxes aside, which the
+    /// app never recognises), and a foreign page by its tags and sizes.
+    #[test]
+    fn parse_clip_html_reads_ours_and_others() {
+        let para = |style, frags: &[(&str, u32)]| ClipPara { style, frags: frags.iter().map(|(t, c)| (t.to_string(), *c)).collect() };
+        let ours = vec![
+            para(ParagraphStyle::TITLE, &[("T", 0)]),
+            para(ParagraphStyle::SUBHEADING, &[("S", CODE_BOLD)]),
+            para(ParagraphStyle::SUBHEADING2, &[("s", CODE_BOLD | CODE_ITALIC)]),
+            para(ParagraphStyle::PARAGRAPH, &[("a ", 0), ("b", CODE_ITALIC), ("\u{2028}c", 0)]),
+            para(ParagraphStyle::BULLET, &[("x", 0)]),
+            para(ParagraphStyle { kind: 3, props: 1 }, &[("y", 0)]),
+            para(ParagraphStyle::NUMBERED, &[("n", 0)]),
+        ];
+        assert_eq!(parse_clip_html(&clip_html(&ours)), ours);
+        let page = "<html><head><title>t</title><style>p { color: red }</style></head><body>\n<h1>Big</h1>\n<p>one   <b>two</b>&nbsp;&amp;<br>\nthree</p><p style=\"font-size:22pt\">sized</p><ol><li><p>first</p></li></ol><div>plain</div></body></html>";
+        assert_eq!(
+            parse_clip_html(page),
+            [
+                para(ParagraphStyle::TITLE, &[("Big", CODE_BOLD)]),
+                para(ParagraphStyle::PARAGRAPH, &[("one ", 0), ("two", CODE_BOLD), ("\u{a0}&\u{2028}three", 0)]),
+                para(ParagraphStyle::SUBHEADING, &[("sized", 0)]),
+                para(ParagraphStyle::NUMBERED, &[("first", 0)]),
+                para(ParagraphStyle::PARAGRAPH, &[("plain", 0)]),
+            ]
+        );
+        assert!(parse_clip_html("<html><body> </body></html>").is_empty());
+        // A block of line breaks only is dropped, so is our empty paragraph ("<p><br/></p>").
+        assert_eq!(parse_clip_html("<p><br/></p><p>x</p>"), [para(ParagraphStyle::PARAGRAPH, &[("x", 0)])]);
+    }
+
+    /// KeepStyle at a paragraph's end: no leading "\n", the paragraph takes the first style,
+    /// the fragments keep their codes. Inside a paragraph a "\n" comes first. MatchStyle keeps
+    /// the styles there and types every fragment with the format before the paste.
+    #[test]
+    fn paste_clip_keep_and_match_style() {
+        let para = |style, frags: &[(&str, u32)]| ClipPara { style, frags: frags.iter().map(|(t, c)| (t.to_string(), *c)).collect() };
+        let clip = [para(ParagraphStyle::BULLET, &[("a", 0), ("b", CODE_BOLD)]), para(ParagraphStyle::PARAGRAPH, &[("c", CODE_ITALIC)])];
+        let mut ed = fresh();
+        ed.insert(0, "T", (false, false));
+        let (_, end) = ed.paste_clip(1, &clip, true, (false, false));
+        assert_eq!((text(&ed), end), ("Tab\nc".to_string(), 5));
+        // Paragraph on the new key writes nothing and reads as the plain default (FUN_140ab0910).
+        assert_eq!((ed.paragraph_style_at(0), ed.paragraph_style_at(4)), (ParagraphStyle::BULLET, ParagraphStyle::PLAIN));
+        assert_eq!((ed.doc().fmt(1), ed.doc().fmt(2), ed.doc().fmt(4)), (Some((false, false)), Some((true, false)), Some((false, true))));
+        round_trips(&ed);
+        let mut ed = fresh();
+        ed.insert(0, "TX", (false, false));
+        let (_, end) = ed.paste_clip(1, &clip, true, (false, false));
+        assert_eq!((text(&ed), end), ("T\nab\ncX".to_string(), 6));
+        assert_eq!(ed.paragraph_style_at(0), ParagraphStyle::TITLE);
+        let mut ed = fresh();
+        ed.insert(0, "T", (false, false));
+        let (_, end) = ed.paste_clip(1, &clip, false, (false, true));
+        assert_eq!((text(&ed), end), ("Tab\nc".to_string(), 5));
+        assert_eq!(ed.paragraph_style_at(0), ParagraphStyle::TITLE);
+        assert_eq!(ed.range_format(1, 5), (false, true));
+        round_trips(&ed);
     }
 
     /// A macro's merge is its last action's: a letter after a paste joins the paste's insert.
