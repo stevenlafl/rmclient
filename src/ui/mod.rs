@@ -66,6 +66,17 @@ use crate::auth::Event as AuthEvent;
 /// LoginWizard's toasts: NotificationManager.show with timeout 8000.
 const LOGIN_TOAST_SECS: f64 = 8.0;
 
+/// unlockWithPassword's outcome as the PasswordDialog sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unlock {
+    /// loadingSucceeded: the dialog accepts.
+    Loaded,
+    /// invalidPassword: "Incorrect password. Please try again."
+    Invalid,
+    /// false returned, nothing emitted: the dialog stays as it is.
+    Refused,
+}
+
 /// Dialogs over the main window, one at a time as the app's sheets stack in practice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dialog {
@@ -707,12 +718,19 @@ impl App {
 
     /// unlockWithPassword: the worker loads the PDF with it; result 2 is invalidPassword,
     /// anything else counts as loaded (a real load error then shows in the view). A PDF imported
-    /// locked gets its pages from this first load (doSetPageCount, import.md 4).
-    fn unlock(&mut self, id: &str, pw: &str) -> bool {
+    /// locked gets its pages from this first load (doSetPageCount, import.md 4). An archived
+    /// document gets no PasswordTask (FUN_14068a4b0 returns none, "could not set password"):
+    /// unlockWithPassword returns false and nothing is emitted, so the dialog stays up with no
+    /// message (pdf-password.md 3, step 4).
+    fn unlock(&mut self, id: &str, pw: &str) -> Unlock {
+        if self.library_dir.as_ref().is_some_and(|dir| crate::thumbs::archived(dir, id)) {
+            log::warn!("could not set password");
+            return Unlock::Refused;
+        }
         let bytes = self.library_dir.as_ref().and_then(|dir| std::fs::read(dir.join(format!("{id}.pdf"))).ok());
         let res = bytes.map(|b| crate::pdf::import_info(&b, Some(pw)));
         if matches!(&res, Some(Err(e)) if e.to_string() == "incorrect password") {
-            return false;
+            return Unlock::Invalid;
         }
         if let Some(Ok(info)) = &res
             && self.entries.iter().any(|e| e.id == id && e.page_ids.is_empty())
@@ -720,7 +738,7 @@ impl App {
             let n = info.pages;
             self.quiet_edit("doSetPageCount", |d| crate::library::edit::set_pdf_pages(d, id, n));
         }
-        true
+        Unlock::Loaded
     }
 
     /// PasswordDialog in exportLayout (ExportDialog.qml passwordDialogExportComponent): a close
@@ -780,11 +798,14 @@ impl App {
             Some(false) => return true,
             Some(true) => {
                 let (id, pw) = (d.id.clone(), d.text.clone());
-                if self.unlock(&id, &pw) {
+                let res = self.unlock(&id, &pw);
+                if res == Unlock::Loaded {
                     // acceptAction: root.password = password; the dialog hides.
                     self.export_password = pw;
                     self.export_pw.pop();
-                } else if let Some(d) = self.export_pw.last_mut() {
+                } else if res == Unlock::Invalid
+                    && let Some(d) = self.export_pw.last_mut()
+                {
                     d.invalid = true;
                     d.fresh = true;
                 }
@@ -2146,12 +2167,15 @@ impl App {
             Some(false) => self.password = None,
             Some(true) => {
                 let (id, page, pw) = (d.id.clone(), d.page, d.text.clone());
-                if self.unlock(&id, &pw) {
+                let res = self.unlock(&id, &pw);
+                if res == Unlock::Loaded {
                     // acceptAction (main.qml:160): exportDialog.password = password.
                     self.export_password = pw.clone();
                     self.password = None;
                     self.open_unlocked(&ctx, &id, page, Some(pw));
-                } else if let Some(d) = self.password.as_mut() {
+                } else if res == Unlock::Invalid
+                    && let Some(d) = self.password.as_mut()
+                {
                     d.invalid = true;
                     // The dialog stays up for another try with the field focused (egui drops
                     // focus on Return).
@@ -4923,6 +4947,30 @@ mod tests {
             app.dialog = None;
         }
         assert_eq!(LoadErrorType::MissingPdf.description(), "Your PDF file seems to be missing. Try importing it again.");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// unlockWithPassword for an archived document returns false with no signal: no
+    /// "Incorrect password", the dialog stays up. The same password loads it once the archive
+    /// marker is gone.
+    #[test]
+    fn an_archived_document_refuses_the_unlock() {
+        const ID: &str = "6f0d6a6e-0000-4000-8000-0000000000e1";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let dir = std::env::temp_dir().join(format!("rmclient-archunlock-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pdf/locked-secret.pdf"), dir.join(format!("{ID}.pdf"))).unwrap();
+        std::fs::write(dir.join(format!("{ID}.content")), br#"{"fileType":"pdf","formatVersion":1,"lockedByPassword":true,"pageCount":1,"pages":["p"],"redirectionPageMap":[0]}"#).unwrap();
+        std::fs::write(dir.join(format!("{ID}.metadata")), br#"{"visibleName":"l","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{ID}.cloudarchive")), b"").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        assert_eq!(app.unlock(ID, "secret"), Unlock::Refused);
+        assert_eq!(app.unlock(ID, "wrong"), Unlock::Refused);
+        std::fs::remove_file(dir.join(format!("{ID}.cloudarchive"))).unwrap();
+        assert_eq!(app.unlock(ID, "wrong"), Unlock::Invalid);
+        assert_eq!(app.unlock(ID, "secret"), Unlock::Loaded);
         std::fs::remove_dir_all(&dir).ok();
     }
 
