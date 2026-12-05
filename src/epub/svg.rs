@@ -189,12 +189,64 @@ pub fn image_size(bytes: &[u8], b: (i32, i32)) -> Result<(i32, i32), &'static st
 /// QSvgRenderer::viewBoxF: Ok(None) for an invalid renderer (QRect()), Ok(Some) for an explicit
 /// viewBox, Err when it would be the content's bounds.
 fn view_box(bytes: &[u8]) -> Result<Option<(f64, f64, f64, f64)>, &'static str> {
+    match root_attributes(bytes)? {
+        None => Ok(None),
+        Some([w, h, vb]) => match root_view_box(&w, &h, &vb) {
+            // setViewBox: a null rectangle (0 x 0) is implicit, so the content's bounds.
+            Some((_, _, w, h)) if w == 0.0 && h == 0.0 => Err("SVG viewBox from its content's bounds"),
+            Some(vb) => Ok(Some(vb)),
+            None => Err("SVG viewBox from its content's bounds"),
+        },
+    }
+}
+
+/// QSvgRenderer::defaultSize, the Size the qsvg image plugin answers for an `<img>` that is an
+/// SVG file (QSvgIOHandler::option, qsvgiohandler.cpp): QSize() (-1, -1) for data the renderer
+/// cannot load; else QSvgTinyDocument::size() (qsvgtinydocument_p.h:124): the root's width and
+/// height as createSvgNode stored them (`int(width)`, in pixels except a pt length, which is
+/// kept in points; qsvghandler.cpp:3494-3508) when both are positive, a percentage taking that
+/// share of the viewBox; otherwise the viewBox's size rounded. Err when that viewBox would be
+/// the content's bounds (not ported).
+pub fn default_size(bytes: &[u8]) -> Result<(i32, i32), &'static str> {
+    let Some([w, h, vb]) = root_attributes(bytes)? else { return Ok((-1, -1)) };
+    // setWidth / setHeight: (value, percent); QSize() is (-1, -1) for one not set.
+    let stored = |s: &[u16]| {
+        if s.is_empty() {
+            return (-1, false);
+        }
+        let (v, u) = parse_length(s);
+        let px = if u != Unit::Pt { to_pixels(v, u) } else { v };
+        (px as i32, u == Unit::Percent)
+    };
+    let ((sw, pw), (sh, ph)) = (stored(&w), stored(&h));
+    let view = || -> Result<(f64, f64), &'static str> {
+        match root_view_box(&w, &h, &vb) {
+            Some((_, _, vw, vh)) if !(vw == 0.0 && vh == 0.0) => Ok((vw, vh)),
+            _ => Err("SVG viewBox from its content's bounds"),
+        }
+    };
+    if sw <= 0 || sh <= 0 {
+        let (vw, vh) = view()?;
+        return Ok((q_round(vw), q_round(vh)));
+    }
+    if pw || ph {
+        let (vw, vh) = view()?;
+        let width = if pw { q_round(0.01 * sw as f64 * vw) } else { sw };
+        let height = if ph { q_round(0.01 * sh as f64 * vh) } else { sh };
+        return Ok((width, height));
+    }
+    Ok((sw, sh))
+}
+
+/// The root `svg` element's width, height and viewBox attributes (empty when absent) when
+/// QSvgRenderer would load the data, None when it would not.
+fn root_attributes(bytes: &[u8]) -> Result<Option<[Vec<u16>; 3]>, &'static str> {
     if bytes.starts_with(b"\x1f\x8b") {
         return Err("gzip-compressed SVG");
     }
     let mut r = XmlStreamReader::new(bytes);
     r.set_namespace_processing(false);
-    let mut root: Option<Option<(f64, f64, f64, f64)>> = None;
+    let mut root: Option<[Vec<u16>; 3]> = None;
     // QSvgHandler::m_skipNodes, reduced to what the parse result depends on.
     let mut skip: Vec<bool> = Vec::new();
     let mut remaining = 2048;
@@ -210,7 +262,7 @@ fn view_box(bytes: &[u8]) -> Result<Option<(f64, f64, f64, f64)>, &'static str> 
                 if root.is_none() {
                     let a = r.attributes();
                     let get = |n: &str| attribute_value(&a, n).unwrap_or(&[]).to_vec();
-                    root = Some(root_view_box(&get("width"), &get("height"), &get("viewBox")));
+                    root = Some([get("width"), get("height"), get("viewBox")]);
                     skip.push(false);
                 } else {
                     // A nested svg is skipped (Doc); an element inside a skipped one too.
@@ -230,13 +282,7 @@ fn view_box(bytes: &[u8]) -> Result<Option<(f64, f64, f64, f64)>, &'static str> 
     if r.has_error() {
         return Ok(None);
     }
-    match root {
-        None => Ok(None),
-        // setViewBox: a null rectangle (0 x 0) is implicit, so the content's bounds.
-        Some(Some((_, _, w, h))) if w == 0.0 && h == 0.0 => Err("SVG viewBox from its content's bounds"),
-        Some(Some(vb)) => Ok(Some(vb)),
-        Some(None) => Err("SVG viewBox from its content's bounds"),
-    }
+    Ok(root)
 }
 
 /// FUN_140711990's image of the cut-out SVG `bytes` at size `s`: `QImage(s, Format_RGB16)`,

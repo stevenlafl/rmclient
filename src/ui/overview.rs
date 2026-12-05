@@ -25,8 +25,6 @@ const TITLE_H: f32 = 56.0;
 const MARGIN: f32 = 8.0;
 /// Values.contentMargin: headerItems' spacing and side margins, the grid's top margin.
 const CONTENT_MARGIN: f32 = 16.0;
-/// Values.tagPillHeight.
-const PILL_H: f32 = 27.0;
 
 pub enum Out {
     /// hide(): Back or Escape with nothing selected.
@@ -149,11 +147,9 @@ pub struct PageOverview {
     /// A page drag is in flight (PageDragItem dragNote > -1).
     dragging: bool,
     drag_frame_at: f64,
-    /// TagFilter.selectedTags (its _tagMap's set names, in the order they were set). A fresh
-    /// overview starts with none: TagFilter.onVisibleChanged resets it on every show and hide.
-    pub tags_selected: Vec<String>,
-    /// TagFilter.expanded ("View all" / "View less").
-    tags_expanded: bool,
+    /// The TagFilter; the grid follows its selectedTags. A fresh overview starts with none:
+    /// TagFilter.onVisibleChanged resets it on every show and hide.
+    pub tag_filter: super::tagfilter::TagFilter,
 }
 
 /// calculateColumnCount then calculateGridItemSize (LibraryHelpers.qml:81-100).
@@ -190,8 +186,7 @@ impl PageOverview {
             auto_scroll: 0.0,
             dragging: false,
             drag_frame_at: 0.0,
-            tags_selected: Vec::new(),
-            tags_expanded: false,
+            tag_filter: Default::default(),
         }
     }
 
@@ -210,7 +205,7 @@ impl PageOverview {
 
     /// The grid's model for this document: `pages_from_selected_tags` with the filter's tags.
     pub fn model(&self, count: usize, tags: &PageTags) -> Vec<usize> {
-        pages_from_selected_tags(count, &self.tags_selected, &tags.per_page)
+        pages_from_selected_tags(count, &self.tag_filter.selected, &tags.per_page)
     }
 
     /// PageGridItemBase onClicked, left button.
@@ -327,7 +322,7 @@ impl PageOverview {
         self.columns = columns;
         let model = self.model(count, tags);
         // IconMessage over the grid while a tag filter leaves no page.
-        if model.is_empty() && !self.tags_selected.is_empty() {
+        if model.is_empty() && !self.tag_filter.selected.is_empty() {
             no_match(ui, grid);
         }
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(grid));
@@ -408,7 +403,13 @@ impl PageOverview {
                 let faded = (self.drop_at.is_some() || dragging) && selected;
                 let covered = self.selection.is_empty() && cut.contains(&page);
                 let page_tags = tags.per_page.get(page).map_or(&[][..], Vec::as_slice);
-                card(ui, cellr, page, page == self.current, selected, portrait, tex.as_ref(), faded, covered, page_tags);
+                // The thumbnail's x (PageGridItem.qml:12, 83-84): baseMargin, twice that under a
+                // drop before the card (dropLeft), 0 under a drop after it (dropRight), moving
+                // with the default NumberAnimation (250 ms, OutCubic).
+                let drop_right = !selected && self.drop_at == Some(count) && page + 1 == count;
+                let drop_left = !selected && self.drop_at == Some(page) && !drop_right;
+                let shift = slide(ui.ctx(), ui.scope_id().with(("slide", page)), drop_left, drop_right);
+                card(ui, cellr, page, page == self.current, selected, portrait, tex.as_ref(), faded, covered, page_tags, shift);
                 let marker = match self.drop_at {
                     Some(d) if d == page && !selected => Some(cellr.left()),
                     Some(d) if d == count && page + 1 == count => Some(cellr.right() - 3.0),
@@ -488,86 +489,9 @@ impl PageOverview {
         out
     }
 
-    /// TagFilter (qml/client/elements/TagFilter.qml) at `top_left`, `width` wide: the
-    /// document's tags as TagPills in a Flow (10 px spacing and padding 5), at most 50 and 3
-    /// rows (maxTagRows) until "View all" expands it, a click toggling a tag in the filter
-    /// (canLongpress is false in the overview). "View all" / "View less" shows when the rows
-    /// overflow, when the last pill would sit under it, past 50 tags, or while expanded; a pill
-    /// under the button is hidden (opacity 0). Returns the item's height, max(30, content).
-    /// APPROX: the grid follows a click at once where the app waits 100 ms (updateDelay), and
-    /// the height does not animate.
+    /// TagFilter (ui/tagfilter.rs) at `top_left`, `width` wide, for the document's tags.
     fn tag_filter(&mut self, ui: &mut egui::Ui, top_left: Pos2, width: f32, labels: &[String]) -> f32 {
-        const SPACING: f32 = 10.0;
-        const PAD: f32 = 5.0;
-        // tagsContent is 20 * scale narrower than the filter.
-        let content_w = width - 10.0;
-        let font = FontId::proportional(14.0);
-        let shown = if self.tags_expanded { labels } else { &labels[..labels.len().min(50)] };
-        let mut boxes = Vec::with_capacity(shown.len());
-        let (mut x, mut y) = (PAD, PAD);
-        for t in shown {
-            let tw = ui.fonts_mut(|f| f.layout_no_wrap(t.clone(), font.clone(), pal().dark).size().x);
-            // TagPill: the label at least 100 * scale wide, plus 50 * scale.
-            let w = tw.max(50.0) + 25.0;
-            if x > PAD && x + w > content_w - PAD {
-                x = PAD;
-                y += PILL_H + SPACING;
-            }
-            boxes.push(Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, PILL_H)));
-            x += w + SPACING;
-        }
-        let implicit = if boxes.is_empty() { 2.0 * PAD } else { y + PILL_H + PAD };
-        let max_rows = 3.0 * (PILL_H + SPACING);
-        let flow_h = if self.tags_expanded { implicit } else { implicit.min(max_rows) };
-        let content_h = flow_h + if self.tags_expanded { 30.0 } else { 0.0 };
-        let height = content_h.max(30.0);
-        // viewAll: anchored at tagsContent's bottom right, baseMargin in.
-        let label = if self.tags_expanded { "View less" } else { "View all" };
-        let lw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), FontId::proportional(16.0), pal().dark).size().x);
-        let button = Rect::from_min_max(
-            Pos2::new(top_left.x + content_w - MARGIN - lw - 20.0, top_left.y + content_h - MARGIN - 24.0),
-            Pos2::new(top_left.x + content_w - MARGIN, top_left.y + content_h - MARGIN),
-        );
-        let overlaps = |b: &Rect| top_left.x + b.max.x > button.min.x && top_left.y + b.max.y > button.min.y;
-        let last_overlaps = !self.tags_expanded && boxes.last().is_some_and(overlaps);
-        let view_all = implicit > flow_h || last_overlaps || self.tags_expanded || labels.len() > 50;
-        let mut toggled = None;
-        for (t, b) in shown.iter().zip(&boxes) {
-            let r = b.translate(top_left.to_vec2());
-            // Clipped below the third row, or under the button.
-            if b.max.y > flow_h || overlaps(b) {
-                continue;
-            }
-            let resp = ui.interact(r.expand(10.0), ui.scope_id().with(("ov-tag", t)), Sense::click());
-            let on = self.tags_selected.contains(t);
-            let fill = if on || resp.is_pointer_button_down_on() { pal().dark } else if resp.hovered() { pal().gray3 } else { pal().gray4 };
-            ui.painter().rect_filled(r, PILL_H / 2.0, fill);
-            let text = if on { pal().light } else { pal().dark };
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, t, font.clone(), text);
-            if resp.clicked() {
-                toggled = Some(t.clone());
-            }
-        }
-        if let Some(t) = toggled {
-            if let Some(i) = self.tags_selected.iter().position(|x| *x == t) {
-                self.tags_selected.remove(i);
-            } else {
-                self.tags_selected.push(t);
-            }
-        }
-        if view_all {
-            let resp = ui.interact(button, ui.scope_id().with("ov-view-all"), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(button, 4.0, pal().gray3);
-            }
-            let arrow = if self.tags_expanded { "\u{25b4}" } else { "\u{25be}" };
-            ui.painter().text(Pos2::new(button.min.x, button.center().y), Align2::LEFT_CENTER, label, FontId::proportional(16.0), pal().dark);
-            ui.painter().text(Pos2::new(button.max.x, button.center().y), Align2::RIGHT_CENTER, arrow, FontId::proportional(16.0), pal().dark);
-            if resp.clicked() {
-                self.tags_expanded = !self.tags_expanded;
-            }
-        }
-        height
+        self.tag_filter.ui(ui, top_left, width, labels)
     }
 
     /// PageActionHeader (11.3): Back, Export (whole document), Add page; the ActionBar over it
@@ -741,7 +665,26 @@ fn drag_image(ui: &egui::Ui, pointer: Pos2, cw: f32, ch: f32, n: usize) {
     }
 }
 
-fn card(ui: &egui::Ui, cell: Rect, page: usize, current: bool, selected: bool, portrait: bool, tex: Option<&egui::TextureHandle>, faded: bool, covered: bool, tags: &[String]) {
+/// The thumbnail's offset from its resting x (baseMargin): +baseMargin while a drop would land
+/// before the card, -baseMargin while it would land after it, eased over 250 ms.
+fn slide(ctx: &egui::Context, id: egui::Id, left: bool, right: bool) -> f32 {
+    let ease = egui::emath::easing::cubic_out;
+    let l = ctx.animate_bool_with_time_and_easing(id.with("l"), left, SLIDE_SECS, ease);
+    let r = ctx.animate_bool_with_time_and_easing(id.with("r"), right, SLIDE_SECS, ease);
+    slide_shift(l, r)
+}
+
+/// NumberAnimation's default duration (Behavior on x, PageGridItem.qml).
+const SLIDE_SECS: f32 = 0.25;
+
+/// The offset from baseMargin at animation progress `l` (dropLeft) and `r` (dropRight), each 0
+/// to 1: x = dropRight ? 0 : dropLeft ? 2 * baseMargin : baseMargin.
+fn slide_shift(l: f32, r: f32) -> f32 {
+    MARGIN * (l - r)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card(ui: &egui::Ui, cell: Rect, page: usize, current: bool, selected: bool, portrait: bool, tex: Option<&egui::TextureHandle>, faded: bool, covered: bool, tags: &[String], shift: f32) {
     // While dragged and selected the card is at 30% opacity.
     let mut p = ui.painter().clone();
     if faded {
@@ -751,7 +694,7 @@ fn card(ui: &egui::Ui, cell: Rect, page: usize, current: bool, selected: bool, p
         p.rect_filled(cell, 0.0, pal().dark);
     }
     let top_h = if portrait { cell.width() * ASPECT } else { cell.width() / ASPECT };
-    let thumb = Rect::from_min_size(cell.min + Vec2::splat(MARGIN), Vec2::new(cell.width() - 2.0 * MARGIN, top_h - 2.0 * MARGIN));
+    let thumb = Rect::from_min_size(cell.min + Vec2::new(MARGIN + shift, MARGIN), Vec2::new(cell.width() - 2.0 * MARGIN, top_h - 2.0 * MARGIN));
     p.rect_filled(thumb, 0.0, Color32::WHITE);
     if let Some(t) = tex {
         let [w, h] = t.resolution();
@@ -838,17 +781,17 @@ mod tests {
         let mut o = PageOverview::open(0);
         // No tag selected: every page, a page past per_page included.
         assert_eq!(o.model(5, &tags), [0, 1, 2, 3, 4]);
-        o.tags_selected = vec!["a".into()];
+        o.tag_filter.select_tags(&["a".into()]);
         assert_eq!(o.model(5, &tags), [0, 2]);
         // AND across the selected tags.
-        o.tags_selected.push("b".into());
+        o.tag_filter.select_tags(&["a".into(), "b".into()]);
         assert_eq!(o.model(5, &tags), [2]);
-        o.tags_selected = vec!["z".into()];
+        o.tag_filter.select_tags(&["z".into()]);
         assert!(o.model(5, &tags).is_empty());
         // getPagesFromSelectedTags gives nothing for a document with no pages.
         assert!(pages_from_selected_tags(0, &[], &[]).is_empty());
         // Select all takes the filtered model; arrows step through it, skipping hidden pages.
-        o.tags_selected = vec!["a".into()];
+        o.tag_filter.select_tags(&["a".into()]);
         let model = o.model(5, &tags);
         o.select_all(&model);
         assert_eq!(o.selection, [0, 2]);
@@ -861,7 +804,19 @@ mod tests {
         o.key(Key::ArrowLeft, true, &model, 5);
         assert_eq!(o.selection, [2, 1, 0]);
         // A reopened overview starts with no filter (TagFilter.onVisibleChanged: reset()).
-        assert!(PageOverview::open(0).tags_selected.is_empty());
+        assert!(PageOverview::open(0).tag_filter.selected.is_empty());
+    }
+
+    /// PageGridItem.qml:12, 83-84: the thumbnail sits at baseMargin, at twice that under a drop
+    /// before the card, at 0 under a drop after it, moving over the default 250 ms.
+    #[test]
+    fn a_drop_slides_the_thumbnail_by_base_margin() {
+        let x = |l, r| MARGIN + slide_shift(l, r);
+        assert_eq!(x(0.0, 0.0), MARGIN);
+        assert_eq!(x(1.0, 0.0), 2.0 * MARGIN);
+        assert_eq!(x(0.0, 1.0), 0.0);
+        assert_eq!(MARGIN, 8.0);
+        assert_eq!(SLIDE_SECS, 0.25);
     }
 
     #[test]

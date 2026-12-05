@@ -256,6 +256,17 @@ impl Url {
         u
     }
 
+    /// The scheme, lowercased, if the URL has a valid one.
+    pub fn scheme(&self) -> Option<&str> {
+        self.scheme.as_deref()
+    }
+
+    /// fragment(QUrl::PrettyDecoded): the fragment as parse stored it (appendToUser returns the
+    /// stored form unchanged for PrettyDecoded), None when the URL has no `#`.
+    pub fn fragment(&self) -> Option<&str> {
+        self.fragment.as_deref()
+    }
+
     /// host.isEmpty() after QUrlPrivate::setAuthority: the user info ends at the first `@`, a
     /// port starts at the last `:` (unless it falls inside a leading `[...]`), and setHost
     /// leaves the host empty when it fails. Of its failures only the missing `]` is ported.
@@ -447,6 +458,49 @@ fn normalize_local_url_path(path: &str) -> String {
     if p.is_empty() { ".".into() } else { p.into_iter().collect() }
 }
 
+/// QByteArray::fromBase64 with the default options (qbytearray.cpp fromBase64_helper): every
+/// character outside the alphabet, `=` included, is skipped; leftover bits are dropped.
+pub fn qt_from_base64(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let (mut buf, mut nbits) = (0u32, 0);
+    for &ch in input {
+        let d = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        buf = (buf << 6) | d as u32;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((buf >> nbits) as u8);
+            buf &= (1 << nbits) - 1;
+        }
+    }
+    out
+}
+
+/// The bytes loadResource gives a `data` URL (FUN_140713cc0): path(FullyDecoded) as UTF-8, cut
+/// after its first `;`; when what follows starts with `base64,`, everything after the path's
+/// first `,` decoded; otherwise nothing ("unable to decode data:, no ;" or "unknown encoding").
+pub fn data_url_bytes(url: &Url) -> Vec<u8> {
+    let path = url.path_fully_decoded().into_bytes();
+    let Some(semi) = path.iter().position(|&c| c == b';') else {
+        log::warn!("unable to decode data:, no ;");
+        return Vec::new();
+    };
+    let rest = &path[semi + 1..];
+    if !rest.starts_with(b"base64,") {
+        log::warn!("unable to decode data:, unknown encoding");
+        return Vec::new();
+    }
+    let comma = path.iter().position(|&c| c == b',').unwrap_or(semi);
+    qt_from_base64(&path[comma + 1..])
+}
+
 pub fn resource_path(href: &str, src: &str) -> String {
     Url::parse(href).resolved(&Url::parse(src)).path_fully_decoded()
 }
@@ -464,53 +518,10 @@ pub enum Resource {
 pub fn resource(href: &str, src: &str) -> Resource {
     let url = Url::parse(href).resolved(&Url::parse(src));
     if url.scheme.as_deref() == Some("data") {
-        Resource::Data(data_url_bytes(&url.path_fully_decoded()))
+        Resource::Data(data_url_bytes(&url))
     } else {
         Resource::Path(url.path_fully_decoded())
     }
-}
-
-/// FUN_140713cc0 on a data URL's path (FullyDecoded, as UTF-8): no `;` gives empty bytes
-/// ("unable to decode data:, no ;"); else, when what follows the first `;` starts with
-/// `base64,`, QByteArray::fromBase64 (default options) of everything after the first `,`;
-/// otherwise empty bytes ("unable to decode data:, unknown encoding").
-fn data_url_bytes(path: &str) -> Vec<u8> {
-    let Some((_, rest)) = path.split_once(';') else {
-        log::warn!("unable to decode data:, no ;");
-        return Vec::new();
-    };
-    if !rest.starts_with("base64,") {
-        log::warn!("unable to decode data:, unknown encoding");
-        return Vec::new();
-    }
-    let data = path.split_once(',').map_or("", |(_, d)| d);
-    qt_from_base64(data.as_bytes())
-}
-
-/// QByteArray::fromBase64 with the default options (qbytearray.cpp fromBase64_helper): every
-/// byte outside the standard alphabet, `=` included, is skipped, each kept one adds 6 bits, a
-/// byte comes out per 8, and leftover bits are dropped.
-fn qt_from_base64(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let (mut buf, mut bits) = (0u32, 0u32);
-    for &c in input {
-        let d = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => continue,
-        };
-        buf = (buf << 6) | u32::from(d);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -687,6 +698,32 @@ mod tests {
         }
     }
 
+
+    /// fragment(PrettyDecoded), as a TOC href's anchor is looked up: unreserved escapes, spaces
+    /// and UTF-8 runs decoded; a delimiter's escape and `%25` kept; a stray `%` becomes `%25`.
+    #[test]
+    fn toc_fragments_are_pretty_decoded() {
+        let f = |u: &str| Url::parse(u).fragment().map(str::to_string);
+        assert_eq!(f("c.xhtml#ch%2D1"), Some("ch-1".into()));
+        assert_eq!(f("c.xhtml#a%20b"), Some("a b".into()));
+        assert_eq!(f("c.xhtml#caf%C3%A9"), Some("caf\u{e9}".into()));
+        assert_eq!(f("c.xhtml#a%23b%25c"), Some("a%23b%25c".into()));
+        assert_eq!(f("c.xhtml#50%"), Some("50%25".into()));
+        assert_eq!(f("c.xhtml#"), Some(String::new()));
+        assert_eq!(f("c.xhtml"), None);
+    }
+
+    /// FUN_140713cc0: `data:<type>;base64,<data>` decoded leniently; no `;` or no `base64,`
+    /// gives nothing.
+    #[test]
+    fn data_urls_decode_as_the_app_does() {
+        let d = |u: &str| data_url_bytes(&Url::parse(u));
+        assert_eq!(d("data:image/png;base64,aGVs bG8="), b"hello");
+        assert_eq!(d("data:text/plain;charset=utf-8;base64,aGk="), b"", "the text after the first ; must start with base64,");
+        assert_eq!(d("data:image/png,aGk="), b"");
+        assert_eq!(d("data:;base64,aG%6B="), b"hi", "path(FullyDecoded) decodes escapes first");
+        assert_eq!(Url::parse("DATA:x;base64,").scheme(), Some("data"));
+    }
 
     #[test]
     fn epub_references() {

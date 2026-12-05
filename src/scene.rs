@@ -412,6 +412,17 @@ pub struct Doc {
 }
 
 impl Doc {
+    /// The worker's file type as ensureDocumentRendererAvailable reads it.
+    pub fn file_type(&self) -> crate::library::FileType {
+        if self.is_pdf {
+            crate::library::FileType::Pdf
+        } else if self.is_epub {
+            crate::library::FileType::Ebook
+        } else {
+            crate::library::FileType::Notebook
+        }
+    }
+
     pub fn open(dir: &std::path::Path, id: &str) -> Doc {
         let content = std::fs::read(dir.join(format!("{id}.content"))).unwrap_or_default();
         let pagedata = std::fs::read_to_string(dir.join(format!("{id}.pagedata"))).unwrap_or_default();

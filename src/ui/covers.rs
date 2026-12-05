@@ -2,6 +2,7 @@
 //! (docs/app/document.md 4.4, 8.4). A missing thumbnail is generated on a worker thread, as
 //! missingThumbnailRequested schedules a GenerateThumbnail job (document-open.md section 6).
 
+use crate::i18n::tr;
 use crate::library::{Entry, FileType};
 use eframe::egui::{self, TextureHandle};
 use std::collections::{HashMap, HashSet};
@@ -38,8 +39,9 @@ impl Covers {
 
     /// PageThumbnail's errorOverlay condition: `document.loadError && !document.archived`
     /// (PageThumbnail.qml:98). A locked document passes no document, so it never has one.
-    pub fn load_error(&self, e: &Entry) -> bool {
-        !e.locked_by_password && self.dir.as_deref().is_some_and(|d| crate::docload::load_error(d, &e.id).is_some() && !crate::thumbs::archived(d, &e.id))
+    pub fn load_error(&self, e: &Entry) -> Option<crate::docload::LoadErrorType> {
+        let d = self.dir.as_deref().filter(|_| !e.locked_by_password)?;
+        crate::docload::load_error(d, &e.id).filter(|_| !crate::thumbs::archived(d, &e.id))
     }
 
     /// The thumbnail of `e`'s page `index`, if its file exists; queues it otherwise.
@@ -151,22 +153,41 @@ pub fn paint(ui: &egui::Ui, r: egui::Rect, tex: &TextureHandle) {
     ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
 }
 
-/// PageThumbnail's document load error overlay (PageThumbnail.qml:95-145) for every load error
-/// but UnsupportedFormatVersion, the only one rmclient records being PotentiallyUnstable: a
-/// white frame over the thumbnail, the warning_circle icon (64 px on the grid,
-/// ContentEntriesGridItem.qml:277) above the centre and `Unable to view` (18 px) 36 px below
-/// it. The icon is drawn as shapes (looks only).
-pub fn error_overlay(ui: &egui::Ui, r: egui::Rect) {
+/// PageThumbnail's document load error overlay (PageThumbnail.qml:95-145): a white frame over
+/// the thumbnail, the error icon (64 px on the grid, ContentEntriesGridItem.qml:277) above the
+/// centre and the message (18 px) 36 px below it. errorIcon and errorMessage
+/// (PageThumbnail.qml:30-42): for UnsupportedFormatVersion the `restore` icon and "Update
+/// software to view", for any other error `warning_circle` and "Unable to view". The icons are
+/// drawn as shapes (looks only).
+pub fn error_overlay(ui: &egui::Ui, r: egui::Rect, t: crate::docload::LoadErrorType) {
     let p = ui.painter();
     p.rect_filled(r, 2.0, egui::Color32::WHITE);
     let size = 64.0f32.min(r.width() / 2.0);
     let c = egui::pos2(r.center().x, r.center().y - size / 2.0);
     let ink = super::pal().ink;
     let st = egui::Stroke::new(size / 16.0, ink);
-    p.circle_stroke(c, size * 0.4, st);
-    p.line_segment([c - egui::vec2(0.0, size * 0.2), c + egui::vec2(0.0, size * 0.06)], st);
-    p.circle_filled(c + egui::vec2(0.0, size * 0.18), size / 28.0, ink);
-    p.text(egui::pos2(r.center().x, r.center().y + 36.0), egui::Align2::CENTER_TOP, "Unable to view", egui::FontId::proportional(18.0), ink);
+    let text = if t == crate::docload::LoadErrorType::UnsupportedFormatVersion {
+        // `restore`: an open circle turning back on itself, its arrowhead at the gap.
+        let rad = size * 0.36;
+        let pts: Vec<egui::Pos2> = (0..=40)
+            .map(|i| {
+                let a = std::f32::consts::PI * (-0.5 + 1.75 * i as f32 / 40.0);
+                c + egui::vec2(a.cos(), a.sin()) * rad
+            })
+            .collect();
+        p.add(egui::Shape::line(pts, st));
+        let tip = c + egui::vec2(0.0, -rad);
+        p.add(egui::Shape::convex_polygon(vec![tip + egui::vec2(-size * 0.14, -size * 0.12), tip + egui::vec2(-size * 0.14, size * 0.12), tip + egui::vec2(size * 0.02, 0.0)], ink, egui::Stroke::NONE));
+        p.line_segment([c, c + egui::vec2(0.0, -rad * 0.5)], st);
+        p.line_segment([c, c + egui::vec2(rad * 0.4, rad * 0.3)], st);
+        tr("PageThumbnail", "Update software to view")
+    } else {
+        p.circle_stroke(c, size * 0.4, st);
+        p.line_segment([c - egui::vec2(0.0, size * 0.2), c + egui::vec2(0.0, size * 0.06)], st);
+        p.circle_filled(c + egui::vec2(0.0, size * 0.18), size / 28.0, ink);
+        tr("PageThumbnail", "Unable to view")
+    };
+    p.text(egui::pos2(r.center().x, r.center().y + 36.0), egui::Align2::CENTER_TOP, text, egui::FontId::proportional(18.0), ink);
 }
 
 /// ThumbnailImageProvider::requestImage (FUN_140603df0): with a requested size (the Image's

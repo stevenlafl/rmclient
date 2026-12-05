@@ -4,7 +4,7 @@
 # opens one with the RMCLIENT_OPEN_DOCUMENT hook, and saves its window inside a nested KWin.
 #   (cd client && cargo build --release --bin rmclient --example import --example image_page) && (cd ../cloud/bench && cargo build --release)
 #   client/scripts/fetch-pdfium.sh
-#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|images-select|images-place|settings|epub|convert|convert-wait|convert-error|convert-overview|new-notebook|check-sync|onboarding|layers|select-all|text|zoom|window [out.png]
+#   client/scripts/document-shot.sh notebook|pdf|broken|anchored|library|limited|locked|password|imported|export|limited-select|templates|export-locked|export-page|overview|overview-dup|overview-delete|images|images-select|images-place|settings|epub|convert|convert-wait|convert-error|convert-overview|new-notebook|check-sync|onboarding|layers|select-all|text|zoom|window|load-errors|unsupported-open|missing-pdf-open [out.png]
 # library opens nothing and shows the tiles with their covers; broken opens a notebook whose
 # page file is not a lines file, which shows the page error overlay; anchored opens a page
 # whose ink is anchored to typed text (needs the app's fonts, scripts/extract.sh); limited is
@@ -41,7 +41,11 @@
 # layers opens the notebook with the layers and templates foldout up; select-all turns on
 # selection mode and selects every stroke on the page; text turns on text mode; zoom opens it
 # at scale 2.5, which shows the scrollbars; window opens the notebook in a new window (Open in
-# a new window) and saves that window.
+# a new window) and saves that window. load-errors shows the library with a notebook of
+# formatVersion 3 (the restore overlay, "Update software to view") and a PDF document with no
+# .pdf (the warning overlay once its thumbnail job records MissingPdf); unsupported-open opens
+# the first, which shows unsupportedVersionDialog, and missing-pdf-open the second, which shows
+# unableToViewDialog with the MissingPdf text.
 set -euo pipefail
 C=$(cd "$(dirname "$0")/.." && pwd)
 WHICH=${1:-notebook}
@@ -155,6 +159,16 @@ open(sys.argv[1],"wb").write(b"\x89PNG\r\n\x1a\n"+ck(b"IHDR",struct.pack(">IIBBB
 PY
   "$C/target/release/examples/image_page" "$LIB/$IMG/i1.rm" pic.png gone.png
 fi
+FUT=88888888-8888-4888-8888-888888888888
+GONE=99999999-9999-4999-8999-999999999999
+case $WHICH in load-errors|unsupported-open|missing-pdf-open)
+  # A notebook written by a newer format (formatVersion 3: UnsupportedFormatVersion) and a PDF
+  # document whose .pdf never existed (MissingPdf once its thumbnail job runs).
+  meta "Newer format" >"$LIB/$FUT.metadata"
+  content notebook f1 | sed 's/"formatVersion": 2/"formatVersion": 3/' >"$LIB/$FUT.content"
+  meta "Missing PDF" >"$LIB/$GONE.metadata"
+  printf '{"fileType":"pdf","formatVersion":1,"originalPageCount":1,"pageCount":1,"pages":["g1"],"redirectionPageMap":[0]}' >"$LIB/$GONE.content"
+esac
 if [ "$WHICH" = imported ]; then
   cp "$LIB/$PDF.pdf" "$W/Report.pdf"
   "$C/target/release/examples/import" "$LIB" "$W/Report.pdf" >/dev/null
@@ -201,6 +215,7 @@ os.makedirs(os.path.dirname(p),exist_ok=True); json.dump(s,open(p,"w"))
 PY
 fi
 ID=$NB; [ "$WHICH" = pdf ] && ID=$PDF; [ "$WHICH" = broken ] && ID=$BAD; [ "$WHICH" = anchored ] && ID=$ANC; [ "$WHICH" = library ] && ID=; [ "$WHICH" = limited ] && ID=; [ "$WHICH" = locked ] && ID=; [ "$WHICH" = password ] && ID=$LOCK; [ "$WHICH" = imported ] && ID=; [ "$WHICH" = export ] && ID=export:$NB; [ "$WHICH" = limited-select ] && ID=select:$NB; [ "$WHICH" = templates ] && ID=$TPL; [ "$WHICH" = export-locked ] && ID=export:$LOCK; [ "$WHICH" = export-page ] && ID=view-export:$NB; [ "${WHICH%%-*}" = overview ] && ID=$WHICH:$TPL; [ "$WHICH" = images ] && ID=$IMG; [ "$WHICH" = settings ] && ID=settings; [ "$WHICH" = new-notebook ] && ID=new-notebook; [ "$WHICH" = check-sync ] && ID=check-sync; [ "$WHICH" = epub ] && ID=$EPUB; [ "${WHICH%%-*}" = convert ] && ID=convert:$NB; [ "$WHICH" = convert-overview ] && ID=convert-overview:$NB; case $WHICH in layers|select-all|text|zoom|window) ID=$WHICH:$NB;; images-select|images-place) ID=$WHICH:$IMG;; esac
+[ "$WHICH" = load-errors ] && ID=; [ "$WHICH" = unsupported-open ] && ID=$FUT; [ "$WHICH" = missing-pdf-open ] && ID=$GONE
 fault() { curl -sf -o /dev/null -X POST -H 'content-type: application/json' --data "$1" "$URL/bench/v1/convert/fault"; }
 [ "$WHICH" = convert-wait ] && fault '{"delayMs": 20000}'
 [ "$WHICH" = convert-error ] && fault '{"status": 408, "times": 3}'

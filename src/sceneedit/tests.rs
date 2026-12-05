@@ -511,3 +511,25 @@ fn a_pasted_image_is_stored_again_under_a_new_key() {
     assert!(dir.join("doc/pg").join(&stored[0]).is_file());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// FUN_1408aa520 on a loaded scene: the same size (the constructor's, or a stamped one) changes
+/// nothing; another size goes into lwwPaperSizeF with the next tick, and the page reads it.
+#[test]
+fn a_paper_size_stamps_a_loaded_scene_once() {
+    let blank = crate::pageedit::blank_page_layout(&ME, "Layer 1", crate::pageedit::DEFAULT_PAPER, 1);
+    let mut s = PageScene::load(&blank, &ME).unwrap();
+    assert!(!s.set_paper_size(crate::pageedit::DEFAULT_PAPER));
+    assert_eq!(s.write(), blank);
+    assert!(s.set_paper_size((954, 1696)));
+    let f = File::read(&s.write()).unwrap();
+    let info = f.blocks.iter().find_map(|b| if let BlockBody::SceneInfo(i) = &b.body { Some(i.clone()) } else { None }).unwrap();
+    assert_eq!(crate::scene::info_paper(&info), Some((954.0, 1696.0)));
+    assert_eq!(info.lww_paper_size_f.unwrap().timestamp, Some(Id { author: 1, counter: 14 }));
+    assert!(!s.set_paper_size((954, 1696)), "already that size");
+    let fixture = fixture("Color_and_tool_v3.14.4.rm");
+    let mut s = PageScene::load(&fixture, &ME).unwrap();
+    let clock = s.clock;
+    assert!(!s.set_paper_size((1620, 2160)), "the page's own lwwPaperSizeF");
+    assert!(s.set_paper_size(crate::pageedit::DEFAULT_PAPER));
+    assert_eq!(s.clock, clock + 1);
+}

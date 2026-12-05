@@ -24,6 +24,7 @@ mod screenshare;
 mod searchbar;
 mod selection;
 mod sheets;
+mod tagfilter;
 mod textmode;
 mod checker;
 mod childwin;
@@ -66,6 +67,17 @@ use crate::auth::Event as AuthEvent;
 /// LoginWizard's toasts: NotificationManager.show with timeout 8000.
 const LOGIN_TOAST_SECS: f64 = 8.0;
 
+/// unlockWithPassword's outcome as the PasswordDialog sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unlock {
+    /// loadingSucceeded: the dialog accepts.
+    Loaded,
+    /// invalidPassword: "Incorrect password. Please try again."
+    Invalid,
+    /// false returned, nothing emitted: the dialog stays as it is.
+    Refused,
+}
+
 /// Dialogs over the main window, one at a time as the app's sheets stack in practice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dialog {
@@ -84,7 +96,13 @@ enum Dialog {
     /// unableToViewDialog with the document's loadErrorDescription (main.qml:417-422,
     /// dialogs.md 3.9).
     UnableToView(crate::docload::LoadErrorType),
+    /// unsupportedVersionDialog, a SoftwareUpdateDialog (main.qml:409-415, dialogs.md): shown
+    /// instead of opening a document with load error UnsupportedFormatVersion.
+    UnsupportedVersion,
 }
+
+/// unsupportedVersionDialog's accept (main.qml:413).
+const UPDATE_PAGE_URL: &str = "https://my.remarkable.com/device/desktop";
 
 /// NavigatorSelection.copyData (library.md 5): ids, the folder they came from, and whether
 /// they were cut (moved on paste) or copied (cloned on paste).
@@ -260,7 +278,7 @@ impl ExportReq {
         // NotIfPreviouslyFailed, 0x14055b44a); with none: "Failed to get document renderer
         // while exporting..", and exportFinished with no files. A failed initialize is one of
         // those (load error 15, docload::ensure).
-        if let Err(e) = crate::docload::ensure(&self.dir, &self.id, doc.is_epub, crate::docload::LoadType::NotIfPreviouslyFailed) {
+        if let Err(e) = crate::docload::ensure(&self.dir, &self.id, doc.file_type(), doc.password.as_deref(), crate::docload::LoadType::NotIfPreviouslyFailed) {
             anyhow::bail!("Failed to get document renderer while exporting.. ({e})");
         }
         let landscape = crate::export::is_landscape(&self.dir, &self.id);
@@ -737,12 +755,19 @@ impl App {
 
     /// unlockWithPassword: the worker loads the PDF with it; result 2 is invalidPassword,
     /// anything else counts as loaded (a real load error then shows in the view). A PDF imported
-    /// locked gets its pages from this first load (doSetPageCount, import.md 4).
-    fn unlock(&mut self, id: &str, pw: &str) -> bool {
+    /// locked gets its pages from this first load (doSetPageCount, import.md 4). An archived
+    /// document gets no PasswordTask (FUN_14068a4b0 returns none, "could not set password"):
+    /// unlockWithPassword returns false and nothing is emitted, so the dialog stays up with no
+    /// message (pdf-password.md 3, step 4).
+    fn unlock(&mut self, id: &str, pw: &str) -> Unlock {
+        if self.library_dir.as_ref().is_some_and(|dir| crate::thumbs::archived(dir, id)) {
+            log::warn!("could not set password");
+            return Unlock::Refused;
+        }
         let bytes = self.library_dir.as_ref().and_then(|dir| std::fs::read(dir.join(format!("{id}.pdf"))).ok());
         let res = bytes.map(|b| crate::pdf::import_info(&b, Some(pw)));
         if matches!(&res, Some(Err(e)) if e.to_string() == "incorrect password") {
-            return false;
+            return Unlock::Invalid;
         }
         if let Some(Ok(info)) = &res
             && self.entries.iter().any(|e| e.id == id && e.page_ids.is_empty())
@@ -750,7 +775,7 @@ impl App {
             let n = info.pages;
             self.quiet_edit("doSetPageCount", |d| crate::library::edit::set_pdf_pages(d, id, n));
         }
-        true
+        Unlock::Loaded
     }
 
     /// PasswordDialog in exportLayout (ExportDialog.qml passwordDialogExportComponent): a close
@@ -810,11 +835,14 @@ impl App {
             Some(false) => return true,
             Some(true) => {
                 let (id, pw) = (d.id.clone(), d.text.clone());
-                if self.unlock(&id, &pw) {
+                let res = self.unlock(&id, &pw);
+                if res == Unlock::Loaded {
                     // acceptAction: root.password = password; the dialog hides.
                     self.export_password = pw;
                     self.export_pw.pop();
-                } else if let Some(d) = self.export_pw.last_mut() {
+                } else if res == Unlock::Invalid
+                    && let Some(d) = self.export_pw.last_mut()
+                {
                     d.invalid = true;
                     d.fresh = true;
                 }
@@ -2155,15 +2183,16 @@ impl App {
         };
         // requestOpenDocument (main.qml:147-169): a load error other than PotentiallyUnstable
         // shows unableToViewDialog with its description instead of opening, before the password
-        // check. rmclient records 1, 5 and 15 (crate::docload; 1 from the legacy notebook step
-        // of the entry load, lines_legacy::convert_notebook); 5 opens, and 15 (a failed
+        // check, and UnsupportedFormatVersion shows unsupportedVersionDialog instead. rmclient
+        // records 2 and 4 at every entry load (library::load), 1 at the legacy conversion, 3, 5 and 15 at a
+        // renderer's initialize (crate::docload); 5 opens, and 15 (a failed
         // initialize) keeps the book closed until the error goes with the process, as in the
         // app, where nothing else loads it Unconditional. A locked document shows the password
         // dialog first, on every open (the flag is never cleared, pdf-password.md 3).
         if let Some(t) = self.library_dir.as_deref().and_then(|d| crate::docload::load_error(d, id))
             && t != crate::docload::LoadErrorType::PotentiallyUnstable
         {
-            self.dialog = Some(Dialog::UnableToView(t));
+            self.dialog = Some(if t == crate::docload::LoadErrorType::UnsupportedFormatVersion { Dialog::UnsupportedVersion } else { Dialog::UnableToView(t) });
             return;
         }
         if e.locked_by_password {
@@ -2197,9 +2226,9 @@ impl App {
         // onLoadErrorChanged hides the sheet and main.qml shows unableToViewDialog, while the
         // Unconditional load behind it still runs, removes the marker and clears the error.
         // The next open then works. (Queue order of the two jobs inferred: same job type.)
-        let epub = e.file_type == crate::library::FileType::Ebook;
-        if let Err(crate::docload::Failure::Error(t)) = crate::docload::ensure(&dir, id, epub, crate::docload::LoadType::NotIfPreviouslyFailed) {
-            if let Err(e) = crate::docload::ensure(&dir, id, epub, crate::docload::LoadType::Unconditional) {
+        let (ft, pw) = (e.file_type, password.as_deref());
+        if let Err(crate::docload::Failure::Error(t)) = crate::docload::ensure(&dir, id, ft, pw, crate::docload::LoadType::NotIfPreviouslyFailed) {
+            if let Err(e) = crate::docload::ensure(&dir, id, ft, pw, crate::docload::LoadType::Unconditional) {
                 log::debug!("renderer of {id}: {e:#}");
             }
             self.dialog = Some(Dialog::UnableToView(t));
@@ -2286,12 +2315,15 @@ impl App {
             Some(false) => self.password = None,
             Some(true) => {
                 let (id, page, pw, window) = (d.id.clone(), d.page, d.text.clone(), d.window);
-                if self.unlock(&id, &pw) {
+                let res = self.unlock(&id, &pw);
+                if res == Unlock::Loaded {
                     // acceptAction (main.qml:160): exportDialog.password = password.
                     self.export_password = pw.clone();
                     self.password = None;
                     self.open_unlocked(&ctx, &id, page, Some(pw), window);
-                } else if let Some(d) = self.password.as_mut() {
+                } else if res == Unlock::Invalid
+                    && let Some(d) = self.password.as_mut()
+                {
                     d.invalid = true;
                     // The dialog stays up for another try with the field focused (egui drops
                     // focus on Return).
@@ -3073,9 +3105,14 @@ impl App {
             let paper = paper.unwrap_or(crate::pageedit::DEFAULT_PAPER);
             // The held scene (loads 0); the store writes it with loads 1 (lines::store).
             d.doc.pending.insert(page, crate::pageedit::blank_scene_layout(&author, "Layer 1", paper, 1));
-        } else if paper.is_some_and(|p| p != crate::pageedit::DEFAULT_PAPER) {
-            // Not built: FUN_1408aa520 on a scene that already has content.
-            log::warn!("setTemplateForPage: stamping paper size {paper:?} on a loaded page is not built");
+        } else if let Some(p) = paper
+            && d.stamp_paper_size(&page, p)
+        {
+            // FUN_1408aa520 on the page's scene (held or loaded from its file): the stamped
+            // scene is held and goes to disk with the page's store. That the stamp alone defers
+            // a store is inferred: the scene is changed in memory, and only the template change
+            // is traced to onModifiedPageNumber.
+            changed = true;
         }
         if changed {
             // doSetPageTemplate's templateChanged -> onModifiedPageNumber -> FUN_140565180.
@@ -3663,6 +3700,20 @@ impl App {
             }
             Dialog::Export => self.export_dialog_ui(ui),
             Dialog::UnableToView(t) => sheets::notice(ui, "Unable to view", t.description(), "Cancel"),
+            // SoftwareUpdateDialog.qml: accepting hides it and opens the download page
+            // (main.qml:411-414); Cancel only hides it.
+            Dialog::UnsupportedVersion => {
+                let r = sheets::confirm(
+                    ui,
+                    &tr("SoftwareUpdateDialog", "Update software to view"),
+                    &tr("SoftwareUpdateDialog", "This document is not supported by your current software version."),
+                    &tr("SoftwareUpdateDialog", "Check for updates"),
+                );
+                if r == Some(true) {
+                    self.open_url(UPDATE_PAGE_URL);
+                }
+                r.is_some()
+            }
         };
         if close {
             self.dialog = None;
@@ -5271,6 +5322,126 @@ mod tests {
     /// - B: no load before the open, so PageSelection's load emits error 5: the view stays
     ///   closed and unableToViewDialog shows, while the Unconditional load still clears it.
     ///   The next open works.
+    /// loadAuxiliaryData's checks at the entry load (Document.c:471-541): a `.content`
+    /// formatVersion above 2 is UnsupportedFormatVersion, whose cover shows the restore
+    /// overlay and whose open shows unsupportedVersionDialog (main.qml:149-150); an archived
+    /// document is CloudArchive, with no overlay (PageThumbnail.qml:98) and unableToViewDialog
+    /// on open; formatVersion 2, or one toInt reads as 0, loads.
+    #[test]
+    fn a_newer_format_version_or_an_archive_is_a_load_error() {
+        const NEW: &str = "6f0d6a6e-0000-4000-8000-0000000000f1";
+        const ARCH: &str = "6f0d6a6e-0000-4000-8000-0000000000f2";
+        const OK: &str = "6f0d6a6e-0000-4000-8000-0000000000f3";
+        const ODD: &str = "6f0d6a6e-0000-4000-8000-0000000000f4";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-formatversion-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        for (id, v) in [(NEW, serde_json::json!(3)), (ARCH, serde_json::json!(1)), (OK, serde_json::json!(2)), (ODD, serde_json::json!(3.5))] {
+            let c = serde_json::json!({"fileType": "notebook", "formatVersion": v, "pageCount": 0, "pages": []});
+            std::fs::write(dir.join(format!("{id}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+            std::fs::write(dir.join(format!("{id}.metadata")), br#"{"visibleName":"n","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        }
+        std::fs::write(dir.join(format!("{ARCH}.cloudarchive")), b"").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        use crate::docload::{LoadErrorType, load_error};
+        assert_eq!(load_error(&dir, NEW), Some(LoadErrorType::UnsupportedFormatVersion));
+        assert_eq!(load_error(&dir, ARCH), Some(LoadErrorType::CloudArchive));
+        assert_eq!(load_error(&dir, OK), None);
+        assert_eq!(load_error(&dir, ODD), None, "toInt(0) of 3.5 is 0, raised to 1");
+        let entry = |id: &str| app.entries.iter().find(|e| e.id == id).unwrap().clone();
+        assert_eq!(app.library.covers.borrow().load_error(&entry(NEW)), Some(LoadErrorType::UnsupportedFormatVersion));
+        assert_eq!(app.library.covers.borrow().load_error(&entry(ARCH)), None, "no overlay on an archived document");
+        // The worker's failed flag is seeded from the error, so background loads are refused:
+        // no thumbnail, no export.
+        let e = crate::thumbs::generate(&crate::scene::Doc::open(&dir, NEW), 0).unwrap_err().to_string();
+        assert!(e.starts_with("no document renderer!"), "{e}");
+        let req = ExportReq { id: NEW.into(), name: "n".into(), dir: dir.clone(), format: crate::export::Format::Pdf, target: dir.join("out.pdf"), pages: Vec::new(), password: None, keep: false, held: Default::default() };
+        let e = req.run(&mut |_| true).unwrap_err().to_string();
+        assert!(e.starts_with("Failed to get document renderer while exporting.."), "{e}");
+        app.open_document(&ctx, NEW, None);
+        assert!(app.document.is_none());
+        assert_eq!(app.dialog, Some(Dialog::UnsupportedVersion));
+        app.dialog = None;
+        app.open_document(&ctx, ARCH, None);
+        assert!(app.document.is_none());
+        assert_eq!(app.dialog, Some(Dialog::UnableToView(LoadErrorType::CloudArchive)));
+        app.dialog = None;
+        app.open_document(&ctx, OK, None);
+        assert!(app.document.is_some());
+        app.release_document();
+        // The next entry load (after a sync replaced the files): both errors go.
+        std::fs::write(dir.join(format!("{NEW}.content")), br#"{"fileType":"notebook","formatVersion":2,"pageCount":0,"pages":[]}"#).unwrap();
+        std::fs::remove_file(dir.join(format!("{ARCH}.cloudarchive"))).unwrap();
+        crate::library::load(&dir);
+        assert_eq!(load_error(&dir, NEW), None);
+        assert_eq!(load_error(&dir, ARCH), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A PDF document whose `<id>.pdf` is gone: the first load (the thumbnail job) fails the
+    /// PdfRenderer's initialize with MissingPdf (0x14056113d-0x140561232), the tile shows the
+    /// warning overlay, and opening shows unableToViewDialog with "Your PDF file seems to be
+    /// missing. Try importing it again." instead of the view. One that pdfium cannot read is
+    /// Unspecified, with the same dialog's restart text.
+    #[test]
+    fn a_pdf_whose_file_is_gone_is_missing_pdf() {
+        const GONE: &str = "6f0d6a6e-0000-4000-8000-0000000000d1";
+        const BAD: &str = "6f0d6a6e-0000-4000-8000-0000000000d2";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-missingpdf-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in [GONE, BAD] {
+            let c = serde_json::json!({"fileType": "pdf", "formatVersion": 1, "pageCount": 1, "pages": ["p"], "redirectionPageMap": [0]});
+            std::fs::write(dir.join(format!("{id}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+            std::fs::write(dir.join(format!("{id}.metadata")), br#"{"visibleName":"p","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        }
+        std::fs::write(dir.join(format!("{BAD}.pdf")), b"%PDF").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        use crate::docload::{LoadErrorType, load_error};
+        for (id, t) in [(GONE, LoadErrorType::MissingPdf), (BAD, LoadErrorType::Unspecified)] {
+            assert!(crate::thumbs::generate(&crate::scene::Doc::open(&dir, id), 0).is_err());
+            assert_eq!(load_error(&dir, id), Some(t));
+            let e = app.entries.iter().find(|e| e.id == id).unwrap().clone();
+            assert_eq!(app.library.covers.borrow().load_error(&e), Some(t));
+            app.open_document(&ctx, id, None);
+            assert!(app.document.is_none());
+            assert_eq!(app.dialog, Some(Dialog::UnableToView(t)));
+            app.dialog = None;
+        }
+        assert_eq!(LoadErrorType::MissingPdf.description(), "Your PDF file seems to be missing. Try importing it again.");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// unlockWithPassword for an archived document returns false with no signal: no
+    /// "Incorrect password", the dialog stays up. The same password loads it once the archive
+    /// marker is gone.
+    #[test]
+    fn an_archived_document_refuses_the_unlock() {
+        const ID: &str = "6f0d6a6e-0000-4000-8000-0000000000e1";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let dir = std::env::temp_dir().join(format!("rmclient-archunlock-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pdf/locked-secret.pdf"), dir.join(format!("{ID}.pdf"))).unwrap();
+        std::fs::write(dir.join(format!("{ID}.content")), br#"{"fileType":"pdf","formatVersion":1,"lockedByPassword":true,"pageCount":1,"pages":["p"],"redirectionPageMap":[0]}"#).unwrap();
+        std::fs::write(dir.join(format!("{ID}.metadata")), br#"{"visibleName":"l","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{ID}.cloudarchive")), b"").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        assert_eq!(app.unlock(ID, "secret"), Unlock::Refused);
+        assert_eq!(app.unlock(ID, "wrong"), Unlock::Refused);
+        std::fs::remove_file(dir.join(format!("{ID}.cloudarchive"))).unwrap();
+        assert_eq!(app.unlock(ID, "wrong"), Unlock::Invalid);
+        assert_eq!(app.unlock(ID, "secret"), Unlock::Loaded);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_crash_marker_refuses_background_loads_until_the_book_is_opened() {
         const A: &str = "6f0d6a6e-0000-4000-8000-0000000000e1";
@@ -5298,7 +5469,7 @@ mod tests {
         assert!(ma.exists());
         assert_eq!(load_error(&dir, A), Some(LoadErrorType::PotentiallyUnstable));
         let ea = app.entries.iter().find(|e| e.id == A).unwrap().clone();
-        assert!(app.library.covers.borrow().load_error(&ea));
+        assert!(app.library.covers.borrow().load_error(&ea).is_some());
         let req = ExportReq { id: A.into(), name: "b".into(), dir: dir.clone(), format: crate::export::Format::Pdf, target: dir.join("out.pdf"), pages: Vec::new(), password: None, keep: false, held: Default::default() };
         let e = req.run(&mut |_| true).unwrap_err().to_string();
         assert!(e.starts_with("Failed to get document renderer while exporting.."), "{e}");
@@ -5307,7 +5478,7 @@ mod tests {
         assert!(app.dialog.is_none());
         assert!(!ma.exists());
         assert_eq!(load_error(&dir, A), None);
-        assert!(!app.library.covers.borrow().load_error(&ea));
+        assert!(app.library.covers.borrow().load_error(&ea).is_none());
 
         app.release_document();
         app.document = None;
@@ -5347,7 +5518,7 @@ mod tests {
         assert!(e.starts_with("no document renderer!"), "{e}");
         assert_eq!(load_error(&dir, C), Some(LoadErrorType::Unspecified));
         let ec = app.entries.iter().find(|e| e.id == C).unwrap().clone();
-        assert!(app.library.covers.borrow().load_error(&ec));
+        assert!(app.library.covers.borrow().load_error(&ec).is_some());
         let req = ExportReq { id: C.into(), name: "c".into(), dir: dir.clone(), format: crate::export::Format::Pdf, target: dir.join("out.pdf"), pages: Vec::new(), password: None, keep: false, held: Default::default() };
         assert!(req.run(&mut |_| true).unwrap_err().to_string().starts_with("Failed to get document renderer while exporting.."));
         for _ in 0..2 {
@@ -5641,7 +5812,7 @@ mod tests {
             app.document.as_mut().unwrap().overview.as_mut().unwrap()
         }
         // Select all takes the filtered model only.
-        ov(&mut app).tags_selected = vec!["Work".into()];
+        ov(&mut app).tag_filter.select_tags(&["Work".into()]);
         app.run(&ctx, A::SelectAll);
         assert_eq!(ov(&mut app).selection, [1]);
         // Tag needs canEditDocuments.
@@ -5675,7 +5846,7 @@ mod tests {
         frame(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
         frame(&mut app, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
         assert!(app.dialog.is_none() && ov(&mut app).selection.is_empty());
-        assert_eq!(ov(&mut app).tags_selected, ["Work"], "the filter stays");
+        assert_eq!(ov(&mut app).tag_filter.selected, ["Work"], "the filter stays");
         let e = app.entries.iter().find(|e| e.id == D).unwrap().clone();
         assert_eq!(crate::library::tags_for_page(&e, 1), ["New", "Work"]);
         assert_eq!(crate::library::tags_for_page(&e, 2), ["Old"]);
@@ -5684,7 +5855,7 @@ mod tests {
         assert_eq!(entry_tags, ["New", "Work"]);
         assert!(std::iter::from_fn(|| krx.try_recv().ok()).any(|r| r.entries.contains(&D.to_string())), "an entry sync");
         // A filter that matches nothing draws the empty state; the grid has no cards.
-        ov(&mut app).tags_selected = vec!["Old".into(), "Work".into()];
+        ov(&mut app).tag_filter.select_tags(&["Old".into(), "Work".into()]);
         frame(&mut app, vec![]);
         let tags = app.overview_tags();
         assert!(ov(&mut app).model(3, &tags).is_empty());

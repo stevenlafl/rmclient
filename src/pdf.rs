@@ -142,6 +142,12 @@ pub struct ImportInfo {
     pub landscape: bool,
 }
 
+/// Whether a load error is pdfium's FPDF_ERR_PASSWORD (the "incorrect password" the loaders
+/// here give for error 4).
+pub fn is_password_error(e: &anyhow::Error) -> bool {
+    e.to_string() == "incorrect password"
+}
+
 /// Opens `bytes` (no password at import). Err("incorrect password") is the app's result 2 (the
 /// import keeps the document, locked); any other error is result 3.
 pub fn import_info(bytes: &[u8], password: Option<&str>) -> Result<ImportInfo> {

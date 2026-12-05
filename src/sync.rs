@@ -1307,6 +1307,10 @@ struct ServerTree {
     /// has the previous tree's hash but another size. Their files are rehashed and their
     /// schema goes up again, and with it the root.
     force_schema: BTreeSet<String>,
+    /// Entries whose schema GET answered 402: their root index line as the server listed it.
+    /// The entry is in `entries` with that hash and no files, and the run rolls it back and
+    /// marks it INACTIVE; a root that goes up lists this line for it.
+    inactive_lines: BTreeMap<String, Child>,
 }
 
 /// deletedImmutableAction by name, case-insensitive (root reply parser FUN_1402b2020, table
@@ -1614,7 +1618,7 @@ impl Syncer {
     async fn server_tree(&mut self, prev: &Tree, out: &mut Outcome) -> Result<ServerTree> {
         let Some((root, generation, schema, has_missing, dia)) = self.root().await? else {
             log::info!("new account: no root yet");
-            return Ok(ServerTree { generation: 0, root: None, schema: 3, root_version: 3, root_hints: 0, order: Vec::new(), entries: BTreeMap::new(), has_missing: false, deleted_immutable_action: None, forced: BTreeSet::new(), force_schema: BTreeSet::new() });
+            return Ok(ServerTree { generation: 0, root: None, schema: 3, root_version: 3, root_hints: 0, order: Vec::new(), entries: BTreeMap::new(), has_missing: false, deleted_immutable_action: None, forced: BTreeSet::new(), force_schema: BTreeSet::new(), inactive_lines: BTreeMap::new() });
         };
         out.generation = generation;
         out.root = Some(root.clone());
@@ -1627,7 +1631,7 @@ impl Syncer {
         // (Tree::rehash_root). rmclient also reads the index when a record has no hash.
         if prev.root.as_deref() == Some(&root) && prev.entries.values().all(|e| !e.hash.is_empty() && !e.force_schema) {
             let entries = prev.entries.iter().map(|(id, e)| (id.clone(), Entry { force_schema: false, ..e.clone() })).collect();
-            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries, has_missing, deleted_immutable_action: dia, forced: BTreeSet::new(), force_schema: BTreeSet::new() });
+            return Ok(ServerTree { generation, root: Some(root), schema, root_version: prev.root_version, root_hints: 0, order: prev.order.clone(), entries, has_missing, deleted_immutable_action: dia, forced: BTreeSet::new(), force_schema: BTreeSet::new(), inactive_lines: BTreeMap::new() });
         }
         let index = self.schema(&root, "root.docSchema", out).await?;
         let mut t = ServerTree {
@@ -1642,6 +1646,7 @@ impl Syncer {
             deleted_immutable_action: dia,
             forced: BTreeSet::new(),
             force_schema: BTreeSet::new(),
+            inactive_lines: BTreeMap::new(),
         };
         for e in &index.children {
             uuid::Uuid::parse_str(&e.name).with_context(|| format!("root index entry {} is not a uuid", e.name))?;
@@ -1701,6 +1706,22 @@ impl Syncer {
                     log::info!("Schema not found for {}, reset prev && server hash to force upload", e.name);
                     self.reports.log(Kind::Info(info::SCHEMA_REUPLOAD), &e.name, format!("Forced reupload of schema ({detail})"));
                     t.forced.insert(e.name.clone());
+                    continue;
+                }
+                // Any other error goes to onNetworkJobFailed (FUN_140203920). ErrorCode 11, a
+                // 402 (InactiveEntryEncountered), does not stop the run: case 0xb releases the
+                // entry's lock (releaseEntryLock FUN_140231f20; in BuildServerTree, outside
+                // states 5-8, that only drops the entry from the run, FUN_140231d60) and marks
+                // the node 0x40, and FUN_1402497a0 takes the job off the pending schema set.
+                // The node keeps the index line's hash and gets no children. rmclient rolls the
+                // entry back and marks it INACTIVE in the run below, in either mode, as for a
+                // 402 on any other request (docs/traces/inactive.md 3.7).
+                Err(err) if is_inactive_error(&err) => {
+                    log::info!("Inactive entry encountered for '{}.docSchema'", e.name);
+                    t.order.push(e.name.clone());
+                    let version = prev.entries.get(&e.name).map_or(3, |p| p.version);
+                    t.entries.insert(e.name.clone(), Entry { hash: e.hash.clone(), version, hints: e.hints, files: Vec::new(), inactive: false, force_schema: false });
+                    t.inactive_lines.insert(e.name.clone(), e.clone());
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -1999,6 +2020,22 @@ impl Syncer {
             let uploads_before = uploads.len();
             let s = server.entries.get(id);
             let p = if server.forced.contains(id) { None } else { prev.entries.get(id) };
+            // Its schema answered 402 in BuildServerTree (server_tree): the entry was dropped
+            // from the run with its lock released and marked 0x40, so nothing of it is resolved
+            // or transferred. The root keeps the server's line, the saved tree the previous
+            // record, marked INACTIVE (cleared at save outside Limited, as for any 402). In
+            // Limited the local tree step rolls it back anyway (isInactive); in Full what the
+            // app's local builder does with the childless node is not traced, and rolling back
+            // is the reading that never removes local files (inferred).
+            if server.inactive_lines.contains_key(id) {
+                log::info!(" - entry {id} answered 402 on its schema, rolled back and marked inactive");
+                roll_back(id, s, Some(inactive_record(p, s)), &mut final_entries, &mut tree_entries, &mut kept_entries);
+                rolled_back = true;
+                if changed.remove(id) {
+                    self.progress.finish(1, self.t.session.throttled());
+                }
+                continue;
+            }
             // beginEntry (local-tree-builder.cpp FUN_1402d0490): an entry whose folder holds a
             // `*.staleresources` file (FUN_140840700, regular files only) is not locked, reports
             // syncinfo:StaleResourceMarker and is marked Rollback (0x100), so the root lists the
@@ -2590,8 +2627,17 @@ impl Syncer {
         // The root index: every node keeps its children sorted by name in byte order (one
         // lower_bound find-or-create path, docs/traces/sync-cloud.md rows 5 and 6).
         final_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        // An entry whose schema answered 402 has no files in the server tree; its line is the
+        // index's own (inferred: the app's node keeps the line's size and writes it back).
+        let inactive_lines = &server.inactive_lines;
         let root_lines_of = |final_entries: &[(String, Entry)]| -> Vec<Child> {
-            final_entries.iter().map(|(id, e)| Child { hash: e.hash.clone(), hints: e.hints, name: id.clone(), subfiles: e.files.len() as u64, size: e.size() }).collect()
+            final_entries
+                .iter()
+                .map(|(id, e)| match inactive_lines.get(id).filter(|l| l.hash == e.hash) {
+                    Some(l) => Child { hash: e.hash.clone(), hints: e.hints, name: id.clone(), subfiles: l.subfiles, size: l.size },
+                    None => Child { hash: e.hash.clone(), hints: e.hints, name: id.clone(), subfiles: e.files.len() as u64, size: e.size() },
+                })
+                .collect()
         };
         let mut lines: Vec<Child> = root_lines_of(&final_entries);
         let server_lines: Vec<(String, String)> = server.order.iter().map(|id| (id.clone(), server.entries[id].hash.clone())).collect();

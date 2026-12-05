@@ -181,7 +181,7 @@ impl DocumentView {
         // 0x140457d9b), loadDocument(Unconditional). It passes a crash marker and a recorded
         // load error, so opening is how the user gets a PotentiallyUnstable book back. A failed
         // initialize shows on the page (the viewer's page render meets it again).
-        if let Err(e) = crate::docload::ensure(dir, id, doc.is_epub, crate::docload::LoadType::Unconditional) {
+        if let Err(e) = crate::docload::ensure(dir, id, doc.file_type(), doc.password.as_deref(), crate::docload::LoadType::Unconditional) {
             log::debug!("renderer of {id}: {e:#}");
         }
         let mut v = DocumentView {
@@ -1170,6 +1170,32 @@ impl DocumentView {
                 None
             }
         }
+    }
+
+    /// setTemplateForPage's stamp on a page the view has a scene for (held, or read from its
+    /// file): FUN_1408aa520 with `paper`; a change holds the stamped scene for the store set.
+    /// True when the size changed.
+    pub fn stamp_paper_size(&mut self, pid: &str, paper: (u32, u32)) -> bool {
+        let Some((bytes, floor)) = self.page_bytes(pid) else { return false };
+        let held = self.doc.pending.contains_key(pid) || floor > 0;
+        let mut scene = match crate::sceneedit::PageScene::load_held(&bytes, &self.author, held) {
+            Ok(mut s) => {
+                s.clock = s.clock.max(floor);
+                s
+            }
+            Err(e) => {
+                log::warn!("page {pid}: no scene to stamp: {e:#}");
+                return false;
+            }
+        };
+        if !scene.set_paper_size(paper) {
+            return false;
+        }
+        self.legacy_base(pid);
+        self.doc.pending.insert(pid.to_string(), scene.write());
+        self.loaded = None;
+        self.tex = None;
+        true
     }
 
     /// The current page's editable scene, loaded (or loaded again when another writer replaced

@@ -33,8 +33,8 @@ pub struct Chapter {
 pub fn load(dir: &Path, id: &str, password: Option<&str>, epub_page: (f64, f64)) -> Vec<Chapter> {
     let content = std::fs::read(dir.join(format!("{id}.content"))).unwrap_or_default();
     let kind = serde_json::from_slice::<serde_json::Value>(&content).ok().and_then(|v| v.get("fileType")?.as_str().map(str::to_owned));
-    let epub = kind.as_deref() == Some("epub");
-    if crate::docload::ensure(dir, id, epub, crate::docload::LoadType::NotIfPreviouslyFailed).is_err() {
+    let ft = crate::library::file_type(dir, id, kind.as_deref().unwrap_or_default());
+    if crate::docload::ensure(dir, id, ft, password, crate::docload::LoadType::NotIfPreviouslyFailed).is_err() {
         return Vec::new();
     }
     let pdf = dir.join(format!("{id}.pdf"));
