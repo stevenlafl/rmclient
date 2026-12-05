@@ -272,7 +272,10 @@ mod tests {
     #[test]
     fn fake_tree_scan_and_discovery() {
         let root = std::env::temp_dir().join(format!("rm-recover-sysfs-{}", std::process::id()));
-        for (dir, vid, pid) in [("1-2", "04b3", "4010"), ("1-2:1.0", "04b3", "4010"), ("usb1", "1d6b", "0002"), ("3-1.4", "2edd", "0140"), ("2-1", "046d", "c52b")] {
+        // An interface folder (1-2:1.0) is skipped; Windows allows no ':' in a name, so there
+        // the tree has none.
+        let tree = [("1-2", "04b3", "4010"), ("1-2:1.0", "04b3", "4010"), ("usb1", "1d6b", "0002"), ("3-1.4", "2edd", "0140"), ("2-1", "046d", "c52b")];
+        for (dir, vid, pid) in tree.into_iter().filter(|(d, ..)| cfg!(unix) || !d.contains(':')) {
             std::fs::create_dir_all(root.join(dir)).unwrap();
             std::fs::write(root.join(dir).join("idVendor"), format!("{vid}\n")).unwrap();
             std::fs::write(root.join(dir).join("idProduct"), format!("{pid}\n")).unwrap();

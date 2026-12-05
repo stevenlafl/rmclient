@@ -264,7 +264,7 @@ mod tests {
         };
         assert_eq!(
             f.argv(12, "lock-reset"),
-            ["-m", "1:2", "-dm", "-b", "/a/uuu-scripts/flash-rootfs.uuu", "root_a", "/a/x.ext4.verity.gz/*", "-raw2sparse"]
+            ["-m", "1:2", "-dm", "-b", &Path::new("/a/uuu-scripts").join("flash-rootfs.uuu").to_string_lossy(), "root_a", "/a/x.ext4.verity.gz/*", "-raw2sparse"]
         );
         assert_eq!(f.argv(7, "lock-reset"), ["-m", "1:2", "FB:", "oem", "lock-reset"]);
         assert_eq!(clean_uuu_line("\u{1b}[?25l  Success 1 \u{1b}[1F"), "Success 1");

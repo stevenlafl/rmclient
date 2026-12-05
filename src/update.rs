@@ -467,10 +467,16 @@ mod tests {
             </channel></rss>"#
         );
         let items = parse_appcast(&xml).unwrap();
+        // "Win only" has an enclosure only Windows takes.
+        let win_only = cfg!(windows).then_some(("Win only", "9.0", "https://x/win.exe"));
         assert_eq!(items.iter().map(|i| (i.title.as_str(), i.version.as_str(), i.download_url.as_str())).collect::<Vec<_>>(), [
-            ("Two", "0.2.0", "https://x/arch.tar"),
-            ("Legacy", "0.1.1", "https://x/old.tar")
-        ]);
+            Some(("Two", "0.2.0", "https://x/arch.tar")),
+            win_only,
+            Some(("Legacy", "0.1.1", "https://x/old.tar")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>());
         assert_eq!((items[0].length, items[0].description.as_str()), (Some(7), "notes"));
     }
 
