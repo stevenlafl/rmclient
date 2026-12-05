@@ -189,7 +189,7 @@ fn version_1_points_are_stored_as_version_2() {
 /// writer puts loads + 1 and all five fields.
 #[test]
 fn page_stats_count_loads_and_merges() {
-    let mut f = File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404, 1872), 1)).unwrap();
+    let mut f = File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404.0, 1872.0), 1)).unwrap();
     let at = f.blocks.iter().position(|b| b.tag == tag::PAGE_STATS).unwrap();
     if let BlockBody::PageStats(p) = &mut f.blocks[at].body {
         p.fields = [Some(4), Some(2), None, Some(7), None];
@@ -227,7 +227,7 @@ fn items_go_out_by_node_in_id_order_and_raw_blocks_last() {
 }
 
 fn glyph_page(text_len: usize) -> File {
-    let mut f = File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404, 1872), 1)).unwrap();
+    let mut f = File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404.0, 1872.0), 1)).unwrap();
     let g = Glyph {
         start: Some(0),
         length: Some(1),
@@ -311,7 +311,7 @@ fn with_root_text(mut f: File, chars: usize) -> File {
 /// the size comparison, and a 100 MiB page is not needed to show it.
 #[test]
 fn root_text_over_the_cap_refuses_the_page() {
-    let blank = || File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404, 1872), 1)).unwrap();
+    let blank = || File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404.0, 1872.0), 1)).unwrap();
     let mut m = Wr::default();
     let f = with_root_text(blank(), 900);
     let BlockBody::RootText(rt) = &f.blocks.last().unwrap().body else { unreachable!() };
@@ -458,7 +458,7 @@ fn line_block(id: u64, left: u64, tool: u32, n: usize, deleted: u32) -> Block {
 }
 
 fn blank() -> File {
-    File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404, 1872), 1)).unwrap()
+    File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404.0, 1872.0), 1)).unwrap()
 }
 
 /// writeSceneFileV6's point limit (FUN_1405b9d80): the live lines' points summed over the

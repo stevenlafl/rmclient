@@ -1350,7 +1350,7 @@ impl DocumentView {
     /// setTemplateForPage's stamp on a page the view has a scene for (held, or read from its
     /// file): FUN_1408aa520 with `paper`; a change holds the stamped scene for the store set.
     /// True when the size changed.
-    pub fn stamp_paper_size(&mut self, pid: &str, paper: (u32, u32)) -> bool {
+    pub fn stamp_paper_size(&mut self, pid: &str, paper: crate::pageedit::Paper) -> bool {
         let Some((bytes, floor)) = self.page_bytes(pid) else { return false };
         let held = self.doc.pending.contains_key(pid) || floor > 0;
         let mut scene = match crate::sceneedit::PageScene::load_held(&bytes, &self.author, held) {

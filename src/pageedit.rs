@@ -158,18 +158,19 @@ fn scene_bytes(folder: &Path, page: &str, held: &Held) -> Option<Vec<u8>> {
     }
 }
 
-/// The paper size of page `index`'s scene, rounded as the SceneInfo writer rounds it.
-pub fn page_paper(lib: &Library, id: &str, index: usize, held: &Held) -> Option<(u32, u32)> {
+/// The paper size of page `index`'s scene, as doAddPage copies it (G:928842: the scene's
+/// +0x158/+0x160 doubles, unrounded). A tablet-made Paper Pro Move page holds 820.29... x
+/// 1458.30..., and the added page repeats those doubles.
+pub fn page_paper(lib: &Library, id: &str, index: usize, held: &Held) -> Option<Paper> {
     let d = Open::new(lib, id).ok()?;
     let page = d.edit.live().get(index)?.to_string();
     let bytes = scene_bytes(&d.folder(lib), &page, held)?;
-    let (w, h) = crate::scene::Scene::from_file(&crate::lines::File::read(&bytes).ok()?).paper();
-    Some((w.round() as u32, h.round() as u32))
+    Some(crate::scene::Scene::from_file(&crate::lines::File::read(&bytes).ok()?).paper())
 }
 
 /// addPageWithTemplateAndPageSize with template Blank and an explicit paper size, as
 /// createNewAction and the handwriting conversion call it (doAddPage, page-edits.md 3.1).
-pub fn add_sized(lib: &Library, id: &str, pos: usize, paper: (u32, u32), held: &Held) -> Result<Added> {
+pub fn add_sized(lib: &Library, id: &str, pos: usize, paper: Paper, held: &Held) -> Result<Added> {
     add_page(lib, id, pos, held, &|author, mode| Ok(blank_scene_layout(author, LAYER_1, paper, mode)))
 }
 
@@ -177,7 +178,7 @@ pub fn add_sized(lib: &Library, id: &str, pos: usize, paper: (u32, u32), held: &
 /// whose `.rm` is the blank page with the converted root text already in it, since
 /// applyFormattedText runs on the in-memory scene before the store timer writes it
 /// (root-text-edit.md 4.3, inferred).
-pub fn add_converted(lib: &Library, id: &str, pos: usize, paper: (u32, u32), blocks: &[crate::hwc::Block], held: &Held) -> Result<Added> {
+pub fn add_converted(lib: &Library, id: &str, pos: usize, paper: Paper, blocks: &[crate::hwc::Block], held: &Held) -> Result<Added> {
     add_page(lib, id, pos, held, &|author, mode| crate::hwc::apply::converted_page(author, LAYER_1, paper, mode, blocks))
 }
 
@@ -940,20 +941,36 @@ pub fn blank_page(author: &[u8; 16], label: &str) -> Vec<u8> {
     blank_page_sized(author, label, DEFAULT_PAPER)
 }
 
+/// A scene's paper size, width first, in scene units: the doubles the Scene holds at
+/// +0x158/+0x160 and FUN_1408aa520 takes.
+pub type Paper = (f64, f64);
+
 /// The scene's default paper size (the Scene constructor's lwwPaperSizeF).
-pub const DEFAULT_PAPER: (u32, u32) = (1404, 1872);
+pub const DEFAULT_PAPER: Paper = crate::scene::DEFAULT_PAPER;
+
+/// Settings.paperSize's presets are whole numbers (store.rs PAPER_SIZES); the app passes the
+/// QSizeF through to FUN_1408aa520 as it is (FUN_140492d60 -> FUN_140690dc0 -> FUN_14068d6e0).
+pub fn preset_paper(p: (u32, u32)) -> Paper {
+    (p.0 as f64, p.1 as f64)
+}
+
+/// FUN_1408aa520's test for "the same size": qFuzzyCompare on each side (FUN_1400a6640).
+pub fn same_paper(a: Paper, b: Paper) -> bool {
+    let fuzzy = |a: f64, b: f64| (a - b).abs() * 1e12 <= a.abs().min(b.abs());
+    fuzzy(a.0, b.0) && fuzzy(a.1, b.1)
+}
 
 /// blank_page for a page added with an explicit paper size (doAddPage step 2,
 /// page-edits-open.md C): FUN_1408aa520 sets lwwPaperSizeF with the next tick, 0:14, when the
 /// size differs from the default, and preferredLayout then takes 0:15. The writer FUN_1409f92f0
 /// derives paperSize (field 5, rounded) and paperSizeF (field 7) from the same value.
-pub fn blank_page_sized(author: &[u8; 16], label: &str, paper: (u32, u32)) -> Vec<u8> {
+pub fn blank_page_sized(author: &[u8; 16], label: &str, paper: Paper) -> Vec<u8> {
     blank_page_layout(author, label, paper, WORKER_MODE)
 }
 
 /// The blank page with preferredLayout = `mode` (doAddPage's FUN_1408aab00), as storePage writes
 /// it: lines::store::write of blank_scene_layout (test a_new_scene_is_stored_as_the_traced_page).
-pub fn blank_page_layout(author: &[u8; 16], label: &str, paper: (u32, u32), mode: i32) -> Vec<u8> {
+pub fn blank_page_layout(author: &[u8; 16], label: &str, paper: Paper, mode: i32) -> Vec<u8> {
     page_bytes(author, label, paper, mode, 1)
 }
 
@@ -961,11 +978,11 @@ pub fn blank_page_layout(author: &[u8; 16], label: &str, paper: (u32, u32), mode
 /// constructor's counters, page-edits-open.md C), which the writer stores as 1. Pages held in
 /// memory (pageedit::Added, the document view's pending scenes) are in this form, and
 /// store_lines writes them through lines::store.
-pub fn blank_scene_layout(author: &[u8; 16], label: &str, paper: (u32, u32), mode: i32) -> Vec<u8> {
+pub fn blank_scene_layout(author: &[u8; 16], label: &str, paper: Paper, mode: i32) -> Vec<u8> {
     page_bytes(author, label, paper, mode, 0)
 }
 
-fn page_bytes(author: &[u8; 16], label: &str, paper: (u32, u32), mode: i32, loads: u32) -> Vec<u8> {
+fn page_bytes(author: &[u8; 16], label: &str, paper: Paper, mode: i32, loads: u32) -> Vec<u8> {
     fn h(s: &str) -> Vec<u8> {
         hex::decode(s.replace(' ', "")).expect("hex")
     }
@@ -984,8 +1001,8 @@ fn page_bytes(author: &[u8; 16], label: &str, paper: (u32, u32), mode: i32, load
     stats.extend(loads.to_le_bytes());
     stats.extend(h("24 00000000 34 00000000 44 00000000 54 00000000"));
     block(&mut out, 0x0a, 0, 1, &stats);
-    let sized = paper != DEFAULT_PAPER;
-    let (w, hgt) = (paper.0 as f64, paper.1 as f64);
+    let sized = !same_paper(paper, DEFAULT_PAPER);
+    let (w, hgt) = paper;
     let mut size = w.to_le_bytes().to_vec();
     size.extend(hgt.to_le_bytes());
     let mut info = h(concat!(
@@ -1095,7 +1112,7 @@ mod tests {
     fn an_explicit_paper_size_stamps_the_size_and_moves_the_layout_tick() {
         let a = [0x11; 16];
         assert_eq!(blank_page_sized(&a, "Layer 1", DEFAULT_PAPER), blank_page(&a, "Layer 1"));
-        let b = blank_page_sized(&a, "Layer 1", (954, 1696));
+        let b = blank_page_sized(&a, "Layer 1", (954.0, 1696.0));
         let hx = hex::encode(&b);
         let w = hex::encode(954f64.to_le_bytes()) + &hex::encode(1696f64.to_le_bytes());
         assert!(hx.contains(&format!("5c08000000{}{}", hex::encode(954u32.to_le_bytes()), hex::encode(1696u32.to_le_bytes()))));
@@ -1135,7 +1152,7 @@ mod tests {
     #[test]
     fn a_new_scene_is_stored_as_the_traced_page() {
         let a = [0x11u8; 16];
-        for (paper, mode) in [(DEFAULT_PAPER, 1), (DEFAULT_PAPER, 0), (DEFAULT_PAPER, 2), ((954, 1696), 1)] {
+        for (paper, mode) in [(DEFAULT_PAPER, 1), (DEFAULT_PAPER, 0), (DEFAULT_PAPER, 2), ((954.0, 1696.0), 1)] {
             let held = blank_scene_layout(&a, "Layer 1", paper, mode);
             let stored = crate::lines::store::store_bytes(&held).unwrap();
             assert_eq!(stored, blank_page_layout(&a, "Layer 1", paper, mode), "{paper:?} {mode}");
@@ -1261,7 +1278,7 @@ mod tests {
         assert!(!has_contents_on_page(&lib, "D", 3, &none), "no such page");
         let held = |b: Vec<u8>| Held::from([("C".to_string(), b)]);
         assert!(!has_contents_on_page(&lib, "D", 2, &held(blank_page(&author, LAYER_1))));
-        assert!(!has_contents_on_page(&lib, "D", 2, &held(blank_page_layout(&author, LAYER_1, (954, 1696), 1))));
+        assert!(!has_contents_on_page(&lib, "D", 2, &held(blank_page_layout(&author, LAYER_1, (954.0, 1696.0), 1))));
         let text = crate::hwc::apply::converted_page(&author, LAYER_1, DEFAULT_PAPER, 1, &hello()).unwrap();
         assert!(has_contents_on_page(&lib, "D", 2, &held(text)));
         let strokes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rm/Lines_v2.rm")).unwrap();
@@ -1335,12 +1352,37 @@ mod tests {
         let (t, author) = library();
         let lib = Library { dir: &t.0, author };
         // C is a 954 x 1696 page; adding with C as the reference stamps that size.
-        std::fs::write(t.0.join("D").join("C.rm"), blank_page_sized(&author, "Layer 1", (954, 1696))).unwrap();
+        std::fs::write(t.0.join("D").join("C.rm"), blank_page_sized(&author, "Layer 1", (954.0, 1696.0))).unwrap();
         let a = add(&lib, "D", 3, 2, &Held::new()).unwrap();
-        assert_eq!((a.current, a.bytes), (3, blank_scene_layout(&author, "Layer 1", (954, 1696), 1)));
+        assert_eq!((a.current, a.bytes), (3, blank_scene_layout(&author, "Layer 1", (954.0, 1696.0), 1)));
         // A reference page that does not load gives no size.
         let a = add(&lib, "D", 0, 0, &Held::new()).unwrap();
         assert_eq!((a.current, a.bytes), (0, blank_scene_layout(&author, "Layer 1", DEFAULT_PAPER, 1)));
+    }
+
+    /// doAddPage copies the reference scene's doubles (G:928842) unrounded. A page made on a
+    /// Paper Pro Move holds 954 x 1696 px x 227 / 264 dpi (devicescreen::Info paperSize on the
+    /// tablet), whose f64 bytes the added page repeats in fields 7 and 8, with 820 x 1458 in
+    /// field 5; from the disk and from a held scene alike.
+    #[test]
+    fn an_added_page_repeats_a_tablet_pages_unrounded_size() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        let w = "74d145175da28940d964934d36c99640";
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&hex::decode(w).unwrap());
+        let tablet = (f64::from_le_bytes(b[..8].try_into().unwrap()), f64::from_le_bytes(b[8..].try_into().unwrap()));
+        assert_eq!(tablet, (954.0 * 227.0 / 264.0, 1696.0 * 227.0 / 264.0));
+        std::fs::write(t.0.join("D").join("C.rm"), blank_page_sized(&[0x22; 16], "Layer 1", tablet)).unwrap();
+        let a = add(&lib, "D", 3, 2, &Held::new()).unwrap();
+        let hx = hex::encode(&a.bytes);
+        assert!(hx.contains(&format!("5c08000000{}{}", hex::encode(820u32.to_le_bytes()), hex::encode(1458u32.to_le_bytes()))), "field 5 rounded");
+        assert!(hx.contains(&format!("7c10000000{w}")), "field 7");
+        assert!(hx.contains(&format!("8c01180000001f000e2c10000000{w}")), "field 8, stamped at 0:14");
+        let page = Open::new(&lib, "D").unwrap().edit.live()[3].to_string();
+        let held: Held = [(page, a.bytes.clone())].into();
+        let next = add(&lib, "D", 4, 3, &held).unwrap();
+        assert_eq!(next.bytes, a.bytes, "a held page gives the same doubles");
     }
 
     /// The document view's Add page passes no reference page and, for a view opened from
@@ -1350,7 +1392,7 @@ mod tests {
     fn the_document_views_add_takes_no_size_from_the_current_page() {
         let (t, author) = library();
         let lib = Library { dir: &t.0, author };
-        std::fs::write(t.0.join("D").join("B.rm"), blank_page_sized(&author, "Layer 1", (954, 1696))).unwrap();
+        std::fs::write(t.0.join("D").join("B.rm"), blank_page_sized(&author, "Layer 1", (954.0, 1696.0))).unwrap();
         set_template(&lib, "D", 1, "Lines").unwrap();
         let a = add_sized(&lib, "D", 2, DEFAULT_PAPER, &Held::new()).unwrap();
         assert_eq!((a.current, a.bytes), (2, blank_scene_layout(&author, "Layer 1", DEFAULT_PAPER, 1)));
@@ -1431,11 +1473,11 @@ mod tests {
         let (t, author) = library();
         let lib = Library { dir: &t.0, author };
         let mut held = Held::new();
-        let first = add_sized(&lib, "D", 3, (954, 1696), &held).unwrap();
+        let first = add_sized(&lib, "D", 3, (954.0, 1696.0), &held).unwrap();
         assert!(!t.0.join("D").join(format!("{}.rm", first.page)).exists());
         held.insert(first.page.clone(), first.bytes);
         let second = add(&lib, "D", 4, 3, &held).unwrap();
-        assert_eq!(second.bytes, blank_scene_layout(&author, "Layer 1", (954, 1696), 1));
+        assert_eq!(second.bytes, blank_scene_layout(&author, "Layer 1", (954.0, 1696.0), 1));
         let conv = add_converted(&lib, "D", 5, DEFAULT_PAPER, &hello(), &Held::new()).unwrap();
         let wide = crate::hwc::apply::converted_page(&author, "Layer 1", DEFAULT_PAPER, 1, &hello()).unwrap();
         assert_eq!(conv.bytes, wide, "after a held page with no root text, mode 1");

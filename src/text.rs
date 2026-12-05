@@ -1662,7 +1662,7 @@ mod tests {
         assert_eq!(tw(None, 2), 1152.0);
         assert_eq!(tw(Some(1000.0), 2), 1000.0, "a set width wins");
         assert_eq!(tw(Some(1000.0), 3), 936.0, "Reflow always takes +0x508");
-        let layout = |mode| scene_layout(&lines::File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404, 1872), mode)).unwrap());
+        let layout = |mode| scene_layout(&lines::File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404.0, 1872.0), mode)).unwrap());
         assert_eq!(layout(2), 2);
         assert_eq!(layout(0), 0);
     }

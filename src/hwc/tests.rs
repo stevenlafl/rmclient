@@ -132,7 +132,7 @@ fn a_converted_page_writes_the_root_text_the_trace_derives() {
         Block { kind: Kind::Bullet, lines: vec![vec![word("-", 0.0, 0.0, 1.0, 1.0), word(" ", 0.0, 0.0, 0.0, 0.0), word("milk", 0.0, 0.0, 1.0, 1.0)]] },
     ];
     let author = [0x33; 16];
-    let held = apply::converted_page(&author, "Layer 1", (1404, 1872), 1, &blocks).unwrap();
+    let held = apply::converted_page(&author, "Layer 1", (1404.0, 1872.0), 1, &blocks).unwrap();
     // As the store set writes it (lines::store): the app's block order, loads 0 + 1.
     let page = crate::lines::store::store_bytes(&held).unwrap();
     // ui flush_stores sends the held length with the page's lock; the store keeps it.

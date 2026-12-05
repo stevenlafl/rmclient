@@ -345,16 +345,15 @@ impl PageScene {
     /// size (qFuzzyCompare on each side; the size as the reader resolves it, else the
     /// constructor's 1404 x 1872), otherwise lwwPaperSizeF takes it with the next tick. False
     /// when nothing changed or the page has no SceneInfo block.
-    pub fn set_paper_size(&mut self, paper: (u32, u32)) -> bool {
-        let fuzzy = |a: f64, b: f64| (a - b).abs() * 1e12 <= a.abs().min(b.abs());
-        let (w, h) = (paper.0 as f64, paper.1 as f64);
+    pub fn set_paper_size(&mut self, paper: crate::pageedit::Paper) -> bool {
+        let (w, h) = paper;
         let Some(i) = self.rest.iter().position(|b| matches!(b.body, BlockBody::SceneInfo(_))) else {
             log::warn!("no SceneInfo block to set the paper size in");
             return false;
         };
         let BlockBody::SceneInfo(info) = &self.rest[i].body else { unreachable!() };
         let (cw, ch) = crate::scene::info_paper(info).unwrap_or((1404.0, 1872.0));
-        if fuzzy(cw, w) && fuzzy(ch, h) {
+        if crate::pageedit::same_paper((cw, ch), paper) {
             return false;
         }
         let t = self.tick();

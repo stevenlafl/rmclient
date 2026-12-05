@@ -107,12 +107,12 @@ pub fn root_text(blocks: &[Block], clock: Id, width: f64) -> (RootText, Id, u64)
 /// The `.rm` of a page added for the conversion (pageedit::blank_page_sized) with the blocks
 /// written into its root text: RootText between the SceneTreeMove and SceneTreeNode blocks,
 /// and PageStats textChars and textLines refreshed as FUN_1408a9050 does before the store.
-pub fn converted_page(author: &[u8; 16], label: &str, paper: (u32, u32), mode: i32, blocks: &[Block]) -> Result<Vec<u8>> {
+pub fn converted_page(author: &[u8; 16], label: &str, paper: crate::pageedit::Paper, mode: i32, blocks: &[Block]) -> Result<Vec<u8>> {
     let blank = crate::pageedit::blank_scene_layout(author, label, paper, mode);
     let mut f = lines::File::read(&blank).context("blank page")?;
     // The clock after doAddPage and initPage: 1:14, or 1:15 when the paper size was stamped
     // (page-edits-open.md C), the desktop's author at index 1.
-    let counter = if paper == crate::pageedit::DEFAULT_PAPER { 14 } else { 15 };
+    let counter = if crate::pageedit::same_paper(paper, crate::pageedit::DEFAULT_PAPER) { 14 } else { 15 };
     let (rt, _, _) = root_text(blocks, Id { author: 1, counter }, width_for_mode(mode));
     let doc = crate::text::Doc::from_root(&rt, &|_| *author).with_layout(crate::text::scene_layout(&f));
     let chars = doc.char_count() + 1;

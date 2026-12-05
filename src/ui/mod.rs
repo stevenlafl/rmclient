@@ -185,9 +185,8 @@ fn qt_int(b: &[u8]) -> i32 {
 /// new page is an unstamped 1404 x 1872 (docs/traces/handwriting.md 6). Not modelled: a
 /// template task with a paper size that stamps the page on view (the one-page quick sheet),
 /// which may make the size valid for that view (ISSUES.md, Document view).
-fn explicit_paper_size() -> (u32, u32) {
-    let paper = crate::scene::DEFAULT_PAPER;
-    (paper.0.round() as u32, paper.1.round() as u32)
+fn explicit_paper_size() -> crate::pageedit::Paper {
+    crate::scene::DEFAULT_PAPER
 }
 
 /// storeLinesTimeout (FUN_14056ff10's helper): XOCHITL_STORE_TIMEOUT in ms, 10000 when below 1.
@@ -3010,7 +3009,7 @@ impl App {
     }
 
     /// Page `index`'s paper size in document `id`, held scenes first (pageedit::page_paper).
-    fn lib_page_paper(&self, id: &str, index: usize, held: &crate::pageedit::Held) -> Option<(u32, u32)> {
+    fn lib_page_paper(&self, id: &str, index: usize, held: &crate::pageedit::Held) -> Option<crate::pageedit::Paper> {
         let dir = self.library_dir.as_deref()?;
         crate::pageedit::page_paper(&crate::pageedit::Library { dir, author: self.author }, id, index, held)
     }
@@ -3212,7 +3211,7 @@ impl App {
         log::info!("Setting orientation on {id} to portrait; cover page number {cover}");
         self.open_document(ctx, &id, None);
         let paper = self.paper;
-        self.template_task(ctx, &id, 0, "Blank", Some(paper));
+        self.template_task(ctx, &id, 0, "Blank", Some(crate::pageedit::preset_paper(paper)));
         self.enter_text_mode(ctx.input(|i| i.time));
     }
 
@@ -3222,7 +3221,7 @@ impl App {
     /// anything changed. With the document open, the page's scene comes into memory (a page
     /// with no file loads blank at the worker's layout mode 1), stamped with `paper` when that
     /// differs from 1404 x 1872, and a changed template defers its store and thumbnail.
-    fn template_task(&mut self, ctx: &egui::Context, id: &str, index: usize, name: &str, paper: Option<(u32, u32)>) {
+    fn template_task(&mut self, ctx: &egui::Context, id: &str, index: usize, name: &str, paper: Option<crate::pageedit::Paper>) {
         if !self.writable {
             log::info!("setTemplateForPage: skipped, cloud writes are off (RMCLIENT_CLOUD_WRITES)");
             return;
@@ -3332,7 +3331,7 @@ impl App {
         }
         if let Some(t) = stamp {
             let paper = self.paper;
-            self.template_task(ctx, id, 0, &t, Some(paper));
+            self.template_task(ctx, id, 0, &t, Some(crate::pageedit::preset_paper(paper)));
         }
         self.template_task(ctx, id, last, "Blank", None);
         // documentView.textMode = true (LibraryHelpers.qml:171-177).
@@ -5417,7 +5416,7 @@ mod tests {
         let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 2, "pages": ["A", "B"]});
         std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
         std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
-        let mut f = crate::lines::File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404, 1872), 1)).unwrap();
+        let mut f = crate::lines::File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404.0, 1872.0), 1)).unwrap();
         let item = crate::lines::Item {
             parent: Some(crate::lines::Id { author: 0, counter: 11 }),
             id: Some(crate::lines::Id { author: 1, counter: 14 }),
@@ -5771,9 +5770,12 @@ mod tests {
     #[test]
     fn the_document_views_add_page_takes_the_current_pages_size() {
         // UX-FIX(FUN_140490510): the app's + adds an unstamped 1404 x 1872 page to a Paper Pro
-        // Move notebook, which the tablet shows scaled down; rmclient copies the current page.
+        // Move notebook, which the tablet shows scaled down; rmclient copies the current page,
+        // here one made on the tablet, whose paper is 954 x 1696 px x 227 / 264 dpi (the f64
+        // bytes of a real page), unrounded as doAddPage copies it.
         const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d5";
-        const MOVE: (u32, u32) = (954, 1696);
+        let move_paper = (f64::from_le_bytes(*b"\x74\xd1\x45\x17\x5d\xa2\x89\x40"), f64::from_le_bytes(*b"\xd9\x64\x93\x4d\x36\xc9\x96\x40"));
+        assert_eq!(move_paper, (954.0 * 227.0 / 264.0, 1696.0 * 227.0 / 264.0));
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
         let (_, rx) = std::sync::mpsc::channel();
         let ctx = egui::Context::default();
@@ -5785,21 +5787,27 @@ mod tests {
         std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
         std::fs::write(dir.join(format!("{D}.pagedata")), "Blank\nBlank\n").unwrap();
         let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
-        std::fs::write(dir.join(D).join("A.rm"), crate::pageedit::blank_page_sized(&app.author, "Layer 1", MOVE)).unwrap();
+        std::fs::write(dir.join(D).join("A.rm"), crate::pageedit::blank_page_sized(&app.author, "Layer 1", move_paper)).unwrap();
         app.client_edit = true;
         app.open_document(&ctx, D, None);
         app.run(&ctx, A::CreateNew);
         let d = app.document.as_ref().unwrap();
         let new = d.doc.pages[1].0.clone();
         let f = crate::lines::File::read(&d.doc.pending[&new]).unwrap();
-        assert_eq!(crate::scene::Scene::from_file(&f).paper(), (MOVE.0 as f64, MOVE.1 as f64), "the current page's size");
+        assert_eq!(crate::scene::Scene::from_file(&f).paper(), move_paper, "the current page's size");
+        let info = f.blocks.iter().find_map(|b| match &b.body {
+            crate::lines::BlockBody::SceneInfo(i) => Some(i),
+            _ => None,
+        });
+        assert_eq!(info.and_then(|i| i.paper_size.as_ref()).map(|p| p.v), Some([820, 1458]), "field 5 rounded");
+        assert_eq!(info.and_then(|i| i.paper_size_f.as_ref()).map(|p| p.v), Some([move_paper.0, move_paper.1]), "field 7 unrounded");
         // The next add copies the new page, held in memory and not stored yet.
         app.run(&ctx, A::CreateNew);
         let d = app.document.as_ref().unwrap();
         let (second, third) = (d.doc.pages[2].0.clone(), d.doc.pages[1].0.clone());
         assert_eq!(third, new);
         let f = crate::lines::File::read(&d.doc.pending[&second]).unwrap();
-        assert_eq!(crate::scene::Scene::from_file(&f).paper(), (MOVE.0 as f64, MOVE.1 as f64), "a held page counts");
+        assert_eq!(crate::scene::Scene::from_file(&f).paper(), move_paper, "a held page counts");
         std::fs::remove_dir_all(&dir).ok();
     }
 
