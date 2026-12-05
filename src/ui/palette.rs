@@ -18,6 +18,8 @@ pub struct Palette {
     pub light: Color32,
     /// Colors.dark / gray1: text and icons.
     pub dark: Color32,
+    /// Colors.gray2 (#6E635E, "Foreground 1"): secondary text and rules.
+    pub gray2: Color32,
     /// Library gray3: selected rows, borders.
     pub gray3: Color32,
     /// Library gray4.
@@ -46,6 +48,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
 pub const LIGHT: Palette = Palette {
     light: rgb(0xf9, 0xf6, 0xf1),
     dark: rgb(0x37, 0x32, 0x2f),
+    gray2: rgb(0x6e, 0x63, 0x5e),
     gray3: rgb(0xe0, 0xda, 0xcc),
     gray4: rgb(0xec, 0xe6, 0xda),
     gray6: rgb(0xed, 0xe9, 0xe2),
@@ -63,6 +66,7 @@ pub const LIGHT: Palette = Palette {
 pub const DARK: Palette = Palette {
     light: rgb(0x2b, 0x27, 0x25),
     dark: rgb(0xed, 0xe9, 0xe2),
+    gray2: rgb(0xb4, 0xab, 0xa5),
     gray3: rgb(0x4d, 0x45, 0x42),
     gray4: rgb(0x3f, 0x3a, 0x37),
     gray6: rgb(0x3a, 0x35, 0x32),

@@ -10,7 +10,6 @@ use super::pal;
 const CONTENT_MARGIN: f32 = 16.0;
 const BASE_MARGIN: f32 = 8.0;
 /// Colors.gray2, the results label and the separator.
-const GRAY2: Color32 = Color32::from_rgb(0x6e, 0x63, 0x5e);
 /// Colors.searchHighlightBlue `#4034A7FF` and searchActiveBlue `#8035A7FF`, as ARGB.
 pub const HIGHLIGHT: u32 = 0x4034a7ff;
 pub const ACTIVE: u32 = 0x8035a7ff;
@@ -185,14 +184,14 @@ impl SearchBar {
             ev.extend(self.ctl.cancel());
         }
         // controlSeparator: 1 px, half the bar's height.
-        ui.painter().line_segment([Pos2::new(x, cy - r.height() / 4.0), Pos2::new(x, cy + r.height() / 4.0)], Stroke::new(1.0, GRAY2));
+        ui.painter().line_segment([Pos2::new(x, cy - r.height() / 4.0), Pos2::new(x, cy + r.height() / 4.0)], Stroke::new(1.0, pal().gray2));
         x -= CONTENT_MARGIN;
         // The lens, then the field with the results label at its right.
         ui.painter().text(Pos2::new(inner.min.x + 12.0, cy), Align2::CENTER_CENTER, "\u{2315}", FontId::proportional(22.0), pal().dark);
         let area = Rect::from_min_max(Pos2::new(inner.min.x + 24.0 + CONTENT_MARGIN, r.min.y), Pos2::new(x, r.max.y));
-        let results = ui.painter().layout_no_wrap(self.label(), FontId::proportional(16.0), GRAY2);
+        let results = ui.painter().layout_no_wrap(self.label(), FontId::proportional(16.0), pal().gray2);
         let lw = results.size().x;
-        ui.painter().galley(Pos2::new(area.max.x - lw, cy - results.size().y / 2.0), results, GRAY2);
+        ui.painter().galley(Pos2::new(area.max.x - lw, cy - results.size().y / 2.0), results, pal().gray2);
         let field_rect = Rect::from_min_max(Pos2::new(area.min.x, cy - 12.0), Pos2::new(area.max.x - lw - CONTENT_MARGIN, cy + 12.0));
         let before = self.text.clone();
         let te = egui::TextEdit::singleline(&mut self.text)
