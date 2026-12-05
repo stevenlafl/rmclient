@@ -124,7 +124,10 @@ impl TextMode {
     }
 
     /// The lent editor's state taken in: the layout again, the cursor kept inside the text,
-    /// and the cursor an undo or redo left (FUN_140a4a2f0).
+    /// and the cursor an undo or redo left (FUN_140a4a2f0). The placeholder lines stay, as
+    /// FUN_140a4a2f0's restore mode 0 keeps them (FUN_14094ddb0 with -1).
+    /// APPROX(FUN_140953f40): an action with restore mode 1 zeroes them on undo and redo; which
+    /// actions carry mode 1 (+0x14) was not mapped, so rmclient keeps them through every one.
     pub fn sync(&mut self) {
         if let Some(h) = self.ed.as_mut().and_then(|e| e.cursor_hint.take()) {
             self.cursor = h;
