@@ -12,6 +12,7 @@ mod document;
 mod hwc;
 mod icons;
 mod imports;
+mod layers;
 mod library;
 mod login;
 mod menu;
@@ -1410,6 +1411,8 @@ impl App {
                 undo_available: d.undo_available(),
                 redo_available: d.redo_available(),
                 clipboard_items: !self.scene_clip.is_empty(),
+                background_visible: d.background_visible_loaded(),
+                has_template: d.doc.templates.get(d.current).is_none_or(|t| t != layers::DEFAULT_TEMPLATE),
             }),
             // Every main-window dialog, sheet and popup rmclient draws (Screen Share's live view
             // is its own window and leaves the main window's focus alone).
@@ -1707,8 +1710,15 @@ impl App {
             | A::NumberedList
             | A::Checkbox
             | A::Bold
-            | A::Italic
-            | A::HideTemplate => {}
+            | A::Italic => {}
+            // hideTemplateAction (DocumentViewport.qml:626-632): setBackgroundVisible(!backgroundVisible).
+            A::HideTemplate => {
+                if let Some(d) = self.document.as_ref().filter(|d| d.overview.is_none()) {
+                    let v = !d.background_visible_loaded();
+                    let now = self.now();
+                    self.layer_op(layers::Op::SetBackgroundVisible(v), now);
+                }
+            }
             other => log::info!("{other:?}: not built yet"),
         }
     }
@@ -2203,7 +2213,9 @@ impl App {
                     return self.hwc_bar_ui(ui, now);
                 }
                 document::Out::Overview => {
-                    // openPageOverview(): hwcFullPage.cancel().
+                    // openPageOverview(): hwcFullPage.cancel(); the button also hides
+                    // layersFoldout.
+                    doc.layers = None;
                     doc.overview = Some(overview::PageOverview::open(doc.current));
                     self.hwc_cancel();
                     return;
@@ -2222,8 +2234,15 @@ impl App {
                     self.run(&ui.ctx().clone(), a);
                     return self.hwc_bar_ui(ui, now);
                 }
+                document::Out::Layers => {
+                    doc.layers = match doc.layers {
+                        Some(_) => None,
+                        None => Some(Default::default()),
+                    };
+                }
             }
         }
+        self.layers_foldout(ui, now);
         self.document_edits(ui.ctx());
         self.hwc_bar_ui(ui, now);
     }

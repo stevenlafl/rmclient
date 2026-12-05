@@ -2063,3 +2063,120 @@ async fn a_legacy_notebook_is_converted_on_load_and_synced() {
     assert_eq!(read(&lib, &format!("{doc}/0.rm")), p0);
     std::fs::remove_dir_all(&tmp).ok();
 }
+
+/// The layers foldout's edits on a page the tablet wrote (Normal_A_stroke_2_layers_v3.3.2, two
+/// layers): a new layer, renamed, the bottom one hidden, the new one moved down, then the
+/// second one merged into the first. The held scene is stored and synced; a second desktop
+/// reads the page back with the layers as edited, every tablet block it did not edit intact
+/// and every ID new (docs/traces/layers.md).
+#[tokio::test]
+async fn layer_edits_on_a_tablet_page_sync_to_another_desktop() {
+    use rmclient::layers;
+    use rmclient::lines::{BlockBody, File};
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-LAYERS", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-layers", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("layers-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (mut a, mut b) = (syncer("a"), syncer("b"));
+    let author = [7u8; 16];
+    let doc = "44444444-4444-4444-8444-444444444444";
+    let tablet = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/rm/Normal_A_stroke_2_layers_v3.3.2.rm")).unwrap();
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), br#"{"fileType":"notebook","formatVersion":1,"pageCount":1,"pages":["p1"]}"#.to_vec()),
+            (format!("{doc}.metadata"), meta("Layers", "DocumentType", "")),
+            (format!("{doc}/p1.rm"), tablet.clone()),
+        ],
+    );
+    w.publish(&docs).await;
+    assert_eq!(a.run(&user).await.unwrap().files_fetched, 3);
+    let rm = format!("{doc}/p1.rm");
+    assert_eq!(read(&a.library, &rm), tablet);
+
+    // The foldout's ops, on the page read from disk (one load), as the shell applies them.
+    let mut page = layers::Page::open(&read(&a.library, &rm), &author, false).unwrap();
+    let before: Vec<String> = page.layers().into_iter().map(|l| l.name).collect();
+    assert_eq!(before, ["Layer 1", "Layer 2"]);
+    assert!(page.add_layer());
+    assert!(page.set_name(2, "Desk"));
+    assert!(page.set_visible(0, false));
+    assert!(page.move_layer(2, 1));
+    assert!(page.merge_down(2), "Layer 2, now on top, into Desk");
+    let bytes = page.bytes();
+    let dir = a.library.clone();
+    let lib = rmclient::pageedit::Library { dir: &dir, author };
+    rmclient::pageedit::store_lines(&lib, doc, &[("p1".into(), bytes.clone())]).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert!(o.files_uploaded >= 1 && o.hash_mismatches.is_empty() && o.conflicts.is_empty(), "{o:?}");
+    let o = b.run(&user).await.unwrap();
+    assert!(o.conflicts.is_empty(), "{o:?}");
+    let got = read(&b.library, &rm);
+    // Stored through the app's writer, with its load (lines::store).
+    assert_eq!(got, rmclient::lines::store::store_bytes(&bytes).unwrap());
+
+    let f = File::read(&got).unwrap();
+    let ls = layers::layers(&f);
+    assert_eq!(ls.iter().map(|l| (l.name.as_str(), l.visible)).collect::<Vec<_>>(), [("Layer 1", false), ("Desk", true)]);
+    assert_eq!(layers::current(&f), 1);
+    // The tablet's moves are kept as written and its root text's content too (the app's writer
+    // adds the fields a 3.3 file left out, lines::store); its items are kept or tombstoned.
+    let old = File::read(&tablet).unwrap();
+    for bl in &old.blocks {
+        match &bl.body {
+            BlockBody::TreeMove(_) => assert!(f.blocks.contains(bl), "{bl:?}"),
+            BlockBody::RootText(r) => {
+                let got = f.blocks.iter().find_map(|b| match &b.body {
+                    BlockBody::RootText(g) => Some(g),
+                    _ => None,
+                });
+                let got = got.expect("root text kept");
+                assert_eq!((&got.id, &got.text, &got.pos, &got.width), (&r.id, &r.text, &r.pos, &r.width));
+            }
+            // A deleted run may have joined the run before it (FUN_1408ce450), so the ID is
+            // looked up in the runs.
+            BlockBody::Item(i) => {
+                let id = i.id.unwrap();
+                let held = f.items().any(|(_, j)| {
+                    let (s, n) = (j.id.unwrap(), u64::from(j.deleted_length.unwrap_or(0).max(1)));
+                    j.parent == i.parent && s.author == id.author && (s.counter..s.counter + n).contains(&id.counter)
+                });
+                assert!(held, "{i:?}");
+            }
+            _ => {}
+        }
+    }
+    // Every ID the edits made is ours and above everything the tablet wrote.
+    let ours = f.authors().find(|x| x.uuid == author).unwrap().index;
+    let top = layers::clock(&old);
+    for (_, i) in f.items() {
+        if old.items().all(|(_, j)| j.id != i.id) {
+            let id = i.id.unwrap();
+            assert!(id.author == ours && id.counter > top, "{id}");
+        }
+    }
+    // Layer 1 is hidden, so the second desktop draws only Desk, which holds Layer 2's strokes:
+    // as many as the tablet's Layer 2 drew.
+    let drawn = |f: &File| {
+        let mut n = 0;
+        rmclient::scene::Scene::from_file(f).walk(&mut |_, _| n += 1);
+        n
+    };
+    let mut only2 = old.clone();
+    for b in &mut only2.blocks {
+        if let BlockBody::TreeNode(n) = &mut b.body
+            && n.id == Some(layers::layers(&old)[0].node)
+            && let Some(v) = n.visible.as_mut()
+        {
+            v.value = Some(0);
+        }
+    }
+    assert!(drawn(&only2) > 0);
+    assert_eq!(drawn(&f), drawn(&only2));
+}

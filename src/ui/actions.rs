@@ -33,6 +33,10 @@ pub struct DocCtx {
     pub redo_available: bool,
     /// Clipboard.hasItems.
     pub clipboard_items: bool,
+    /// sceneController.backgroundVisible.
+    pub background_visible: bool,
+    /// templateForPage(currentPage) !== Strings.defaultTemplateName.
+    pub has_template: bool,
 }
 
 /// What the action conditions read. Field names follow ActionManager.qml.
@@ -387,6 +391,11 @@ fn props_default(a: A, c: &Ctx) -> Props {
         EmptyTrash => p("Empty", true, c.is_trash() && c.entry_count > 0),
         // The instance binding wins over the handler's (main.md 4.3).
         SelectAll => p("Select all", true, !c.search_view_visible),
+        // DocumentViewport.handleAction (DocumentViewport.qml:626-632).
+        HideTemplate if c.doc.is_some() => {
+            let d = c.doc.unwrap();
+            p(if d.background_visible { "Hide template" } else { "Show template" }, d.note_page, d.has_template)
+        }
         HideTemplate => p("", false, true),
     }
 }

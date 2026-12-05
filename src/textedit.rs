@@ -74,8 +74,8 @@ struct Page {
     /// The scene's layout mode (scene +0x330, preferredLayout's value), for a new root text's
     /// width.
     mode: i32,
-    /// PageStats loads as the scene holds it: the writer writes it plus one (lines-format.md,
-    /// PageStats), so a file this view wrote (held) holds the value plus one already.
+    /// PageStats loads as the scene holds it. Held bytes carry the scene's value; the store's
+    /// writer (lines::store) writes it plus one.
     loads: u32,
 }
 
@@ -327,11 +327,7 @@ impl Editor {
             lines::BlockBody::PageStats(p) => p.fields[0],
             _ => None,
         });
-        let loads = match stats {
-            Some(n) if held => n.saturating_sub(1),
-            Some(n) => n,
-            None => 0,
-        };
+        let loads = stats.unwrap_or(0);
         let mut ed = match &rt {
             Some(rt) => Editor::from_root(rt, &uuid, clock),
             None => Editor { nodes: Vec::new(), formats: Vec::new(), buckets: 8, clock, base: None, page: None },
@@ -356,7 +352,7 @@ impl Editor {
 
     /// The page's `.rm` with this text written in: RootText right after the SceneTreeMove
     /// blocks (FUN_140a094e0), and PageStats refreshed as FUN_1408a9050 does before a write
-    /// (textChars = characterCount, textLines = the laid-out line count) with loads + 1.
+    /// (textChars = characterCount, textLines = the laid-out line count); the store adds the load.
     pub fn write_page(&self) -> anyhow::Result<Vec<u8>> {
         let page = self.page.as_ref().ok_or_else(|| anyhow::anyhow!("no page"))?;
         let mut f = page.file.clone();
@@ -386,7 +382,7 @@ impl Editor {
         };
         for b in &mut f.blocks {
             if let lines::BlockBody::PageStats(ps) = &mut b.body {
-                ps.fields[0] = Some(page.loads + 1);
+                ps.fields[0] = Some(page.loads);
                 if chars.is_some() {
                     ps.fields[2] = chars;
                     ps.fields[3] = lines_n;

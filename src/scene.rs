@@ -19,6 +19,13 @@ pub struct Scene {
     children: HashMap<Id, Vec<Item>>,
     /// SceneInfo backgroundVisible (scene +0x110): template and PDF layer.
     pub background_visible: bool,
+    /// SceneInfo rootDocumentVisible (scene +0x120): FUN_1408a98a0 draws the root text only
+    /// when it is set.
+    pub root_document_visible: bool,
+    /// Each node's parent by its latest tree move (layers::parents): a group item draws its
+    /// node only while the node is linked under that item's parent, so a deleted or moved
+    /// layer is not drawn twice (docs/traces/layers.md).
+    parents: HashMap<Id, Id>,
     /// SceneInfo paper size, when the page has one (the scene's explicitPaperSize).
     pub paper_size: Option<(f64, f64)>,
     /// Anchored groups' offsets (SceneTreeNode +0x1f0/+0x1f8), docs/traces/anchors.md.
@@ -65,6 +72,7 @@ impl Scene {
     pub fn from_file(f: &File) -> Scene {
         let mut visible = HashMap::new();
         let mut background_visible = true;
+        let mut root_document_visible = true;
         let mut paper_size = None;
         let mut by_parent: HashMap<Id, Vec<Item>> = HashMap::new();
         let mut anchors: HashMap<Id, Anchor> = HashMap::new();
@@ -117,6 +125,9 @@ impl Scene {
                     if let Some(v) = s.background_visible.as_ref().and_then(|l| l.value) {
                         background_visible = v != 0;
                     }
+                    if let Some(v) = s.root_document_visible.as_ref().and_then(|l| l.value) {
+                        root_document_visible = v != 0;
+                    }
                     paper_size = info_paper(s).or(paper_size);
                 }
                 BlockBody::Item(i) => {
@@ -167,7 +178,8 @@ impl Scene {
                 offsets.insert(node, (x, py));
             }
         }
-        Scene { visible, children, background_visible, paper_size, offsets, text, images: crate::images::Store::new(images) }
+        let parents = crate::layers::parents(f);
+        Scene { visible, children, background_visible, root_document_visible, parents, paper_size, offsets, text, images: crate::images::Store::new(images) }
     }
 
     /// The note page's paper rect in scene units: QRectF(-pw/2, 0, pw, ph).
@@ -202,7 +214,7 @@ impl Scene {
         for it in items.iter().filter(|i| i.deleted_length.unwrap_or(0) == 0) {
             match value(it) {
                 Some(ItemValue::Group(g)) => {
-                    if let Some(n) = g.node_id {
+                    if let Some(n) = g.node_id.filter(|n| self.linked(*n, node)) {
                         let (ox, oy) = self.offsets.get(&n).copied().unwrap_or((0.0, 0.0));
                         self.walk_group(n, (off.0 + ox, off.1 + oy), f);
                     }
@@ -227,7 +239,7 @@ impl Scene {
     fn group_has_bounds(&self, node: Id) -> bool {
         let Some(items) = self.children.get(&node) else { return false };
         items.iter().filter(|i| i.deleted_length.unwrap_or(0) == 0).any(|it| match value(it) {
-            Some(ItemValue::Group(g)) => g.node_id.is_some_and(|n| self.group_has_bounds(n)),
+            Some(ItemValue::Group(g)) => g.node_id.is_some_and(|n| self.linked(n, node) && self.group_has_bounds(n)),
             Some(ItemValue::Line(l)) => {
                 let pts = l.points.as_ref().map(|p| p.v.v2()).unwrap_or_default();
                 let Some(first) = pts.first() else { return false };
@@ -239,6 +251,11 @@ impl Scene {
             Some(ItemValue::Raw { .. }) => true,
             None => false,
         })
+    }
+
+    /// Whether a group item under `parent` stands for `node` (layers::attached).
+    fn linked(&self, node: Id, parent: Id) -> bool {
+        crate::layers::attached(&self.parents, node, parent)
     }
 
     /// FUN_1408ccfe0 for one group.
@@ -264,7 +281,7 @@ impl Scene {
                 Some(ItemValue::Group(g)) => {
                     r.flush();
                     batch = None;
-                    if let Some(n) = g.node_id {
+                    if let Some(n) = g.node_id.filter(|n| self.linked(*n, node)) {
                         // An anchored group draws translated by its offset, in scene units,
                         // before the scene-to-pixel transform (anchors.md section 8).
                         let saved = r.xf;
@@ -529,7 +546,9 @@ impl Page {
         }
         if let Some(s) = &self.scene {
             // The rootDoc phase of FUN_1408a98a0: after the template, before the tree.
-            if let Some(t) = &s.text {
+            if s.root_document_visible
+                && let Some(t) = &s.text
+            {
                 crate::template::raster(tile, xf, &t.prims);
             }
             s.draw_tree(tile, xf);

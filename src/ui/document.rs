@@ -1,8 +1,9 @@
 //! The document view: DocumentView.qml and DocumentViewport.qml (docs/app/main.md 10.1, 10.2),
 //! drawing pages with crate::scene. This slice shows pages and moves between them, searches
-//! them (super::searchbar), types on note pages in text mode (ui/textmode.rs) and has the
+//! them (super::searchbar), types on note pages in text mode (ui/textmode.rs), has the
 //! selection tool (ui::selection, docs/traces/selection.md) with the page's undo stack
-//! (crate::undo); layers and ChildWindows are not built (ISSUES.md, Document view).
+//! (crate::undo) and opens the layers foldout (ui/layers.rs); ChildWindows are not built
+//! (ISSUES.md, Document view).
 
 use crate::ink::{Canvas, Xform};
 use crate::scene;
@@ -43,6 +44,8 @@ pub enum Out {
     Act(super::actions::A),
     /// SceneLinkHandler.onOpenUrl: PlatformHelpers.openUrl(url) (viewbits.rs).
     OpenUrl(String),
+    /// layersButton: layersFoldout.visible = !layersFoldout.visible (DocumentView.qml:673).
+    Layers,
 }
 
 /// The current page's scene held for editing, with its action stack (scene +0x368). One per
@@ -130,6 +133,27 @@ pub struct DocumentView {
     pub file_base: std::collections::HashMap<String, u64>,
     /// Context menu, links, pinch, scrollbars, loading indicator (viewbits.rs).
     pub(crate) bits: viewbits::Bits,
+    /// LayersFoldout while it is visible, and the layers button's rect on the last frame (None
+    /// when the button is hidden).
+    pub layers: Option<super::layers::Foldout>,
+    pub layers_button: Option<Rect>,
+    /// Pages stored since the document opened. The app keeps a page's scene in memory across
+    /// its stores and the writer adds one load without storing it back, so the file holds the
+    /// scene's loads plus one; rmclient drops a stored page from memory, so reading that file
+    /// back takes the one off (scene_from_disk).
+    stored_this_open: std::collections::HashSet<String>,
+}
+
+/// Stored page bytes with PageStats loads one lower: the scene the writer wrote them from.
+/// Bytes that do not read are returned as they are.
+fn scene_of_stored(b: &[u8]) -> Vec<u8> {
+    let Ok(mut f) = crate::lines::File::read(b) else { return b.to_vec() };
+    for blk in &mut f.blocks {
+        if let crate::lines::BlockBody::PageStats(p) = &mut blk.body {
+            p.fields[0] = p.fields[0].map(|n| n.saturating_sub(1));
+        }
+    }
+    f.write()
 }
 
 pub fn file_hash(b: &[u8]) -> u64 {
@@ -193,6 +217,9 @@ impl DocumentView {
             view: None,
             file_base: Default::default(),
             bits: Default::default(),
+            layers: None,
+            layers_button: None,
+            stored_this_open: Default::default(),
         };
         // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
         // then not a page and setLastOpenedPage clamps on close.
@@ -245,10 +272,11 @@ impl DocumentView {
     }
 
     /// clearDirtyAndUpdateIfNeeded for a held page: when a page file exists on disk, it is read
-    /// into the held scene (lines::merge::read_into). A held page is one rmclient made and has
-    /// not stored yet, so a file under its id came from a sync, which is what the app's dirty
-    /// mark (setPageDirty, or the `<id>.dirty` token sync writes) records. Returns whether the
-    /// held page changed.
+    /// into the held scene (lines::merge::read_into). A held page is one rmclient made or edited
+    /// (an added or converted page, or a layers edit, which starts from the page file) and has
+    /// not stored yet, so the file holds either what the held scene already has or what a sync
+    /// brought, which is what the app's dirty mark (setPageDirty, or the `<id>.dirty` token sync
+    /// writes) records. Returns whether the held page changed.
     pub fn read_file_into_held(&mut self, page: &str) -> bool {
         let Some(held) = self.doc.pending.get(page) else { return false };
         let Ok(file) = std::fs::read(self.doc.dir.join(&self.id).join(format!("{page}.rm"))) else { return false };
@@ -268,6 +296,18 @@ impl DocumentView {
                 false
             }
         }
+    }
+
+    /// The current page's scene changed in memory: draw it again from `doc.pending`.
+    pub(super) fn page_edited(&mut self) {
+        self.loaded = None;
+        self.tex = None;
+    }
+
+    /// The SceneController's backgroundVisible as the loaded scene holds it (true before the
+    /// page loads).
+    pub fn background_visible_loaded(&self) -> bool {
+        self.loaded.as_ref().filter(|(i, _)| *i == self.current).is_none_or(|(_, p)| p.background_visible())
     }
 
     /// isNotepage: no source page behind the current page.
@@ -521,6 +561,7 @@ impl DocumentView {
             ("Text", "T", can_edit && note && tools),
         ];
         let mut x = r.max.x - 8.0;
+        self.layers_button = None;
         for (tip, glyph, visible) in buttons {
             if !visible {
                 continue;
@@ -528,8 +569,13 @@ impl DocumentView {
             let b = Rect::from_min_size(Pos2::new(x - 40.0, r.min.y + 4.0), Vec2::new(40.0, 40.0));
             x -= 44.0;
             let resp = ui.interact(b, ui.scope_id().with(("doc-btn", tip)), Sense::click()).on_hover_text(tip);
-            // textEditButton.checked: textMode; selectionToolButton's "selected" state.
-            if resp.hovered() || (tip == "Text" && self.text.active) || (tip == "Selection tool" && self.selection_mode) {
+            if tip == "Layers and templates" {
+                self.layers_button = Some(b);
+            }
+            // textEditButton.checked: textMode; selectionToolButton's and layersButton's
+            // "selected" state (the latter while the foldout is visible).
+            let open = tip == "Layers and templates" && self.layers.is_some();
+            if resp.hovered() || open || (tip == "Text" && self.text.active) || (tip == "Selection tool" && self.selection_mode) {
                 ui.painter().rect_filled(b, 4.0, pal().toolbar_gray);
             }
             ui.painter().text(b.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), pal().ink);
@@ -557,6 +603,7 @@ impl DocumentView {
                         self.set_selection_mode(on);
                         continue;
                     }
+                    "Layers and templates" => Out::Layers,
                     _ => Out::NotBuilt(tip),
                 });
             }
@@ -580,8 +627,10 @@ impl DocumentView {
 
     #[allow(clippy::too_many_arguments)]
     fn input(&mut self, ui: &mut egui::Ui, resp: &egui::Response, view: Rect, scale: f64, now: f64, can_edit: bool, r: (f64, f64, f64, f64), out: &mut Vec<Out>) {
+        // A focused text field (the layers foldout's rename) takes the keys.
+        let typing = ui.ctx().text_edit_focused();
         let (wheel, ctrl, keys) = ui.input(|i| {
-            let k = |key| i.key_pressed(key);
+            let k = |key| !typing && i.key_pressed(key);
             // Wheel in Windows angle units, 120 per notch (super::angle_delta_y); scroll()
             // receives +angleDelta.
             let mut w = Vec2::ZERO;
@@ -759,7 +808,7 @@ impl DocumentView {
         let Some(pid) = self.doc.pages.get(self.current).map(|p| p.0.clone()) else { return false };
         let (bytes, held) = match self.doc.pending.get(&pid) {
             Some(b) => (Some(b.clone()), true),
-            None => (std::fs::read(self.doc.dir.join(&self.id).join(format!("{pid}.rm"))).ok(), false),
+            None => (self.scene_from_disk(&pid).ok(), false),
         };
         self.text.attach(&pid, bytes.as_deref(), held, &self.author);
         self.text.ed.is_some()
@@ -965,7 +1014,7 @@ impl DocumentView {
         if let Some(b) = self.doc.pending.get(pid) {
             return b.clone();
         }
-        std::fs::read(self.doc.dir.join(&self.id).join(format!("{pid}.rm")))
+        self.scene_from_disk(pid)
             .unwrap_or_else(|_| crate::pageedit::blank_page_sized(&self.author, "Layer 1", crate::pageedit::DEFAULT_PAPER))
     }
 
@@ -998,9 +1047,18 @@ impl DocumentView {
     pub fn page_stored(&mut self, page: &str, written: &[u8]) {
         self.doc.pending.remove(page);
         self.file_base.insert(page.to_string(), file_hash(written));
+        self.stored_this_open.insert(page.to_string());
+        let scene = scene_of_stored(written);
         if let Some(e) = self.editor.as_mut().filter(|e| e.page == page) {
-            e.bytes = written.to_vec();
+            e.bytes = scene;
         }
+    }
+
+    /// A page file read as the scene the app would hold for it: the file itself, or, for a
+    /// page this open stored, the file with the writer's added load taken off.
+    pub fn scene_from_disk(&self, page: &str) -> std::io::Result<Vec<u8>> {
+        let b = std::fs::read(self.doc.dir.join(&self.id).join(format!("{page}.rm")))?;
+        Ok(if self.stored_this_open.contains(page) { scene_of_stored(&b) } else { b })
     }
 
     /// The stack's changed(): the edited scene is held for the store set and drawn again.

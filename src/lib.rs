@@ -15,6 +15,7 @@ pub mod export;
 pub mod pdf;
 pub mod content;
 pub mod crdt;
+pub mod layers;
 pub mod lines;
 pub mod lines_legacy;
 pub mod pageconflict;
