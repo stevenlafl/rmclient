@@ -5172,11 +5172,66 @@ mod tests {
         });
         assert_eq!(first.map(|f| f.0), Some(1));
         assert!(first.is_some_and(|f| f.1 > 15), "{first:?}");
+        // The first typing on the empty text anchors the ink (FUN_14096e060): the line is now a
+        // copy in an anchored group, its move ID the original's, its last change ID kept.
         let line = f.items().find_map(|(_, i)| match &i.value.as_ref()?.v {
-            crate::lines::ItemValue::Line(l) => Some((i.id.unwrap().counter, l.last_change_id.unwrap().counter)),
+            crate::lines::ItemValue::Line(l) => Some((i.id.unwrap().counter, l.move_id.unwrap().counter, l.last_change_id.unwrap().counter)),
             _ => None,
         });
-        assert_eq!(line, Some((14, 15)));
+        let line = line.unwrap();
+        assert_eq!((line.1, line.2), (14, 15));
+        assert!(line.0 > 15, "{line:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Ink below the text: text mode on puts the cursor at the end with placeholder lines
+    /// (focusRootDocument, FUN_14093a750 mode 1), and the first typed key writes them out as
+    /// newlines before the text (FUN_14094d710 -> FUN_14094be00), stored with the page. Needs
+    /// the app's fonts.
+    #[test]
+    fn typing_below_the_text_writes_the_placeholder_lines_out_first() {
+        if crate::text::paragraph_pitch().is_none() {
+            return;
+        }
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000ea";
+        let mut ed = crate::textedit::Editor::open_page(None, false, &[5; 16]).unwrap();
+        assert!(ed.ensure_root());
+        ed.insert(0, "T", (false, false)).unwrap();
+        let mut s = crate::sceneedit::PageScene::load(&ed.write_page().unwrap(), &[5; 16]).unwrap();
+        let layer = s.current_layer().unwrap();
+        let pic = crate::images::place::Picture { w: 2, h: 1, rgba: vec![255; 8], alpha: false };
+        let p = crate::images::place::Persisted { key: [5; 16], name: "x.png".into(), size: (100, 50), pic };
+        s.place_image(layer, &p, (0.0, 1200.0)).unwrap();
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-textmode-below-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 2, "pageCount": 1, "cPages": {"pages": [{"id": "A", "idx": {"timestamp": "1:1", "value": "ba"}}]}});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let rm = dir.join(D).join("A.rm");
+        std::fs::write(&rm, s.write()).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        app.enter_text_mode(0.0);
+        let d = app.document.as_ref().unwrap();
+        assert!(d.text.active);
+        let n = d.text.lines();
+        assert!(n >= 1, "{n}");
+        assert_eq!(d.text.cursor, 1);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        for events in [vec![], vec![egui::Event::Text("x".into())]] {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        }
+        let d = app.document.as_ref().unwrap();
+        assert_eq!((d.text.lines(), d.text.cursor), (0, n + 2));
+        app.document_timers(&ctx, 1000.0);
+        let bytes = std::fs::read(&rm).unwrap();
+        let ed = crate::textedit::Editor::open_page(Some(&bytes), false, &app.author).unwrap();
+        assert_eq!(String::from_utf16_lossy(&ed.units()), format!("T{}x", "\n".repeat(n)));
         std::fs::remove_dir_all(&dir).ok();
     }
 

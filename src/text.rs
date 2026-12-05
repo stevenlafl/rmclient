@@ -347,6 +347,15 @@ fn face_file(st: &Style, bold: bool, italic: bool) -> &'static str {
     }
 }
 
+/// setCursorPosition's overscroll modes, FUN_14093a750's last argument (docs/app/document.md):
+/// OverscrollNotAllowed, OverscrollAllowed (the content rect decides), OverscrollAlwaysAllowed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Overscroll {
+    Not,
+    Allowed,
+    Always,
+}
+
 /// The text in document order: UTF-16 units with the ID of each, and where each known ID sits.
 pub struct Doc {
     units: Vec<u16>,
@@ -1011,6 +1020,98 @@ impl Doc {
         Some(raw + dist + st.top.max(0.0))
     }
 
+    /// FUN_14093a750(text, x, y, mode), a scene point to a text position (handwriting-selection.md
+    /// 5.2, disassembly 0x14093a750-0x14093ab9e). `content_bottom` is the bottom of scene
+    /// +0x2c0, the content rect (read in mode 1 only). In mode 1 a point below the text, when
+    /// the content reaches below it, is clamped to one pitch below the content and gives
+    /// characterCount (len + 1) plus a line per pitch past the last line's height; the caller
+    /// turns what is past len into placeholder lines (overscroll). Otherwise, and when
+    /// that point is not past the last line, Qt's fuzzy hit at y and at half a pitch above and
+    /// below while those stay inside (0, height): the probe whose caret (charPos) is nearest
+    /// the original point wins, strictly, so the earlier one on a tie.
+    pub fn point_index(&self, lay: &Layout, p: (f64, f64), mode: Overscroll, content_bottom: f64) -> i64 {
+        let (_, top) = self.origin();
+        let pitch = self.line_pitch().unwrap_or(0.0);
+        let h = lay.height;
+        let ly = p.1 - top;
+        // blockBoundingRect(lastBlock).bottom: its last line's top plus its ceiled height.
+        let last_bottom = || lay.blocks.last().and_then(|b| b.lines.last()).map_or(f64::MAX, |l| l.top + l.step);
+        let (y, last) = match mode {
+            Overscroll::Not => (ly, f64::MAX),
+            Overscroll::Allowed => {
+                let cb = content_bottom - top;
+                if h >= cb { (ly, f64::MAX) } else { (ly.min(cb + pitch), last_bottom()) }
+            }
+            Overscroll::Always => (ly, last_bottom()),
+        };
+        if y > last && pitch > 0.0 {
+            match lay.blocks.last().and_then(|b| b.lines.last()) {
+                // FUN_14093ad00: lineHeight(height, 1.0) + the line's y (the block's bottom
+                // margin is never set, so max(top, bottom) - top is 0).
+                Some(l) => {
+                    let e = l.top + l.h;
+                    if y - e >= 0.0 {
+                        return self.units.len() as i64 + 1 + ((y - e) / pitch).floor() as i64;
+                    }
+                }
+                // The last line is invalid only before a layout, which FUN_140931350 forces
+                // first; the formula with the Title font's height is kept for that case.
+                None => {
+                    let st = style(Some(Para::Old(2)), 0.0);
+                    let title = PaintFont::get(face_file(&st, false, false)).map_or(0.0, |f| f.face.height(st.px));
+                    let v = (y - MARGIN) + title;
+                    return if v >= 0.0 { (v / pitch).floor() as i64 + 1 } else { 0 };
+                }
+            }
+        }
+        let probe = |py: f64| {
+            let i = self.hit_fuzzy(lay, p.0, top + py);
+            let c = self.caret_pos(lay, i as i64);
+            (i, ((p.0 - c.0).powi(2) + (p.1 - c.1).powi(2)).sqrt())
+        };
+        let mut best = probe(y);
+        if y - pitch * 0.5 > 0.0 {
+            let c = probe(y - pitch * 0.5);
+            if c.1 < best.1 {
+                best = c;
+            }
+        }
+        if y + pitch * 0.5 < h {
+            let c = probe(y + pitch * 0.5);
+            if c.1 < best.1 {
+                best = c;
+            }
+        }
+        best.0 as i64
+    }
+
+    /// Whether Down or NextBlock may add a placeholder line (FUN_140936880): only when the
+    /// text item's box ends above the content rect's bottom `content_bottom`, and then while
+    /// (lines + 1) pitches below the box stay above two pitches below the content.
+    pub fn may_add_line(&self, lay: &Layout, lines: usize, content_bottom: f64) -> bool {
+        let b = self.origin().1 + lay.height;
+        let Some(pitch) = self.line_pitch() else { return false };
+        b < content_bottom && (lines as f64 + 1.0) * pitch + b < pitch + pitch + content_bottom
+    }
+
+    /// The cursor on the `n`th placeholder line below the text (FUN_1409342a0 mode 1 with
+    /// +0x520 = n > 0), as (x, top, height) in scene units: x at documentMargin plus the
+    /// Paragraph format's left margin (0); its baseline at FUN_14093ad00 of the last line plus
+    /// (n - 1) pitches plus the Paragraph top margin (24) plus the placeholder line's ascent
+    /// (+0x4f0), and the line's ascent and descent (+0x4f0, +0x4f8) tall. Inferred: the
+    /// placeholder line is the plain Sans 32 font's.
+    pub fn placeholder_cursor(&self, lay: &Layout, n: usize) -> Option<(f64, f64, f64)> {
+        let (x0, y0) = self.origin();
+        let pitch = self.line_pitch()?;
+        let l = lay.blocks.last()?.lines.last()?;
+        let face = &PaintFont::get("reMarkableSans-Regular.ttf")?.face;
+        let h_plain = face.height(32.0);
+        let st = style(None, h_plain);
+        let e = l.top + l.h;
+        let top = y0 + e + (n as f64 - 1.0) * pitch + st.top;
+        Some((x0 + MARGIN, top, h_plain))
+    }
+
     /// QTextDocumentLayout::hitTest with Qt::FuzzyHit at the scene point (x, y), clamped to
     /// [0, len] (Qt 6.10 qtextdocumentlayout.cpp): blocks top down; a point above a block's
     /// top margin stops at that block's start, one below its last line passes on (the
@@ -1508,6 +1609,45 @@ mod tests {
 
     fn id(counter: u64) -> Id {
         Id { author: 1, counter }
+    }
+
+    /// FUN_14093a750 (handwriting-selection.md 5.2): mode 1 with content three pitches below
+    /// the text clamps a point far below to one pitch past the content and counts the lines
+    /// past the last line's height from characterCount; with the content inside the text, and
+    /// in mode 0, a point below gives the end. Mode 2 overscrolls whatever the content.
+    /// FUN_140936880 lets Down add lines only while they stay above two pitches past the
+    /// content. Needs the app's fonts.
+    #[test]
+    fn overscroll_counts_placeholder_lines_below_the_text() {
+        let d = doc(&[("ab\ncd", 0, 0)], &[]);
+        let Some(lay) = d.layout() else { return };
+        let p = d.line_pitch().unwrap();
+        let (_, top) = d.origin();
+        let len = d.units.len() as i64;
+        let l = lay.blocks.last().unwrap().lines.last().unwrap();
+        let e = l.top + l.h;
+        let below = top + lay.height + 3.0 * p;
+        let far = (0.0, top + 10_000.0);
+        let want = len + 1 + ((below - top + p - e) / p).floor() as i64;
+        assert_eq!(d.point_index(&lay, far, Overscroll::Allowed, below), want);
+        assert!(want >= len + 4, "{want}");
+        // Just under the last line, in mode 1: the first placeholder line.
+        let just = (0.0, top + e + 1.0);
+        assert_eq!(d.point_index(&lay, just, Overscroll::Allowed, below), len + 1);
+        // Content no lower than the text: no overscroll.
+        assert_eq!(d.point_index(&lay, far, Overscroll::Allowed, top + lay.height), len);
+        assert_eq!(d.point_index(&lay, far, Overscroll::Not, below), len);
+        assert_eq!(d.point_index(&lay, (0.0, top + e + 2.5 * p), Overscroll::Always, f64::MIN), len + 3);
+        // Inside the text all modes hit test.
+        let (cx, cy) = d.char_pos(&lay, 1);
+        for m in [Overscroll::Not, Overscroll::Allowed, Overscroll::Always] {
+            assert_eq!(d.point_index(&lay, (cx + 0.1, cy - 5.0), m, below), 1);
+        }
+        // FUN_140936880.
+        let b = top + lay.height;
+        let most = (0..20).take_while(|&n| d.may_add_line(&lay, n, below)).count();
+        assert!(((most as f64 + 1.0) * p + b >= 2.0 * p + below) && (most as f64 * p + b < 2.0 * p + below), "{most}");
+        assert!(!d.may_add_line(&lay, 0, b), "content no lower than the text");
     }
 
     /// FUN_140942c90's textWidth (anchors.md 5) and FUN_1408aa250's layout.

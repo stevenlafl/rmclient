@@ -2,7 +2,7 @@
 //! `cursorActive`), the text cursor and selection, the keys the SceneView turns into
 //! SceneKeyHandlerActions, and TextFormattingMenu.qml (docs/traces/text-mode.md).
 
-use crate::text;
+use crate::text::{self, Overscroll};
 use crate::textcursor::{Doc, Laid, Op};
 use crate::textedit::{Action, CharStyle, ClipText, Editor, ParagraphStyle, Upkeep};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
@@ -85,6 +85,9 @@ pub struct TextMode {
     /// The input method's preedit text at the cursor (setPreeditText, FUN_140934940): drawn
     /// there, never written to the text.
     pub preedit: Option<String>,
+    /// Scene +0x2e0, the items' rect (PageScene::items_rect), taken by the view as it lends
+    /// the editor; the content rect +0x2c0 is it united with the text's box.
+    pub content: Option<(f64, f64, f64, f64)>,
 }
 
 /// The cursor blink half period (Qt's default cursorFlashTime 1000 ms; inferred, the
@@ -151,15 +154,111 @@ impl TextMode {
     }
 
     /// ensureRootDocument (DocumentViewport.qml:429-440): createRootDocument(Title) when the
-    /// page has no root text, then focusRootDocument.
+    /// page has no root text, then focusRootDocument with no point (FUN_14094e950 ->
+    /// FUN_1409311c0): the cursor at FUN_14093a750(R.left, R.bottom + 2 pitches, mode 1), R
+    /// the content rect, and the overscroll as placeholder lines. With ink below the text
+    /// that is the end of the text and a line per pitch down to one pitch below the ink; else
+    /// the end. Without the app's fonts the end.
+    /// APPROX(FUN_14042c700): the app leaves the cursor alone when the cursor controller
+    /// already has the root text; rmclient focuses again each time text mode turns on, as it
+    /// did when it put the cursor at the end (what exitEditMode does to the controller's item
+    /// was not traced).
     pub fn ensure_root(&mut self) -> Edit {
         let Some(ed) = self.ed.as_mut() else { return Edit::None };
         let created = ed.ensure_root();
-        let focus = ed.focus_position();
-        self.cursor = focus;
-        self.anchor = focus;
         self.refresh();
+        let pitch = self.view.as_ref().and_then(|(d, _)| d.line_pitch());
+        let (c, over) = match (self.content_rect(), pitch) {
+            (Some(r), Some(p)) => self.locate((r.0, r.1 + r.3 + 2.0 * p), Overscroll::Allowed),
+            _ => (self.len(), 0),
+        };
+        self.cursor = c;
+        self.anchor = c;
+        self.set_lines(over);
         if created { Edit::Held } else { Edit::None }
+    }
+
+    /// The placeholder lines below the text (SceneTextItem +0x520, on the editor).
+    pub fn lines(&self) -> usize {
+        self.ed.as_ref().map_or(0, |e| e.placeholder)
+    }
+
+    fn set_lines(&mut self, n: usize) {
+        if let Some(e) = self.ed.as_mut() {
+            e.placeholder = n;
+        }
+    }
+
+    /// Scene +0x2c0, the content rect: the items' rect (+0x2e0) united with the text item's
+    /// box (FUN_1408a4b90 flag 2, FUN_14092e220), as (x, y, w, h). None without a layout.
+    fn content_rect(&self) -> Option<(f64, f64, f64, f64)> {
+        let (d, lay) = self.view.as_ref()?;
+        let r = d.item_rect(lay.as_ref()?);
+        match self.content {
+            Some(c) => crate::sceneedit::unite(Some(c), r),
+            None => Some(r),
+        }
+    }
+
+    /// setCursorPosition's lambda (FUN_140434f40) at a scene point: p = FUN_14093a750 with
+    /// `mode`, over = max(0, p - len), the cursor at p - over and `over` placeholder lines
+    /// (FUN_14094ddb0 sets +0x520). Without the app's fonts the end of the text.
+    fn locate(&self, p: (f64, f64), mode: Overscroll) -> (usize, usize) {
+        let len = self.len();
+        let Some((d, Some(lay))) = self.view.as_ref() else { return (len, 0) };
+        let cb = self.content_rect().map_or(f64::MIN, |r| r.1 + r.3);
+        let hit = d.point_index(lay, p, mode, cb).max(0) as usize;
+        let over = hit.saturating_sub(len);
+        (hit - over, over)
+    }
+
+    /// setCursorPosition(point, MoveAnchor, overscroll): the cursor and the placeholder lines
+    /// at a scene point (the conversion paste, handwriting-selection.md 5.1).
+    pub fn place_cursor(&mut self, p: (f64, f64), mode: Overscroll, now: f64) {
+        let (c, over) = self.locate(p, mode);
+        self.cursor = c;
+        self.anchor = c;
+        self.set_lines(over);
+        self.moved(now);
+    }
+
+    /// Whether the key's edit first writes out the placeholder lines and anchors the ink
+    /// (FUN_14094be00, which the view runs on the scene before the key): typing at a collapsed
+    /// cursor (FUN_14094d710: text, line break, Enter but in an empty list item, Tab's "\t"),
+    /// setParagraphStyle and cycleParagraphStyle without a selection unless nothing is
+    /// pending and the style is the same (FUN_140954780). A KeepAnchor move over placeholder
+    /// lines writes them out too (FUN_140951c10), which `keep_anchor_first` tells.
+    pub fn edits_at_cursor(&self, k: &Key) -> bool {
+        if self.has_selection() {
+            return false;
+        }
+        let Some(ed) = self.ed.as_ref() else { return false };
+        let cur = ed.paragraph_style_at(self.cursor);
+        match k {
+            Key::Text(_) | Key::LineBreak => true,
+            Key::Return => {
+                let units = ed.units();
+                let pos = self.cursor;
+                let nl = u16::from(b'\n');
+                let at_start = pos == 0 || units[pos - 1] == nl;
+                let not_end = pos < units.len() && units[pos] != nl;
+                // In an empty list item Enter only outdents (FUN_14092ffa0, no typing).
+                !(Editor::is_list_style(cur) && at_start && !not_end)
+            }
+            // Tab types "\t" only with no placeholder lines and outside lists or indents.
+            Key::Tab { back: false } => self.lines() == 0 && !ed.indents_selection(self.cursor, self.cursor, self.cursor),
+            Key::SetStyle(s) => self.lines() > 0 || cur != *s,
+            // Inferred: cycling a list style always changes it (its indent), any other style
+            // only when it differs.
+            Key::Style(s) => self.lines() > 0 || cur != *s || Editor::is_list_style(*s),
+            _ => false,
+        }
+    }
+
+    /// moveCursor with KeepAnchor over placeholder lines (FUN_140951c10): they are written out
+    /// before the move.
+    pub fn keep_anchor_first(&self, k: &Key) -> bool {
+        matches!(k, Key::Move { keep: true, .. }) && self.lines() > 0
     }
 
     fn moved(&mut self, now: f64) {
@@ -270,12 +369,19 @@ impl TextMode {
             // LineBreak: U+2028 typed as text (FUN_14092fb70 does not rewrite it).
             Key::LineBreak => self.type_text("\u{2028}", now),
             Key::Return => self.enter(now),
+            // FUN_14093ba10: over placeholder lines Backspace takes one away, nothing else.
+            Key::Backspace if !self.has_selection() && self.lines() > 0 => {
+                self.set_lines(self.lines() - 1);
+                self.blink = now;
+                Edit::None
+            }
             Key::Backspace => self.backspace(&units, now),
             Key::Delete => {
                 if self.has_selection() {
                     return self.delete_selection(&units, now);
                 }
-                if self.cursor >= len {
+                // FUN_140936510: at the end or over placeholder lines Delete does nothing.
+                if self.cursor >= len || self.lines() > 0 {
                     return Edit::None;
                 }
                 let c = self.cursor;
@@ -310,9 +416,11 @@ impl TextMode {
                 }
                 self.remove_range(a, b, now)
             }
+            // indentParagraph and unindentParagraph do nothing over placeholder lines.
+            Key::Tab { .. } if self.lines() > 0 => Edit::None,
             Key::Tab { back } => self.tab(back, &units, now),
             Key::Move { op, keep } => {
-                let to = self.target(op, keep, &units);
+                let to = self.move_cursor(op, keep, &units);
                 self.cursor = to;
                 if !keep {
                     self.anchor = to;
@@ -596,6 +704,57 @@ impl TextMode {
         self.one(r, now)
     }
 
+    /// FUN_140938140(op, moveMode == MoveAnchor) with the placeholder lines: none, the move
+    /// (target), and a Down that stays put adds the first line (when FUN_140936880 lets it,
+    /// MoveAnchor only) and goes to the end. With some: Down (MoveAnchor) adds one while
+    /// FUN_140936880 lets it; Up takes one away and on the last goes to the start of the line;
+    /// Left (PreviousBlock too, not mapped here) takes one away; Start and WordLeft (and
+    /// PreviousCharacter, PreviousWord, not mapped) drop them all and move; the rest do
+    /// nothing. Inferred: the last block is left to right (rmclient lays out no right to left
+    /// text), so Right and WordRight are the ones that do nothing. KeepAnchor moves find none
+    /// here (the view writes them out first, keep_anchor_first).
+    fn move_cursor(&mut self, op: Move, keep: bool, units: &[u16]) -> usize {
+        let c = self.cursor;
+        let n = self.lines();
+        let mut to = c;
+        if n == 0 {
+            to = self.target(op, keep, units);
+        } else {
+            match op {
+                Move::Down if !keep => {
+                    if self.may_add_line(n) {
+                        self.set_lines(n + 1);
+                    }
+                }
+                Move::Up => {
+                    self.set_lines(n - 1);
+                    if n == 1 {
+                        to = self.target(Move::StartOfLine, keep, units);
+                    }
+                }
+                Move::Left => self.set_lines(n - 1),
+                Move::Start | Move::WordLeft => {
+                    self.set_lines(0);
+                    to = self.target(op, keep, units);
+                }
+                _ => {}
+            }
+        }
+        if self.lines() == 0 && to == c && op == Move::Down {
+            if !keep && self.may_add_line(0) {
+                self.set_lines(1);
+            }
+            to = units.len();
+        }
+        to
+    }
+
+    /// FUN_140936880 with `n` placeholder lines.
+    fn may_add_line(&self, n: usize) -> bool {
+        let (Some((d, Some(lay))), Some(r)) = (self.view.as_ref(), self.content_rect()) else { return false };
+        d.may_add_line(lay, n, r.1 + r.3)
+    }
+
     /// The cursor position a move operation (SceneTextItem::MoveOperation) goes to: QTextCursor
     /// and FUN_1409377f0's rules (crate::textcursor).
     fn target(&self, op: Move, keep: bool, units: &[u16]) -> usize {
@@ -648,7 +807,16 @@ impl TextMode {
     /// The cursor's scene point, for scrolling it into view.
     pub fn cursor_scene(&self) -> Option<(f64, f64, f64)> {
         let (d, lay) = self.view.as_ref()?;
-        Some(d.cursor_at(lay.as_ref()?, self.cursor))
+        Some(self.caret(d, lay.as_ref()?))
+    }
+
+    /// The cursor as drawn (x, top, height): on the last placeholder line when there are any
+    /// (FUN_1409342a0 mode 1), else at its position.
+    fn caret(&self, d: &text::Doc, lay: &text::Layout) -> (f64, f64, f64) {
+        match self.lines() {
+            0 => d.cursor_at(lay, self.cursor),
+            n => d.placeholder_cursor(lay, n).unwrap_or_else(|| d.cursor_at(lay, self.cursor)),
+        }
     }
 
     /// textParagraphStyle: the style of the paragraph the cursor is in.
@@ -664,11 +832,12 @@ impl TextMode {
         }
         if self.clicks.0 == 0 {
             self.clicks = (0, now, at);
-            if let Some((d, Some(lay))) = self.view.as_ref() {
-                self.cursor = d.hit(lay, scene.0, scene.1);
-            } else {
-                self.cursor = self.len();
-            }
+            // setCursorPosition(point, moveMode, OverscrollAllowed) (DocumentViewport.qml:944):
+            // the overscroll only with MoveAnchor; KeepAnchor zeroes the placeholder lines.
+            let mode = if shift { Overscroll::Not } else { Overscroll::Allowed };
+            let (c, over) = self.locate(scene, mode);
+            self.cursor = c;
+            self.set_lines(over);
             if !shift {
                 self.anchor = self.cursor;
             }
@@ -679,14 +848,6 @@ impl TextMode {
         self.dragging = false;
     }
 
-    /// The text position under a scene point: the layout's hit test, else the end of the text
-    /// (APPROX without the app's fonts).
-    pub fn pos_at(&self, scene: (f64, f64)) -> usize {
-        match self.view.as_ref() {
-            Some((d, Some(lay))) => d.hit(lay, scene.0, scene.1),
-            _ => self.len(),
-        }
-    }
 
     /// A drag with the button held, past the first click: the cursor follows with KeepAnchor.
     pub fn drag(&mut self, scene: (f64, f64), now: f64) {
@@ -694,8 +855,10 @@ impl TextMode {
             return;
         }
         self.dragging = true;
-        if let Some((d, Some(lay))) = self.view.as_ref() {
-            self.cursor = d.hit(lay, scene.0, scene.1);
+        // setCursorPosition(point, KeepAnchor) (DocumentViewport.qml:875): no overscroll.
+        if matches!(self.view, Some((_, Some(_)))) {
+            self.cursor = self.locate(scene, Overscroll::Not).0;
+            self.set_lines(0);
             self.blink = now;
         }
     }
@@ -750,7 +913,7 @@ impl TextMode {
         if ((now - self.blink) / BLINK) as i64 % 2 == 1 {
             return;
         }
-        let (x, y, h) = d.cursor_at(lay, self.cursor);
+        let (x, y, h) = self.caret(d, lay);
         let top = to_view(x, y);
         // APPROX: the app lays the preedit into the line (QTextLayout::setPreeditArea, italic
         // and weight from the cursor's format); rmclient draws it over the text at the cursor,
@@ -1105,6 +1268,74 @@ mod tests {
 
     fn style(t: &TextMode) -> ParagraphStyle {
         t.current_style().unwrap()
+    }
+
+    /// Ink below the text (the items' rect the view hands over): focusRootDocument puts the
+    /// cursor at the end with placeholder lines (FUN_14093a750 mode 1); Backspace (FUN_14093ba10)
+    /// and Left take one away and push nothing; Delete and Tab do nothing; Down adds lines while
+    /// FUN_140936880 lets it; Up takes them away and on the last goes to the line's start; a
+    /// Down that cannot move adds the first one again; Start drops them; a press below the text
+    /// overscrolls, a Shift press zeroes them. Needs the app's fonts.
+    #[test]
+    fn placeholder_lines_below_the_text() {
+        let mut t = on();
+        typed(&mut t, "T");
+        let Some((d, Some(lay))) = t.view.as_ref() else { return };
+        let (x, y, _, h) = d.item_rect(lay);
+        let p = d.line_pitch().unwrap();
+        let ink = (x, y + h + 4.0 * p, 10.0, 10.0);
+        t.content = Some(ink);
+        t.ensure_root();
+        let n0 = t.lines();
+        assert_eq!(t.cursor, 1);
+        assert!(n0 >= 4, "{n0}");
+        // The cursor is drawn on the last placeholder line.
+        let (_, cy, _) = t.cursor_scene().unwrap();
+        assert!(cy > y + h + (n0 as f64 - 1.0) * p, "{cy}");
+        assert!(matches!(t.key(Key::Backspace, 0.0), Edit::None));
+        assert_eq!((t.lines(), text(&t).as_str()), (n0 - 1, "T"));
+        t.key(Key::Move { op: Move::Left, keep: false }, 0.0);
+        assert_eq!((t.lines(), t.cursor), (n0 - 2, 1));
+        assert!(matches!(t.key(Key::Delete, 0.0), Edit::None));
+        assert!(matches!(t.key(Key::Tab { back: false }, 0.0), Edit::None));
+        assert!(matches!(t.key(Key::Tab { back: true }, 0.0), Edit::None));
+        assert_eq!((t.lines(), text(&t).as_str()), (n0 - 2, "T"));
+        let before = t.pushed.len();
+        for _ in 0..20 {
+            t.key(Key::Move { op: Move::Down, keep: false }, 0.0);
+        }
+        let most = t.lines();
+        assert!(most >= n0, "{most} {n0}");
+        let (d, lay) = match t.view.as_ref() {
+            Some((d, Some(lay))) => (d, lay),
+            _ => unreachable!(),
+        };
+        assert!(!d.may_add_line(lay, most, ink.1 + ink.3) && d.may_add_line(lay, most - 1, ink.1 + ink.3));
+        for k in (0..most).rev() {
+            t.key(Key::Move { op: Move::Up, keep: false }, 0.0);
+            assert_eq!(t.lines(), k);
+        }
+        assert_eq!(t.cursor, 0, "the last Up goes to the start of the line");
+        t.key(Key::Move { op: Move::Down, keep: false }, 0.0);
+        assert_eq!((t.lines(), t.cursor), (0, 1), "Down moves to the end first");
+        t.key(Key::Move { op: Move::Down, keep: false }, 0.0);
+        assert_eq!((t.lines(), t.cursor), (1, 1), "then adds a line");
+        t.key(Key::Move { op: Move::Down, keep: true }, 0.0);
+        assert_eq!(t.lines(), 1, "KeepAnchor does not add one");
+        t.key(Key::Move { op: Move::Start, keep: false }, 0.0);
+        assert_eq!((t.lines(), t.cursor), (0, 0));
+        assert_eq!(t.pushed.len(), before, "no edits");
+        // A press far below the text, then a Shift press.
+        let far = (x + 5.0, y + 50.0 * p);
+        t.press(far, Pos2::ZERO, false, 10.0);
+        assert_eq!((t.cursor, t.lines()), (1, n0));
+        t.release();
+        t.press(far, Pos2::new(100.0, 0.0), true, 20.0);
+        assert_eq!((t.cursor, t.lines()), (1, 0));
+        // No ink below: no placeholder lines.
+        t.content = None;
+        t.ensure_root();
+        assert_eq!((t.cursor, t.lines()), (1, 0));
     }
 
     /// "- " at a paragraph start makes a bullet (FUN_14094d080); Enter continues the list;

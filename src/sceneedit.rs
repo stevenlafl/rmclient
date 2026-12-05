@@ -178,6 +178,9 @@ pub struct PageScene {
     /// The root text open for editing (SceneTextItem at scene +0x278), None when the page's
     /// text cannot be edited (textedit refuses it). Text mode borrows it (lend_text).
     pub text: Option<crate::textedit::Editor>,
+    /// The anchor manager's +0x38: FUN_14096e060 has built the initial anchors (once per
+    /// manager, so once per scene held).
+    anchors_built: bool,
 }
 
 impl PageScene {
@@ -286,7 +289,7 @@ impl PageScene {
         // The reader's raises (docs/traces/text-mode.md A.1): reset to 10, node LWW timestamps
         // included, and for a held scene every tick it took.
         let clock = clock.max(floor);
-        let mut s = PageScene { rest, seqs, parents, author: 0, clock, uuids, text };
+        let mut s = PageScene { rest, seqs, parents, author: 0, clock, uuids, text, anchors_built: false };
         s.set_author(author);
         Ok(s)
     }
@@ -1113,6 +1116,7 @@ impl PageScene {
         })??;
         translate(&mut node, (0.0, 50.0 + y));
         let mut steps: Vec<anchor::Step> = Vec::new();
+        self.commit_placeholder(&mut steps);
         let placed = match self.text_layout() {
             Some((doc, lay)) => {
                 let t = anchor::Text { doc: &doc, lay: &lay };
@@ -1289,6 +1293,8 @@ impl PageScene {
         // stay where the commit put them and the page differs from the app's.
         let has_root = self.text.as_ref().map_or_else(|| self.rest.iter().any(|b| matches!(b.body, BlockBody::RootText(_))), |t| t.has_root());
         if has_root {
+            // FUN_14096ca70 writes out placeholder lines first (the first cluster's call).
+            self.commit_placeholder(&mut steps);
             match self.text_layout() {
                 Some((doc, lay)) => {
                     let t = anchor::Text { doc: &doc, lay: &lay };
