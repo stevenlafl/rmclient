@@ -282,6 +282,7 @@ impl DocumentView {
             self.error_overlay(ui, view, &e);
         }
         self.page_label(ui, view, now);
+        self.bits_overlay(ui, view, rect, now);
         out
     }
 

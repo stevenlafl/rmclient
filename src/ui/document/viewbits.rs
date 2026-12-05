@@ -2,10 +2,30 @@
 //! (DocumentView.qml, DocumentViewport.qml; docs/app/main.md 10.1 and 10.2). A child of
 //! document.rs, which calls `bits_input` after its own input and `bits_overlay` last.
 
-use super::{DocumentView, Out};
+use super::{DocumentView, Out, MAX_SCALE, MIN_SCALE, TOP_PADDING};
 use crate::links::{self, Activation, SceneLink};
 use crate::ui::actions::{self, A, Ctx};
-use eframe::egui::{self, CursorIcon, Pos2, Rect};
+use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Sense, Vec2};
+
+/// Gaps in the event stream that end a pinch. egui drops winit's gesture phases, so the
+/// PinchArea's pinchFinished is taken as no Zoom event for this long (inferred, not the app).
+const PINCH_IDLE: f64 = 0.15;
+/// endPinchAnimation: 300 ms OutCubic (DocumentView.qml:229-233).
+const PINCH_BACK: f64 = 0.3;
+/// scrollbarTimeout (DocumentView.qml:28).
+const SCROLLBAR_TIMEOUT: f64 = 2.0;
+/// The ScrollBar's `opacity: active ? 1 : 0` Behavior: NumberAnimation's default 250 ms.
+const SCROLLBAR_FADE: f64 = 0.25;
+/// Basic ScrollBar (qtdeclarative src/quickcontrols/basic/ScrollBar.qml): padding 2, a 6 px
+/// handle, so 10 px across; anchored with 8 x scale = 4 px margins (DocumentView.qml:764-806).
+const BAR_PAD: f32 = 2.0;
+const BAR_HANDLE: f32 = 6.0;
+const BAR_MARGIN: f32 = 4.0;
+/// Basic style palette (qquickbasictheme.cpp, light): mid #BDBDBD, dark (pressed) #353637; the
+/// handle's "active" state opacity 0.75.
+const BAR_MID: Color32 = Color32::from_rgb(0xbd, 0xbd, 0xbd);
+const BAR_DARK: Color32 = Color32::from_rgb(0x35, 0x36, 0x37);
+const BAR_OPACITY: f32 = 0.75;
 
 /// State the view keeps for these parts.
 #[derive(Default)]
@@ -24,6 +44,30 @@ pub struct Bits {
     link_pressed: i32,
     /// A press on the viewport is in progress (mainMouse holds the grab).
     pressed_in_view: bool,
+    pinch: Option<Pinch>,
+    /// endPinchAnimation: from, to, start time, the pinch centre.
+    pinch_back: Option<(f64, f64, f64, Pos2)>,
+    /// documentViewport.gesturing (set by the PinchArea).
+    pub gesturing: bool,
+    bars: [Bar; 2],
+    /// When the scrollBarTimer was last restarted, and the last bar values it watched.
+    bar_timer: f64,
+    bar_last: Option<[(f64, f64); 2]>,
+}
+
+struct Pinch {
+    start_scale: f64,
+    product: f64,
+    last: f64,
+    center: Pos2,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Bar {
+    pressed: bool,
+    offset: f64,
+    /// The control opacity (0..1) and when it last changed direction.
+    opacity: f32,
 }
 
 /// One context menu row.
@@ -69,6 +113,63 @@ pub fn context_menu(text_mode: bool, selection_mode: bool, c: &Ctx) -> Vec<Entry
     v
 }
 
+/// The PinchArea's scale for a pinch at `product` times its start scale, with the elastic
+/// overshoot past the limits (DocumentView.qml:190-199): the excess is kept at 0.2 below the
+/// minimum and 0.05 above the maximum.
+pub fn pinch_scale(start: f64, product: f64) -> f64 {
+    let mut s = product * start;
+    if s < MIN_SCALE {
+        s -= (s - MIN_SCALE) * 0.8;
+    } else if s > MAX_SCALE {
+        s -= (s - MAX_SCALE) * 0.95;
+    }
+    s
+}
+
+/// Easing.OutCubic.
+fn out_cubic(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0) - 1.0;
+    t * t * t + 1.0
+}
+
+/// QQuickScrollBarPrivate::visualArea (qquickscrollbar.cpp:134-148): the handle's position and
+/// size along the track, with the minimum size.
+pub fn visual_area(position: f64, size: f64, min: f64) -> (f64, f64) {
+    let mut pos = position;
+    if min > size && size != 1.0 {
+        pos = position / (1.0 - size) * (1.0 - min);
+    }
+    let max = (1.0 - pos).max(0.0);
+    let vsize = min.max((size.max(min) + pos.min(0.0)).min(max));
+    let pos = pos.min((1.0 - vsize).max(0.0)).max(0.0);
+    (pos, vsize)
+}
+
+/// logicalPosition (qquickscrollbar.cpp:151-156).
+fn logical(x: f64, size: f64, min: f64) -> f64 {
+    if min > size && min != 1.0 { x * (1.0 - size) / (1.0 - min) } else { x }
+}
+
+/// updateScrollbars (DocumentViewport.qml:377-404) over the scene bounds `b` (x, y, w, h) for
+/// the visible scene rect `vis` (left, top, right, bottom): [vertical, horizontal] as
+/// (position, size). The vertical extent subtracts topPadding (10, a pixel value used in scene
+/// units, as written). Horizontal positions count from the bounds' left edge.
+///
+/// UX-FIX(DocumentViewport.qml:393 updateScrollbars, 423-427 scrollToHorizontalPos): the app
+/// offsets x by paperSize.width / 2 when it shows the bar and by paperPortraitBounds.height / 2
+/// when the bar is dragged, which differ on a portrait page, so dragging the horizontal bar
+/// moves the view away from where the bar shows it; we offset by the bounds' left edge both
+/// ways because the bar should drag where it points.
+pub fn scrollbars(b: (f64, f64, f64, f64), vis: (f64, f64, f64, f64)) -> [(f64, f64); 2] {
+    let h = b.3 - TOP_PADDING as f64;
+    let ny1 = (vis.1 / h).max(0.0);
+    let ny2 = (vis.3 / h).min(1.0);
+    let origin = -b.0;
+    let nx1 = ((vis.0 + origin) / b.2).max(0.0);
+    let nx2 = ((vis.2 + origin) / b.2).min(1.0);
+    [(ny1, ny2 - ny1), (nx1, nx2 - nx1)]
+}
+
 /// What the link cache is keyed on: the current index and every page id in order, so a page
 /// edit (add, delete, move, duplicate, convert) reads and maps the links again.
 fn links_key(current: usize, pages: &[(String, Option<i64>)]) -> u64 {
@@ -85,6 +186,13 @@ impl DocumentView {
     /// The scene bounds the view pans within (rmclient's limitScrollingToPaper: the page rect).
     fn bits_bounds(&mut self) -> (f64, f64, f64, f64) {
         self.page().map(|p| p.rect()).unwrap_or((-702.0, 0.0, 1404.0, 1872.0))
+    }
+
+    /// The visible scene rect (viewToScene of the viewport's corners).
+    fn bits_visible(&self, view: Rect, scale: f64) -> (f64, f64, f64, f64) {
+        let (l, t) = self.to_scene(view, scale, view.min);
+        let (r, b) = self.to_scene(view, scale, view.max);
+        (l, t, r, b)
     }
 
     /// The current page's links: a PDF document's page with a source page (EPUB books have
@@ -139,8 +247,9 @@ impl DocumentView {
         sx > x && sx < x + w && sy > y && sy < y + h
     }
 
-    /// Links, the cursor shape and the context menu, after the view's own input.
+    /// Pinch, links, the cursor shape and the context menu, after the view's own input.
     pub(super) fn bits_input(&mut self, ui: &mut egui::Ui, resp: &egui::Response, view: Rect, _scale: f64, now: f64, out: &mut Vec<Out>) {
+        self.bits_pinch(ui, resp, view, now);
         let scale = self.viewport_scale(view.size()) * self.scale_factor;
         let (pressed, released, pos) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
         // mainMouse is enabled only outside selection mode, and handles links on every page.
@@ -215,6 +324,186 @@ impl DocumentView {
             Activation::Nothing => {}
         }
     }
+
+    /// The PinchArea (DocumentView.qml:170-234), driven by egui's Zoom events (a touchpad pinch;
+    /// winit 0.30 sends PinchGesture only on macOS and iOS, so none on Linux) and its multi-touch
+    /// zoom (a touchscreen pinch). Ctrl+wheel is document.rs's, not this. The scale is the start scale times the pinch's product, with the
+    /// elastic ends; it zooms about the pinch centre; at the end a scale past a limit animates
+    /// back to it over 300 ms OutCubic.
+    ///
+    /// UX-FIX(DocumentView.qml:170 PinchArea; qtbase qwindowspointerhandler.cpp:67-68): Qt on
+    /// Windows hands touchpad pointer input to the legacy mouse messages, and Windows delivers a
+    /// precision touchpad pinch to such apps as Ctrl+wheel, so the app's touchpad pinch steps
+    /// x1.2 / x0.9 per wheel message (inferred from the Qt source; not run). We feed the
+    /// gesture's scale to the PinchArea's rules, what a touchscreen pinch on Windows gets,
+    /// because stepping x1.2 per gesture event would zoom far faster than the fingers move.
+    fn bits_pinch(&mut self, ui: &mut egui::Ui, resp: &egui::Response, view: Rect, now: f64) {
+        let (factors, at) = ui.input(|i| {
+            let mut f: Vec<f32> = i.raw.events.iter().filter_map(|e| if let egui::Event::Zoom(z) = e { Some(*z) } else { None }).collect();
+            let mut at = None;
+            // A held two-finger touch keeps the pinch going even when it does not move.
+            if let Some(t) = i.multi_touch() {
+                f.push(t.zoom_delta);
+                at = Some(t.center_pos);
+            }
+            (f, at)
+        });
+        let at = at.or(resp.hover_pos()).unwrap_or(view.center());
+        if !factors.is_empty() && (resp.hovered() || self.bits.pinch.is_some()) {
+            if self.bits.pinch.is_none() {
+                // onPinchStarted: stop the animation back, start from the current scale.
+                self.bits.pinch_back = None;
+                self.bits.pinch = Some(Pinch { start_scale: self.scale_factor, product: 1.0, last: now, center: at });
+                self.bits.gesturing = true;
+            }
+            let p = self.bits.pinch.as_mut().unwrap();
+            for z in factors {
+                p.product *= z as f64;
+            }
+            p.last = now;
+            p.center = at;
+            let s = pinch_scale(p.start_scale, p.product);
+            self.bits_zoom_about(view, s, at);
+        }
+        if let Some(p) = &self.bits.pinch {
+            if now - p.last >= PINCH_IDLE {
+                // onPinchFinished.
+                let center = p.center;
+                self.bits.pinch = None;
+                self.bits.gesturing = false;
+                let s = self.scale_factor;
+                if s > MAX_SCALE || s < MIN_SCALE {
+                    self.bits.pinch_back = Some((s, s.clamp(MIN_SCALE, MAX_SCALE), now, center));
+                }
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(PINCH_IDLE));
+            }
+        }
+        if let Some((from, to, t0, center)) = self.bits.pinch_back {
+            let t = (now - t0) / PINCH_BACK;
+            let s = from + (to - from) * out_cubic(t);
+            self.bits_zoom_about(view, s, center);
+            if t >= 1.0 {
+                self.bits.pinch_back = None;
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    /// updatePinch: set the scale factor (unclamped) and keep the scene point under `p` fixed.
+    fn bits_zoom_about(&mut self, view: Rect, s: f64, p: Pos2) {
+        let vs = self.viewport_scale(view.size());
+        let before = vs * self.scale_factor;
+        let (mx, my) = self.to_scene(view, before, p);
+        let k = s / self.scale_factor;
+        self.scale_factor = s;
+        self.center.0 = mx + (self.center.0 - mx) / k;
+        self.center.1 = my + (self.center.1 - my) / k;
+    }
+
+    /// The scrollbars, drawn over everything else in the view.
+    pub(super) fn bits_overlay(&mut self, ui: &mut egui::Ui, view: Rect, sheet: Rect, now: f64) {
+        self.bits_scrollbars(ui, view, sheet, now);
+    }
+
+    /// The vertical (right) and horizontal (bottom) ScrollBars (DocumentView.qml:762-806): size
+    /// and position from updateScrollbars; shown while hovered, pressed or for 2000 ms after
+    /// either changes, fading; the handle only while its size is under 1. Dragging calls
+    /// scrollToVerticalPos / scrollToHorizontalPos with the ScrollBar's own press and move
+    /// rules (qquickscrollbar.cpp handlePress, handleMove, handleRelease).
+    fn bits_scrollbars(&mut self, ui: &mut egui::Ui, view: Rect, sheet: Rect, now: f64) {
+        let scale = self.viewport_scale(view.size()) * self.scale_factor;
+        let b = self.bits_bounds();
+        let vals = scrollbars(b, self.bits_visible(view, scale));
+        if self.bits.bar_last.is_some_and(|l| l != vals) {
+            // onSizeChanged / onPositionChanged restart the timer.
+            self.bits.bar_timer = now;
+        }
+        self.bits.bar_last = Some(vals);
+        let w = 2.0 * BAR_PAD + BAR_HANDLE;
+        let rects = [
+            Rect::from_min_max(Pos2::new(sheet.max.x - BAR_MARGIN - w, view.min.y + BAR_MARGIN), Pos2::new(sheet.max.x - BAR_MARGIN, sheet.max.y - BAR_MARGIN)),
+            Rect::from_min_max(Pos2::new(sheet.min.x + BAR_MARGIN, sheet.max.y - BAR_MARGIN - w), Pos2::new(sheet.max.x - BAR_MARGIN, sheet.max.y - BAR_MARGIN)),
+        ];
+        let timer = now - self.bits.bar_timer < SCROLLBAR_TIMEOUT;
+        let mut animating = timer;
+        for (k, r) in rects.into_iter().enumerate() {
+            let vertical = k == 0;
+            let (pos, size) = vals[k];
+            let resp = ui.interact(r, ui.scope_id().with(("doc-scrollbar", k)), Sense::drag());
+            // minimumSize: the bar's thickness over its length.
+            let len = if vertical { r.height() } else { r.width() } as f64;
+            let min = w as f64 / len;
+            let avail = len - 2.0 * BAR_PAD as f64;
+            let at = |p: Pos2| {
+                let along = if vertical { p.y - r.min.y } else { p.x - r.min.x } as f64;
+                logical(along - BAR_PAD as f64, size, min) / avail
+            };
+            let bar = &mut self.bits.bars[k];
+            let mut moved_to = None;
+            if resp.drag_started()
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                // handlePress: the grab offset, or half the handle when pressed off it.
+                let sz = size.max(logical(min, size, min));
+                bar.offset = at(p) - pos;
+                if bar.offset < 0.0 || bar.offset > sz {
+                    bar.offset = sz / 2.0;
+                }
+                bar.pressed = true;
+            }
+            if bar.pressed
+                && let Some(p) = ui.input(|i| i.pointer.interact_pos())
+            {
+                if resp.dragged() && resp.drag_delta() != Vec2::ZERO {
+                    moved_to = Some((at(p) - bar.offset).clamp(0.0, (1.0 - size).max(0.0)));
+                }
+                if resp.drag_stopped() {
+                    // handleRelease: a release inside the padding sets the position once more.
+                    let along = if vertical { p.y - r.min.y } else { p.x - r.min.x };
+                    if along >= BAR_PAD && along < len as f32 - BAR_PAD {
+                        moved_to = Some((at(p) - bar.offset).clamp(0.0, (1.0 - size).max(0.0)));
+                    }
+                    bar.pressed = false;
+                    bar.offset = 0.0;
+                }
+            }
+            let active = resp.hovered() || bar.pressed || timer;
+            // Behavior on opacity: a 250 ms NumberAnimation either way.
+            let step = (ui.input(|i| i.stable_dt).min(0.1) as f64 / SCROLLBAR_FADE) as f32;
+            bar.opacity = if active { (bar.opacity + step).min(1.0) } else { (bar.opacity - step).max(0.0) };
+            if bar.opacity > 0.0 && bar.opacity < 1.0 {
+                animating = true;
+            }
+            let (pressed, opacity) = (bar.pressed, bar.opacity);
+            if let Some(np) = moved_to {
+                // onPositionChanged while pressed.
+                self.bits.bar_timer = now;
+                let vb = self.bits_visible(view, scale);
+                if vertical {
+                    // scrollToVerticalPos: position x bounds height + half the viewport - topPadding.
+                    self.center.1 = np * b.3 + (vb.3 - vb.1) / 2.0 - TOP_PADDING as f64;
+                } else {
+                    self.center.0 = np * b.2 + (vb.2 - vb.0) / 2.0 + b.0;
+                }
+            }
+            if opacity > 0.0 && size < 1.0 {
+                let (vp, vsz) = visual_area(pos, size, min);
+                let track = r.shrink(BAR_PAD);
+                let handle = if vertical {
+                    Rect::from_min_size(Pos2::new(track.min.x, track.min.y + (vp * avail) as f32), Vec2::new(BAR_HANDLE, (vsz * avail) as f32))
+                } else {
+                    Rect::from_min_size(Pos2::new(track.min.x + (vp * avail) as f32, track.min.y), Vec2::new((vsz * avail) as f32, BAR_HANDLE))
+                };
+                let c = if pressed { BAR_DARK } else { BAR_MID };
+                ui.painter().rect_filled(handle, BAR_HANDLE / 2.0, c.gamma_multiply(BAR_OPACITY * opacity));
+            }
+        }
+        if animating {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -275,5 +564,38 @@ mod tests {
         pages.remove(1);
         pages.swap(0, 1);
         assert_ne!(k, links_key(0, &pages), "a moved page");
+    }
+
+    #[test]
+    fn pinch_scale_is_elastic_past_the_limits() {
+        assert_eq!(pinch_scale(1.0, 2.0), 2.0);
+        // 0.25 is 0.25 under the minimum: 0.2 of it is kept.
+        assert!((pinch_scale(0.5, 0.5) - 0.45).abs() < 1e-12);
+        // 8 is 2 over the maximum: 0.05 of it is kept.
+        assert!((pinch_scale(4.0, 2.0) - 6.1).abs() < 1e-12);
+        assert_eq!(out_cubic(0.0), 0.0);
+        assert_eq!(out_cubic(1.0), 1.0);
+        assert!(out_cubic(0.5) > 0.5);
+    }
+
+    #[test]
+    fn scrollbars_follow_update_scrollbars() {
+        // A 1404 x 1872 page, the view showing x -351..351 and y 0..936.
+        let [(vp, vs), (hp, hs)] = scrollbars((-702.0, 0.0, 1404.0, 1872.0), (-351.0, 0.0, 351.0, 936.0));
+        assert_eq!(vp, 0.0);
+        assert!((vs - 936.0 / 1862.0).abs() < 1e-12, "the height less topPadding");
+        assert_eq!((hp, hs), (0.25, 0.5));
+        // Wholly visible: size 1, no handle.
+        let [(_, vs), (_, hs)] = scrollbars((-702.0, 0.0, 1404.0, 1872.0), (-800.0, -10.0, 800.0, 2000.0));
+        assert_eq!((vs, hs), (1.0, 1.0));
+    }
+
+    #[test]
+    fn visual_area_keeps_the_minimum_handle() {
+        assert_eq!(visual_area(0.25, 0.5, 0.1), (0.25, 0.5));
+        // A size under the minimum is drawn at the minimum, the position rescaled.
+        let (p, s) = visual_area(0.5, 0.01, 0.1);
+        assert_eq!(s, 0.1);
+        assert!((p - 0.5 / 0.99 * 0.9).abs() < 1e-12);
     }
 }
