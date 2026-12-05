@@ -1765,6 +1765,110 @@ pub fn images_table_retain(body: &[u8], keep: &dyn Fn(&[u8; 16]) -> bool) -> Res
     Ok(w.v)
 }
 
+/// One SceneImagesTable entry split into its two LWW fields: the key, field 1's timestamp and
+/// the bytes after it (the name), field 2's timestamp and the bytes after it (the optional rect),
+/// and any bytes past field 2.
+struct TableEntry {
+    key: [u8; 16],
+    name_ts: Id,
+    name: Vec<u8>,
+    rect_ts: Id,
+    rect: Vec<u8>,
+    tail: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+impl TableEntry {
+    fn read(t: &mut Rd) -> Result<TableEntry> {
+        let start = t.p;
+        let mut e = t.sub(0)?.context("image table entry")?;
+        let key: [u8; 16] = e.take(16)?.try_into()?;
+        let mut n = e.sub(1)?.context("image table entry has no name")?;
+        let name_ts = Id::read(&mut n, 1)?.unwrap_or_default();
+        let name = n.rest();
+        let (rect_ts, rect) = match e.sub(2)? {
+            Some(mut r) => (Id::read(&mut r, 1)?.unwrap_or_default(), r.rest()),
+            None => (Id::default(), Vec::new()),
+        };
+        let tail = e.rest();
+        Ok(TableEntry { key, name_ts, name, rect_ts, rect, tail, raw: t.b[start..t.p].to_vec() })
+    }
+
+    fn write(&self, w: &mut Wr) {
+        w.sub(0, |w| {
+            w.bytes(&self.key);
+            w.sub(1, |w| {
+                self.name_ts.write(w, 1);
+                w.bytes(&self.name);
+            });
+            w.sub(2, |w| {
+                self.rect_ts.write(w, 1);
+                w.bytes(&self.rect);
+            });
+            w.bytes(&self.tail);
+        });
+    }
+}
+
+/// The scene's SceneImagesTable with a file's table read into it (FUN_140a79810 ->
+/// FUN_140a28ac0 -> FUN_140a286a0): a key the scene lacks is added (after the scene's entries,
+/// inferred: the app keeps a hash map whose write order was not traced); for a key it holds,
+/// the name and the rect are each taken from the file's entry when its timestamp or value
+/// differs and `older(theirs, ours)` (FUN_140a985b0) is false. No table yet: the file's
+/// (FUN_140a271f0). `map` rewrites the file's author indexes into the scene's.
+pub fn images_table_merge(ours: Option<&[u8]>, theirs: &[u8], map: &dyn Fn(&mut Id), older: &dyn Fn(Id, Id) -> bool) -> Result<Vec<u8>> {
+    let entries = |body: &[u8]| -> Result<(Vec<TableEntry>, Vec<u8>, Vec<u8>)> {
+        let mut r = Rd::new(body, 0, body.len(), Default::default());
+        let Some(mut t) = r.sub(1)? else { return Ok((Vec::new(), Vec::new(), r.rest())) };
+        let n = t.varint()?;
+        let v = (0..n).map(|_| TableEntry::read(&mut t)).collect::<Result<Vec<_>>>()?;
+        Ok((v, t.rest(), r.rest()))
+    };
+    let (mut theirs, t_inner, t_outer) = entries(theirs)?;
+    for e in &mut theirs {
+        map(&mut e.name_ts);
+        map(&mut e.rect_ts);
+    }
+    let (mut mine, inner, outer) = match ours {
+        Some(b) => entries(b)?,
+        None => (Vec::new(), t_inner, t_outer),
+    };
+    let mut changed = vec![false; mine.len()];
+    for t in theirs {
+        match mine.iter().position(|m| m.key == t.key) {
+            None => {
+                mine.push(t);
+                changed.push(true);
+            }
+            Some(i) => {
+                let m = &mut mine[i];
+                if (m.name_ts != t.name_ts || m.name != t.name) && !older(t.name_ts, m.name_ts) {
+                    (m.name_ts, m.name) = (t.name_ts, t.name);
+                    changed[i] = true;
+                }
+                if (m.rect_ts != t.rect_ts || m.rect != t.rect) && !older(t.rect_ts, m.rect_ts) {
+                    (m.rect_ts, m.rect) = (t.rect_ts, t.rect);
+                    changed[i] = true;
+                }
+            }
+        }
+    }
+    let mut w = Wr::default();
+    w.sub(1, |w| {
+        w.varint(mine.len() as u64);
+        for (e, c) in mine.iter().zip(&changed) {
+            if *c {
+                e.write(w);
+            } else {
+                w.bytes(&e.raw);
+            }
+        }
+        w.bytes(&inner);
+    });
+    w.bytes(&outer);
+    Ok(w.v)
+}
+
 /// SceneImagesTable (tag 0x0e, FUN_1409f03e0) from a block body kept raw: each key and its
 /// resource file name (field 1 of the entry, an LWW string).
 pub fn images_table(body: &[u8]) -> Result<Vec<([u8; 16], String)>> {
