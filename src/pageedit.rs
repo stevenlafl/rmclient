@@ -1374,7 +1374,7 @@ mod tests {
         std::fs::write(res.join(format!("{used}.deleted")), b"").unwrap();
         assert!(set_stale_marker(&t.0, &format!("D/{}", a.page)));
         let mut f = crate::lines::File::read(&a.bytes).unwrap();
-        let table = crate::lines::images_table_add(None, [3; 16], used, crate::lines::Id { author: 1, counter: 99 }).unwrap();
+        let table = crate::lines::images_table_add(None, [3; 16], used, crate::lines::Id { author: 1, counter: 99 }, Default::default()).unwrap();
         f.blocks.push(crate::lines::Block { tag: crate::lines::tag::SCENE_IMAGES_TABLE, version: 3, min_version: 3, extra_header: vec![], body: crate::lines::BlockBody::Raw(table) });
         // The picture is referenced by an inline object in the root text (pruneImageTable
         // keeps what an item or the text references; images.md 4).

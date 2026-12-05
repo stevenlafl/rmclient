@@ -267,7 +267,7 @@ pub fn placed(key: [u8; 16], c: (f32, f32), w: f32, h: f32, deg: f32) -> ImageVa
 
 /// An empty page (crate::pageedit::blank_page) with a SceneImagesTable after SceneInfo and
 /// the items at the end of the first layer, IDs from author 1. For tests and the screenshot
-/// script; placing images in the app's own way is not built.
+/// script (sceneedit::PageScene::place_image places a picture the app's way).
 pub fn page_with(table: &[([u8; 16], String)], items: &[ImageValue]) -> Vec<u8> {
     use crate::lines::{Block, BlockBody, File, Id, Item, ItemValue, Sub};
     let mut f = File::read(&crate::pageedit::blank_page(&[0x22; 16], "Layer 1")).expect("blank page reads");
@@ -571,6 +571,171 @@ mod tests {
         let d = crate::text::Doc::from_root(rt.unwrap(), &|_| [0x22; 16]);
         assert_eq!(d.image_keys(), [[5; 16]]);
         assert!(s.with_text(|t| t.pictures.contains_key(&[5; 16])).unwrap());
+    }
+
+    /// A floating picture's table entry (persist FUN_14094c420 -> FUN_140a277d0, written by
+    /// FUN_1409ec960) has the inline entry's shape: field 2 is always there, and differs only
+    /// in its timestamp, which persist zeroes (0:0) where SceneInlineImageInsertAction ticks.
+    /// place_image takes four ticks, none for the rect. No page the app or the tablet wrote
+    /// with a picture is in the repo, so the bytes are built from the writer's calls.
+    #[test]
+    fn a_floating_picture_entry_has_the_inline_entry_shape() {
+        fn sub(tag: u8, body: &[u8]) -> Vec<u8> {
+            [&[tag][..], &(body.len() as u32).to_le_bytes(), body].concat()
+        }
+        // FUN_1409ec960's entry: key, field 1 (FUN_1409fa800: ID, string), field 2
+        // (FUN_1409fa190: ID, the optional's flag 0).
+        fn entry(key: [u8; 16], name_ts: u64, rect: &[u8]) -> Vec<u8> {
+            let name = [&[0x1f, 1, name_ts as u8][..], &sub(0x2c, &[&[5u8, 1][..], b"x.png"].concat())].concat();
+            let rect = [rect, &sub(0x2c, &[0x11, 0])].concat();
+            sub(0x0c, &[&key[..], &sub(0x1c, &name), &sub(0x2c, &rect)].concat())
+        }
+        let pic = place::Picture { w: 2, h: 1, rgba: vec![255; 8], alpha: false };
+        let p = place::Persisted { key: [5; 16], name: "x.png".into(), size: (2, 1), pic };
+        let page = page_with_text(&[], &[("ab", 0)], &[]);
+        let mut floating = crate::sceneedit::PageScene::load(&page, &[0x22; 16]).unwrap();
+        let c0 = floating.clock;
+        assert!(c0 < 0x70, "one-byte counters below");
+        floating.place_image(crate::lines::Id { author: 0, counter: 11 }, &p, (0.0, 0.0)).unwrap();
+        assert_eq!(floating.clock, c0 + 4, "table entry, field 2, key, insert");
+        let want = sub(0x1c, &[&[1u8][..], &entry(p.key, c0 + 1, &[0x1f, 0, 0])].concat());
+        assert_eq!(floating.images_table().unwrap(), want);
+        let f = crate::lines::File::read(&floating.write()).unwrap();
+        let stored = f.blocks.iter().find_map(|b| match &b.body {
+            crate::lines::BlockBody::Raw(t) if b.tag == crate::lines::tag::SCENE_IMAGES_TABLE => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(stored, Some(want), "as stored");
+        // The inline path: object tick A, name B, rect C (FUN_140a46990). Its rect and flag
+        // come from the action (FUN_14092fa60's last argument, pasteText's caller); rmclient
+        // writes them absent, as a_pasted_inline_picture_enters_text_and_table asserts.
+        let mut inline = crate::sceneedit::PageScene::load(&page, &[0x22; 16]).unwrap();
+        inline.insert_inline_image(1, &p).unwrap();
+        let want = sub(0x1c, &[&[1u8][..], &entry(p.key, c0 + 2, &[0x1f, 1, c0 as u8 + 3])].concat());
+        assert_eq!(inline.images_table().unwrap(), want);
+    }
+
+    /// insertImageAsSceneItem in text mode (FUN_14042ca90): the picture scaled to the text
+    /// width, its top 50 below the middle of a room of Paragraph newlines typed at the cursor
+    /// (FUN_140a4ed10), the ticks in the app's order, the style after the room given back,
+    /// the cursor after the newlines, and one undo step taking back the text and the item.
+    /// Needs the app's fonts.
+    /// A paste into a checkbox tree leaves the checkbox manager nothing for the next edit
+    /// (text-mode.md B.4.6). The room's newlines carry no format state and become Paragraph,
+    /// so no record changes here; insert_image_in_text stages them through Editor::stage all
+    /// the same, as the inline insert does.
+    #[test]
+    fn a_picture_pasted_in_a_checkbox_tree_leaves_no_upkeep_behind() {
+        use crate::textedit::{Editor, ParagraphStyle};
+        if crate::text::paragraph_pitch().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        let cb = |indent: u32, st: u32| ParagraphStyle { kind: 3, props: indent | 1 << 4 | st << 8 };
+        let mut ed = Editor::open_page(None, false, &[5; 16]).unwrap();
+        assert!(ed.ensure_root());
+        ed.insert(0, "Task\nsub", (false, false)).unwrap();
+        ed.set_paragraph_style(0, 0, cb(0, 1)).unwrap();
+        ed.set_paragraph_style(5, 5, cb(1, 3)).unwrap();
+        let bytes = ed.write_page().unwrap();
+        let layer = crate::sceneedit::PageScene::load(&bytes, &[0x22; 16]).unwrap().current_layer().unwrap();
+        let pic = place::Picture { w: 2, h: 1, rgba: vec![255; 8], alpha: false };
+        let p = place::Persisted { key: [5; 16], name: "x.png".into(), size: (2000, 1000), pic };
+        for pos in [5, 8, 0] {
+            let mut s = crate::sceneedit::PageScene::load(&bytes, &[0x22; 16]).unwrap();
+            s.insert_image_in_text(layer, &p, pos).unwrap();
+            assert!(s.with_text(|t| t.take_nested().is_empty() && t.flush_pending().is_none()).unwrap(), "pos {pos}: nothing left for the next edit");
+            let styles = s.with_text(|t| t.paragraphs().into_iter().map(|p| p.1).filter(|st| st.kind == 3).collect::<Vec<_>>()).unwrap();
+            assert_eq!(styles, [cb(0, 1), cb(1, 3)], "pos {pos}: the tree keeps its states");
+        }
+    }
+
+    #[test]
+    fn a_picture_pasted_in_text_mode_goes_into_a_room_below_the_cursor() {
+        use crate::textedit::ParagraphStyle;
+        let Some(pitch) = crate::text::paragraph_pitch() else {
+            eprintln!("skipped: no app fonts");
+            return;
+        };
+        let title = ParagraphStyle::from_old(2);
+        // (text items, paragraph formats, cursor, text around the newlines, restored): the end
+        // of "ab" (a block end); inside "ab" (one more newline, the last new paragraph holds
+        // "b"); an empty text (the room less the empty block's height, one more newline at
+        // the end, the first block kept); the start of a Title "cd" (its first new paragraph
+        // takes the Title key, then "cd" gets Title back).
+        let cases: [(&[(&str, i32)], &[(usize, u8)], usize, &str, bool); 4] = [
+            (&[("ab\ncd", 0)], &[], 2, "ab|\ncd", false),
+            (&[("ab\ncd", 0)], &[], 1, "a|b\ncd", false),
+            (&[], &[], 0, "|", false),
+            (&[("ab\n", 0), ("cd", 0)], &[(0, 2)], 3, "ab\n|cd", true),
+        ];
+        for (items, formats, pos, shape, restored) in cases {
+            let pic = place::Picture { w: 2, h: 1, rgba: vec![255; 8], alpha: false };
+            let p = place::Persisted { key: [5; 16], name: "x.png".into(), size: (2000, 1000), pic };
+            let mut s = crate::sceneedit::PageScene::load(&page_with_text(&[], items, formats), &[0x22; 16]).unwrap();
+            let layer = crate::lines::Id { author: 0, counter: 11 };
+            let before = s.with_text(|t| t.doc()).unwrap();
+            let lay = before.layout().unwrap();
+            let (bt, bb) = before.block_y(&lay, pos).unwrap();
+            let len = before.char_count();
+            let (_, start, end) = before.block_at(pos);
+            let width = before.width;
+            let c0 = s.clock;
+            let (acts, add, cursor) = s.insert_image_in_text(layer, &p, pos).unwrap();
+            let scale = ((if width > 0.0 { width } else { 740.0 }) / 2000.0).min(1.0);
+            let (w, h) = (2000.0 * scale, 1000.0 * scale);
+            let room = h + 88.0;
+            let n = if start == end && pos == start {
+                ((room - (bb - bt)) / pitch).ceil() as usize
+            } else {
+                ((room / pitch).ceil() as usize) + usize::from(pos != start && pos != end)
+            };
+            let count = n + usize::from(pos == len);
+            let (head, tail) = shape.split_once('|').unwrap();
+            let text = s.with_text(|t| String::from_utf16_lossy(&t.units())).unwrap();
+            assert_eq!(text, format!("{head}{}{tail}", "\n".repeat(count)), "pos {pos}");
+            assert_eq!(cursor, pos + count);
+            // Table entry, field 2, key; the newlines' IDs; one tick per paragraph styled;
+            // the restore's tick; the item.
+            let paras = (n as i64 + i64::from(pos == end) - i64::from(pos != start || start == end)).max(0) as u64;
+            let item = &add.entries[0].inserted[0];
+            let img = item.image.as_ref().unwrap();
+            assert_eq!((img.change.counter, img.key_ts.counter), (c0 + 2, c0 + 3));
+            assert_eq!(item.id.counter, c0 + 3 + count as u64 + paras + u64::from(restored) + 1, "pos {pos}");
+            assert_eq!(s.clock, item.id.counter);
+            assert_eq!(acts.len(), 2 + usize::from(restored), "insert, paragraph styles, restore");
+            // The scaled picture with its top at 0, moved down into the room's middle + 50.
+            let sel = [crate::sceneedit::Selected { parent: layer, ids: vec![item.id] }];
+            let r = s.bounds(&sel).unwrap();
+            assert_eq!((r.0, r.2, r.3), (-w * 0.5, w, h));
+            let d = s.with_text(|t| t.doc()).unwrap();
+            let lay = d.layout().unwrap();
+            let (t0, b0) = d.block_y(&lay, pos).unwrap();
+            let above = if pos == start { t0 } else { b0 };
+            let idx = pos + n + usize::from(pos == end);
+            let gap = (d.block_y(&lay, idx).unwrap().0 - above - room).max(0.0);
+            assert!((r.1 - (above + gap * 0.5 + 50.0)).abs() < 1e-9, "pos {pos}: {r:?} {above} {gap}");
+            // As stored: the room's paragraphs are Paragraph, the text after it keeps Title.
+            let back = crate::sceneedit::PageScene::load(&s.write(), &[0x22; 16]).unwrap();
+            if restored {
+                let mut back = back;
+                let styles = back.with_text(|t| t.paragraphs()).unwrap();
+                assert_eq!(styles.first().map(|x| x.1), Some(ParagraphStyle::PLAIN));
+                assert_eq!(styles[1].1, ParagraphStyle::PARAGRAPH, "the Title key now Paragraph");
+                assert_eq!(styles.last().unwrap(), &(idx, title));
+            }
+            // One undo step takes back the text and the item.
+            let mut stack: crate::undo::Stack<crate::sceneedit::PageScene> = crate::undo::Stack::new();
+            let m = stack.mark();
+            for a in acts {
+                stack.push(Box::new(crate::sceneedit::TextEdit::new(a)), &mut s);
+            }
+            stack.push(Box::new(add), &mut s);
+            stack.fold(m);
+            stack.undo(&mut s);
+            assert_eq!(s.with_text(|t| String::from_utf16_lossy(&t.units())).unwrap(), format!("{head}{tail}"));
+            assert_eq!(s.live(layer).filter(|n| n.image.is_some()).count(), 0);
+        }
     }
 
     /// A page whose text has an inline picture on disk: the scene lays it out and draws it

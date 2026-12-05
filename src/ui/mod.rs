@@ -2528,11 +2528,14 @@ impl App {
     /// transferDataFromSystemClipboard reads it: content with text goes into the root text
     /// (entering text mode); a picture alone becomes a floating image. In text mode the app's
     /// pasteClipboardContent (FUN_140444c30) sends a picture alone to insertImageAsSceneItem
-    /// (slot 121, FUN_1404420e0; its scene-thread closure FUN_1404345f0 -> FUN_14042ca90 ->
-    /// FUN_140950bd0), which also makes a floating SceneImageItem, placed from the root text's
-    /// cursor and sized from textWidth; APPROX: rmclient places it as outside text mode.
+    /// (slot 121, FUN_1404420e0), which places it below the text cursor, with room made in the
+    /// text (DocumentView::insert_picture_in_text).
     fn paste_clipboard_data(d: &mut document::DocumentView, offer: &crate::images::clip::Offer, mem: Option<&crate::textedit::ClipText>, keep: bool, pointer: Option<egui::Pos2>, now: f64) {
         match offer.content() {
+            crate::images::clip::Content::Image(pic) if d.text_mode() => {
+                let mut outs = Vec::new();
+                d.insert_picture_in_text(&pic, now, &mut outs);
+            }
             crate::images::clip::Content::Image(pic) => {
                 d.paste_picture(&pic, pointer);
             }
