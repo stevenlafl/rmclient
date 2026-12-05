@@ -189,6 +189,11 @@ pub fn app_dirs() -> Vec<PathBuf> {
     translation_dirs(crate::text::resources_dir().as_deref())
 }
 
+/// The app's extracted resources root (text.rs resources_dir), for callers outside the crate.
+pub fn resources() -> Option<PathBuf> {
+    crate::text::resources_dir()
+}
+
 /// The file names `QTranslator::load(QLocale(code), "reMarkable", "_", dir)` tries
 /// (qtranslator.cpp find_translation): for each of the locale's UI languages, `<name>.qm` then
 /// `<name>`, each also lower-cased; then `reMarkable_.qm`... and `reMarkable`. The UI languages

@@ -20,6 +20,7 @@ mod screenshare;
 mod sheets;
 mod checker;
 mod update;
+mod whatsnew;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -368,6 +369,8 @@ pub struct App {
     writable: bool,
     /// The folders LanguageSettings loads translations from (i18n::translation_dirs).
     translation_dirs: Vec<std::path::PathBuf>,
+    /// whatsNewDialog's state, from PlatformApp.whatsNewJson().
+    whats_new: whatsnew::WhatsNew,
     /// A toast set where the frame time is not at hand; its timeout starts when drawn.
     toast_pending: bool,
     /// The naming dialog's text field and whether it just opened (select all, focus).
@@ -493,6 +496,7 @@ impl App {
             clock: 0.0,
             writable: true,
             translation_dirs: Vec::new(),
+            whats_new: Default::default(),
             toast_pending: false,
             naming_text: String::new(),
             naming_fresh: false,
@@ -889,6 +893,17 @@ impl App {
     /// started LanguageSettings from them).
     pub fn with_translations(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
         self.translation_dirs = dirs;
+        self
+    }
+
+    /// whatsNewDialog at startup (WhatsNewDialog.qml:25-38): the JSON from the resources
+    /// (`:/misc/whatsnew_desktop.json`), and the automatic show with `Get started` when
+    /// `showFirstTime` and shouldShowWhatsNew(version) against `WhatsNewVersionRead`.
+    pub fn with_whats_new(mut self, resources: Option<&std::path::Path>) -> Self {
+        self.whats_new = whatsnew::WhatsNew::from_json(&whatsnew::read_json(resources));
+        if self.whats_new.auto_show(crate::store::load_settings().whats_new_version_read.as_deref()) && self.dialog.is_none() {
+            self.dialog = Some(Dialog::WhatsNew);
+        }
         self
     }
 
@@ -2872,7 +2887,24 @@ impl App {
                 "About",
                 &format!("reMarkable for {}\n{}", std::env::consts::OS, sheets::version_text()),
             ),
-            Dialog::WhatsNew => sheets::placeholder(ui, "What's new", "Release notes for rmclient are not written yet."),
+            Dialog::WhatsNew => {
+                let mut url = None;
+                let closed = whatsnew::ui(ui, &self.whats_new, &mut url);
+                if let Some(u) = url {
+                    self.open_url(&u);
+                }
+                if closed == Some(whatsnew::Close::Read)
+                    && let Some(v) = self.whats_new.read_marker()
+                {
+                    // markWhatsNewAsRead: PlatformHelpers.setValue(WhatsNewVersionRead, version).
+                    let mut st = crate::store::load_settings();
+                    st.whats_new_version_read = Some(v.to_owned());
+                    if let Err(e) = crate::store::save_settings(&st) {
+                        log::warn!("saving settings: {e:#}");
+                    }
+                }
+                closed.is_some()
+            }
             Dialog::Naming("New folder") => match sheets::naming(ui, "New folder", &mut self.naming_text, std::mem::take(&mut self.naming_fresh), None) {
                 Some(true) => {
                     let (name, parent) = (self.naming_text.clone(), self.library.dir.clone());
@@ -4561,6 +4593,54 @@ mod tests {
         app.settings.hide();
         settings_frame(&mut app, &ctx, 4.05, vec![]);
         assert_eq!(crate::store::load_settings().language_code.as_deref(), Some("en"));
+    }
+
+    /// whatsNewDialog: shown at start with Get started when the JSON asks and the version is
+    /// unread; Get started stores the version, so the next start does not show it; Escape
+    /// hides without storing.
+    #[test]
+    fn whats_new_shows_once_per_version() {
+        let res = std::env::temp_dir().join(format!("rmclient-whatsnew-app-{}", std::process::id()));
+        std::fs::create_dir_all(res.join("misc")).unwrap();
+        std::fs::write(res.join(whatsnew::JSON_PATH), r#"{"version": "7.5", "showFirstTime": true, "list": ["<b>New</b> thing"]}"#).unwrap();
+        let app = || {
+            let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let (_, rx) = std::sync::mpsc::channel();
+            App::new(tx, rx, SharedFb::default(), true).with_whats_new(Some(&res))
+        };
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput { time: Some(time), events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 900.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.dialogs(ui));
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|c| match c.shape {
+                egui::epaint::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut a = app();
+        assert_eq!(a.dialog, Some(Dialog::WhatsNew));
+        let texts = frame(&mut a, 1.0, vec![]);
+        assert!(texts.iter().any(|t| t.0 == "Update 7.5") && texts.iter().any(|t| t.0 == "New thing"), "{texts:?}");
+        // Escape: hidden, not stored, so it shows again.
+        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        frame(&mut a, 1.1, vec![esc]);
+        assert_eq!((a.dialog, crate::store::load_settings().whats_new_version_read), (None, None));
+        let mut a = app();
+        assert_eq!(a.dialog, Some(Dialog::WhatsNew));
+        let texts = frame(&mut a, 2.0, vec![]);
+        let at = texts.iter().find(|t| t.0 == "Get started").unwrap_or_else(|| panic!("{texts:?}")).1.center();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&mut a, 2.1, vec![egui::Event::PointerMoved(at), button(true)]);
+        frame(&mut a, 2.2, vec![button(false)]);
+        assert_eq!((a.dialog, crate::store::load_settings().whats_new_version_read.as_deref()), (None, Some("7.5")));
+        assert_eq!(app().dialog, None, "read: no automatic show");
+        // From the menu it still opens, without Get started.
+        let mut a = app();
+        a.run(&ctx, A::WhatsNew);
+        let texts = frame(&mut a, 3.0, vec![]);
+        assert!(texts.iter().any(|t| t.0 == "Update 7.5") && !texts.iter().any(|t| t.0 == "Get started"), "{texts:?}");
+        std::fs::remove_dir_all(&res).ok();
     }
 
     /// RecoveryPopup ignores Escape, so the Recovery page under it must stay.

@@ -111,6 +111,10 @@ pub struct Settings {
     /// Settings.handwritingConversionLanguage (getter FUN_14038b360, setter FUN_14038b4e0).
     #[serde(rename = "HandwritingConversion/Language", default, skip_serializing_if = "Option::is_none")]
     pub hwc_language: Option<String>,
+    /// PlatformHelpers key 4 `WhatsNewVersionRead`: the What's new version last closed with its
+    /// close icon or `Get started` (dialogs.md 3.6).
+    #[serde(rename = "WhatsNewVersionRead", default, skip_serializing_if = "Option::is_none")]
+    pub whats_new_version_read: Option<String>,
 }
 
 /// HandwritingLanguageModel::defaultCode (FUN_140399b80).
@@ -162,6 +166,7 @@ impl Default for Settings {
             language_code: None,
             language_hwr: None,
             hwc_language: None,
+            whats_new_version_read: None,
         }
     }
 }
