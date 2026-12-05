@@ -1338,13 +1338,7 @@ pub fn is_image_file(p: &std::path::Path) -> bool {
 
 /// The selected items of `scene` put through the pending edit, as the preview shows them.
 fn preview_transform(scene: &mut crate::sceneedit::PageScene, sel: &[crate::sceneedit::Selected], m: [f64; 6]) {
-    for s in sel {
-        if let Some(seq) = scene.seqs.get_mut(&s.parent) {
-            for n in seq.iter_mut().filter(|n| s.ids.contains(&n.id)) {
-                crate::sceneedit::transform(n, m);
-            }
-        }
-    }
+    scene.preview_transform(sel, m);
 }
 
 /// The selection tool and the undo stack (docs/traces/selection.md).

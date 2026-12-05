@@ -649,3 +649,36 @@ fn anchored_groups_select_and_commit_where_they_are_drawn() {
     let drawn: Vec<(f64, f64)> = s.offsets().iter().flat_map(|(n, o)| s.live(*n).filter(|x| line_of(x).is_some()).filter_map(item_rect).map(|b| (cx(b).0 + o.0, cx(b).1 + o.1)).collect::<Vec<_>>()).collect();
     assert!(drawn.iter().any(|d| (d.0 - want.0).abs() < 0.5 && (d.1 - want.1).abs() < 0.5), "{drawn:?}");
 }
+
+/// A rotation about the selection's centre in scene units: the drag preview of a line in an
+/// anchored group turns it in place, where the commit puts it (Steven saw the preview swing
+/// wide while the commit landed elsewhere).
+#[test]
+fn an_anchored_lines_preview_rotates_where_the_commit_puts_it() {
+    let bytes = fixture("Normal_A_stroke_2_layers_v3.3.2.rm");
+    let s0 = PageScene::load(&bytes, &ME).unwrap();
+    if crate::text::fonts().is_none() {
+        return;
+    }
+    let offs = s0.offsets();
+    let (node, g) = offs.iter().map(|(n, g)| (*n, *g)).find(|(n, g)| g.0.abs() > 1.0 && s0.live(*n).any(|x| line_of(x).is_some())).expect("an anchored node with ink");
+    let line = s0.live(node).find(|x| line_of(x).is_some()).unwrap().clone();
+    let one = vec![Selected { parent: node, ids: vec![line.id] }];
+    let b = s0.bounds(&one).unwrap();
+    let c = (b.0 + b.2 / 2.0, b.1 + b.3 / 2.0);
+    let (sn, co) = 30f64.to_radians().sin_cos();
+    // About c: translate(-c), rotate, translate(c), as selection.rs about().
+    let m = [co, sn, -sn, co, c.0 - c.0 * co + c.1 * sn, c.1 - c.0 * sn - c.1 * co];
+    let cx = |r: RectF| (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5);
+    let mut p = PageScene::load(&bytes, &ME).unwrap();
+    p.preview_transform(&one, m);
+    let pv = cx(item_rect(p.item(node, line.id).unwrap()).unwrap());
+    let pv = (pv.0 + g.0, pv.1 + g.1);
+    let mut k = PageScene::load(&bytes, &ME).unwrap();
+    let (_, now) = k.commit_transform(&one, m).unwrap();
+    let (to, id) = (now[0].parent, now[0].ids[0]);
+    let fin = cx(item_rect(k.item(to, id).unwrap()).unwrap());
+    let go = k.offset(to);
+    let fin = (fin.0 + go.0, fin.1 + go.1);
+    assert!((fin.0 - pv.0).abs() < 0.5 && (fin.1 - pv.1).abs() < 0.5, "commit {fin:?} vs preview {pv:?}");
+}

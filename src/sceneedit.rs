@@ -1249,6 +1249,21 @@ impl PageScene {
         (!entries.is_empty()).then(|| SwapItems::new("scene-delete-append-items-crdt", entries))
     }
 
+    /// The selected items put through `m` in place, as the drag preview draws them. `m` is in
+    /// scene units, so an item in an anchored group takes it in the group's frame, as
+    /// commit_transform does.
+    pub fn preview_transform(&mut self, sel: &[Selected], m: [f64; 6]) {
+        let offsets = self.offsets();
+        for s in sel {
+            let m = in_frame(m, offsets.get(&s.parent));
+            if let Some(seq) = self.seqs.get_mut(&s.parent) {
+                for n in seq.iter_mut().filter(|n| s.ids.contains(&n.id)) {
+                    transform(n, m);
+                }
+            }
+        }
+    }
+
     /// The pending transform's commit (FUN_1409b48a0 with FUN_1408c3570), per node: the
     /// originals deleted; the clones added untransformed (source IDs remapped, one tick each);
     /// those deleted again; then each clone transformed by `m` (FUN_140b3d4d0; the change ID
