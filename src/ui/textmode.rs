@@ -3,7 +3,7 @@
 //! SceneKeyHandlerActions, and TextFormattingMenu.qml (docs/traces/text-mode.md).
 
 use crate::text;
-use crate::textedit::{Action, CharStyle, Editor, ParagraphStyle};
+use crate::textedit::{Action, CharStyle, ClipText, Editor, ParagraphStyle};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 
 /// What a text edit asks of the view.
@@ -57,6 +57,9 @@ pub struct TextMode {
     pub pushed: Vec<Push>,
     /// Where the formatting menu was drawn last frame: presses there are the menu's.
     menu_rects: Vec<Rect>,
+    /// The input method's preedit text at the cursor (setPreeditText, FUN_140934940): drawn
+    /// there, never written to the text.
+    pub preedit: Option<String>,
 }
 
 /// The cursor blink half period (Qt's default cursorFlashTime 1000 ms; inferred, the
@@ -135,6 +138,8 @@ impl TextMode {
     }
 
     fn moved(&mut self, now: f64) {
+        // FUN_140934940's "commit preedit text" on setCursorPosition and selectText drops it.
+        self.preedit = None;
         self.editing = false;
         self.menu_open = false;
         self.blink = now;
@@ -395,6 +400,96 @@ impl TextMode {
         Edit::None
     }
 
+    /// copySelectedText (FUN_14042b970 -> FUN_14094bf40 mode 0): the selection's clipboard
+    /// content, with the page it came from; nothing without a selection.
+    pub fn copy(&self) -> Option<ClipText> {
+        let (a, b) = self.range();
+        let ed = self.ed.as_ref().filter(|_| a < b)?;
+        let mut c = ed.clip_text(a, b);
+        c.page = self.page.clone().unwrap_or_default();
+        Some(c)
+    }
+
+    /// cutSelectedText (FUN_14094bf40 mode 1): the content, then the range removed
+    /// (FUN_140952fc0, one SceneTextRemoveAction).
+    pub fn cut(&mut self, now: f64) -> (Option<ClipText>, Edit) {
+        let Some(c) = self.copy() else { return (None, Edit::None) };
+        let (a, b) = self.range();
+        (Some(c), self.remove_range(a, b, now))
+    }
+
+    /// pasteText's worker (FUN_140952250): content with no paragraphs is typed as one insert
+    /// (FUN_140952940 with the plain text, no fold, no auto-format); else the stack's mark,
+    /// FUN_1409502d0 (the selection removed by FUN_14094d710, then Editor::paste_clip) and the
+    /// fold: one undo step. `keep` is KeepStyle (pasteText maps anything but MatchStyle to it).
+    pub fn paste(&mut self, c: &ClipText, keep: bool, now: f64) -> Edit {
+        if c.paras.is_empty() {
+            if c.text.is_empty() {
+                return Edit::None;
+            }
+            let a = self.insert_action(&c.text);
+            return self.apply(vec![Push::Fold(a)], now);
+        }
+        let (a, b) = self.range();
+        let Some(ed) = self.ed.as_mut() else { return Edit::None };
+        let mut acts: Vec<Action> = Vec::new();
+        if a < b {
+            acts.extend(ed.remove(a, b));
+        }
+        // FUN_140930600 at the position: the pending format, else the one there.
+        let cur = self.pending.take().unwrap_or_else(|| ed.format_at(a));
+        let (more, end) = ed.paste_clip(a, &c.paras, keep, cur);
+        acts.extend(more);
+        self.cursor = end;
+        self.anchor = end;
+        self.apply(vec![Push::Fold(acts)], now)
+    }
+
+    /// The input method's preedit (inputMethodEvent FUN_140455b70 -> setPreeditText): shown at
+    /// the cursor, no text written; empty clears it.
+    pub fn set_preedit(&mut self, s: &str, now: f64) {
+        self.preedit = (!s.is_empty()).then(|| s.to_string());
+        self.blink = now;
+    }
+
+    /// The input method's commit (FUN_140455b70 -> replaceText FUN_1409537c0 with no
+    /// replacement range): the selection removed, the text inserted line by line with the
+    /// format at the cursor, each "\n" through handleKeyEnter (FUN_14094f2d0), all folded into
+    /// one undo step since the transaction began (FUN_1408f3920), then the auto-format
+    /// (FUN_14094d080) as its own. A single line is the same push as typing it.
+    pub fn commit(&mut self, s: &str, now: f64) -> Edit {
+        self.preedit = None;
+        if s.is_empty() {
+            return Edit::None;
+        }
+        let mut acts: Vec<Action> = Vec::new();
+        for (k, line) in s.split('\n').enumerate() {
+            if k > 0 {
+                let before = self.pushed.len();
+                self.enter(now);
+                for p in self.pushed.drain(before..).collect::<Vec<_>>() {
+                    match p {
+                        Push::Fold(v) => acts.extend(v),
+                        Push::Merge(a) => acts.push(a),
+                    }
+                }
+            }
+            if !line.is_empty() {
+                acts.extend(self.insert_action(line));
+            }
+        }
+        let first = self.apply(vec![Push::Fold(acts)], now);
+        match self.auto_format(now) {
+            Edit::None => first,
+            e => e,
+        }
+    }
+
+    /// Where the input method's candidate window goes, in scene units: the cursor (x, y, h).
+    pub fn ime_cursor(&self) -> Option<(f64, f64, f64)> {
+        self.active.then(|| self.cursor_scene()).flatten()
+    }
+
     /// cycleParagraphStyle(type) on the paragraphs the cursor or selection touches.
     pub fn paragraph_style(&mut self, s: ParagraphStyle, now: f64) -> Edit {
         let (a, b) = self.range();
@@ -577,6 +672,18 @@ impl TextMode {
         }
         let (x, y, h) = d.cursor_at(lay, self.cursor);
         let top = to_view(x, y);
+        // APPROX: the app lays the preedit into the line (QTextLayout::setPreeditArea, italic
+        // and weight from the cursor's format); rmclient draws it over the text at the cursor,
+        // underlined, in the UI font.
+        if let Some(pre) = self.preedit.as_deref() {
+            let font = egui::FontId::proportional(((h * scale) as f32 * 0.7).max(8.0));
+            let g = p.layout_no_wrap(pre.to_string(), font, Color32::BLACK);
+            let r = Rect::from_min_size(top, Vec2::new(g.size().x, (h * scale) as f32));
+            p.rect_filled(r, 0.0, Color32::WHITE);
+            p.galley(Pos2::new(top.x, r.bottom() - g.size().y), g, Color32::BLACK);
+            p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, Color32::BLACK));
+            return;
+        }
         let w = (2.0 * scale).max(1.0) as f32;
         p.rect_filled(Rect::from_min_size(Pos2::new(top.x - w / 2.0, top.y), Vec2::new(w, (h * scale) as f32)), 0.0, Color32::BLACK);
     }
@@ -939,6 +1046,61 @@ mod tests {
         let ed = t.ed.as_ref().unwrap();
         assert_eq!((ed.format_at(1), ed.format_at(3)), ((false, false), (true, false)));
         assert_eq!(ed.range_format(1, 3), (true, false));
+    }
+
+    /// Copy takes the selection's text and paragraphs; cut also removes it as one step;
+    /// paste of paragraphs is one folded step with the cursor after the text; plain text alone
+    /// is typed.
+    #[test]
+    fn copy_cut_and_paste() {
+        let mut t = on();
+        typed(&mut t, "Ti\n- ab");
+        t.anchor = 1;
+        t.cursor = 5;
+        let c = t.copy().unwrap();
+        assert_eq!((c.text.as_str(), c.page.as_str(), c.paras.len()), ("i\nab", "p", 2));
+        let n = t.pushed.len();
+        let (cut, e) = t.cut(0.0);
+        assert_eq!(cut.as_ref(), Some(&c));
+        assert!(matches!(e, Edit::Pushed) && t.pushed.len() == n + 1);
+        assert_eq!((text(&t), t.cursor), ("T".to_string(), 1));
+        assert!(t.copy().is_none());
+        t.paste(&c, true, 0.0);
+        assert_eq!((text(&t), t.cursor, t.anchor), ("Ti\nab".to_string(), 5, 5));
+        assert_eq!(style(&t), ParagraphStyle::BULLET);
+        assert!(matches!(t.pushed.last(), Some(Push::Fold(v)) if v.len() > 1));
+        t.paste(&ClipText { text: "x\ny".into(), ..Default::default() }, true, 0.0);
+        assert_eq!((text(&t), t.cursor), ("Ti\nabx\ny".to_string(), 8));
+    }
+
+    /// Paste without formatting keeps the paragraph's style and types with the format there.
+    #[test]
+    fn paste_match_style_keeps_the_style_there() {
+        let mut t = on();
+        typed(&mut t, "T");
+        let c = ClipText { text: "a".into(), page: String::new(), paras: vec![crate::textedit::ClipPara { style: ParagraphStyle::BULLET, frags: vec![("a".into(), crate::textedit::CODE_BOLD)] }] };
+        t.paste(&c, false, 0.0);
+        assert_eq!((text(&t), style(&t)), ("Ta".to_string(), ParagraphStyle::TITLE));
+        assert_eq!(t.ed.as_ref().unwrap().format_at(2), (false, false));
+    }
+
+    /// The input method: a preedit writes nothing and goes on a move; a commit is typed like
+    /// keys (one step, "\n" as Enter) and runs the auto-format.
+    #[test]
+    fn ime_preedit_and_commit() {
+        let mut t = on();
+        typed(&mut t, "T");
+        let n = t.pushed.len();
+        t.set_preedit("ni", 0.0);
+        assert_eq!((text(&t), t.pushed.len(), t.preedit.as_deref()), ("T".to_string(), n, Some("ni")));
+        t.key(Key::Move { op: Move::Left, keep: false }, 0.0);
+        assert!(t.preedit.is_none());
+        t.key(Key::Move { op: Move::End, keep: false }, 0.0);
+        t.set_preedit("ni", 0.0);
+        assert!(matches!(t.commit("\u{4f60}\n- ", 0.0), Edit::Pushed));
+        assert_eq!((text(&t), style(&t), t.preedit.as_deref()), ("T\u{4f60}\n".to_string(), ParagraphStyle::BULLET, None));
+        // The commit's step, then the auto-format's.
+        assert_eq!(t.pushed.len(), n + 2);
     }
 
     fn u(s: &str) -> Vec<u16> {

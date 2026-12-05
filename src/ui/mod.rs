@@ -403,6 +403,11 @@ pub struct App {
     /// (X11 and Wayland data offers live with their owner); the last HTML set, for tests.
     clipboard: Option<arboard::Clipboard>,
     clipboard_html: Option<String>,
+    /// The last text/plain set, for tests.
+    clipboard_plain: Option<String>,
+    /// Clipboard +0x28: the in-memory copy of the last text copy, kept for a paste while the
+    /// system clipboard's HTML is still what it wrote (FUN_140607f30).
+    text_clip: Option<crate::textedit::ClipText>,
     /// egui's input time at the last frame, for timers started outside a frame's input.
     ui_time: f64,
     /// DocumentSync.syncChecker (Settings, Cloud, Check sync).
@@ -569,6 +574,8 @@ impl App {
             client_edit: false,
             clipboard: None,
             clipboard_html: None,
+            clipboard_plain: None,
+            text_clip: None,
             ui_time: 0.0,
             checker: Default::default(),
             deleted_items: 0,
@@ -1523,6 +1530,10 @@ impl App {
                 undo_available: d.undo_available(),
                 redo_available: d.redo_available(),
                 clipboard_items: !self.scene_clip.is_empty(),
+                // APPROX: a change of the system clipboard after an item copy is seen only
+                // when a paste reads it (clip_mark).
+                items_last: !self.scene_clip.is_empty() && self.clip_mark.is_some(),
+                text_selection: d.text_selection(),
                 clipboard_text: self.clip_text.load(Ordering::SeqCst),
                 background_visible: d.background_visible_loaded(),
                 has_template: d.doc.templates.get(d.current).is_none_or(|t| t != layers::DEFAULT_TEMPLATE),
@@ -1717,17 +1728,30 @@ impl App {
                 }
                 self.document_edits(ctx);
             }
+            // copyAction: the items when the selection handler shows, else copySelectedText,
+            // whose textCopied sets Clipboard.text (DocumentViewport.qml:1344).
             A::Copy if c.viewing => {
                 if let Some(d) = self.document.as_mut() {
-                    self.scene_clip = d.clone_selection();
-                    self.clip_mark = Some(crate::images::clip::Offer::read().mark());
+                    if d.selection_visible() {
+                        self.scene_clip = d.clone_selection();
+                        self.clip_mark = Some(crate::images::clip::Offer::read().mark());
+                    } else if let Some(t) = d.copy_text() {
+                        self.set_clipboard_text(t);
+                    }
                 }
             }
             A::Cut if c.viewing => {
                 if let Some(d) = self.document.as_mut() {
-                    self.scene_clip = d.clone_selection();
-                    self.clip_mark = Some(crate::images::clip::Offer::read().mark());
-                    d.delete_selection();
+                    if d.selection_visible() {
+                        self.scene_clip = d.clone_selection();
+                        self.clip_mark = Some(crate::images::clip::Offer::read().mark());
+                        d.delete_selection();
+                    } else {
+                        let mut outs = Vec::new();
+                        if let Some(t) = d.cut_text(ctx.input(|i| i.time), &mut outs) {
+                            self.set_clipboard_text(t);
+                        }
+                    }
                 }
                 self.document_edits(ctx);
             }
@@ -1740,21 +1764,23 @@ impl App {
                 let items_last = !self.scene_clip.is_empty() && self.clip_mark == Some(offer.mark());
                 if let Some(d) = self.document.as_mut() {
                     if items_last {
+                        // Not built: in text mode the app calls insertItemsAtCursorPosition
+                        // (slot 123) instead of pasteLines.
                         d.paste_items(&self.scene_clip, pointer);
                     } else if d.note_page() && c.can_edit_documents {
-                        match offer.content() {
-                            crate::images::clip::Content::Image(pic) => {
-                                // pasteClipboardData: in text mode the picture goes into the text.
-                                if d.text.active {
-                                    d.paste_inline_picture(&pic);
-                                } else {
-                                    d.paste_picture(&pic, pointer);
-                                }
-                            }
-                            crate::images::clip::Content::Text(_) => log::info!("pasting clipboard text into the page is not built"),
-                            crate::images::clip::Content::Empty => {}
-                        }
+                        self.clip_mark = None;
+                        Self::paste_clipboard_data(d, &offer, self.text_clip.as_ref(), true, pointer, ctx.input(|i| i.time));
                     }
+                }
+                self.document_edits(ctx);
+            }
+            // pasteWithoutFormattingAction: pasteClipboardData(MatchStyle).
+            A::PasteWithoutFormatting if c.viewing => {
+                let pointer = ctx.input(|i| i.pointer.hover_pos());
+                let offer = crate::images::clip::Offer::read();
+                self.clip_text.store(offer.has_text(), Ordering::SeqCst);
+                if let Some(d) = self.document.as_mut().filter(|d| d.note_page() && c.can_edit_documents) {
+                    Self::paste_clipboard_data(d, &offer, self.text_clip.as_ref(), false, pointer, ctx.input(|i| i.time));
                 }
                 self.document_edits(ctx);
             }
@@ -2475,11 +2501,61 @@ impl App {
         }
     }
 
+    /// pasteClipboardData (DocumentViewport.qml 1081-1104) with the clipboard as
+    /// transferDataFromSystemClipboard reads it: content with text goes into the root text
+    /// (entering text mode); a picture alone becomes a floating image. In text mode the app's
+    /// pasteClipboardContent (FUN_140444c30) sends a picture alone to insertImageAsSceneItem
+    /// (slot 121, FUN_1404420e0; its scene-thread closure FUN_1404345f0 -> FUN_14042ca90 ->
+    /// FUN_140950bd0), which also makes a floating SceneImageItem, placed from the root text's
+    /// cursor and sized from textWidth; APPROX: rmclient places it as outside text mode.
+    fn paste_clipboard_data(d: &mut document::DocumentView, offer: &crate::images::clip::Offer, mem: Option<&crate::textedit::ClipText>, keep: bool, pointer: Option<egui::Pos2>, now: f64) {
+        match offer.content() {
+            crate::images::clip::Content::Image(pic) => {
+                d.paste_picture(&pic, pointer);
+            }
+            crate::images::clip::Content::Text(_) => {
+                let mut outs = Vec::new();
+                d.paste_text(&offer.clip_text(mem), keep, now, &mut outs);
+            }
+            crate::images::clip::Content::Empty => {}
+        }
+    }
+
+    /// Clipboard.text = content (Clipboard::setText FUN_140607560): the in-memory copy, then
+    /// text/html from the paragraphs when there are any and text/plain when the plain text is
+    /// not empty. Tests keep it off the desktop's clipboard.
+    fn set_clipboard_text(&mut self, c: crate::textedit::ClipText) {
+        let html = (!c.paras.is_empty()).then(|| crate::textedit::clip_html(&c.paras));
+        let plain = (!c.text.is_empty()).then(|| c.text.clone());
+        self.text_clip = Some(c);
+        self.clip_mark = None;
+        self.clip_text.store(html.is_some() || plain.is_some(), Ordering::SeqCst);
+        self.clipboard_html = html.clone();
+        self.clipboard_plain = plain.clone();
+        if cfg!(test) {
+            return;
+        }
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().map_err(|e| log::warn!("no system clipboard: {e}")).ok();
+        }
+        let Some(cb) = self.clipboard.as_mut() else { return };
+        let r = match (html, plain) {
+            (Some(h), p) => cb.set_html(h, p),
+            (None, Some(p)) => cb.set_text(p),
+            (None, None) => Ok(()),
+        };
+        if let Err(e) = r {
+            log::warn!("clipboard: {e}");
+        }
+    }
+
     /// Clipboard::setText with only text/html set (FUN_140607560: text/plain only when the
     /// clipboard's plain text is non-empty, which the conversion leaves empty). Tests keep it
     /// off the desktop's clipboard.
     fn set_clipboard_html(&mut self, html: String) {
         self.clipboard_html = Some(html.clone());
+        // The in-memory copy is the conversion's now; rmclient keeps none for it.
+        self.text_clip = None;
         if cfg!(test) {
             return;
         }
@@ -4013,7 +4089,12 @@ impl eframe::App for App {
 /// The keys the SceneView takes first in text mode (SceneKeyHandler accepts them,
 /// docs/traces/text-mode.md C.1), so the shell's actions do not see them.
 fn scene_key(a: A) -> bool {
-    matches!(a, A::Delete | A::SelectAll | A::Bold | A::Italic | A::Title | A::Subheading | A::Subheading2 | A::Paragraph | A::Bulletpoint | A::NumberedList | A::Checkbox | A::Copy | A::Cut | A::Paste | A::Undo | A::Redo | A::ImportFiles)
+    // Not Copy, Cut and Paste: SceneView leaves ShortcutOverride unaccepted (no event()
+    // override, vtable 0x140c8c5c8 slot 4 is QQuickItem::event; qquickitem.cpp:5768-5774), so
+    // the enabled copyAction, cutAction or pasteAction takes the key first
+    // (qwindowsysteminterface.cpp:1194-1203); with the action disabled keyAction's Copy and Cut
+    // find no selection and its Paste is unhandled, so nothing happens either way.
+    matches!(a, A::Delete | A::SelectAll | A::Bold | A::Italic | A::Title | A::Subheading | A::Subheading2 | A::Paragraph | A::Bulletpoint | A::NumberedList | A::Checkbox | A::Undo | A::Redo | A::ImportFiles)
 }
 
 #[cfg(test)]
@@ -5208,6 +5289,81 @@ mod tests {
         let rm = dir.join(D).join("A.rm");
         let ed = crate::textedit::Editor::open_page(Some(&std::fs::read(&rm).unwrap()), false, &app.author).unwrap();
         assert_eq!(String::from_utf16_lossy(&ed.units()), "a");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Text mode's clipboard (DocumentViewport.qml 478-523, 1081-1104): Copy and Cut take the
+    /// text selection to text/html and text/plain, Paste puts it back (the in-memory copy while
+    /// the HTML is ours), a paste outside text mode enters it at the end, Paste without
+    /// formatting types plain text, and the input method's preedit shows while its commit is
+    /// one undo step.
+    #[test]
+    fn text_mode_copy_cut_paste_and_ime() {
+        use crate::images::clip::{Offer, set_test_offer};
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000e9";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-textclip-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        app.enter_text_mode(0.0);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let key = |k: egui::Key, m: egui::Modifiers| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let mut o = ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui));
+            o.textures_delta.clear();
+            o.platform_output
+        };
+        let text = |app: &App| {
+            let d = app.document.as_ref().unwrap();
+            let b = d.doc.pending.get("A").cloned().unwrap();
+            String::from_utf16_lossy(&crate::textedit::Editor::open_page(Some(&b), true, &app.author).unwrap().units())
+        };
+        let enabled = |app: &App, a: A| actions::props(a, &app.ctx()).enabled;
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("Hello".into())]);
+        assert!(!enabled(&app, A::Copy) && !enabled(&app, A::Cut), "no text selection");
+        frame(&mut app, vec![key(egui::Key::A, ctrl)]);
+        assert!(enabled(&app, A::Copy) && enabled(&app, A::Cut));
+        app.run(&ctx, A::Copy);
+        let html = "<html><meta charset=\"utf-8\" /><h1 style=\" font-weight:300;\">Hello</h1></html>";
+        assert_eq!((app.clipboard_html.as_deref(), app.clipboard_plain.as_deref()), (Some(html), Some("Hello")));
+        app.run(&ctx, A::Cut);
+        assert_eq!(text(&app), "");
+        // The system clipboard still holds what the cut wrote: the in-memory copy comes back.
+        set_test_offer(Some(Offer { html: Some(html.into()), text: Some("Hello".into()), ..Default::default() }));
+        assert!(enabled(&app, A::Paste) && enabled(&app, A::PasteWithoutFormatting));
+        app.run(&ctx, A::Paste);
+        assert_eq!(text(&app), "Hello");
+        // Outside text mode a paste with text enters it, the cursor at the end (MoveAnchor).
+        frame(&mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(!app.document.as_ref().unwrap().text.active);
+        set_test_offer(Some(Offer { html: Some("<p>x <b>y</b></p>".into()), text: Some("x y".into()), ..Default::default() }));
+        app.run(&ctx, A::Paste);
+        assert!(app.document.as_ref().unwrap().text.active);
+        assert_eq!(text(&app), "Hellox y");
+        // Paste without formatting: plain text alone is typed.
+        set_test_offer(Some(Offer { text: Some("z".into()), ..Default::default() }));
+        app.run(&ctx, A::PasteWithoutFormatting);
+        assert_eq!(text(&app), "Hellox yz");
+        // The input method: the preedit writes nothing and asks for the IME at the cursor.
+        let out = frame(&mut app, vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "ni".into(), active_range_chars: None })]);
+        assert_eq!(text(&app), "Hellox yz");
+        assert_eq!(app.document.as_ref().unwrap().text.preedit.as_deref(), Some("ni"));
+        assert!(out.ime.is_some());
+        frame(&mut app, vec![egui::Event::Ime(egui::ImeEvent::Commit("\u{4f60}\u{597d}".into()))]);
+        assert_eq!(text(&app), "Hellox yz\u{4f60}\u{597d}");
+        frame(&mut app, vec![key(egui::Key::Z, ctrl)]);
+        assert_eq!(text(&app), "Hellox yz", "the commit is one step");
+        set_test_offer(None);
         std::fs::remove_dir_all(&dir).ok();
     }
 

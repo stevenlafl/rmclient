@@ -22,7 +22,7 @@ pub struct Offer {
 pub enum Content {
     /// pasteClipboardContentAsFloatingSceneImage: a picture with no text and no list.
     Image(Picture),
-    /// pasteClipboardData's text paths (not built: text into the page's root text).
+    /// pasteClipboardData's text paths: the text, else the HTML (Offer::clip_text reads them).
     Text(String),
     Empty,
 }
@@ -33,10 +33,15 @@ impl Offer {
     /// is taken from whether any pixel is not opaque; and the app's scan of every image/* and
     /// other format (FUN_140606a80) is not made, arboard reading only its own image formats.
     pub fn read() -> Offer {
-        // Unit tests never read the desktop's clipboard.
-        if cfg!(test) {
-            return Offer::default();
-        }
+        // Unit tests never read the desktop's clipboard; they set this thread's offer.
+        #[cfg(test)]
+        return TEST_OFFER.with(|o| o.borrow().clone()).unwrap_or_default();
+        #[cfg(not(test))]
+        Self::read_system()
+    }
+
+    #[cfg(not(test))]
+    fn read_system() -> Offer {
         let Ok(mut cb) = arboard::Clipboard::new() else { return Offer::default() };
         let text = cb.get().text().ok().filter(|t| !t.is_empty());
         let html = cb.get().html().ok().filter(|t| !t.is_empty());
@@ -111,6 +116,40 @@ impl Offer {
             _ if !text.is_empty() => Content::Text(text),
             _ => Content::Empty,
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OFFER: std::cell::RefCell<Option<Offer>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What Offer::read gives on this thread in tests.
+#[cfg(test)]
+pub fn set_test_offer(o: Option<Offer>) {
+    TEST_OFFER.with(|t| *t.borrow_mut() = o);
+}
+
+impl Offer {
+    /// The text side of transferDataFromSystemClipboard (FUN_140607f30) when no picture is
+    /// preferred: the paragraphs from the HTML, kept from the in-memory copy `mem` (Clipboard
+    /// +0x28) when the HTML is what clipHtml writes for it, else parseHtml (FUN_140a14270); the
+    /// plain text from text/plain. The page id comes with the in-memory copy. APPROX: the app
+    /// also keeps its copy whole while it owns the clipboard (ownsClipboard), which arboard
+    /// cannot tell; the HTML comparison stands in for it.
+    pub fn clip_text(&self, mem: Option<&crate::textedit::ClipText>) -> crate::textedit::ClipText {
+        let mut c = crate::textedit::ClipText::default();
+        if let Some(h) = self.html.as_deref() {
+            match mem.filter(|m| !m.paras.is_empty() && crate::textedit::clip_html(&m.paras) == h) {
+                Some(m) => {
+                    c.paras = m.paras.clone();
+                    c.page = m.page.clone();
+                }
+                None => c.paras = crate::textedit::parse_clip_html(h),
+            }
+        }
+        c.text = self.text.clone().unwrap_or_default();
+        c
     }
 }
 
