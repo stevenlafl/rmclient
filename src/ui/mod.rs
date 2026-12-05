@@ -10,6 +10,7 @@ pub mod actions;
 mod covers;
 mod document;
 mod hwc;
+mod icons;
 mod library;
 mod login;
 mod menu;

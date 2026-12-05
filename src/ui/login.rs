@@ -2,7 +2,7 @@
 //! sections 2.3-2.10). It covers the main window while not logged in or while the account has
 //! no tablet, one page at a time.
 
-use eframe::egui::{self, Color32, Key, RichText, Vec2};
+use eframe::egui::{self, Key, RichText, Vec2};
 
 use super::pal;
 use crate::api::LoginResult;

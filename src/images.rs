@@ -156,18 +156,26 @@ fn missing_icon() -> Option<&'static Pixmap> {
     .as_ref()
 }
 
-/// An `:/ark/icons/<name>` icon (48 x 48, one path or more, filled black, absolute commands
-/// only) drawn `px` square in `rgba`. None without the app's resources or for another shape.
+/// An `:/ark/icons/<name>` icon (filled paths with absolute commands, nonzero or `evenodd`)
+/// drawn `px` square in `rgba`, its width x height kept in proportion and centred, as an Image
+/// with PreserveAspectFit draws it (cog is 49 x 48). None without the app's resources or for
+/// another shape.
 pub fn ark_icon(name: &str, px: u32, rgba: [u8; 4]) -> Option<Pixmap> {
     let svg = std::fs::read_to_string(crate::text::resources_dir()?.join("ark/icons").join(name)).ok()?;
+    let attr = |tag: &str, key: &str| -> Option<f32> { tag.split(&format!(" {key}=\"")).nth(1)?.split('"').next()?.parse().ok() };
+    let head = svg.split('>').next()?;
+    let (w, h) = (attr(head, "width").unwrap_or(48.0), attr(head, "height").unwrap_or(48.0));
     let mut pm = Pixmap::new(px, px)?;
     let mut paint = Paint::default();
     paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
     paint.anti_alias = true;
-    let s = px as f32 / 48.0;
-    for part in svg.split(" d=\"").skip(1) {
-        let path = svg_path(part.split('"').next()?)?;
-        pm.fill_path(&path, &paint, FillRule::Winding, Transform::from_scale(s, s), None);
+    let s = px as f32 / w.max(h);
+    let t = Transform::from_row(s, 0.0, 0.0, s, (px as f32 - w * s) / 2.0, (px as f32 - h * s) / 2.0);
+    for el in svg.split("<path").skip(1) {
+        let el = el.split('>').next()?;
+        let path = svg_path(el.split(" d=\"").nth(1)?.split('"').next()?)?;
+        let rule = if el.contains("fill-rule=\"evenodd\"") { FillRule::EvenOdd } else { FillRule::Winding };
+        pm.fill_path(&path, &paint, rule, t, None);
     }
     Some(pm)
 }
@@ -432,6 +440,19 @@ mod tests {
         let p = svg_path("M44.9785 42.8574L42.8574 44.9785L3 5.12109ZM6 12.3594V26.083H14C1 2 3 4 5 6Z").unwrap();
         let b = p.bounds();
         assert_eq!((b.left(), b.top()), (1.0, 2.0));
+    }
+
+    #[test]
+    fn the_sidebar_icons_draw_and_the_cog_keeps_its_hole() {
+        // Needs the app's resources (scripts/extract.sh); without them the sidebar has none.
+        let Some(_) = crate::text::resources_dir() else { return };
+        for name in ["my_files", "notebook", "document", "ebook", "star", "tag", "trashcan", "cog"] {
+            let pm = ark_icon(name, 48, [0, 0, 0, 255]).unwrap_or_else(|| panic!("{name}"));
+            assert!(pm.pixels().iter().any(|p| p.alpha() == 255), "{name} draws");
+        }
+        // cog: a 49 x 48 even-odd ring, so the centre of the gear is a hole.
+        let pm = ark_icon("cog", 48, [0, 0, 0, 255]).unwrap();
+        assert_eq!(pm.pixel(24, 24).unwrap().alpha(), 0);
     }
 
     #[test]

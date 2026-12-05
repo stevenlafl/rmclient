@@ -353,16 +353,7 @@ fn status_box(ui: &mut egui::Ui, icon: &str, message: &str, description: &str) {
         ui.set_width(ui.available_width().min(575.0));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
-            let px = (24.0 * ui.ctx().pixels_per_point()).round() as u32;
-            let tex = ui.ctx().memory_mut(|m| m.data.get_temp::<egui::TextureHandle>(egui::Id::unique(("ark-icon", icon, px))));
-            let tex = tex.or_else(|| {
-                let pm = crate::images::ark_icon(icon, px, pal().dark.to_array())?;
-                let img = egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], pm.data());
-                let t = ui.ctx().load_texture(format!("ark-icon-{icon}"), img, egui::TextureOptions::LINEAR);
-                ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique(("ark-icon", icon, px)), t.clone()));
-                Some(t)
-            });
-            if let Some(t) = tex {
+            if let Some(t) = super::icons::ark(ui.ctx(), icon, 24.0, pal().dark) {
                 ui.image((t.id(), Vec2::splat(24.0)));
             }
             ui.label(RichText::new(message).size(14.0).color(pal().dark));

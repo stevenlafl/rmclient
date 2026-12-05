@@ -144,6 +144,19 @@ enum Slot {
 }
 
 impl Slot {
+    /// The model's icon (Sidebar.qml filters_header, filters, filters_footer, settings).
+    fn icon(self) -> &'static str {
+        match self {
+            Slot::MyFiles => "my_files",
+            Slot::Notebooks => "notebook",
+            Slot::Pdfs => "document",
+            Slot::Ebooks => "ebook",
+            Slot::Favorites => "star",
+            Slot::Tags => "tag",
+            Slot::Trash => "trashcan",
+            Slot::Settings => "cog",
+        }
+    }
     fn label(self) -> &'static str {
         match self {
             Slot::MyFiles => "My files",
@@ -513,7 +526,7 @@ impl Library {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     let mut click = |ui: &mut egui::Ui, s: Slot, out: &mut Vec<Out>| {
-                        if sidebar_item(ui, s.label(), self.highlighted(s, settings_open), width) {
+                        if sidebar_item(ui, s.icon(), s.label(), self.highlighted(s, settings_open), width) {
                             match s.target() {
                                 None => out.push(Out::OpenSettings),
                                 Some((f, d)) => {
@@ -1698,7 +1711,7 @@ fn elide(ui: &egui::Ui, s: &str, font: FontId, width: f32) -> String {
 }
 
 /// SidebarItem: idle none, hover, pressed, selected fills (ark.md 4.13). Returns clicked.
-fn sidebar_item(ui: &mut egui::Ui, label: &str, highlighted: bool, width: f32) -> bool {
+fn sidebar_item(ui: &mut egui::Ui, icon: &str, label: &str, highlighted: bool, width: f32) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ITEM_HEIGHT), Sense::click());
     // State order active, hover, selected (ark.md 3.1): hover shows even when highlighted.
     let fill = if resp.is_pointer_button_down_on() {
@@ -1714,6 +1727,12 @@ fn sidebar_item(ui: &mut egui::Ui, label: &str, highlighted: bool, width: f32) -
         ui.painter().rect_filled(rect, 0.0, f);
     }
     let colour = if fill.is_some() { pal().dark } else { pal().item_text };
+    // The icon, 24 square after the 24 left padding, in the label's colour (ark.md 4.13);
+    // read from the app's resources, so without them the space stays empty.
+    if let Some(t) = super::icons::ark(ui.ctx(), icon, 24.0, colour) {
+        let r = egui::Rect::from_min_size(egui::pos2(rect.left() + 24.0, rect.center().y - 12.0), Vec2::splat(24.0));
+        ui.painter().image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    }
     ui.painter().text(
         egui::pos2(rect.left() + 24.0 + 24.0 + 8.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
