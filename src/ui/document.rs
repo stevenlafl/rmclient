@@ -27,6 +27,8 @@ pub enum Out {
     Overview,
     /// hwcButton with no item selection: convertPageToTextAction.
     Convert,
+    /// newPageButton: actions.createNewAction.trigger() (DocumentView.qml:725-735).
+    AddPage,
 }
 
 pub struct DocumentView {
@@ -363,6 +365,7 @@ impl DocumentView {
                 out.push(match tip {
                     "Page overview" => Out::Overview,
                     "Convert to text" => Out::Convert,
+                    "Add page" => Out::AddPage,
                     _ => Out::NotBuilt(tip),
                 });
             }

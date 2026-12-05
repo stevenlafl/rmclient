@@ -1232,6 +1232,21 @@ mod tests {
         assert_eq!((a.current, a.bytes), (0, blank_page(&author, "Layer 1")));
     }
 
+    /// The document view's Add page passes no reference page and, for a view opened from
+    /// disk, no paper size (explicitPaperSize invalid): after a 954 x 1696 page it still gets
+    /// the unstamped 1404 x 1872 page, and template Blank whatever the page before has.
+    #[test]
+    fn the_document_views_add_takes_no_size_from_the_current_page() {
+        let (t, author) = library();
+        let lib = Library { dir: &t.0, author };
+        std::fs::write(t.0.join("D").join("B.rm"), blank_page_sized(&author, "Layer 1", (954, 1696))).unwrap();
+        set_template(&lib, "D", 1, "Lines").unwrap();
+        let a = add_sized(&lib, "D", 2, DEFAULT_PAPER, &Held::new()).unwrap();
+        assert_eq!((a.current, a.bytes), (2, blank_page(&author, "Layer 1")));
+        assert_eq!(template_for_page(&lib, "D", 1), "Lines");
+        assert_eq!(template_for_page(&lib, "D", 2), "Blank");
+    }
+
     #[test]
     fn undoing_a_conversion_deletes_its_page() {
         let (t, author) = library();

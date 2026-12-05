@@ -126,6 +126,19 @@ fn qt_int(b: &[u8]) -> i32 {
     i32::try_from(if neg { -v } else { v }).unwrap_or(0)
 }
 
+/// The size addPageWithTemplateAndPageSize gets from SceneController.explicitPaperSize (the
+/// document view's Add page and the handwriting conversion's page). Each page view builds a new
+/// SceneController (sceneView.controller, recreated by goToPageId) whose size starts as an
+/// invalid QSizeF and only follows a stamp of the viewed scene (FUN_14043aa60 -> FUN_140441600;
+/// loading a page emits none). FUN_140490510 passes a size only when QSizeF::isValid, so the
+/// new page is an unstamped 1404 x 1872 (docs/traces/handwriting.md 6). Not modelled: a
+/// template task with a paper size that stamps the page on view (the one-page quick sheet),
+/// which may make the size valid for that view (ISSUES.md, Document view).
+fn explicit_paper_size() -> (u32, u32) {
+    let paper = crate::scene::DEFAULT_PAPER;
+    (paper.0.round() as u32, paper.1.round() as u32)
+}
+
 /// storeLinesTimeout (FUN_14056ff10's helper): XOCHITL_STORE_TIMEOUT in ms, 10000 when below 1.
 fn store_timeout() -> f64 {
     match qt_env_int("XOCHITL_STORE_TIMEOUT") {
@@ -1260,6 +1273,9 @@ impl App {
             search_view_visible: self.library.search_visible,
             document_visible: self.document.is_some(),
             doc: self.document.as_ref().map(|d| actions::DocCtx { scale_factor: d.scale_factor, note_page: d.note_page() }),
+            // Every main-window dialog, sheet and popup rmclient draws (Screen Share's live view
+            // is its own window and leaves the main window's focus alone).
+            modal: self.dialog.is_some() || wizard_visible || self.settings.open() || self.recovery.visible || self.accept_dialog || self.disconnect_dialog,
             logged_in: self.logged_in,
             can_edit_documents: self.client_edit,
             filter: Some(self.library.filter),
@@ -1299,6 +1315,8 @@ impl App {
             A::FullScreen => self.toggle_active_fullscreen(ctx),
             // PageOverview.handleAction's page edits (main.md 11.1, 11.2).
             A::CreateNew if c.page_overview => self.page_add(ctx),
+            // DocumentViewport.handleAction's createNewAction (main.md 10.2).
+            A::CreateNew if c.doc.is_some() => self.view_add_page(ctx),
             A::Duplicate if c.page_overview => self.page_duplicate(),
             A::Cut if c.page_overview => self.page_clip_set(overview::ClipAction::Cut),
             A::Copy if c.page_overview => self.page_clip_set(overview::ClipAction::Copy),
@@ -1995,6 +2013,10 @@ impl App {
                     self.start_convert(now, vec![page]);
                     return;
                 }
+                document::Out::AddPage => {
+                    self.run(&ui.ctx().clone(), A::CreateNew);
+                    return self.hwc_bar_ui(ui, now);
+                }
             }
         }
         self.hwc_bar_ui(ui, now);
@@ -2076,12 +2098,7 @@ impl App {
         if self.document.as_ref().is_none_or(|d| d.id != id) {
             return;
         }
-        // addPageWithTemplateAndPageSize(SceneController.explicitPaperSize): that starts as an
-        // invalid QSizeF and only follows a size change the viewed scene emits (FUN_14043aa60 ->
-        // FUN_140441600; loading a page emits none), so for a document opened from disk no size
-        // is passed and the page is an unstamped 1404 x 1872 (docs/traces/handwriting.md 6).
-        let paper = crate::scene::DEFAULT_PAPER;
-        let paper = (paper.0.round() as u32, paper.1.round() as u32);
+        let paper = explicit_paper_size();
         let held = self.document.as_ref().map(|d| d.doc.pending.clone()).unwrap_or_default();
         if let Some(added) = self.page_op("addPage", |lib| crate::pageedit::add_converted(lib, &id, new_page, paper, &blocks, &held)) {
             // applyFormattedText writes into the new page's scene in memory; the store set
@@ -2108,6 +2125,30 @@ impl App {
         } else {
             self.hwc_bar = None;
         }
+    }
+
+    /// The document view's Add page (DocumentViewport.qml:609-624):
+    /// addPageWithTemplateAndPageSize(id, currentPage + 1, "Blank", explicitPaperSize), and in
+    /// its callback setCurrentPage(currentPage + 1). onPageMapChanged keeps currentPage on the
+    /// viewed page's id first, which the insert after it does not move, so the view lands on
+    /// the new page. The callback then turns selection mode back on if it was on, else text
+    /// mode; rmclient has neither (ISSUES.md, Document view). A refused add (page-edits.md 5)
+    /// never runs the callback, so the view stays.
+    fn view_add_page(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.document.as_ref() else { return };
+        let (id, pos) = (d.id.clone(), d.current + 1);
+        let held = d.doc.pending.clone();
+        let paper = explicit_paper_size();
+        let Some(added) = self.page_op("addPage", |lib| crate::pageedit::add_sized(lib, &id, pos, paper, &held)) else { return };
+        let (cur, now) = (added.current, ctx.input(|i| i.time));
+        // doAddPage keeps the new scene in memory and marks the page dirty (page-edits-open.md B).
+        self.hold_scene(added);
+        self.defer_page(cur, now);
+        if let Some(d) = self.document.as_mut() {
+            d.reload(cur);
+            d.go_to_page(cur, now);
+        }
+        log::info!("document view: text mode is not built; Add page leaves the view in its normal mode");
     }
 
     /// ExportDialog.open(ids, pages) (dialogs.md 3.3): pages empty for whole documents. None
@@ -3660,6 +3701,93 @@ mod tests {
         uploads(&mut krx);
         eframe::App::on_exit(&mut app);
         assert!(app.document.is_none() && rm(&p3).exists());
+        assert_eq!(uploads(&mut krx), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The document view's Add page (DocumentViewport.qml:609-624, the "+" button and Ctrl+N
+    /// through createNewAction): a Blank page after the current one with no paper size, the view
+    /// on it, its scene held for the store set; the add's own store requests one upload, the
+    /// store timer writes the `.rm`, and shutdown stores a page still held. Without clientEdit
+    /// nothing happens, and the library's naming dialog never opens.
+    #[test]
+    fn the_document_views_add_page_inserts_after_the_current_page() {
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d4";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let (ktx, mut krx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-viewadd-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 3, "pages": ["A", "B", "C"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{D}.pagedata")), "Lines\nLines\nLines\n").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone()).with_sync_kick(Arc::new(Mutex::new(Some(ktx))));
+        let uploads = |krx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::sync::Request>| std::iter::from_fn(|| krx.try_recv().ok()).count();
+        app.open_document(&ctx, D, None);
+        uploads(&mut krx);
+        app.run(&ctx, A::CreateNew);
+        assert_eq!(app.document.as_ref().unwrap().doc.pages.len(), 3, "canEditDocuments is off");
+        app.client_edit = true;
+        app.run(&ctx, A::CreateNew);
+        assert!(app.dialog.is_none(), "not the library's New notebook");
+        let d = app.document.as_ref().unwrap();
+        let ids: Vec<String> = d.doc.pages.iter().map(|p| p.0.clone()).collect();
+        assert_eq!((ids.len(), &ids[0], &ids[2], &ids[3]), (4, &"A".to_string(), &"B".to_string(), &"C".to_string()));
+        let new = ids[1].clone();
+        assert_eq!(d.current, 1, "setCurrentPage(currentPage + 1)");
+        assert!(d.overview.is_none());
+        assert_eq!(crate::pageedit::template_for_page(&crate::pageedit::Library { dir: &dir, author: app.author }, D, 1), "Blank", "not the previous page's Lines");
+        let m: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{D}.metadata"))).unwrap()).unwrap();
+        assert_eq!(m["lastOpenedPage"], 1);
+        let rm = |p: &str| dir.join(D).join(format!("{p}.rm"));
+        assert!(!rm(&new).exists(), "held for the store set");
+        assert!(d.doc.pending.contains_key(&new) && d.stores == [new.clone()] && d.deferred == [new.clone()]);
+        assert_eq!(uploads(&mut krx), 1, "the add's store uploads at once");
+        app.document_timers(&ctx, 10.0);
+        let f = crate::lines::File::read(&std::fs::read(rm(&new)).unwrap()).unwrap();
+        assert_eq!(crate::scene::Scene::from_file(&f).paper(), crate::scene::DEFAULT_PAPER, "no explicit paper size");
+        assert_eq!(uploads(&mut krx), 0, "a store while open waits for the lock manager");
+        // A second add goes after the page now viewed, the new one; shutdown stores it.
+        app.run(&ctx, A::CreateNew);
+        let d = app.document.as_ref().unwrap();
+        let second = d.doc.pages[2].0.clone();
+        assert_eq!((d.current, d.doc.pages[1].0.as_str(), d.doc.pages[3].0.as_str()), (2, new.as_str(), "B"));
+        // A dialog over the view holds the focus, so the default handler answers: nothing.
+        app.dialog = Some(Dialog::Export);
+        app.run(&ctx, A::CreateNew);
+        assert_eq!((app.document.as_ref().unwrap().doc.pages.len(), app.dialog.clone()), (5, Some(Dialog::Export)));
+        app.dialog = None;
+        // The header's "+" (second from the right) triggers the same action. The menu bar's
+        // height is egui's, so walk down the button's column until the click lands.
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        };
+        let click = |at: Pos2| {
+            [
+                vec![egui::Event::PointerMoved(at)],
+                vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+                vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            ]
+        };
+        frame(&mut app, vec![]);
+        for y in (2..120).step_by(4) {
+            for events in click(Pos2::new(1270.0 - 8.0 - 44.0 - 20.0, y as f32)) {
+                frame(&mut app, events);
+            }
+            if app.document.as_ref().unwrap().doc.pages.len() > 5 {
+                break;
+            }
+        }
+        let d = app.document.as_ref().unwrap();
+        let third = d.doc.pages[3].0.clone();
+        assert_eq!((d.doc.pages.len(), d.current, d.doc.pages[2].0.as_str(), d.doc.pages[4].0.as_str()), (6, 3, second.as_str(), "B"), "one page, after the current one");
+        uploads(&mut krx);
+        eframe::App::on_exit(&mut app);
+        assert!(rm(&second).exists() && rm(&third).exists());
         assert_eq!(uploads(&mut krx), 1);
         std::fs::remove_dir_all(&dir).ok();
     }

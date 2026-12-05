@@ -1817,3 +1817,78 @@ async fn the_stored_token_waits_for_the_first_request() {
         task.abort();
     }
 }
+
+/// The document view's Add page (rmclient::pageedit::add_sized, what its "+" calls): the add's
+/// own store lists the page in the uploaded `.content` with no `.rm` (doAddPage defers the
+/// scene to the store set, page-edits-open.md B), and the store that writes it later
+/// (store_lines, the timer's or close's flush) puts the `.rm` up on the following sync. A
+/// second desktop reads both states back. The store timer and close driving store_lines are
+/// covered in the client's ui tests.
+#[tokio::test]
+async fn an_added_page_syncs_and_its_page_file_follows_the_store() {
+    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+    let mut tablet_api = paired(&base, "SERIAL-ADD", "remarkable").await;
+    let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
+    let desk = paired(&base, "desk-add", "desktop-windows").await;
+    let user = desk.user.as_ref().unwrap().user_id();
+    let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("addpage-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let syncer = |name: &str| Syncer { t: Transport::new(desk.clone()).unwrap(), library: tmp.join(name).join("library"), tree_file: tmp.join(name).join("tree.json"), reports: Default::default(), progress: Default::default() };
+    let (mut a, mut b) = (syncer("a"), syncer("b"));
+    let author = [7u8; 16];
+    let doc = "33333333-3333-4333-8333-333333333333";
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        doc.to_owned(),
+        vec![
+            (format!("{doc}.content"), br#"{"fileType":"notebook","formatVersion":1,"pageCount":1,"pages":["p1"]}"#.to_vec()),
+            (format!("{doc}.metadata"), meta("Notes", "DocumentType", "")),
+            (format!("{doc}/p1.rm"), rmclient::pageedit::blank_page(&author, "Layer 1")),
+        ],
+    );
+    w.publish(&docs).await;
+    assert_eq!(a.run(&user).await.unwrap().files_fetched, 3);
+    let live = |lib: &Path| -> Vec<String> {
+        let c: Value = serde_json::from_slice(&read(lib, &format!("{doc}.content"))).unwrap();
+        let mut pages: Vec<(String, String)> = c["cPages"]["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p.get("deleted").is_none())
+            .map(|p| (p["idx"]["value"].as_str().unwrap().to_owned(), p["id"].as_str().unwrap().to_owned()))
+            .collect();
+        pages.sort();
+        pages.into_iter().map(|p| p.1).collect()
+    };
+
+    // Add page while viewing p1: a Blank page after it, its scene held.
+    let dir = a.library.clone();
+    let lib = rmclient::pageedit::Library { dir: &dir, author };
+    let added = rmclient::pageedit::add_sized(&lib, doc, 1, rmclient::pageedit::DEFAULT_PAPER, &Default::default()).unwrap();
+    let new = added.page.clone();
+    let rm = format!("{doc}/{new}.rm");
+    let o = a.run(&user).await.unwrap();
+    assert_eq!(o.files_uploaded, 2, "the .content and .metadata, no page file: {o:?}");
+    b.run(&user).await.unwrap();
+    assert_eq!(live(&b.library), ["p1".to_string(), new.clone()]);
+    assert!(!b.library.join(&rm).exists(), "listed before its .rm exists");
+
+    // The store set writes the held scene; the following sync uploads it.
+    rmclient::pageedit::store_lines(&lib, doc, &[(new.clone(), added.bytes.clone())]).unwrap();
+    let o = a.run(&user).await.unwrap();
+    assert!(o.files_uploaded >= 1 && o.hash_mismatches.is_empty(), "{o:?}");
+    let o = b.run(&user).await.unwrap();
+    assert!(o.conflicts.is_empty(), "{o:?}");
+    assert_eq!(read(&b.library, &rm), added.bytes);
+    assert_eq!(live(&b.library), ["p1".to_string(), new.clone()]);
+
+    // The page file went up only after the store, before that run's entry schema.
+    let log: Vec<[String; 6]> = reqwest::Client::new().get(base.join("/bench/v1/sync/log").unwrap()).send().await.unwrap().json().await.unwrap();
+    let puts: Vec<&[String; 6]> = log.iter().filter(|l| l[0] == "PUT" && l[3] == a.t.sync_id).collect();
+    let page = puts.iter().position(|l| l[2] == rm).expect("the page file was uploaded");
+    assert_eq!(puts.iter().filter(|l| l[2] == rm).count(), 1);
+    let schemas: Vec<usize> = puts.iter().enumerate().filter(|(_, l)| l[2] == format!("{doc}.docSchema")).map(|(i, _)| i).collect();
+    assert_eq!(schemas.len(), 2, "one entry schema per run");
+    assert!(schemas[0] < page && page < schemas[1]);
+}

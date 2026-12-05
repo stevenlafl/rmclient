@@ -50,6 +50,10 @@ pub struct Ctx {
     /// The open document, when the DocumentView is visible: its handleAction overrides the
     /// zoom and fit actions (DocumentViewport.qml:461-675, main.md 10.2).
     pub doc: Option<DocCtx>,
+    /// A dialog, sheet or popup holds the main window's focus. actionHandler follows the
+    /// active focus item (main.qml:569-593) and a popup's items are not under the viewport, so
+    /// the ActionManager default answers instead of the viewport's handleAction.
+    pub modal: bool,
     pub main_fullscreen: bool,
     pub sel: Sel,
     /// movePageSelection.isMoving
@@ -314,6 +318,9 @@ fn props_default(a: A, c: &Ctx) -> Props {
         ZoomReset if c.doc.is_some() => p("Reset zoom", true, c.doc.unwrap().scale_factor != 1.0),
         FitToWidth if c.doc.is_some() => p("Fit to width", true, true),
         FitToHeight if c.doc.is_some() => p("Fit to height", true, !c.doc.unwrap().note_page),
+        // DocumentViewport.handleAction (DocumentViewport.qml:609-624): `document &&
+        // canEditDocuments`, no `active` and no export check (addNoteAction's is the overview's).
+        CreateNew if c.doc.is_some() && !c.modal => p("Add page", true, c.can_edit_documents),
         ZoomIn => p("Zoom in", true, c.active),
         ZoomOut => p("Zoom out", true, c.active),
         ZoomReset => p("Reset zoom", true, c.active && c.grid_zoom != 1.0),
@@ -549,6 +556,27 @@ mod tests {
         assert!(props(A::CreateCollection, &c).enabled && props(A::ImportFiles, &c).enabled);
         c.can_edit_documents = true;
         assert!(props(A::CreateNew, &c).enabled && props(A::CreateQuicksheet, &c).enabled);
+    }
+
+    /// While the document view shows, the viewport answers createNewAction: Add page, on
+    /// canEditDocuments alone (DocumentViewport.qml:609-624), so Ctrl+N and the menu add a page.
+    #[test]
+    fn the_document_view_turns_create_new_into_add_page() {
+        let mut c = library();
+        c.document_visible = true;
+        c.doc = Some(DocCtx { scale_factor: 1.0, note_page: true });
+        let a = props(A::CreateNew, &c);
+        assert_eq!(a.text, "Add page");
+        assert!(a.visible && !a.enabled, "off without clientEdit");
+        c.can_edit_documents = true;
+        assert!(props(A::CreateNew, &c).enabled);
+        assert_eq!(shortcuts(A::CreateNew, &c), vec![KeyboardShortcut::new(Modifiers::COMMAND, Key::N)]);
+        // A dialog over the view takes the focus: the default handler's New notebook, off
+        // while a dialog makes ActionManager inactive.
+        c.modal = true;
+        c.active = false;
+        let a = props(A::CreateNew, &c);
+        assert_eq!((a.text, a.enabled), ("Create a new notebook", false));
     }
 
     #[test]
