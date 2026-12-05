@@ -2232,11 +2232,7 @@ impl App {
                     return self.hwc_bar_ui(ui, now);
                 }
                 document::Out::Overview => {
-                    // openPageOverview(): hwcFullPage.cancel(); the button also hides
-                    // layersFoldout.
-                    doc.layers = None;
-                    doc.overview = Some(overview::PageOverview::open(doc.current));
-                    self.hwc_cancel();
+                    self.open_page_overview();
                     return;
                 }
                 document::Out::Convert => {
@@ -2651,10 +2647,7 @@ impl App {
         // FUN_14056b2d0, FUN_14056ca50 call FUN_14056bc20), on the worker's queue ahead of the
         // edit, so a copied page takes a current thumbnail.
         if matches!(what, "deletePages" | "copyPages" | "movePages") {
-            let now = self.now();
-            let stored = self.flush_stores();
-            self.stored_while_open(stored, now);
-            self.flush_deferred_now();
+            self.complete_deferred();
         }
         let author = self.author;
         let mut out = None;
@@ -2683,6 +2676,27 @@ impl App {
         d.deferred_at = None;
         let ids = std::mem::take(&mut d.deferred);
         ids.iter().filter_map(|p| d.doc.pages.iter().position(|(q, _)| q == p)).collect()
+    }
+
+    /// openPageOverview(): hwcFullPage.cancel(); the button also hides layersFoldout. Then
+    /// PageOverview onActivated (DocumentView.qml:755) calls requestDeferredCompleted
+    /// (FUN_140446700 -> FUN_14056bc20): the deferred thumbnails and the pending stores, so the
+    /// grid shows current pages.
+    fn open_page_overview(&mut self) {
+        let Some(doc) = self.document.as_mut() else { return };
+        doc.layers = None;
+        doc.overview = Some(overview::PageOverview::open(doc.current));
+        self.hwc_cancel();
+        self.complete_deferred();
+    }
+
+    /// requestDeferredCompleted's work (FUN_14056bc20): the pending stores and the deferred
+    /// thumbnails of the open document, done now.
+    fn complete_deferred(&mut self) {
+        let now = self.now();
+        let stored = self.flush_stores();
+        self.stored_while_open(stored, now);
+        self.flush_deferred_now();
     }
 
     /// Flush the deferred thumbnails before a page request, drawn here so they are done first.
@@ -4987,6 +5001,37 @@ mod tests {
     /// The worker's deferred thumbnails (DocumentWorker +0x6f8): an added page joins the set,
     /// a page request flushes it first and synchronously, and a document that was only viewed
     /// has nothing to flush at close.
+    #[test]
+    fn opening_the_page_overview_completes_deferred_work() {
+        // PageOverview onActivated (DocumentView.qml:755): requestDeferredCompleted.
+        const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d1";
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-overview-flush-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(format!("{D}.pagedata")), "Blank\n").unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.open_document(&ctx, D, None);
+        app.document.as_mut().unwrap().overview = Some(overview::PageOverview::open(0));
+        app.page_add(&ctx);
+        let d = app.document.as_ref().unwrap();
+        let new = d.doc.pages[1].0.clone();
+        let thumb = dir.join(format!("{D}.thumbnails")).join(format!("{new}.png"));
+        let rm = dir.join(D).join(format!("{new}.rm"));
+        assert!(!thumb.exists() && !rm.exists() && d.overview.is_none());
+        app.open_page_overview();
+        let d = app.document.as_ref().unwrap();
+        assert!(d.overview.is_some());
+        assert!(thumb.exists() && rm.exists(), "drawn and stored on opening");
+        assert!(d.deferred.is_empty() && d.stores.is_empty() && d.doc.pending.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn page_edits_flush_deferred_thumbnails() {
         const D: &str = "6f0d6a6e-0000-4000-8000-0000000000d0";

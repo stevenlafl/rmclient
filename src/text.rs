@@ -593,8 +593,7 @@ impl Doc {
             Some(w) if w > 0.0 => f64::from(w),
             _ => f64::from(rt.width.unwrap_or(0.0).max(0.0)),
         };
-        // Width 0: the preferred layout decides (Narrow 936, Wide 1152); scene +0x170 is not
-        // read here, so Narrow is assumed.
+        // Width 0: the scene's layout decides (`with_layout`); Narrow's 936 until it is set.
         let text_width = if width > 0.0 { width } else { 936.0 };
         let text_pos = rt.pos.as_ref().map(|p| (p.v[0], p.v[1])).unwrap_or((0.0, 0.0));
         Doc { units, fmt, pos, blocks, text_pos, width, text_width }
@@ -625,6 +624,23 @@ impl Doc {
     /// QTextDocument::blockCount: the paragraphs, the empty one after a final "\n" included.
     pub fn paragraph_count(&self) -> usize {
         self.blocks.len()
+    }
+
+    /// The root text's textWidth by the scene's layout (`scene_layout`), FUN_140942c90
+    /// (0x140942ca2-0x140942d25; anchors.md 5): Reflow (3) takes +0x508, the worker's 936;
+    /// otherwise the width when it is not 0; at width 0, Narrow (0) takes QSize(1404,
+    /// 1872).height() * 0.5 = 936 and Wide (2) 1152.
+    pub fn with_layout(mut self, layout: i32) -> Doc {
+        match layout {
+            3 => self.text_width = 936.0,
+            _ if self.width != 0.0 => {}
+            0 => self.text_width = 936.0,
+            2 => self.text_width = 1152.0,
+            // APPROX: any other layout leaves textWidth 0 (setTextWidth(0)), whose Qt layout
+            // is not ported; Narrow's 936 stands in.
+            _ => {}
+        }
+        self
     }
 
     /// The text origin in scene units (FUN_14093bb80's translate).
@@ -1135,6 +1151,23 @@ fn wrap_lines(text: &[u16], adv: &[f64], width: f64) -> Vec<(usize, usize)> {
     lines
 }
 
+/// The scene's layout as FUN_1408aa250 reads it: SceneInfo preferredLayout when its
+/// timestamp's 48-bit counter is not 0 and its value is not -1, else scene +0x330, which is 1
+/// (anchors.md 5; that nothing on the desktop changes +0x330 is inferred).
+pub fn scene_layout(f: &lines::File) -> i32 {
+    f.blocks
+        .iter()
+        .find_map(|b| match &b.body {
+            lines::BlockBody::SceneInfo(si) => si.preferred_layout.as_ref(),
+            _ => None,
+        })
+        .filter(|l| l.timestamp.is_some_and(|t| t.counter & 0xffff_ffff_ffff != 0))
+        .and_then(|l| l.value.as_ref())
+        .map(|v| v.v.0 as i32)
+        .filter(|&v| v != -1)
+        .unwrap_or(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1180,6 +1213,23 @@ mod tests {
 
     fn id(counter: u64) -> Id {
         Id { author: 1, counter }
+    }
+
+    /// FUN_140942c90's textWidth (anchors.md 5) and FUN_1408aa250's layout.
+    #[test]
+    fn text_width_follows_the_scene_layout() {
+        let tw = |width: Option<f32>, layout| {
+            let mut rt = root(&[("a", 0, 0)], &[]);
+            rt.width = width;
+            Doc::from_root(&rt, &|_| [0; 16]).with_layout(layout).text_width
+        };
+        assert_eq!(tw(None, 0), 936.0);
+        assert_eq!(tw(None, 2), 1152.0);
+        assert_eq!(tw(Some(1000.0), 2), 1000.0, "a set width wins");
+        assert_eq!(tw(Some(1000.0), 3), 936.0, "Reflow always takes +0x508");
+        let layout = |mode| scene_layout(&lines::File::read(&crate::pageedit::blank_scene_layout(&[1; 16], "Layer 1", (1404, 1872), mode)).unwrap());
+        assert_eq!(layout(2), 2);
+        assert_eq!(layout(0), 0);
     }
 
     /// Items are classed by format code (root-text.md 2.2): -1 is one U+FFFC whatever its

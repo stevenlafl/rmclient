@@ -882,6 +882,20 @@ pub mod edit {
         crate::sync::write_atomic(path, &crate::content::qt_json(&Value::Object(v.clone())))
     }
 
+    /// Document's markCreated override FUN_140662320: LocalMetadata (`<id>.local`, localmetadata.cpp)
+    /// gets contentFormatVersion = the Document's format version (+0x254, FUN_1406d0e40) and is
+    /// stored (FUN_1406d0e60): the old object read back, the key set, QJsonDocument Indented.
+    /// Folders take the base markCreated and get no `.local` (document-open.md 7).
+    fn store_local(dir: &Path, id: &str, format_version: i64) -> Result<()> {
+        let p = dir.join(format!("{id}.local"));
+        let mut m = match std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        m.insert("contentFormatVersion".into(), Value::from(format_version));
+        write_json(&p, &m)
+    }
+
     fn read_meta(dir: &Path, id: &str) -> Result<Map<String, Value>> {
         let p = dir.join(format!("{id}.metadata"));
         let b = std::fs::read(&p).with_context(|| format!("Invalid entry {id}"))?;
@@ -1105,6 +1119,9 @@ pub mod edit {
         let cp = dir.join(format!("{id}.content"));
         crate::sync::write_atomic(&cp, &e.bytes())?;
         write_json(&dir.join(format!("{id}.metadata")), &m)?;
+        // The library add's markCreated writes `.local` before the unlock's store sizes the
+        // entry (new-notebook.md 1 step 8); ensureFormat made the Document format 2.
+        store_local(dir, &id, 2)?;
         e.set("sizeInBytes", Value::String(super::disk_size(dir, &id).to_string()));
         crate::sync::write_atomic(&cp, &e.bytes())?;
         log::info!("Setting orientation on {id} to portrait; cover page number {cover}");
@@ -1350,6 +1367,12 @@ pub mod edit {
         });
         let Value::Object(m) = m else { unreachable!() };
         write_json(&to.join(format!("{new}.metadata")), &m)?;
+        // The clone copies the source's format version (+0x254, FUN_14065a590) and its
+        // markCreated writes `.local` with it (document-open.md 7); the source's `.local` is
+        // not copied.
+        let source = std::fs::read(from.join(format!("{id}.content"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let version = source.as_ref().and_then(|c| c.get("formatVersion")).and_then(Value::as_i64).unwrap_or(1);
+        store_local(to, &new, version)?;
         Ok(new)
     }
 
@@ -1362,8 +1385,9 @@ pub mod edit {
     /// FUN_140663050). Its pages come with the first unlocked load (`set_pdf_pages`). Any other
     /// failure removes the copy ("Failed to read imported document"). `source` is "" for a drop
     /// (no options) and "com.remarkable.windows" for the file dialog and "open with"
-    /// (document_accepted). The free-space check (FUN_14049f9f0) runs first, in import_job. documentMetadata is
-    /// written as `{}` when the PDF has neither title nor author (inferred).
+    /// (document_accepted). The free-space check (FUN_14049f9f0) runs first, in import_job.
+    /// documentMetadata is written as `{}` when the PDF has neither title nor author: the key is
+    /// written unconditionally (FUN_1406ce210) from what FUN_140843cb0 builds (import.md 9).
     pub fn import_pdf(dir: &Path, file: &Path, parent: &str, visual_name: &str, source: &str) -> Result<String> {
         ensure!(file.exists(), "Dropped non-existent file");
         let id = uuid::Uuid::new_v4().to_string();
@@ -1451,6 +1475,9 @@ pub mod edit {
             }
         }
         store_size(dir, &id)?;
+        // onImported's library add, after the job stored the entry: markCreated writes `.local`
+        // at the constructor's format version 1 (document-open.md 7).
+        store_local(dir, &id, 1)?;
         log::info!("returning document");
         Ok(id)
     }
@@ -1566,6 +1593,9 @@ pub mod edit {
             log::warn!("thumbnail of page 0: {e:#}");
         }
         store_size(dir, &id)?;
+        // onImported's library add, after the job stored the entry: markCreated writes `.local`
+        // at the constructor's format version 1 (document-open.md 7).
+        store_local(dir, &id, 1)?;
         log::info!("returning document");
         Ok(id)
     }
@@ -1996,6 +2026,25 @@ mod tests {
     }
 
     #[test]
+    fn created_imported_and_cloned_documents_get_a_local_file() {
+        // document-open.md 7: markCreated's override FUN_140662320 writes `<id>.local`.
+        let dir = std::env::temp_dir().join(format!("rmclient-local-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = |id: &str| String::from_utf8(std::fs::read(dir.join(format!("{id}.local"))).unwrap()).unwrap();
+        let (n, _) = edit::create_notebook(&dir, "", "N", -1, [1; 16]).unwrap();
+        assert_eq!(local(&n), "{\n    \"contentFormatVersion\": 2\n}\n");
+        // A clone takes the source's version; the source's own `.local` is not copied.
+        std::fs::write(dir.join(format!("{n}.local")), b"{\"contentFormatVersion\": 7, \"x\": 1}").unwrap();
+        let k = edit::clone(&dir, &load(&dir), &n, "").unwrap();
+        assert_eq!(local(&k), "{\n    \"contentFormatVersion\": 2\n}\n");
+        // Folders get none.
+        let f = edit::create_collection(&dir, "", "F").unwrap();
+        assert!(!dir.join(format!("{f}.local")).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_pdf_import_writes_what_the_app_writes() {
         crate::pdf::pdfium().expect("pdfium; run scripts/fetch-pdfium.sh");
         let dir = std::env::temp_dir().join(format!("rmclient-pdfimport-{}", std::process::id()));
@@ -2009,6 +2058,7 @@ mod tests {
         let read = |x: &str| serde_json::from_slice::<Value>(&std::fs::read(lib.join(format!("{id}{x}"))).unwrap()).unwrap();
         assert_eq!(std::fs::read(lib.join(format!("{id}.pdf"))).unwrap(), std::fs::read(&src).unwrap(), "copied byte for byte");
         let m = read(".metadata");
+        assert_eq!(read(".local"), serde_json::json!({"contentFormatVersion": 1}));
         assert_eq!(m["visibleName"], "My notes.v2");
         assert_eq!((m["source"].as_str(), m["new"].as_bool(), m["lastOpened"].as_str()), (Some(""), Some(false), Some("0")));
         let c = read(".content");

@@ -233,9 +233,10 @@ pub fn image_match(stack: &[Record], css: &[String]) -> Match {
 }
 
 /// QString::toInt(&ok, 10) on a `width` or `height` attribute, -1 when absent or not an int.
-/// Surrounding whitespace is accepted (inferred from qlocale.cpp's numberToCLocale).
+/// Only ASCII whitespace around the number is skipped (qlocale_tools.cpp:440-470,
+/// qlocale.cpp:4909-4925; epub-css-matcher.md 12), so a no-break space makes it -1.
 pub fn attr_int(v: Option<&str>) -> i32 {
-    v.and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(-1)
+    v.and_then(crate::epub::book::qt_to_int).unwrap_or(-1)
 }
 
 /// The page geometry the image box comes from: page size and the root frame's text margins.
@@ -457,6 +458,9 @@ mod tests {
         // "100px" is not an int, so the image is read.
         assert_eq!(attr_int(Some("100px")), -1);
         assert_eq!(attr_int(Some(" 42 ")), 42);
+        // toInt skips ASCII whitespace only: a trailing no-break space fails.
+        assert_eq!(attr_int(Some("100\u{a0}")), -1);
+        assert_eq!(attr_int(Some("\t+7\n")), 7);
         assert_eq!(image_size("", Some("1"), Some("1"), || unreachable!(), &none, Page::DESKTOP), None);
     }
 

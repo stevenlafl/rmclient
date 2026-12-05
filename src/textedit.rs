@@ -396,7 +396,8 @@ impl Editor {
     pub fn doc(&self) -> crate::text::Doc {
         let rt = self.to_root();
         let uuids: std::collections::HashMap<u16, [u8; 16]> = self.page.as_ref().map(|p| p.file.authors().map(|a| (a.index, a.uuid)).collect()).unwrap_or_default();
-        crate::text::Doc::from_root(&rt, &|a| uuids.get(&a).copied().unwrap_or([0; 16]))
+        let layout = self.page.as_ref().map_or(1, |p| crate::text::scene_layout(&p.file));
+        crate::text::Doc::from_root(&rt, &|a| uuids.get(&a).copied().unwrap_or([0; 16])).with_layout(layout)
     }
 }
 

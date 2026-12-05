@@ -7,7 +7,7 @@
 use qtext::xml::{attribute_value, Attribute, Error, TokenType, XmlStreamReader, XmlStreamWriter};
 
 use super::matcher::{self, Page, Record};
-use super::url::resource_path;
+use super::url::{resource, Resource};
 use super::xhtml::{Start, TableCheck};
 
 fn u16s(s: &str) -> Vec<u16> {
@@ -122,8 +122,15 @@ fn image(r: &XmlStreamReader, w: &mut XmlStreamWriter, href: &str, records: &[Re
     let src = attr(&attrs, "src").unwrap_or_default();
     let m = matcher::image_match(records, book.stylesheets);
     let (width, height) = (attr(&attrs, "width"), attr(&attrs, "height"));
-    let resource = &mut *book.resource;
-    let intrinsic = || resource(&resource_path(href, &src)).map_or(super::imagesize::INVALID, |b| super::imagesize::qimage_size(&b));
+    let archive = &mut *book.resource;
+    // loadResource (vtable +0x68, 0x140710b40 line 130): a data URL is decoded, not looked up.
+    let intrinsic = || {
+        let bytes = match resource(href, &src) {
+            Resource::Data(b) => Some(b),
+            Resource::Path(p) => archive(&p),
+        };
+        bytes.map_or(super::imagesize::INVALID, |b| super::imagesize::qimage_size(&b))
+    };
     let Some((wv, hv)) = matcher::image_size(&src, width.as_deref(), height.as_deref(), intrinsic, &m, book.page) else {
         return false;
     };
@@ -170,7 +177,8 @@ fn svg(r: &mut XmlStreamReader, w: &mut XmlStreamWriter, href: &str, book: &mut 
 }
 
 /// FUN_14070f0f0: an svg `image` whose `xlink:href` is set gets the file inlined as
-/// `data:image/jpeg;base64,...` (always labelled jpeg; a missing file gives no data).
+/// `data:image/jpeg;base64,...` (always labelled jpeg; a missing file gives no data). A href
+/// that is itself a data URL is decoded by loadResource first (url::resource).
 fn svg_image(r: &XmlStreamReader, inner: &mut XmlStreamWriter, href: &str, book: &mut Book) -> bool {
     use base64::Engine;
     let mut attrs = r.attributes().to_vec();
@@ -178,7 +186,10 @@ fn svg_image(r: &XmlStreamReader, inner: &mut XmlStreamWriter, href: &str, book:
     if link.is_empty() {
         return false;
     }
-    let bytes = (book.resource)(&resource_path(href, &link)).unwrap_or_default();
+    let bytes = match resource(href, &link) {
+        Resource::Data(b) => b,
+        Resource::Path(p) => (book.resource)(&p).unwrap_or_default(),
+    };
     let value = format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
     set_attribute(&mut attrs, "xlink:href", &value);
     inner.write_start_element_ns(r.namespace_uri().unwrap_or(&[]), &u16s("image"));
@@ -226,6 +237,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(svgs, ["<svg><image xlink:href=\"data:image/jpeg;base64,iVA=\" width=\"10\" height=\"10\"/><image href=\"b.png\"/></svg>"]);
+    }
+
+    #[test]
+    fn svg_image_data_url_is_decoded_and_relabelled() {
+        // epub-svg-toc.md 1.3: FUN_140713cc0 decodes it, then it is re-encoded as jpeg.
+        let (_, svgs) = run("<svg><image xlink:href=\"data:image/png;base64,iVA\"/></svg>", &[], &[]).unwrap();
+        assert_eq!(svgs, ["<svg><image xlink:href=\"data:image/jpeg;base64,iVA=\"/></svg>"]);
     }
 
     #[test]

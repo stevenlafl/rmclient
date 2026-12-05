@@ -451,6 +451,68 @@ pub fn resource_path(href: &str, src: &str) -> String {
     Url::parse(href).resolved(&Url::parse(src)).path_fully_decoded()
 }
 
+/// What EPubFragmentDocument::loadResource (FUN_140713f70) does with `src` resolved against
+/// `href`: a URL whose scheme is "data" (UTF-16 literal at 0x140d28bc8) is decoded in place by
+/// FUN_140713cc0 and never reaches the archive; anything else is the archive path
+/// (`resource_path`). epub-svg-toc.md 1.3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resource {
+    Data(Vec<u8>),
+    Path(String),
+}
+
+pub fn resource(href: &str, src: &str) -> Resource {
+    let url = Url::parse(href).resolved(&Url::parse(src));
+    if url.scheme.as_deref() == Some("data") {
+        Resource::Data(data_url_bytes(&url.path_fully_decoded()))
+    } else {
+        Resource::Path(url.path_fully_decoded())
+    }
+}
+
+/// FUN_140713cc0 on a data URL's path (FullyDecoded, as UTF-8): no `;` gives empty bytes
+/// ("unable to decode data:, no ;"); else, when what follows the first `;` starts with
+/// `base64,`, QByteArray::fromBase64 (default options) of everything after the first `,`;
+/// otherwise empty bytes ("unable to decode data:, unknown encoding").
+fn data_url_bytes(path: &str) -> Vec<u8> {
+    let Some((_, rest)) = path.split_once(';') else {
+        log::warn!("unable to decode data:, no ;");
+        return Vec::new();
+    };
+    if !rest.starts_with("base64,") {
+        log::warn!("unable to decode data:, unknown encoding");
+        return Vec::new();
+    }
+    let data = path.split_once(',').map_or("", |(_, d)| d);
+    qt_from_base64(data.as_bytes())
+}
+
+/// QByteArray::fromBase64 with the default options (qbytearray.cpp fromBase64_helper): every
+/// byte outside the standard alphabet, `=` included, is skipped, each kept one adds 6 bits, a
+/// byte comes out per 8, and leftover bits are dropped.
+fn qt_from_base64(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for &c in input {
+        let d = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        buf = (buf << 6) | u32::from(d);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,6 +697,13 @@ mod tests {
         assert_eq!(resource_path("OEBPS/c.xhtml", "/a.png"), "/a.png");
         // A scheme keeps the reference whole; the container is asked for its path.
         assert_eq!(resource_path("OEBPS/c.xhtml", "data:image/png;base64,AAAA"), "image/png;base64,AAAA");
+        assert_eq!(resource("OEBPS/c.xhtml", "../Images/a.png"), Resource::Path("Images/a.png".into()));
+        // FUN_140713cc0: base64 decoded leniently (whitespace, missing padding), the media type
+        // ignored; no `;` or another encoding gives no bytes.
+        assert_eq!(resource("OEBPS/c.xhtml", "data:image/png;base64,iVA="), Resource::Data(vec![0x89, b'P']));
+        assert_eq!(resource("OEBPS/c.xhtml", "DATA:x;base64,iV%20A"), Resource::Data(vec![0x89, b'P']));
+        assert_eq!(resource("OEBPS/c.xhtml", "data:image/svg+xml,<svg/>"), Resource::Data(Vec::new()));
+        assert_eq!(resource("OEBPS/c.xhtml", "data:text/plain;charset=utf-8,hi"), Resource::Data(Vec::new()));
         // Qt's answers (compare-epub-qt.sh url): %2E is decoded at parse time, so it makes a dot
         // segment; %2F is left encoded until path(FullyDecoded), after the dot segments go.
         assert_eq!(resource_path("OEBPS/c.xhtml", "%2e%2e/b.png"), "b.png");
