@@ -1196,6 +1196,7 @@ impl App {
             log::warn!("{what}: {e:#}");
         }
         let before = std::mem::replace(&mut self.entries, crate::library::load(&dir));
+        crate::template::sync_custom(&dir, &self.entries);
         // entryTimestampModified: updateInactivity for the entries the edit touched.
         self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
         self.library_notifications(&before);
@@ -1868,6 +1869,7 @@ impl App {
         // loadLibrary's per-entry writes (loadEntryWithCache), then the entries themselves.
         crate::library::load_entry_writes(&dir);
         self.entries = crate::library::load(&dir);
+        crate::template::sync_custom(&dir, &self.entries);
         // Postload sets the library state to ready before the stale cleanup starts.
         crate::ready::set_ready();
         // Metadata::postload after the library's load (LoadWorker::loadLibrary, once per
@@ -1889,6 +1891,7 @@ impl App {
                 if let Some(d) = &self.library_dir {
                     self.entries = crate::library::load(d);
                     log::info!("library: {} entries", self.entries.len());
+                    crate::template::sync_custom(d, &self.entries);
                     // insertExistingEntry emits entryTimestampModified for each loaded entry.
                     self.inactivity.update_all(&self.entries, crate::sync_report::now_ms());
                 }

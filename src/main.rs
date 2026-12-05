@@ -114,6 +114,9 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Resul
     }
     let logged_in = p.device_token.is_some();
     let client_id = p.device_id.clone();
+    // createTemplatesModel: the template library and its zipped imports, before the library
+    // loads (its TemplateType entries become custom templates in ui with_library).
+    rmclient::template::init(&data);
 
     let fb = SharedFb::default();
     let (ctx_tx, ctx_rx) = std::sync::mpsc::channel::<eframe::egui::Context>();

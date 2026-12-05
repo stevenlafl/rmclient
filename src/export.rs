@@ -882,6 +882,12 @@ unsafe fn add_template(
                     b.FPDFPageObj_Transform(obj, cs, -sn, sn, cs, u, v);
                     b.FPDFPage_InsertObject(pg, obj);
                 }
+                Prim::Image { img, m } => {
+                    // A PNG template: the unit square of add_image onto the picture's pixels.
+                    let (w, h) = (f64::from(img.width()), f64::from(img.height()));
+                    let g = [m[0] * w, m[1] * w, m[2] * h, m[3] * h, 0.5 * (m[0] * w + m[2] * h) + m[4], 0.5 * (m[1] * w + m[3] * h) + m[5]];
+                    add_image(b, doc, pg, img, &g, xf);
+                }
             }
         }
     }
