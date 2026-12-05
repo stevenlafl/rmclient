@@ -706,51 +706,83 @@ mod tests {
 
     /// insertImageAsSceneItem in text mode (FUN_14042ca90): the picture scaled to the text
     /// width, its top 50 below the middle of a room of Paragraph newlines typed at the cursor
-    /// (FUN_140a4ed10), the ticks in the app's order, and one undo step taking back the text
-    /// and the item. Needs the app's fonts.
+    /// (FUN_140a4ed10), the ticks in the app's order, the style after the room given back,
+    /// the cursor after the newlines, and one undo step taking back the text and the item.
+    /// Needs the app's fonts.
     #[test]
     fn a_picture_pasted_in_text_mode_goes_into_a_room_below_the_cursor() {
+        use crate::textedit::ParagraphStyle;
         let Some(pitch) = crate::text::paragraph_pitch() else {
             eprintln!("skipped: no app fonts");
             return;
         };
-        // (cursor, newlines typed, text after): the end of "ab" (its block's end, so
-        // ceil(H / pitch)); inside "ab" (neither start nor end, so one more).
-        for (pos, extra, before, after) in [(2, 0, "ab", "\ncd"), (1, 1, "a", "b\ncd")] {
+        let title = ParagraphStyle::from_old(2);
+        // (text items, paragraph formats, cursor, text around the newlines, restored): the end
+        // of "ab" (a block end); inside "ab" (one more newline, the last new paragraph holds
+        // "b"); an empty text (the room less the empty block's height, one more newline at
+        // the end, the first block kept); the start of a Title "cd" (its first new paragraph
+        // takes the Title key, then "cd" gets Title back).
+        let cases: [(&[(&str, i32)], &[(usize, u8)], usize, &str, bool); 4] = [
+            (&[("ab\ncd", 0)], &[], 2, "ab|\ncd", false),
+            (&[("ab\ncd", 0)], &[], 1, "a|b\ncd", false),
+            (&[], &[], 0, "|", false),
+            (&[("ab\n", 0), ("cd", 0)], &[(0, 2)], 3, "ab\n|cd", true),
+        ];
+        for (items, formats, pos, shape, restored) in cases {
             let pic = place::Picture { w: 2, h: 1, rgba: vec![255; 8], alpha: false };
             let p = place::Persisted { key: [5; 16], name: "x.png".into(), size: (2000, 1000), pic };
-            let mut s = crate::sceneedit::PageScene::load(&page_with_text(&[], &[("ab\ncd", 0)], &[]), &[0x22; 16]).unwrap();
+            let mut s = crate::sceneedit::PageScene::load(&page_with_text(&[], items, formats), &[0x22; 16]).unwrap();
             let layer = crate::lines::Id { author: 0, counter: 11 };
-            let width = s.with_text(|t| t.doc().width).unwrap();
+            let before = s.with_text(|t| t.doc()).unwrap();
+            let lay = before.layout().unwrap();
+            let (bt, bb) = before.block_y(&lay, pos).unwrap();
+            let len = before.char_count();
+            let (_, start, end) = before.block_at(pos);
+            let width = before.width;
             let c0 = s.clock;
-            let (acts, add) = s.insert_image_in_text(layer, &p, pos).unwrap();
+            let (acts, add, cursor) = s.insert_image_in_text(layer, &p, pos).unwrap();
             let scale = ((if width > 0.0 { width } else { 740.0 }) / 2000.0).min(1.0);
             let (w, h) = (2000.0 * scale, 1000.0 * scale);
-            let n = ((h + 88.0) / pitch).ceil() as usize + extra;
+            let room = h + 88.0;
+            let n = if start == end && pos == start {
+                ((room - (bb - bt)) / pitch).ceil() as usize
+            } else {
+                ((room / pitch).ceil() as usize) + usize::from(pos != start && pos != end)
+            };
+            let count = n + usize::from(pos == len);
+            let (head, tail) = shape.split_once('|').unwrap();
             let text = s.with_text(|t| String::from_utf16_lossy(&t.units())).unwrap();
-            assert_eq!(text, format!("{before}{}{after}", "\n".repeat(n)));
-            // Table entry, field 2, key; the n newlines' IDs; one Paragraph tick per empty
-            // paragraph the room makes (n at a block end, n - 1 inside a block, whose last new
-            // paragraph holds the text after the cursor; none to Paragraph: a tick,
-            // nothing written); the item. The paragraph after the room keeps its style, so no
-            // restore.
+            assert_eq!(text, format!("{head}{}{tail}", "\n".repeat(count)), "pos {pos}");
+            assert_eq!(cursor, pos + count);
+            // Table entry, field 2, key; the newlines' IDs; one tick per paragraph styled;
+            // the restore's tick; the item.
+            let paras = (n as i64 + i64::from(pos == end) - i64::from(pos != start || start == end)).max(0) as u64;
             let item = &add.entries[0].inserted[0];
             let img = item.image.as_ref().unwrap();
             assert_eq!((img.change.counter, img.key_ts.counter), (c0 + 2, c0 + 3));
-            assert_eq!(item.id.counter, c0 + 3 + n as u64 + (n - extra) as u64 + 1);
+            assert_eq!(item.id.counter, c0 + 3 + count as u64 + paras + u64::from(restored) + 1, "pos {pos}");
             assert_eq!(s.clock, item.id.counter);
-            assert_eq!(acts.len(), 2, "insert, paragraph styles");
+            assert_eq!(acts.len(), 2 + usize::from(restored), "insert, paragraph styles, restore");
             // The scaled picture with its top at 0, moved down into the room's middle + 50.
             let sel = [crate::sceneedit::Selected { parent: layer, ids: vec![item.id] }];
             let r = s.bounds(&sel).unwrap();
             assert_eq!((r.0, r.2, r.3), (-w * 0.5, w, h));
             let d = s.with_text(|t| t.doc()).unwrap();
             let lay = d.layout().unwrap();
-            let above = d.block_y(&lay, pos).unwrap().1;
-            let below = d.block_y(&lay, pos + n + usize::from(pos == 2)).unwrap().0;
-            let gap = below - above - (h + 88.0);
-            assert!(gap >= 0.0, "{gap}");
-            assert!((r.1 - (above + gap * 0.5 + 50.0)).abs() < 1e-9, "{r:?} {above} {below}");
+            let (t0, b0) = d.block_y(&lay, pos).unwrap();
+            let above = if pos == start { t0 } else { b0 };
+            let idx = pos + n + usize::from(pos == end);
+            let gap = (d.block_y(&lay, idx).unwrap().0 - above - room).max(0.0);
+            assert!((r.1 - (above + gap * 0.5 + 50.0)).abs() < 1e-9, "pos {pos}: {r:?} {above} {gap}");
+            // As stored: the room's paragraphs are Paragraph, the text after it keeps Title.
+            let back = crate::sceneedit::PageScene::load(&s.write(), &[0x22; 16]).unwrap();
+            if restored {
+                let mut back = back;
+                let styles = back.with_text(|t| t.paragraphs()).unwrap();
+                assert_eq!(styles.first().map(|x| x.1), Some(ParagraphStyle::PLAIN));
+                assert_eq!(styles[1].1, ParagraphStyle::PARAGRAPH, "the Title key now Paragraph");
+                assert_eq!(styles.last().unwrap(), &(idx, title));
+            }
             // One undo step takes back the text and the item.
             let mut stack: crate::undo::Stack<crate::sceneedit::PageScene> = crate::undo::Stack::new();
             let m = stack.mark();
@@ -760,7 +792,7 @@ mod tests {
             stack.push(Box::new(add), &mut s);
             stack.fold(m);
             stack.undo(&mut s);
-            assert_eq!(s.with_text(|t| String::from_utf16_lossy(&t.units())).unwrap(), "ab\ncd");
+            assert_eq!(s.with_text(|t| String::from_utf16_lossy(&t.units())).unwrap(), format!("{head}{tail}"));
             assert_eq!(s.live(layer).filter(|n| n.image.is_some()).count(), 0);
         }
     }

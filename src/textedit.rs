@@ -2186,8 +2186,11 @@ impl Editor {
     /// (FUN_14092ffa0(.., 0, 1)) when it changed. Returns the actions, applied, and the y the
     /// items' top goes to before the caller's 50 above: the middle of the gap left between the
     /// block at `pos` (its top when `pos` starts it, else its bottom) and the block at the
-    /// returned index. None without the app's fonts (no layout).
-    pub fn make_room(&mut self, pos: usize, height: f64) -> Option<(Vec<Action>, f64)> {
+    /// returned index, and the cursor: after the newlines when any were typed (the insert
+    /// action's redo ends in FUN_140a4a2f0, restore mode 0, at its last ID; the paragraph
+    /// actions' mode 2 logs "ignore restore cursor"), else `pos`. None without the app's fonts
+    /// (no layout).
+    pub fn make_room(&mut self, pos: usize, height: f64) -> Option<(Vec<Action>, f64, usize)> {
         let pitch = crate::text::paragraph_pitch()?;
         let d = self.doc();
         let lay = d.layout()?;
@@ -2237,7 +2240,7 @@ impl Editor {
             log::warn!("Incorrect spacing. This is a bug");
             gap = 0.0;
         }
-        Some((acts, gap * 0.5 + y0))
+        Some((acts, gap * 0.5 + y0, pos + count))
     }
 
     /// FUN_140aba250, a range format's undo and later redo: the markers it added are deleted

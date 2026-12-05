@@ -1710,13 +1710,13 @@ impl DocumentView {
     }
 
     /// pasteClipboardContent with a picture alone in text mode (FUN_140444c30 ->
-    /// insertImageAsSceneItem, slot 121, FUN_1404420e0; images.md 5.1): the insert position
-    /// (FUN_1404428b0: the cursor, or the selection's start once the selection is removed as
-    /// its own step), the picture stored as the page's resource, then the scene's item and the
-    /// room in the text as one undo step (FUN_140951040's mark and fold). Text mode stays on
-    /// and nothing is selected. The app does nothing more without a root text, and logs
-    /// "failed to persist image resource: {}" when the store fails. Inferred: the cursor
-    /// stays at the insert position (nothing in the closure moves it).
+    /// insertImageAsSceneItem, slot 121, FUN_1404420e0; images.md 5.1.1): the picture stored
+    /// as the page's resource, then the insert position (FUN_1404428b0: the cursor, or the
+    /// selection's start once the selection is removed as its own step), then the scene's item
+    /// and the room in the text as one undo step (FUN_140951040's mark and fold). Text mode
+    /// stays on, nothing is selected, and the cursor ends after the room's newlines. The app
+    /// does nothing without a root text, and logs "failed to persist image resource: {}" when
+    /// the store fails, leaving the selection as it was.
     pub fn insert_picture_in_text(&mut self, pic: &crate::images::place::Picture, now: f64, out: &mut Vec<Out>) -> bool {
         if !self.text.active || !self.text_editor() || !self.text.ed.as_ref().is_some_and(|e| e.has_root()) {
             return false;
@@ -1727,21 +1727,22 @@ impl DocumentView {
             log::warn!("no text layout without the app's fonts: picture placed as outside text mode");
             return self.paste_picture(pic, None);
         }
-        let (pos, e) = self.text.image_insert_pos(now);
-        self.text_edited(e, now, out);
-        self.reclaim_text();
         let (library, doc) = (self.doc.dir.clone(), self.id.clone());
-        let Some(ed) = self.editor() else { return false };
-        let Some(layer) = ed.scene.current_layer() else { return false };
-        let p = match crate::images::place::persist(&library, &doc, &ed.page, pic) {
+        let Some(page) = self.editor().map(|e| e.page.clone()) else { return false };
+        let p = match crate::images::place::persist(&library, &doc, &page, pic) {
             Ok(p) => p,
             Err(err) => {
                 log::warn!("failed to persist image resource: {err:#}");
-                self.text_editor();
                 return false;
             }
         };
-        let Some((acts, add)) = ed.scene.insert_image_in_text(layer, &p, pos) else {
+        self.text_editor();
+        let (pos, e) = self.text.image_insert_pos(now);
+        self.text_edited(e, now, out);
+        self.reclaim_text();
+        let Some(ed) = self.editor() else { return false };
+        let Some(layer) = ed.scene.current_layer() else { return false };
+        let Some((acts, add, cursor)) = ed.scene.insert_image_in_text(layer, &p, pos) else {
             self.text_editor();
             return false;
         };
@@ -1754,8 +1755,8 @@ impl DocumentView {
         self.stored();
         out.push(Out::PageEdited(self.current));
         self.text_editor();
-        self.text.cursor = pos;
-        self.text.anchor = pos;
+        self.text.cursor = cursor;
+        self.text.anchor = cursor;
         true
     }
 

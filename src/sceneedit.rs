@@ -972,12 +972,13 @@ impl PageScene {
     /// picture width) (FUN_140440ce0), field 2 and the key's change ID (two ticks), rect
     /// (-w/2, 0, w, h) at that scale, identity transform. FUN_140951040 then makes room in the
     /// text for h + 50 + 38 (Editor::make_room) and moves the item down to the room's y + 50.
-    /// Returns the text actions and the item's add, all applied, for one undo step.
+    /// Returns the text actions and the item's add, all applied, for one undo step, and where
+    /// the text cursor goes.
     /// APPROX(FUN_14096ca70): the app hands the item to the anchor manager (mode 2), which
     /// puts it in a group anchored to the text (selection.md 6, not built); rmclient appends it
     /// to `layer` as FUN_140951040 does on a scene with no anchor manager
     /// (SceneAddItemsActionCrdt). None without a root text or without the app's fonts.
-    pub fn insert_image_in_text(&mut self, layer: Id, p: &Persisted, pos: usize) -> Option<(Vec<crate::textedit::Action>, SwapItems)> {
+    pub fn insert_image_in_text(&mut self, layer: Id, p: &Persisted, pos: usize) -> Option<(Vec<crate::textedit::Action>, SwapItems, usize)> {
         let width = self.with_text(|t| t.doc().width)?;
         crate::text::paragraph_pitch()?;
         if let Err(e) = self.add_image_entry(p) {
@@ -994,10 +995,10 @@ impl PageScene {
         img.rect = [-w * 0.5, 0.0, w, h];
         img.pic = Some(Arc::new(p.pic.clone()));
         let mut node = Node::image(img);
-        let (acts, y) = self.with_text(|t| t.make_room(pos, h + 50.0 + 38.0))??;
+        let (acts, y, cursor) = self.with_text(|t| t.make_room(pos, h + 50.0 + 38.0))??;
         translate(&mut node, (0.0, 50.0 + y));
         let added = self.add_items(layer, vec![node]);
-        Some((acts, SwapItems::new("scene-add-items-crdt", vec![Swap { parent: layer, deleted: Vec::new(), inserted: added }])))
+        Some((acts, SwapItems::new("scene-add-items-crdt", vec![Swap { parent: layer, deleted: Vec::new(), inserted: added }]), cursor))
     }
 
     /// FUN_1409af310: the items' united bounds centred on `pos` (vtable +0x48 on each), appended
