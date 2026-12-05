@@ -98,8 +98,10 @@ pub fn buttons(style: Option<ParagraphStyle>, (bold, italic): (bool, bool), undo
         b(Ctl::Bullets, Icon::Bullets, true, lit(ParagraphStyle::BULLET)),
         b(Ctl::Numbered, Icon::Numbered, true, lit(ParagraphStyle::NUMBERED)),
         b(Ctl::Checkboxes, Icon::Checkboxes, true, lit(ParagraphStyle::CHECKBOX)),
-        // The tablet's TextSelectionMenu marks them `selected`; how a selected
-        // MenuButtonWithDivider looks was not read, so they are drawn inverted like the rest.
+        // The tablet's TextSelectionMenu marks them `selected`: an icon-only
+        // ContextualMenu.Button on Paper takes IconButtonSmall.primary_inverted, whose selected
+        // state is a black fill with a white icon (ark controls/ContextualMenu.qml:44-58,
+        // tokens/IconButtonSmall.qml), so inverted.
         b(Ctl::Bold, Icon::Bold, true, bold),
         b(Ctl::Italic, Icon::Italic, true, italic),
     ]
