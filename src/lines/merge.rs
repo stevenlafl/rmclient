@@ -65,18 +65,31 @@ pub fn read_into(ours: &[u8], theirs: &[u8]) -> Result<Vec<u8>> {
                     lww(&mut o.preferred_layout, s.preferred_layout, later);
                 }
             }
+            // An item is seen when any of its IDs is: a deleted run covers several IDs, and the
+            // scene joins a deleted item into the deleted run before it when their IDs follow
+            // on (FUN_1408ce450), so either side may hold as one run what the other holds as
+            // several items. A deleted run in the file deletes every live item of the scene's
+            // it covers.
             BlockBody::Item(i) => {
-                match a.blocks.iter_mut().find_map(|x| match &mut x.body {
-                    BlockBody::Item(o) if o.parent == i.parent && o.id == i.id => Some(o),
-                    _ => None,
-                }) {
-                    Some(o) => {
-                        if i.deleted_length.unwrap_or(0) > 0 && o.deleted_length.unwrap_or(0) == 0 {
-                            o.deleted_length = i.deleted_length;
+                let span = |x: &Item| x.id.map(|id| (id.author, id.counter, id.counter + u64::from(x.deleted_length.unwrap_or(0).max(1))));
+                let deleted = i.deleted_length.unwrap_or(0) > 0;
+                let mut seen = false;
+                if let Some((au, s, e)) = span(&i) {
+                    for x in &mut a.blocks {
+                        let BlockBody::Item(o) = &mut x.body else { continue };
+                        let Some((oa, os, oe)) = span(o) else { continue };
+                        if o.parent != i.parent || oa != au || os >= e || s >= oe {
+                            continue;
+                        }
+                        seen = true;
+                        if deleted && o.deleted_length.unwrap_or(0) == 0 {
+                            o.deleted_length = Some(1);
                             o.value = None;
                         }
                     }
-                    None => new_items.push(Block { body: BlockBody::Item(i), ..blk }),
+                }
+                if !seen {
+                    new_items.push(Block { body: BlockBody::Item(i), ..blk });
                 }
             }
             BlockBody::RootText(t) => {
@@ -289,5 +302,33 @@ mod tests {
         first.deleted_length = Some(1);
         let merged = File::read(&read_into(&tablet, &t.write()).unwrap()).unwrap();
         assert_eq!(lines(&merged).len(), lines(&File::read(&tablet).unwrap()).len() - 1);
+    }
+
+    /// A deleted run covering several IDs: a file's run deletes each held item inside it, and a
+    /// held run keeps the file's items inside it from coming back.
+    #[test]
+    fn deleted_runs_cover_every_id_in_them() {
+        let tablet = fixture("Color_and_tool_v3.14.4.rm");
+        let t = File::read(&tablet).unwrap();
+        // Two strokes of one layer whose IDs follow on.
+        let ids: Vec<(Option<Id>, Id)> = lines(&t).into_iter().map(|(p, i)| (p, i.unwrap())).collect();
+        let (p, a) = *ids.iter().find(|(p, a)| ids.iter().any(|(q, b)| q == p && b.author == a.author && b.counter == a.counter + 1)).expect("two strokes in a row");
+        let mut run = t.clone();
+        run.blocks.retain(|b| !matches!(&b.body, BlockBody::Item(i) if i.parent == p && i.id == Some(Id { counter: a.counter + 1, ..a })));
+        for b in &mut run.blocks {
+            if let BlockBody::Item(i) = &mut b.body
+                && i.parent == p
+                && i.id == Some(a)
+            {
+                i.value = None;
+                i.deleted_length = Some(2);
+            }
+        }
+        let gone = |f: &File| !lines(f).iter().any(|(q, i)| *q == p && (*i == Some(a) || *i == Some(Id { counter: a.counter + 1, ..a })));
+        let merged = File::read(&read_into(&tablet, &run.write()).unwrap()).unwrap();
+        assert!(gone(&merged), "the file's run deletes both held strokes");
+        assert_eq!(lines(&merged).len(), ids.len() - 2);
+        let merged = File::read(&read_into(&run.write(), &tablet).unwrap()).unwrap();
+        assert!(gone(&merged), "the held run keeps both strokes deleted");
     }
 }
