@@ -14,7 +14,7 @@ struct Bench {
 
 impl Bench {
     async fn new() -> (Bench, Api) {
-        let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+        let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
         let base = url::Url::parse(&format!("http://{addr}")).unwrap();
         let c = reqwest::Client::new();
         let code: Value = c.post(base.join("/bench/v1/otc").unwrap()).send().await.unwrap().json().await.unwrap();

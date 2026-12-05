@@ -21,7 +21,7 @@ fn config_dir() {
 }
 
 async fn bench() -> Url {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     Url::parse(&format!("http://{addr}")).unwrap()
 }
 

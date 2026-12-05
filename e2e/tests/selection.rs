@@ -84,7 +84,7 @@ fn live_lines(lib: &Path, rm: &str) -> Vec<(Id, Option<Id>)> {
 async fn a_deleted_stroke_syncs_as_a_tombstone_and_its_undo_as_a_new_item() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data/rm/Color_and_tool_v3.14.4.rm");
     let page = std::fs::read(&fixture).unwrap();
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet = paired(&base, "SERIAL-SEL", "remarkable").await;
     let token = tablet.user_token().await.unwrap();

@@ -83,7 +83,7 @@ const TEMPLATE: &str = r#"{
 
 #[tokio::test]
 async fn a_synced_template_document_draws_on_its_page() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet = paired(&base, "SERIAL-T", "remarkable").await;
     let token = tablet.user_token().await.unwrap();

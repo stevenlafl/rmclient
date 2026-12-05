@@ -123,7 +123,7 @@ fn read(lib: &Path, name: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn download_mirrors_the_cloud() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-1", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -231,7 +231,7 @@ fn uuid_without_braces(s: &str) -> bool {
 async fn sync_complete_triggers_a_sync() {
     use rmclient::engine::{self, Event};
     use rmclient::sync::service;
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-2", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -297,7 +297,7 @@ async fn next_done(srx: &mut tokio::sync::mpsc::UnboundedReceiver<rmclient::sync
 /// Local edits go up and another desktop reads them back; ResolveTree's cases each once.
 #[tokio::test]
 async fn local_edits_upload() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-2", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -630,7 +630,7 @@ async fn local_edits_upload() {
 /// schema with it.
 #[tokio::test]
 async fn lost_blobs_are_uploaded_again() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-1", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -688,7 +688,7 @@ async fn lost_blobs_are_uploaded_again() {
 async fn parent_hash_follows_the_sync_scope() {
     for (scopes, expect) in [("sync:fox", true), ("sync:tortoise", false)] {
         let cfg = rmbench::Config { scopes: scopes.into(), ..Default::default() };
-        let addr = rmbench::spawn("127.0.0.1:0", cfg).await.unwrap();
+        let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", cfg).await.unwrap();
         let base = url::Url::parse(&format!("http://{addr}")).unwrap();
         let mut tablet_api = paired(&base, "SERIAL-P", "remarkable").await;
         let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -712,7 +712,7 @@ async fn parent_hash_follows_the_sync_scope() {
     }
 
     let cfg = rmbench::Config { scopes: "sync:default".into(), ..Default::default() };
-    let addr = rmbench::spawn("127.0.0.1:0", cfg).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", cfg).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let desk = paired(&base, "desk-n", "desktop-windows").await;
     let user = desk.user.as_ref().unwrap().user_id();
@@ -727,7 +727,7 @@ async fn parent_hash_follows_the_sync_scope() {
 /// and leaves the entry as it was with Rollback.
 #[tokio::test]
 async fn a_missing_pdf_follows_deleted_immutable_action() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-3", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -781,7 +781,7 @@ async fn a_missing_pdf_follows_deleted_immutable_action() {
 /// the thumbnails drawn from the old PDF, as the app does (document-open.md section 6).
 #[tokio::test]
 async fn downloaded_pages_drop_thumbnails_and_a_new_pdf_does_not() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-T", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -858,7 +858,7 @@ async fn downloaded_pages_drop_thumbnails_and_a_new_pdf_does_not() {
 /// drawn again.
 #[tokio::test]
 async fn deleted_pages_drop_their_thumbnails() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-TD", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -916,7 +916,7 @@ async fn deleted_pages_drop_their_thumbnails() {
 /// `.remote` target): its thumbnail goes like a downloaded one's, and the open view reloads it.
 #[tokio::test]
 async fn a_conflicted_page_drops_its_thumbnail() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-TC", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -968,7 +968,7 @@ async fn a_conflicted_page_drops_its_thumbnail() {
 /// split into two parts is ignored, and a size outside the range refuses the redirect.
 #[tokio::test]
 async fn a_redirect_carries_its_content_length_range() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-G", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1017,7 +1017,7 @@ async fn a_redirect_carries_its_content_length_range() {
 /// once the marker is gone.
 #[tokio::test]
 async fn a_stale_resource_marker_rolls_the_entry_back() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-S", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1056,7 +1056,7 @@ async fn a_stale_resource_marker_rolls_the_entry_back() {
 /// until the failure file goes.
 #[tokio::test]
 async fn a_failure_file_keeps_the_entry_unlocked() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-L", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1088,7 +1088,7 @@ async fn a_failure_file_keeps_the_entry_unlocked() {
 /// downloads the change. `failure` picks the lock (`.failure`) or the stale marker; `other_edit`
 /// whether another entry's local edit makes the run upload a root.
 async fn rollback_keeps_the_servers_change(tag: &str, failure: bool, other_edit: bool) {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, &format!("SERIAL-{tag}"), "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1160,7 +1160,7 @@ async fn a_stale_entry_keeps_the_servers_change_with_no_root_upload() {
 /// one (SchemaReupload) and the run goes on, without one the run fails.
 #[tokio::test]
 async fn a_missing_entry_schema_reuploads_or_fails() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-M", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1204,7 +1204,7 @@ async fn a_missing_entry_schema_reuploads_or_fails() {
 /// the right size.
 #[tokio::test]
 async fn a_size_mismatch_forces_a_schema_upload() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-Z", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1243,7 +1243,7 @@ async fn a_size_mismatch_forces_a_schema_upload() {
 /// server's hash and, unlike the app's (UX-FIX in sync.rs), is named by the hash of that listing.
 #[tokio::test]
 async fn a_foreign_entry_hash_is_rolled_back_then_reuploaded() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-V", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1314,7 +1314,7 @@ async fn a_foreign_entry_hash_is_rolled_back_then_reuploaded() {
 /// schema goes up again; the file does not.
 #[tokio::test]
 async fn a_file_size_mismatch_is_fixed_in_the_schema() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-F", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1358,7 +1358,7 @@ async fn a_file_size_mismatch_is_fixed_in_the_schema() {
 /// has stays until that resource is removed.
 #[tokio::test]
 async fn page_folder_tombstones_follow_begin_entry() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-T", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1409,7 +1409,7 @@ async fn page_folder_tombstones_follow_begin_entry() {
 ///   and drops out of the local tree.
 #[tokio::test]
 async fn resource_removals_follow_the_page() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-R", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1495,7 +1495,7 @@ async fn resource_removals_follow_the_page() {
 /// headers, a run without messages sends nothing, and 410 stops reporting for the session.
 #[tokio::test]
 async fn sync_reports_follow_the_app() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-4", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1588,7 +1588,7 @@ async fn sync_reports_follow_the_app() {
 /// limit.
 #[tokio::test]
 async fn network_jobs_follow_the_root_reply() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-5", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1655,7 +1655,7 @@ async fn network_jobs_follow_the_root_reply() {
 #[tokio::test]
 async fn progress_counts_follow_the_app() {
     use rmclient::sync::{Counts, Progress};
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-P", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1739,7 +1739,7 @@ async fn progress_counts_follow_the_app() {
 async fn a_402_marks_the_entry_inactive() {
     for scopes in ["sync:fox", "sync:tortoise"] {
         let cfg = rmbench::Config { scopes: scopes.into(), ..Default::default() };
-        let addr = rmbench::spawn("127.0.0.1:0", cfg).await.unwrap();
+        let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", cfg).await.unwrap();
         let base = url::Url::parse(&format!("http://{addr}")).unwrap();
         let mut tablet_api = paired(&base, "SERIAL-I", "remarkable").await;
         let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1792,7 +1792,7 @@ async fn a_402_marks_the_entry_inactive() {
 async fn a_402_on_an_entry_schema_marks_it_inactive() {
     for scopes in ["sync:fox", "sync:tortoise"] {
         let cfg = rmbench::Config { scopes: scopes.into(), ..Default::default() };
-        let addr = rmbench::spawn("127.0.0.1:0", cfg).await.unwrap();
+        let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", cfg).await.unwrap();
         let base = url::Url::parse(&format!("http://{addr}")).unwrap();
         let mut tablet_api = paired(&base, "SERIAL-S", "remarkable").await;
         let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1857,7 +1857,7 @@ async fn a_402_on_an_entry_schema_marks_it_inactive() {
 #[tokio::test]
 async fn the_stored_token_waits_for_the_first_request() {
     use rmclient::sync::{Request, Status, service};
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let desk = paired(&base, "desk-start", "desktop-windows").await;
     for (initial, label) in [(None, "startup"), (Some(Request::default()), "login")] {
@@ -1895,7 +1895,7 @@ async fn the_stored_token_waits_for_the_first_request() {
 /// covered in the client's ui tests.
 #[tokio::test]
 async fn an_added_page_syncs_and_its_page_file_follows_the_store() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-ADD", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -1970,7 +1970,7 @@ async fn an_added_page_syncs_and_its_page_file_follows_the_store() {
 #[tokio::test]
 async fn text_typed_in_text_mode_syncs_as_root_text() {
     use rmclient::textedit::{CharStyle, Editor, ParagraphStyle};
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-TEXT", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -2041,7 +2041,7 @@ async fn text_typed_in_text_mode_syncs_as_root_text() {
 #[tokio::test]
 async fn text_undo_and_bold_removal_sync_as_root_text() {
     use rmclient::textedit::{CharStyle, Editor};
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-TUNDO", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -2099,7 +2099,7 @@ async fn text_undo_and_bold_removal_sync_as_root_text() {
 /// is what its TagFilter and the card's tags show (library.rs tags_for_page).
 #[tokio::test]
 async fn page_tags_from_the_overview_sync() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-PTAG", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -2146,7 +2146,7 @@ async fn page_tags_from_the_overview_sync() {
 /// `.content` lists them, and the next sync carries that to another desktop.
 #[tokio::test]
 async fn a_legacy_notebook_is_converted_on_load_and_synced() {
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-L", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -2238,7 +2238,7 @@ async fn a_legacy_notebook_is_converted_on_load_and_synced() {
 #[tokio::test]
 async fn a_version_5_page_edited_on_a_desktop_syncs_as_version_6() {
     use rmclient::lines::{BlockBody, File, Id, ItemValue};
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-V5", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -2321,7 +2321,7 @@ async fn a_version_5_page_edited_on_a_desktop_syncs_as_version_6() {
 #[tokio::test]
 async fn a_tool_line_from_the_tablet_is_stored_deleted_and_joined() {
     use rmclient::lines::{Block, BlockBody, File, Id, Item, ItemValue, Line, Point, Points, Sub, tag};
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-TOOL", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -2405,7 +2405,7 @@ async fn a_tool_line_from_the_tablet_is_stored_deleted_and_joined() {
 #[tokio::test]
 async fn a_higher_migration_replaces_the_held_page() {
     use rmclient::lines::{BlockBody, File, Id};
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-CONV", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };
@@ -2486,7 +2486,7 @@ async fn a_higher_migration_replaces_the_held_page() {
 async fn layer_edits_on_a_tablet_page_sync_to_another_desktop() {
     use rmclient::layers;
     use rmclient::lines::{BlockBody, File};
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet_api = paired(&base, "SERIAL-LAYERS", "remarkable").await;
     let mut w = Writer { c: reqwest::Client::new(), base: base.to_string().trim_end_matches('/').into(), token: tablet_api.user_token().await.unwrap(), generation: 0 };

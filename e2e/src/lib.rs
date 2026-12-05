@@ -270,3 +270,26 @@ pub async fn run_tablet(mut api: Api, script: Script) -> Result<Framebuffer> {
         }
     }
 }
+
+/// Points rmclient's config, data and cache folders at target/tmp/homes, once per test binary,
+/// unless a test set its own; without it every bench profile left a bench-<addr> folder in
+/// ~/.local/share/rmclient.
+pub fn scratch_homes() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/homes");
+        for (var, sub) in [("RMCLIENT_CONFIG_HOME", "config"), ("RMCLIENT_DATA_HOME", "data"), ("RMCLIENT_CACHE_HOME", "cache")] {
+            if std::env::var_os(var).is_none() {
+                // SAFETY: called before the bench and the client start, so no other test
+                // thread of this binary reads the environment yet.
+                unsafe { std::env::set_var(var, base.join(sub)) };
+            }
+        }
+    });
+}
+
+/// rmbench::spawn with the scratch folders in place first.
+pub async fn spawn_bench(addr: &str, cfg: rmbench::Config) -> Result<std::net::SocketAddr> {
+    scratch_homes();
+    rmbench::spawn(addr, cfg).await
+}

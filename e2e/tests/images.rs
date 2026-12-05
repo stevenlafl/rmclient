@@ -97,7 +97,7 @@ fn table(lib: &Path, rm: &str) -> Vec<([u8; 16], String)> {
 async fn a_placed_and_moved_image_syncs_intact_to_a_second_desktop() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/data/rm/Color_and_tool_v3.14.4.rm");
     let page = std::fs::read(&fixture).unwrap();
-    let addr = rmbench::spawn("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
+    let addr = rmclient_e2e::spawn_bench("127.0.0.1:0", rmbench::Config::default()).await.unwrap();
     let base = url::Url::parse(&format!("http://{addr}")).unwrap();
     let mut tablet = paired(&base, "SERIAL-IMG", "remarkable").await;
     let token = tablet.user_token().await.unwrap();

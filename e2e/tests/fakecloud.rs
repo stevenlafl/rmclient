@@ -48,6 +48,7 @@ async fn viewer_joins_a_room_made_after_it_started() {
         eprintln!("skipped: FAKECLOUD_URL not set");
         return;
     };
+    rmclient_e2e::scratch_homes();
     let _ = env_logger::builder().is_test(true).try_init();
     let base = Url::parse(&url).unwrap();
     let pid = std::process::id();
