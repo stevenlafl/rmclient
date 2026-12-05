@@ -6,8 +6,8 @@
 //!
 //! Drawn, in qtext::paint's order: text in its colour (translucent included), underlines in
 //! every style, strike-outs and overlines, backgrounds, images (alpha blended as Qt blends them),
-//! horizontal rules, list markers (checkboxes included) and table borders in every style. Not
-//! yet: right-to-left blocks, DirectWrite's oblique simulation, gradient brushes.
+//! horizontal rules, list markers (checkboxes included) and table borders in every style, left
+//! to right or right to left. Not yet: DirectWrite's oblique simulation, gradient brushes.
 //! Bold simulation is Wine's (embolden.rs). Lines qtext::paint refuses come back as an error.
 
 use anyhow::{Result, anyhow};
@@ -91,6 +91,8 @@ pub fn page_into(doc: &Document, layout: &DocumentLayout, db: &FontDb, page: i32
                         // QPaintEngineEx::drawStaticTextItem: the glyphs' outlines at their exact
                         // positions (GetGlyphRunOutline at the pixel size; Wine hints it the same
                         // way, freetype.c:443-470) as one antialiased path under the matrix.
+                        // APPROX: tiny-skia's coverage and blend, a translucent colour included,
+                        // not the raster engine's span blend into RGB16.
                         let t = Transform::from_translate(g.x as f32, (g.y - top) as f32).post_scale(k as f32, k as f32).post_translate(-ox as f32, -oy as f32);
                         pm.fill_path(&path, &paint, FillRule::Winding, t, None);
                     }

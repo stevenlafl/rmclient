@@ -1380,7 +1380,10 @@ pub fn line_runs(doc: &Document, index: usize, b: &crate::document::Block, bl: &
             && let Some(c) = background_color(f, "a text background without a solid colour", |w| Unsupported::Text(index, w))?
         {
             let (l, r) = (x0.to_real().floor(), x1.to_real().ceil());
-            let (t, bt) = (line_top.floor(), (line_top + line.height).ceil());
+            // draw_internal's `line` is the QScriptLine, whose height() is not ceiled (unlike
+            // QTextLine::height): ascent + descent + leading, leadingIncluded being set for
+            // every document line (layout_block).
+            let (t, bt) = (line_top.floor(), (line_top + line.ascent + line.descent + line.leading.max(0.0)).ceil());
             backgrounds.push(Fill { rect: (l, t, r - l, bt - t), color: c });
         }
         Ok(())
