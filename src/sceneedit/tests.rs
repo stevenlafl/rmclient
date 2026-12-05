@@ -638,7 +638,11 @@ fn anchored_groups_select_and_commit_where_they_are_drawn() {
     }
     stack.fold(mark);
     stack.undo(&mut s);
-    assert_eq!(s.rest.len(), tree_before);
+    // The group made for the copy is detached again (deleteNode: a move to 0:0).
+    assert!(s.rest.len() > tree_before);
+    if to.counter > clock {
+        assert_eq!(s.parents_now().get(&to), Some(&Id::default()));
+    }
     let back: Vec<RectF> = s.live(node).filter(|x| line_of(x).is_some()).filter_map(item_rect).collect();
     assert!(back.iter().any(|b| (b.0 - r.0).abs() < 1e-3 && (b.1 - r.1).abs() < 1e-3), "{back:?}");
     assert!(stack.redo(&mut s));

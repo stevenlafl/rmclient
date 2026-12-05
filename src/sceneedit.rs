@@ -100,7 +100,7 @@ impl Node {
     pub fn live(&self) -> bool {
         self.deleted == 0
     }
-    /// A group item (tag 0x02, version 1) with no value yet.
+    /// A group item (tag 0x04, version 1) with no value yet.
     fn group_item() -> Node {
         Node { id: Id::default(), left: Id::default(), right: Id::default(), deleted: 0, value: None, extra: Vec::new(), tag: GROUP_HEADER.0, version: GROUP_HEADER.1, min_version: GROUP_HEADER.2, image: None }
     }
@@ -1228,9 +1228,9 @@ impl PageScene {
                     for s in &now {
                         placed.extend(self.reanchor(s, &t, &mut steps));
                     }
-                    // UX-FIX(FUN_140975b10): app clears the selection (FUN_1408c46d0) while the
-                    // box stays shown, so it no longer moves anything; we keep the re-anchored
-                    // copies selected, as they are what the box shows.
+                    // UX-FIX(FUN_140975b10): app clears the node selections (FUN_1408c46d0), so
+                    // a Shift-toggle after a move no longer sees the moved items; we keep the
+                    // re-anchored copies as the selection, as a page without text does.
                     now = placed;
                 }
                 None => log::warn!("no text layout (app fonts missing): selection not re-anchored"),

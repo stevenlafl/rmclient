@@ -16,55 +16,75 @@ const BIG: f64 = 178.74015748031496;
 
 pub type Step = Box<dyn crate::undo::Edit<PageScene>>;
 
-/// The tree side of an action (SceneCreateGroupActionCrdt, the anchor setters,
-/// SetAnchorIdAction, AddAnchorAction's layout write, SceneDeleteGroupActionCrdt): the tree
-/// and header blocks before and after, the group item it added, and the children it moved in
-/// place. APPROX(FUN_14095d470, FUN_1409773b0, FUN_14095d580 undo slots): their undo bodies
-/// were not traced; undo puts the blocks back as they were and deletes the group item, redo
-/// puts them back as the action left them. The item actions keep the app's CRDT undo.
-pub struct TreeStep {
-    name: &'static str,
-    before: Vec<Block>,
-    after: Vec<Block>,
-    added: Option<SwapItems>,
-    retouched: Vec<(Id, Vec<Node>, Vec<Node>)>,
-    first: bool,
+/// The tree actions FUN_140977bf0 pushes, each already applied when pushed (the first redo
+/// does nothing). Undo and later redos run the app's bodies:
+/// - SceneCreateGroupActionCrdt: undo FUN_14095ee30 deleteNode (FUN_1408e03b0: a tick, a move
+///   to 0:0, the group item left live); redo FUN_14095d470 with the node known, changeParent
+///   (FUN_1408de730(node, layer, -1, 1)).
+/// - SceneDeleteGroupActionCrdt: redo FUN_14095d580 deleteNode; undo FUN_14095eed0
+///   changeParent(node, parent, -1, 1).
+/// - SetAnchorIdAction: symmetric (undo slot FUN_14044a0c0 runs the redo FUN_1409773b0), the
+///   ID it set swapped with the one it found each time.
+///
+/// changeParent here is layers.rs's shape: a new group item at the end of the parent (a tick),
+/// then a tick and a move (field 3 1). APPROX(FUN_1408de730 tryRestore = 1): whether the
+/// restore revives the node's old group item instead was not read.
+pub enum TreeStep {
+    CreateGroup { node: Id, layer: Id, first: bool },
+    DeleteGroup { node: Id, parent: Id, first: bool },
+    SetAnchorId { node: Id, id: Id, first: bool },
 }
 
-fn put_back(s: &mut PageScene, parent: Id, nodes: &[Node]) {
-    if let Some(seq) = s.seqs.get_mut(&parent) {
-        for n in nodes {
-            if let Some(x) = seq.iter_mut().find(|x| x.live() && x.id == n.id) {
-                *x = n.clone();
+impl TreeStep {
+    fn run(&mut self, s: &mut PageScene, undo: bool) {
+        match self {
+            TreeStep::CreateGroup { node, layer, .. } => {
+                if undo {
+                    s.delete_node(*node);
+                } else {
+                    s.change_parent(*node, *layer);
+                }
             }
+            TreeStep::DeleteGroup { node, parent, .. } => {
+                if undo {
+                    s.change_parent(*node, *parent);
+                } else {
+                    s.delete_node(*node);
+                }
+            }
+            TreeStep::SetAnchorId { node, id, .. } => match s.text_layout() {
+                Some((doc, lay)) => {
+                    let t = Text { doc: &doc, lay: &lay };
+                    *id = s.set_anchor_id(*node, *id, &t);
+                }
+                None => log::warn!("set-anchor-id: no text layout, {node} left as it is"),
+            },
+        }
+    }
+
+    fn first(&mut self) -> &mut bool {
+        match self {
+            TreeStep::CreateGroup { first, .. } | TreeStep::DeleteGroup { first, .. } | TreeStep::SetAnchorId { first, .. } => first,
         }
     }
 }
 
 impl crate::undo::Edit<PageScene> for TreeStep {
     fn redo(&mut self, s: &mut PageScene) {
-        if std::mem::take(&mut self.first) {
+        if std::mem::take(self.first()) {
             return;
         }
-        s.rest = self.after.clone();
-        if let Some(a) = &mut self.added {
-            a.apply(s);
-        }
-        for (p, _, after) in &self.retouched {
-            put_back(s, *p, after);
-        }
+        self.run(s, false);
     }
     fn undo(&mut self, s: &mut PageScene) {
-        for (p, before, _) in &self.retouched {
-            put_back(s, *p, before);
-        }
-        if let Some(a) = &mut self.added {
-            a.apply(s);
-        }
-        s.rest = self.before.clone();
+        self.run(s, true);
     }
     fn name(&self) -> &'static str {
-        self.name
+        match self {
+            TreeStep::CreateGroup { .. } => "create-group-crdt",
+            TreeStep::DeleteGroup { .. } => "delete-group-crdt",
+            TreeStep::SetAnchorId { .. } => "set-anchor-id",
+        }
     }
 }
 
@@ -209,7 +229,7 @@ impl PageScene {
     }
 
     /// Each node's parent by its latest move (layers::parents).
-    fn parents_now(&self) -> std::collections::HashMap<Id, Id> {
+    pub(super) fn parents_now(&self) -> std::collections::HashMap<Id, Id> {
         let f = lines::File { version_field: *b"6          ", blocks: self.rest.clone(), leftovers: Vec::new(), truncated_tail: Vec::new() };
         crate::layers::parents(&f)
     }
@@ -366,10 +386,11 @@ impl PageScene {
                 }
             }
             let chosen = best.1;
-            self.set_anchor_id(chosen, anchor_id, p, offsets.get(&chosen).copied().unwrap_or((0.0, 0.0)), steps);
+            let old = self.set_anchor_id(chosen, anchor_id, t);
+            steps.push(Box::new(TreeStep::SetAnchorId { node: chosen, id: old, first: true }));
             chosen
         };
-        self.add_anchor(node, steps);
+        self.add_anchor(node);
         if !ov_items.is_empty() {
             let deleted: Vec<Node> = ov_items.iter().filter_map(|n| self.delete(layer, n.id)).collect();
             steps.push(Box::new(SwapItems::new("scene-delete-items-crdt", vec![Swap { parent: layer, deleted, inserted: Vec::new() }])));
@@ -386,9 +407,8 @@ impl PageScene {
             steps.push(Box::new(SwapItems::new("scene-add-items-crdt", vec![Swap { parent: node, deleted: Vec::new(), inserted: added }])));
             let deleted: Vec<Node> = kids.iter().filter_map(|k| self.delete(*gn, k.id)).collect();
             steps.push(Box::new(SwapItems::new("scene-delete-items-crdt", vec![Swap { parent: *gn, deleted, inserted: Vec::new() }])));
-            let before = self.rest.clone();
             self.delete_node(*gn);
-            steps.push(Box::new(TreeStep { name: "scene-delete-group-action-crdt", before, after: self.rest.clone(), added: None, retouched: Vec::new(), first: true }));
+            steps.push(Box::new(TreeStep::DeleteGroup { node: *gn, parent: layer, first: true }));
         }
         for r in &mut req {
             translate(r, (-p.0, -p.1));
@@ -418,8 +438,8 @@ impl PageScene {
     /// tick), the offset P (memory), origin_x = (float)P.x stamped with the node's ID (no
     /// tick), the type 1 or 2 (FUN_1408cdd50, a tick) and the threshold 0 or 35.748
     /// (FUN_1408cddc0, a tick). Disassembly 0x140977ec4-0x14097803e.
+    /// The anchor fields are set directly, not as actions, so no undo resets them.
     fn create_anchored(&mut self, layer: Id, anchor_id: Id, p: (f64, f64), bidir: bool, steps: &mut Vec<Step>) -> Id {
-        let before = self.rest.clone();
         let id = self.tick();
         self.rest.push(Block {
             tag: lines::tag::SCENE_TREE_MOVE,
@@ -448,17 +468,8 @@ impl PageScene {
             }),
         });
         let item = Node { value: Some(Sub { v: ItemValue::Group(lines::Group { node_id: Some(id) }), extra: Vec::new() }), ..Node::group_item() };
-        let gid = self.append(layer, item);
-        let added = self.seqs[&layer].iter().find(|n| n.id == gid).cloned().expect("appended");
-        steps.push(Box::new(TreeStep {
-            name: "scene-create-group-action-crdt",
-            before,
-            after: self.rest.clone(),
-            added: Some(SwapItems { name: "group item", entries: vec![Swap { parent: layer, deleted: Vec::new(), inserted: vec![added] }], first: false }),
-            retouched: Vec::new(),
-            first: true,
-        }));
-        let before = self.rest.clone();
+        self.append(layer, item);
+        steps.push(Box::new(TreeStep::CreateGroup { node: id, layer, first: true }));
         let a = self.tick();
         let ty = self.tick();
         let th = self.tick();
@@ -467,57 +478,72 @@ impl PageScene {
         n.anchor_origin_x = Some(Lww { timestamp: Some(id), value: Some(p.0 as f32), extra: Vec::new() });
         n.anchor_type = Some(Lww { timestamp: Some(ty), value: Some(if bidir { 1 } else { 2 }), extra: Vec::new() });
         n.anchor_threshold = Some(Lww { timestamp: Some(th), value: Some(if bidir { 0.0 } else { THRESHOLD }), extra: Vec::new() });
-        steps.push(Box::new(TreeStep { name: "anchor fields", before, after: self.rest.clone(), added: None, retouched: Vec::new(), first: true }));
         id
     }
 
-    /// SetAnchorIdAction's first redo (FUN_1409773b0): the anchor ID with a tick (A), then a
-    /// second tick (B); when the node's offset differs from P (exactly), each live child is
-    /// moved by (offset - P) through slot +0x58 with change ID B (last change ID set);
-    /// origin_x = (float)P.x stamped B. RemoveAnchorAction (FUN_140974a00) touches only the
-    /// manager's list.
-    fn set_anchor_id(&mut self, node: Id, anchor_id: Id, p: (f64, f64), off: (f64, f64), steps: &mut Vec<Step>) {
-        let before = self.rest.clone();
+    /// SetAnchorIdAction's redo (FUN_1409773b0): the anchor ID with a tick (A); the index it
+    /// names (-1, the length, or its character) clamped and P its charPos; a second tick (B);
+    /// when the node's offset differs from P (exactly), each live child moved in place by
+    /// (offset - P) through slot +0x58 with change ID B (a line's last change ID); origin_x =
+    /// (float)P.x stamped B. Returns the ID the node had (action +0x28, for the next run).
+    /// RemoveAnchorAction (FUN_140974a00) touches only the manager's list.
+    fn set_anchor_id(&mut self, node: Id, anchor_id: Id, t: &Text) -> Id {
+        let off = self.offsets_in(t.doc, t.lay).get(&node).copied().unwrap_or((0.0, 0.0));
+        let old = self.rest.iter().find_map(|b| match &b.body {
+            BlockBody::TreeNode(n) if n.id == Some(node) => crate::scene::anchor_of(n).map(|a| a.id),
+            _ => None,
+        });
         let a = self.tick();
+        let p = t.pos(t.doc.index_of(anchor_id).unwrap_or(-1));
         let b = self.tick();
-        let mut retouched = Vec::new();
         let (dx, dy) = (off.0 - p.0, off.1 - p.1);
         if dx != 0.0 || dy != 0.0 {
-            let kids: Vec<Node> = self.live(node).cloned().collect();
-            let mut after = Vec::new();
-            for k in &kids {
-                let mut c = k.clone();
-                super::transform(&mut c, [1.0, 0.0, 0.0, 1.0, dx, dy]);
-                set_change_id(&mut c, b);
-                after.push(c);
+            let mut after: Vec<Node> = self.live(node).cloned().collect();
+            for c in &mut after {
+                super::transform(c, [1.0, 0.0, 0.0, 1.0, dx, dy]);
+                set_change_id(c, b);
             }
             put_back(self, node, &after);
-            retouched.push((node, kids, after));
         }
         if let Some(n) = self.tree_node_mut(node) {
             n.anchor_id = Some(Lww { timestamp: Some(a), value: Some(anchor_id), extra: Vec::new() });
             n.anchor_origin_x = Some(Lww { timestamp: Some(b), value: Some(p.0 as f32), extra: Vec::new() });
         }
-        steps.push(Box::new(TreeStep { name: "set-anchor-id", before, after: self.rest.clone(), added: None, retouched, first: true }));
+        old.unwrap_or_default()
     }
 
     /// AddAnchorAction's redo (FUN_140976cb0 -> FUN_140973170): the manager's list, and on a
     /// Reflow page (FUN_1408aa250 == 3) a Vertical anchor sets the preferred layout to Medium
     /// (FUN_1408aab00(scene, 1): a tick, the SceneInfo LWW). APPROX(0x1409731b9): the text's
     /// relayout that follows is not modelled; P was taken before it, as in the app.
-    fn add_anchor(&mut self, node: Id, steps: &mut Vec<Step>) {
+    /// Its undo (FUN_14097a550) only leaves the manager's list, and a later redo finds the
+    /// layout no longer Reflow, so it is no action here.
+    fn add_anchor(&mut self, node: Id) {
         let ty = self.tree_node_mut(node).and_then(|n| crate::scene::anchor_of(n)).map(|a| a.kind);
         if crate::text::layout_of(self.rest.iter()) != 3 || ty != Some(2) {
             return;
         }
-        let before = self.rest.clone();
         let ts = self.tick();
         for b in &mut self.rest {
             if let BlockBody::SceneInfo(si) = &mut b.body {
                 si.preferred_layout = Some(Lww { timestamp: Some(ts), value: Some(lines::Sub { v: lines::VarU(1), extra: Vec::new() }), extra: Vec::new() });
             }
         }
-        steps.push(Box::new(TreeStep { name: "add-anchor", before, after: self.rest.clone(), added: None, retouched: Vec::new(), first: true }));
+    }
+
+    /// changeParent (FUN_1408de730(node, parent, -1)) as layers.rs writes it: a new group item
+    /// at the end of `parent` (a tick), then a tick and a move with field 3 1.
+    fn change_parent(&mut self, node: Id, parent: Id) {
+        let item = Node { value: Some(Sub { v: ItemValue::Group(lines::Group { node_id: Some(node) }), extra: Vec::new() }), ..Node::group_item() };
+        self.append(parent, item);
+        let ts = self.tick();
+        self.rest.push(Block {
+            tag: lines::tag::SCENE_TREE_MOVE,
+            version: 1,
+            min_version: 1,
+            extra_header: Vec::new(),
+            body: BlockBody::TreeMove(TreeMove { tree_id: Some(ts), node_id: Some(node), is_update: Some(1), parent: Some(MoveParent { id: Some(parent), extra: Vec::new() }), extra: Vec::new() }),
+        });
     }
 
     /// deleteNode (FUN_1408e03b0): a tick, a move of the node to 0:0; its group item stays.
@@ -530,6 +556,17 @@ impl PageScene {
             extra_header: Vec::new(),
             body: BlockBody::TreeMove(TreeMove { tree_id: Some(ts), node_id: Some(node), is_update: Some(0), parent: Some(MoveParent { id: Some(Id::default()), extra: Vec::new() }), extra: Vec::new() }),
         });
+    }
+}
+
+/// The live nodes of `parent` replaced by these, by ID (an in-place change).
+fn put_back(s: &mut PageScene, parent: Id, nodes: &[Node]) {
+    if let Some(seq) = s.seqs.get_mut(&parent) {
+        for n in nodes {
+            if let Some(x) = seq.iter_mut().find(|x| x.live() && x.id == n.id) {
+                *x = n.clone();
+            }
+        }
     }
 }
 
@@ -563,4 +600,80 @@ fn node_threshold(n: &TreeNode) -> Option<f32> {
         return n.anchor_threshold_old.map(f32::from_bits);
     }
     n.anchor_threshold.as_ref().and_then(|l| l.value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page() -> PageScene {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/rm/Normal_A_stroke_2_layers_v3.3.2.rm")).unwrap();
+        PageScene::load(&bytes, &[7; 16]).unwrap()
+    }
+
+    /// FUN_140974950 pinned on the fixture's text: above the box -1, below it the length, a
+    /// point on a character's line at its left edge that character, and a point in the gap
+    /// under a line the next line's start whatever its x.
+    #[test]
+    fn points_map_to_characters_as_the_app_maps_them() {
+        let s = page();
+        let Some((doc, lay)) = s.text_layout() else { return };
+        let t = Text { doc: &doc, lay: &lay };
+        let (x, top, w, h) = t.rect();
+        assert_eq!(t.index_at((x + 10.0, top - 1.0)), -1);
+        assert_eq!(t.index_at((x + 10.0, top + h + 1.0)), t.len());
+        let len = t.len();
+        assert!(len > 2);
+        // A character's left edge, a little above its baseline: that character.
+        let (cx, cy) = doc.char_pos(&lay, 1);
+        assert_eq!(t.index_at((cx + 0.1, cy - 5.0)), 1);
+        // Far right of the box on the first line: no further than the line's end.
+        let i = t.index_at((x + w + 500.0, cy - 5.0));
+        assert!((1..len).contains(&i), "{i}");
+    }
+
+    /// The tree node a new anchored group gets has the shape of the tablet's (node 1:20 of the
+    /// fixture): the new anchor form with all four LWWs, origin_x stamped with the
+    /// node's own ID, and this build's manager threshold for a Vertical group.
+    #[test]
+    fn a_new_anchored_group_is_written_like_the_tablets() {
+        let mut s = page();
+        let Some((doc, lay)) = s.text_layout() else { return };
+        let layer = s.current_layer().unwrap();
+        let theirs = s.rest.iter().find_map(|b| match &b.body {
+            BlockBody::TreeNode(n) if n.id == Some(Id { author: 1, counter: 20 }) => Some((b.version, b.min_version, n.clone())),
+            _ => None,
+        });
+        let Some((tv, tmin, theirs)) = theirs else { panic!("node 1:20") };
+        let t = Text { doc: &doc, lay: &lay };
+        let p = t.pos(0);
+        let mut steps = Vec::new();
+        let id = s.create_anchored(layer, doc.id_at(0), p, false, &mut steps);
+        let (b, n) = s.rest.iter().find_map(|b| match &b.body {
+            BlockBody::TreeNode(n) if n.id == Some(id) => Some((b, n)),
+            _ => None,
+        }).unwrap();
+        // The fixture's 3.3.2 writer used version 1; this build writes 2 (layers.rs add_node).
+        assert_eq!((b.version, b.min_version, tv, tmin), (2, 1, 1, 1));
+        assert_eq!(n.anchor_origin_x.as_ref().and_then(|l| l.timestamp), Some(id));
+        assert_eq!(
+            (n.anchor_id.is_some(), n.anchor_type.is_some(), n.anchor_threshold.is_some(), n.anchor_origin_x.is_some(), n.anchor_old.is_some()),
+            (theirs.anchor_id.is_some(), theirs.anchor_type.is_some(), theirs.anchor_threshold.is_some(), theirs.anchor_origin_x.is_some(), theirs.anchor_old.is_some())
+        );
+        // This build's manager threshold (0x420efdfc at _global.c:1612759); the 3.3.2 tablet
+        // wrote 67.03 (anchors.md 2).
+        assert_eq!(n.anchor_threshold.as_ref().and_then(|l| l.value).map(f32::to_bits), Some(0x420efdfc));
+        assert_eq!(theirs.anchor_threshold.as_ref().and_then(|l| l.value).map(f32::to_bits), Some(0x42860e1c));
+        // Ticks: node, group item, anchor ID, type, threshold.
+        let ts = |l: &Option<Lww<u8>>| l.as_ref().and_then(|l| l.timestamp).unwrap().counter;
+        assert_eq!(ts(&n.anchor_type), id.counter + 3);
+        // The created group's undo detaches it with a tick and a move to 0:0.
+        let clock = s.clock;
+        let mut step = steps.pop().unwrap();
+        step.redo(&mut s);
+        assert_eq!(s.clock, clock, "the first redo does nothing");
+        step.undo(&mut s);
+        assert_eq!(s.clock, clock + 1);
+        assert_eq!(s.parents_now().get(&id), Some(&Id::default()));
+    }
 }
