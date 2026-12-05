@@ -9,6 +9,9 @@ use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Se
 use std::path::Path;
 use super::pal;
 
+// The context menu, link clicks, pinch, scrollbars and the loading indicator (main.md 10.1, 10.2).
+mod viewbits;
+
 const TOP_PADDING: f32 = 10.0;
 const BOTTOM_PADDING: f32 = 100.0;
 const MIN_SCALE: f64 = 0.5;
@@ -29,6 +32,8 @@ pub enum Out {
     Convert,
     /// newPageButton: actions.createNewAction.trigger() (DocumentView.qml:725-735).
     AddPage,
+    /// A context menu item: its action's triggered() (viewbits.rs).
+    Action(super::actions::A),
 }
 
 pub struct DocumentView {
@@ -70,6 +75,8 @@ pub struct DocumentView {
     viewport: Rect,
     /// The PageOverview sheet while it is visible.
     pub overview: Option<super::overview::PageOverview>,
+    /// Context menu, links, pinch, scrollbars, loading indicator (viewbits.rs).
+    pub(crate) bits: viewbits::Bits,
 }
 
 impl DocumentView {
@@ -110,6 +117,7 @@ impl DocumentView {
             bottom_bar: 0.0,
             viewport: Rect::NOTHING,
             overview: None,
+            bits: Default::default(),
         };
         // goToPage(n) rejects n < 0 or n > pageCount ("bad page"); a value past the end is
         // then not a page and setLastOpenedPage clamps on close.
@@ -264,6 +272,7 @@ impl DocumentView {
             self.centred = true;
         }
         self.input(ui, &resp, view, scale, now, &mut out);
+        self.bits_input(ui, &resp, view, scale, now, &mut out);
         let scale = vs * self.scale_factor;
         self.clamp(view, scale, r);
         self.paint(ui, view, scale);

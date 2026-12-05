@@ -1963,6 +1963,10 @@ impl App {
             return self.hwc_bar_ui(ui, now);
         }
         doc.bottom_bar = if self.hwc_bar.as_ref().is_some_and(|b| b.doc == doc.id) { hwc::BAR_H } else { 0.0 };
+        // The context menu's actions read the viewport handler's context (document/viewbits.rs).
+        let actx = self.ctx();
+        let Some(doc) = self.document.as_mut() else { return };
+        doc.bits.actions = actx;
         let outs = doc.ui(ui, now, can_edit);
         // onInvalidPassword: the document locks itself and the flag is stored.
         if std::mem::take(&mut doc.invalid_password) {
@@ -2002,6 +2006,10 @@ impl App {
                     return;
                 }
                 document::Out::NotBuilt(what) => log::info!("document view: {what} is not built yet"),
+                document::Out::Action(a) => {
+                    self.run(&ui.ctx().clone(), a);
+                    return self.hwc_bar_ui(ui, now);
+                }
                 document::Out::Overview => {
                     // openPageOverview(): hwcFullPage.cancel().
                     doc.overview = Some(overview::PageOverview::open(doc.current));
