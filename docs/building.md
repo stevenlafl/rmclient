@@ -18,7 +18,7 @@ rmclient runs but cannot draw PDFs.
 
 ## Build and run
 
-    git clone git@github.com:stevenlafl/rmclient.git
+    git clone https://github.com/stevenlafl/rmclient.git
     cd rmclient
     scripts/fetch-pdfium.sh
     cargo build --release

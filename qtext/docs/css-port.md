@@ -1,7 +1,7 @@
 # QCss port report (qtext::css)
 
-Commits in client/qtext, both signed: 304227f "qtext: port Qt's CSS engine (QCss)" and
-e9cad74 "qtext: test QCss the way the HTML parser drives it".
+Commits in qtext: 174f3d1 "qtext: port Qt's CSS engine (QCss)" and
+f7f688f "qtext: test QCss the way the HTML parser drives it".
 
 ## Deviations from the interface contract (read first)
 
