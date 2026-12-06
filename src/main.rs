@@ -2,6 +2,8 @@
 //!
 //!   rmclient [--bench URL] pair <one-time code>   pair this computer with the account
 //!   rmclient [--bench URL] sync                   one download-only sync of the library
+//!   rmclient fetch-resources                      download and unpack the app's resources
+//!                                                 (appres) now, as the first start does
 //!   rmclient [--bench URL] [FILE...]              run the app; unpaired, it shows the login.
 //!                                                 FILEs import into My files as the app's
 //!                                                 "open with" does; with the app already
@@ -24,7 +26,7 @@ use rmclient::{auth, store, ui};
 use tokio::sync::mpsc;
 
 fn usage() -> ! {
-    eprintln!("usage: rmclient [--bench URL] [pair <code> | sync | FILE...]");
+    eprintln!("usage: rmclient [--bench URL] [pair <code> | sync | fetch-resources | FILE...]");
     std::process::exit(2);
 }
 
@@ -51,8 +53,30 @@ fn main() -> Result<()> {
             rt.block_on(pair(cloud, &code))
         }
         Some("sync") => rt.block_on(sync_once(cloud)),
+        Some("fetch-resources") => rt.block_on(fetch_resources()),
         _ => run_app(rt, cloud, &args),
     }
+}
+
+/// ENHANCEMENT: the first start's resource download (appres), from a shell, with progress in
+/// the log.
+async fn fetch_resources() -> Result<()> {
+    let http = rmclient::update::http()?;
+    let root = rmclient::appres::root()?;
+    let last = std::sync::atomic::AtomicU64::new(0);
+    let progress = |s: rmclient::appres::Step| match s {
+        rmclient::appres::Step::Download { got, total } => {
+            let tenth = got * 10 / total.max(1);
+            if last.swap(tenth, std::sync::atomic::Ordering::Relaxed) != tenth || got == 0 {
+                log::info!("downloaded {got} of {total} bytes");
+            }
+        }
+        rmclient::appres::Step::Unpack => log::info!("unpacking"),
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let q = rmclient::appres::ensure(&http, &root, &rmclient::appres::fetch::Config::default(), &cancel, &progress).await?;
+    println!("app resources: {}", q.display());
+    Ok(())
 }
 
 async fn pair(cloud: Cloud, code: &str) -> Result<()> {
@@ -263,6 +287,8 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Resul
     let system = rmclient::i18n::os_system_language();
     rmclient::i18n::start(store::load_settings().language_code.as_deref(), &system, &translations);
 
+    // ENHANCEMENT: no app resources anywhere, so the first frame starts their download (appres).
+    let fetch_resources_now = rmclient::appres::fetch_enabled() && rmclient::i18n::resources().is_none();
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             // UX-FIX(qml/main.qml:31): app shows "reMarkable"; we show "rmclient" because the
@@ -291,7 +317,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Resul
             ui::use_windows_wheel(&cc.egui_ctx);
             ctx_tx.send(cc.egui_ctx.clone()).ok();
             ctx2_tx.send(cc.egui_ctx.clone()).ok();
-            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_client_id(&client_id).with_library(data.join("library")).with_sync_kick(ui_kick).with_writable(writable).with_open_with(data.clone()).with_translations(translations).with_whats_new(rmclient::i18n::resources().as_deref())))
+            Ok(Box::new(ui::App::new(cmd_tx, ui_rx, fb, logged_in).with_auth(req_tx, auth_ui_rx).with_client_id(&client_id).with_library(data.join("library")).with_sync_kick(ui_kick).with_writable(writable).with_open_with(data.clone()).with_translations(translations).with_whats_new(rmclient::i18n::resources().as_deref()).with_app_resources(fetch_resources_now)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;

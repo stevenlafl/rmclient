@@ -93,6 +93,11 @@ pub fn config_base() -> Result<PathBuf> {
     base(Base::Config)
 }
 
+/// RMCLIENT_DATA_HOME, else the OS's data folder (os_base): ~/.local/share on Linux.
+pub fn data_base() -> Result<PathBuf> {
+    base(Base::Data)
+}
+
 /// RMCLIENT_CACHE_HOME, else the OS's cache folder (os_base): ~/.cache on Linux.
 pub fn cache_base() -> Result<PathBuf> {
     base(Base::Cache)

@@ -1036,7 +1036,7 @@ impl<'a> Renderer<'a> {
     fn legacy_line(&mut self, points: &[Point], kind: Legacy, col: u32) {
         let Some(masks) = legacy_masks() else {
             static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| log::warn!("no app images (run scripts/extract.sh or set RMCLIENT_APP_RESOURCES): legacy pen strokes are not drawn"));
+            WARNED.call_once(|| log::warn!("no app images (rmclient downloads them on start; RMCLIENT_APP_RESOURCES or scripts/extract.sh in a checkout): legacy pen strokes are not drawn"));
             return;
         };
         let s = self.xf.s() as f32;

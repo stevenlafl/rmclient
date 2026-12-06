@@ -1,4 +1,5 @@
 pub mod api;
+pub mod appres;
 pub mod auth;
 pub mod docload;
 pub mod engine;

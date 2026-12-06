@@ -3,8 +3,9 @@
 //! and for drawing it (docs/traces/root-text.md).
 //!
 //! The fonts are the app's own (reMarkable Sans and Serif Small). They are not part of this
-//! repo: they are read at run time from the installer scripts/extract.sh unpacks, or from
-//! RMCLIENT_APP_RESOURCES. Without them there is no layout, and anchored ink draws unshifted.
+//! repo: they are read at run time from the app's resources (resources_dir: RMCLIENT_APP_RESOURCES,
+//! a checkout's extracted/, or what the first start unpacked from reMarkable's installer,
+//! appres). Without them there is no layout, and anchored ink draws unshifted.
 
 use crate::crdt::{self, Entry};
 use crate::lines::{self, Id};
@@ -200,20 +201,23 @@ impl PaintFont {
     }
 }
 
-/// RMCLIENT_APP_RESOURCES, else the newest extracted/<version>/qrc of this checkout.
+/// The app's resources, in order: RMCLIENT_APP_RESOURCES; the newest extracted/<version>/qrc
+/// of this checkout; the copy the first start unpacked from reMarkable's installer
+/// (appres::installed, `<data base>/rmclient/app-resources/<version>/qrc`).
 pub(crate) fn resources_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("RMCLIENT_APP_RESOURCES") {
         return Some(d.into());
     }
     let ex = Path::new(env!("CARGO_MANIFEST_DIR")).join("../extracted");
-    let mut v: Vec<PathBuf> = std::fs::read_dir(ex).ok()?.flatten().map(|e| e.path().join("qrc")).filter(|p| p.is_dir()).collect();
+    let mut v: Vec<PathBuf> = std::fs::read_dir(ex).into_iter().flatten().flatten().map(|e| e.path().join("qrc")).filter(|p| p.is_dir()).collect();
     v.sort_by_key(|p| {
         let ver = p.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         ver.split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>()
     });
-    let d = v.pop();
+    let d = v.pop().or_else(crate::appres::installed);
     if d.is_none() {
-        log::info!("no app fonts (run scripts/extract.sh or set RMCLIENT_APP_RESOURCES): typed text is not laid out");
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| log::info!("no app resources (rmclient downloads them on start; RMCLIENT_APP_RESOURCES or scripts/extract.sh in a checkout): typed text is not laid out"));
     }
     d
 }
