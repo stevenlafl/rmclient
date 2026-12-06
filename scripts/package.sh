@@ -186,7 +186,12 @@ PLIST
     ditto -c -k --keepParent "$app" "$out/$name"
     dmg="rmclient-$version-macos-$arch.dmg"
     ln -s /Applications "$stage/Applications"
-    hdiutil create -quiet -volname rmclient -srcfolder "$stage" -ov -format UDZO "$out/$dmg"
+    # hdiutil fails now and then on GitHub's macOS runners (a busy device); retry it.
+    for try in 1 2 3 4 5; do
+      hdiutil create -volname rmclient -srcfolder "$stage" -ov -format UDZO "$out/$dmg" && break
+      [[ $try -lt 5 ]] || { echo "hdiutil create failed 5 times" >&2; exit 1; }
+      echo "hdiutil create failed (try $try), retrying" >&2
+    done
     echo "wrote $out/$dmg ($(wc -c < "$out/$dmg" | tr -d ' ') bytes)"
     ;;
 esac
