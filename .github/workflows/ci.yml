@@ -1,8 +1,11 @@
 name: CI
 
-# Builds rmclient and runs the tests that need nothing outside a clone, on Linux, Windows and
-# macOS (arm64): the unit and integration tests in client/ and qtext's. The e2e package runs
-# against ../cloud/bench on Linux only. The gitignored inputs (input/, extracted/, ghidra/,
+# Builds rmclient and runs the tests that need nothing outside a clone: the unit and
+# integration tests in client/ and qtext's. Pushes and pull requests run on Linux only; a run
+# started by hand (workflow_dispatch) adds Windows and macOS (arm64), which GitHub bills at 2x
+# and 10x the minutes, and a v* tag builds all three in release.yml. Commits touching only docs,
+# markdown or the top-level scripts/ (reverse-engineering tools, not used here) run nothing.
+# The e2e package runs against ../cloud/bench on Linux only. The gitignored inputs (input/, extracted/, ghidra/,
 # windows-fonts/, tests/data/samples/) are never here; the tests that read them skip without
 # them. pdfium comes from client/scripts/fetch-pdfium.sh and, on Windows, OpenSSL from
 # client/scripts/fetch-openssl-windows.sh, as on a fresh clone.
@@ -14,7 +17,9 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['docs/**', '**/*.md', 'scripts/**']
   pull_request:
+    paths-ignore: ['docs/**', '**/*.md', 'scripts/**']
   workflow_dispatch:
 
 concurrency:
@@ -32,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","windows-latest","macos-latest"]' || '["ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -92,7 +97,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","windows-latest","macos-latest"]' || '["ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
