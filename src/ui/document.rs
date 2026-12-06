@@ -1011,31 +1011,27 @@ impl DocumentView {
     /// After a text edit: the actions go onto the scene's stack (a pushed action defers the
     /// page's store, FUN_1408b0700), and the scene is held in memory with the edit.
     /// ensureRootDocument's create is held but pushes nothing and marks nothing edited.
-    fn text_edited(&mut self, e: textmode::Edit, _now: f64, out: &mut Vec<Out>) {
+    fn text_edited(&mut self, e: textmode::Edit, now: f64, out: &mut Vec<Out>) {
+        self.text_edited_from(None, e, now, out);
+    }
+
+    /// text_edited for a user action whose first pushes went on before the edit's own
+    /// (`start`, the depth write_placeholder_first returned): the edit's pushes replayed by
+    /// textmode::replay, which folds the action into one undo step from `start`, else from the
+    /// depth before the edit (the UX-FIX there).
+    fn text_edited_from(&mut self, start: Option<usize>, e: textmode::Edit, _now: f64, out: &mut Vec<Out>) {
         if matches!(e, textmode::Edit::None) {
+            // A KeepAnchor move over placeholder lines pushes only their write-out.
+            if let (Some(m), Some(ed)) = (start, self.editor.as_mut()) {
+                ed.stack.fold(m);
+            }
             return;
         }
         let steps = std::mem::take(&mut self.text.pushed);
         self.reclaim_text();
         let Some(ed) = self.editor.as_mut() else { return };
-        for p in steps {
-            match p {
-                textmode::Push::Fold(v) => {
-                    let m = ed.stack.mark();
-                    for a in v {
-                        ed.stack.push(Box::new(crate::sceneedit::TextEdit::new(a)), &mut ed.scene);
-                    }
-                    ed.stack.fold(m);
-                }
-                textmode::Push::Merge(a) => ed.stack.push_and_merge(Box::new(crate::sceneedit::TextEdit::new(a)), &mut ed.scene),
-                textmode::Push::Upkeep(a) => {
-                    if let Some(a) = a {
-                        ed.stack.push(Box::new(crate::sceneedit::TextEdit::new(a)), &mut ed.scene);
-                    }
-                    ed.stack.fold_top(2);
-                }
-            }
-        }
+        let start = start.unwrap_or_else(|| ed.stack.mark());
+        textmode::replay(&mut ed.stack, &mut ed.scene, steps, start, |a| Box::new(crate::sceneedit::TextEdit::new(a)));
         match e {
             textmode::Edit::Pushed => {
                 self.stored();
@@ -1064,18 +1060,21 @@ impl DocumentView {
     /// the input method's text, setParagraphStyle), or moveCursor with KeepAnchor over
     /// placeholder lines (FUN_140951c10): the placeholder lines written out at the cursor and
     /// the ink anchored as the scene's anchor manager does (PageScene::before_text_edit,
-    /// write_placeholder), each push its own undo entry, then the cursor after the newlines.
-    fn write_placeholder_first(&mut self, keep_anchor: bool, out: &mut Vec<Out>) {
+    /// write_placeholder), each push its own undo entry in the app, then the cursor after the
+    /// newlines. Returns the stack's depth before them, which the caller hands to
+    /// text_edited_from so they and the edit become one undo step (textmode::replay's UX-FIX).
+    fn write_placeholder_first(&mut self, keep_anchor: bool, out: &mut Vec<Out>) -> Option<usize> {
         if !self.text_editor() {
-            return;
+            return None;
         }
         let (pos, n) = (self.text.cursor, self.text.lines());
         // Nothing to write out and a text that is not empty: FUN_14094be00 returns at once.
         if n == 0 && self.text.len() > 0 {
-            return;
+            return None;
         }
         self.reclaim_text();
-        let Some(ed) = self.editor.as_mut().filter(|e| Some(&e.page) == self.text.page.as_ref()) else { return };
+        let Some(ed) = self.editor.as_mut().filter(|e| Some(&e.page) == self.text.page.as_ref()) else { return None };
+        let start = ed.stack.mark();
         let entries = if keep_anchor { ed.scene.write_placeholder(pos) } else { ed.scene.before_text_edit(pos) };
         let pushed = !entries.is_empty();
         for e in entries {
@@ -1096,6 +1095,7 @@ impl DocumentView {
                 self.text.anchor = pos + n;
             }
         }
+        Some(start)
     }
 
     /// The SceneView's keys in text mode: SceneKeyHandler actions to keyAction; PageUp and
@@ -1129,11 +1129,9 @@ impl DocumentView {
                 egui::ImeEvent::Preedit { text, .. } => self.text.set_preedit(&text, now),
                 egui::ImeEvent::Commit(t) => {
                     // replaceText (FUN_1409537c0) -> FUN_14094d710 at a collapsed cursor.
-                    if !self.text.has_selection() && !t.is_empty() {
-                        self.write_placeholder_first(false, out);
-                    }
+                    let start = if !self.text.has_selection() && !t.is_empty() { self.write_placeholder_first(false, out) } else { None };
                     let e = self.text.commit(&t, now);
-                    self.text_edited(e, now, out);
+                    self.text_edited_from(start, e, now, out);
                     moved = true;
                 }
                 _ => {}
@@ -1161,16 +1159,18 @@ impl DocumentView {
                 }
                 _ => {}
             }
-            if self.text.edits_at_cursor(&k) {
-                self.write_placeholder_first(false, out);
+            let start = if self.text.edits_at_cursor(&k) {
+                self.write_placeholder_first(false, out)
             } else if self.text.keep_anchor_first(&k) {
-                self.write_placeholder_first(true, out);
-            }
+                self.write_placeholder_first(true, out)
+            } else {
+                None
+            };
             if matches!(k, textmode::Key::Move { op: textmode::Move::Down, keep: false }) {
                 self.refresh_content();
             }
             let e = self.text.key(k, now);
-            self.text_edited(e, now, out);
+            self.text_edited_from(start, e, now, out);
             moved = true;
         }
         if moved {
@@ -1248,11 +1248,9 @@ impl DocumentView {
         if let Some(style) = self.text.menu(ui, view, &to_view, scale)
             && self.text_editor()
         {
-            if self.text.edits_at_cursor(&textmode::Key::Style(style)) {
-                self.write_placeholder_first(false, out);
-            }
+            let start = if self.text.edits_at_cursor(&textmode::Key::Style(style)) { self.write_placeholder_first(false, out) } else { None };
             let e = self.text.paragraph_style(style, now);
-            self.text_edited(e, now, out);
+            self.text_edited_from(start, e, now, out);
         }
         if let Some(t) = self.text.next_blink(now) {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(t));
@@ -1574,6 +1572,12 @@ impl DocumentView {
 
     pub fn redo_available(&self) -> bool {
         self.editor.as_ref().is_some_and(|e| e.stack.redo_available() && self.doc.pages.get(self.current).is_some_and(|(p, _)| *p == e.page))
+    }
+
+    /// The number of undo entries on the current page's stack (Undo presses back to the start).
+    #[cfg(test)]
+    pub fn undo_depth(&self) -> usize {
+        self.editor.as_ref().filter(|e| self.doc.pages.get(self.current).is_some_and(|(p, _)| *p == e.page)).map_or(0, |e| e.stack.mark())
     }
 
     /// undoAvailableChanged: the availability when it changed since last asked.
@@ -1950,6 +1954,11 @@ impl DocumentView {
             }
         };
         self.text_editor();
+        // UX-FIX(FUN_1404428b0): the app removes a selection under the picture as an undo step
+        // of its own before the picture's; we take the depth before it, so the removal joins
+        // the picture's fold and one Undo takes the whole paste back (Steven 2026-12-06). The
+        // fold runs no action, so the bytes are the app's.
+        let before = self.editor.as_ref().filter(|e| Some(&e.page) == self.text.page.as_ref()).map(|e| e.stack.mark());
         let (pos, e) = self.text.image_insert_pos(now);
         self.text_edited(e, now, out);
         self.reclaim_text();
@@ -1959,7 +1968,7 @@ impl DocumentView {
             self.text_editor();
             return false;
         };
-        let m = ed.stack.mark();
+        let m = before.unwrap_or_else(|| ed.stack.mark()).min(ed.stack.mark());
         for a in acts {
             ed.stack.push(Box::new(crate::sceneedit::TextEdit::new(a)), &mut ed.scene);
         }
@@ -2076,7 +2085,7 @@ impl DocumentView {
     /// paste_conversion's write-out and pasteClipboardContent(KeepStyle,
     /// MergeWithPreviousAction).
     fn paste_converted(&mut self, paras: &[crate::textedit::ClipParagraph], now: f64, out: &mut Vec<Out>) -> bool {
-        self.write_placeholder_first(false, out);
+        let start = self.write_placeholder_first(false, out);
         if !self.text_editor() {
             return false;
         }
@@ -2090,7 +2099,7 @@ impl DocumentView {
         self.text.anchor = end;
         self.text.editing = true;
         self.text.pushed.push(textmode::Push::Merge(crate::textedit::Action::Group(acts)));
-        self.text_edited(textmode::Edit::Pushed, now, out);
+        self.text_edited_from(start, textmode::Edit::Pushed, now, out);
         true
     }
 
@@ -2116,9 +2125,7 @@ impl DocumentView {
             return;
         }
         let editing = self.text.editing;
-        if self.text.edits_at_cursor(&k) {
-            self.write_placeholder_first(false, out);
-        }
+        let start = if self.text.edits_at_cursor(&k) { self.write_placeholder_first(false, out) } else { None };
         let e = match k {
             textmode::Key::Style(s) => self.text.paragraph_style(s, now),
             textmode::Key::Char(c) => self.text.char_style(c, now),
@@ -2128,10 +2135,11 @@ impl DocumentView {
             k @ (textmode::Key::SelectAll | textmode::Key::Tab { back: false }) => self.text.key(k, now),
             k => {
                 log::warn!("{k:?} is no action's trigger");
+                self.text_edited_from(start, textmode::Edit::None, now, out);
                 return;
             }
         };
-        self.text_edited(e, now, out);
+        self.text_edited_from(start, e, now, out);
         self.text.editing = editing;
         self.follow_pending = true;
     }
@@ -2185,12 +2193,10 @@ impl DocumentView {
             return false;
         }
         // pasteText (FUN_140952250) -> FUN_14094d710 at a collapsed cursor.
-        if !self.text.has_selection() {
-            self.write_placeholder_first(false, out);
-        }
+        let start = if self.text.has_selection() { None } else { self.write_placeholder_first(false, out) };
         let e = self.text.paste(c, keep, now);
         let pushed = matches!(e, textmode::Edit::Pushed);
-        self.text_edited(e, now, out);
+        self.text_edited_from(start, e, now, out);
         pushed
     }
 

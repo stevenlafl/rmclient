@@ -31,6 +31,48 @@ pub enum Push {
     /// The checkbox manager's pending batch at the stack's changed() (FUN_140982f50): pushed
     /// when its init kept something, then FUN_1408f3920(stack, 2) folds the top two entries.
     Upkeep(Option<Action>),
+    /// The end of one undo step within a key's pushes: the auto-format after a typed space
+    /// (FUN_14094d080) stays an undo step of its own, as in the app, so Undo first gives the
+    /// typed "- " back.
+    Break,
+}
+
+/// The view's replay of one user action's pushes onto the scene's stack (ui/document.rs
+/// text_edited_from), each as the app pushes it, `wrap` making the stack's action.
+///
+/// UX-FIX(FUN_140986040, FUN_14094be00): the app leaves one key's actions as several undo
+/// entries when the checkbox manager pushes its immediate batch under the edit (FUN_140986040,
+/// text-mode.md B.4.6: Enter at the end of a checkbox item, a remove or style change that
+/// changes the records) or when the placeholder lines were written out and the ink anchored
+/// first (FUN_14094be00, each push its own entry); we fold everything pushed since `start`
+/// (the depth before the action's first push) into one entry, up to each Push::Break, because
+/// one key press should take one Undo (Steven 2026-12-06). The fold runs no action, so the
+/// page bytes after the edit, the Undo and the Redo are the app's for the same presses.
+pub fn replay<T: 'static>(s: &mut crate::undo::Stack<T>, t: &mut T, steps: Vec<Push>, start: usize, wrap: impl Fn(Action) -> Box<dyn crate::undo::Edit<T>>) {
+    let mut m = start;
+    for p in steps {
+        match p {
+            Push::Fold(v) => {
+                let k = s.mark();
+                for a in v {
+                    s.push(wrap(a), t);
+                }
+                s.fold(k);
+            }
+            Push::Merge(a) => s.push_and_merge(wrap(a), t),
+            Push::Upkeep(a) => {
+                if let Some(a) = a {
+                    s.push(wrap(a), t);
+                }
+                s.fold_top(2);
+            }
+            Push::Break => {
+                s.fold(m);
+                m = s.mark();
+            }
+        }
+    }
+    s.fold(m);
 }
 
 /// One editor call's pushes in the app's order (docs/traces/text-mode.md B.4.6): the checkbox
@@ -343,9 +385,13 @@ impl TextMode {
         if s != " " {
             return first;
         }
+        let at = self.pushed.len();
         match self.auto_format(now) {
             Edit::None => first,
-            e => e,
+            e => {
+                self.pushed.insert(at, Push::Break);
+                e
+            }
         }
     }
 
@@ -686,7 +732,7 @@ impl TextMode {
                     match p {
                         Push::Fold(v) => acts.extend(v),
                         Push::Merge(a) | Push::Upkeep(Some(a)) => acts.push(a),
-                        Push::Upkeep(None) => {}
+                        Push::Upkeep(None) | Push::Break => {}
                     }
                 }
             }
@@ -695,9 +741,13 @@ impl TextMode {
             }
         }
         let first = self.apply(vec![Push::Fold(acts)], now);
+        let at = self.pushed.len();
         match self.auto_format(now) {
             Edit::None => first,
-            e => e,
+            e => {
+                self.pushed.insert(at, Push::Break);
+                e
+            }
         }
     }
 
@@ -1572,8 +1622,9 @@ mod tests {
         t.set_preedit("ni", 0.0);
         assert!(matches!(t.commit("\u{4f60}\n- ", 0.0), Edit::Pushed));
         assert_eq!((text(&t), style(&t), t.preedit.as_deref()), ("T\u{4f60}\n".to_string(), ParagraphStyle::BULLET, None));
-        // The commit's step, then the auto-format's.
-        assert_eq!(t.pushed.len(), n + 2);
+        // The commit's step, then the auto-format's, a Push::Break between them.
+        assert_eq!(t.pushed.len(), n + 3);
+        assert!(matches!(t.pushed[n + 1], Push::Break));
     }
 
     /// A text action on a stack of the editor alone, as sceneedit::TextEdit is on the scene's.
@@ -1600,8 +1651,8 @@ mod tests {
         }
     }
 
-    /// The view's replay of the pushes (ui/document.rs text_edited).
-    fn replay(s: &mut crate::undo::Stack<Editor>, ed: &mut Editor, steps: Vec<Push>) {
+    /// The app's undo entries for the pushes: each as pushed, nothing folded across them.
+    fn app_replay(s: &mut crate::undo::Stack<Editor>, ed: &mut Editor, steps: Vec<Push>) {
         for p in steps {
             match p {
                 Push::Fold(v) => {
@@ -1618,8 +1669,15 @@ mod tests {
                     }
                     s.fold_top(2);
                 }
+                Push::Break => {}
             }
         }
+    }
+
+    /// rmclient's: the view's replay (super::replay, as ui/document.rs text_edited_from runs it).
+    fn replay(s: &mut crate::undo::Stack<Editor>, ed: &mut Editor, steps: Vec<Push>) {
+        let start = s.mark();
+        super::replay(s, ed, steps, start, |a| Box::new(Step(a, true)));
     }
 
     fn cbs(indent: u32, state: u32) -> ParagraphStyle {
@@ -1656,11 +1714,12 @@ mod tests {
         // P's state 2 writes the unchecked code 6 with fields 2 and 3.
         let f = ed.formats.iter().find(|e| e.timestamp.is_some_and(|ts| ts.counter == c + 3)).and_then(|e| e.format.clone()).unwrap();
         assert_eq!((f.style, f.field2, f.field3), (Some(6), Some(3), Some(0x210)));
-        // On a stack: the newline alone, then the batch and the new item's style together.
+        // On the app's stack: the newline alone, then the batch and the new item's style
+        // together.
         let mut s = crate::undo::Stack::new();
         let steps = std::mem::take(&mut t.pushed);
         let mut ed = t.ed.take().unwrap();
-        replay(&mut s, &mut ed, steps);
+        app_replay(&mut s, &mut ed, steps);
         s.undo(&mut ed);
         assert_eq!(String::from_utf16_lossy(&ed.units()), "T\nP\na\n");
         assert_eq!(ed.paragraphs(), [(0, ParagraphStyle::TITLE), (2, cbs(0, 1)), (4, cbs(1, 3)), (6, ParagraphStyle::PLAIN)]);
@@ -1671,6 +1730,64 @@ mod tests {
         s.redo(&mut ed);
         assert_eq!(ed.paragraphs().iter().map(|p| p.1).collect::<Vec<_>>(), [ParagraphStyle::TITLE, cbs(0, 2), cbs(1, 3), cbs(1, 0)]);
         assert_eq!(ed.checkboxes.recs.iter().map(|r| (r.index, r.parent)).collect::<Vec<_>>(), [(2, -1), (4, 2), (6, 2)]);
+    }
+
+    /// The same Enter on rmclient's stack (the UX-FIX in super::replay): one undo step, and the
+    /// page written after the Enter, after the one Undo and after the one Redo is the page the
+    /// app's two Undos and two Redos write.
+    #[test]
+    fn enter_under_a_checked_parent_is_one_undo_step_with_the_apps_bytes() {
+        let setup = || {
+            let mut t = on();
+            typed(&mut t, "T\n[] P\n");
+            t.key(Key::Tab { back: false }, 0.0);
+            typed(&mut t, "a");
+            t.toggle_checkbox(2);
+            t.pushed.clear();
+            t.key(Key::Return, 0.0);
+            let steps = std::mem::take(&mut t.pushed);
+            (t.ed.take().unwrap(), steps)
+        };
+        let run = |ours: bool| {
+            let (mut ed, steps) = setup();
+            let mut s = crate::undo::Stack::new();
+            if ours {
+                replay(&mut s, &mut ed, steps);
+            } else {
+                app_replay(&mut s, &mut ed, steps);
+            }
+            let done = ed.write_page().unwrap();
+            let mut presses = 0;
+            while s.undo(&mut ed) {
+                presses += 1;
+            }
+            let undone = ed.write_page().unwrap();
+            assert_eq!(String::from_utf16_lossy(&ed.units()), "T\nP\na");
+            while s.redo(&mut ed) {}
+            (presses, done, undone, ed.write_page().unwrap())
+        };
+        let (ours, app) = (run(true), run(false));
+        assert_eq!((ours.0, app.0), (1, 2));
+        assert!(ours.1 == app.1 && ours.2 == app.2 && ours.3 == app.3, "the same bytes");
+    }
+
+    /// Typing "- " on a new line: the space and the auto-format stay two undo steps on
+    /// rmclient's stack too (Push::Break), so Undo first gives "- " back, as in the app.
+    #[test]
+    fn the_auto_format_stays_its_own_undo_step() {
+        let mut t = on();
+        typed(&mut t, "T\n-");
+        t.pushed.clear();
+        t.key(Key::Text(" ".into()), 0.0);
+        assert_eq!(text(&t), "T\n");
+        let mut s = crate::undo::Stack::new();
+        let steps = std::mem::take(&mut t.pushed);
+        let mut ed = t.ed.take().unwrap();
+        replay(&mut s, &mut ed, steps);
+        s.undo(&mut ed);
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "T\n- ");
+        s.undo(&mut ed);
+        assert_eq!(String::from_utf16_lossy(&ed.units()), "T\n-");
     }
 
     /// Tab moves an unchecked item under a checked one: the parent's new state goes through
