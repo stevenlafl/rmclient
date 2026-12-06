@@ -1,3 +1,5 @@
+// Copyright (C) 2016-2021 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // QFont resolution for a char format (QTextFormatPrivate::recalcFont and resolveFont,
 // qtextformat.cpp:288-400) and font matching over the application fonts the app registers, down
 // to a font engine (QFontDatabasePrivate::findFont, QWindowsDirectWriteFontDatabase::fontEngine).

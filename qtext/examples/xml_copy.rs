@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-only
 // The oracle's xml mode (../scripts/qtext-oracle/qtext-oracle.cpp xmlMode) on qtext::xml: each
 // stdin line is a document in hex; each stdout line is the same JSON the oracle prints, with
 // "unsupported": true added where the document declares an encoding this port does not know.

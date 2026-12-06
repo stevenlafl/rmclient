@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-only
 //! Shared by the comparison examples: reading the oracle's JSON dump and diffing a layout
 //! against the oracle's.
 // Each example includes this file and uses part of it.

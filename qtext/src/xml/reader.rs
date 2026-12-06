@@ -1,3 +1,5 @@
+// Copyright (C) 2016-2020 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of QXmlStreamReader from Qt 6.10.3 qtbase/src/corelib/serialization: qxmlstream.cpp (the
 // reader), qxmlstream_p.h (QXmlStreamReaderPrivate) and qxmlstreamparser_p.h (parse(), which
 // qlalr generates from qxmlstream.g; its tables are in tables.rs). The reader reads from a

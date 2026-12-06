@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-only
 //! The app's fonts register under the names and metrics the oracle reports (appFontFamily and
 //! appFontMetrics in its layout dump). Skips without the extracted qrc, whose fonts are
 //! reMarkable's and never committed.

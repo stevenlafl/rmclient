@@ -1,3 +1,5 @@
+// Copyright (C) 2016-2021 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 qtbase/src/gui/text/qtextlayout.cpp: QTextLine::setLineWidth,
 // setNumColumns and layout_helper (with LineBreakHelper and addNextCluster), and
 // QScriptLine from qtextengine_p.h / qtextengine.cpp. SPDX-License-Identifier: LGPL-3.0-only

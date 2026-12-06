@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 QCss::Declaration's value accessors (qcssparser.cpp:1502-1918) and the color,
 // brush, border style and alignment parsing they share with ValueExtractor: parseAlignment
 // (:724-745), parseColorValue (:747-838), colorFromData (:840-848), parseBrushValue (:850-961),

@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 qtbase/src/corelib/serialization/qxmlutils.cpp (the parts the stream reader
 // calls) and qxmlstream.cpp's fastDetermineNameChar (:1559-1608). Characters are UTF-16 code
 // units, as QChar is. SPDX-License-Identifier: LGPL-3.0-only

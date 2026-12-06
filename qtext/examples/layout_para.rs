@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-only
 //! Lays out one paragraph (UTF-8 on stdin, whitespace already collapsed) in one font and prints
 //! each line as JSON (textStart, textLength with trailing spaces, naturalTextWidth), like the Qt
 //! oracle's layout mode (scripts/qtext-oracle), for comparing the two.

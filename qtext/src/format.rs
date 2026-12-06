@@ -1,3 +1,5 @@
+// Copyright (C) 2021 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // QTextFormat's property map and the getters layout reads (qtbase/src/gui/text/qtextformat.h and
 // qtextformat.cpp, Qt 6.10.3). SPDX-License-Identifier: LGPL-3.0-only
 

@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 QCss::ValueExtractor (qcssparser_p.h:852-888): the constructor, lengthValue
 // and lengthValueFromData (qcssparser.cpp:434-467), textLength (:469-476), lengthValue(decl)
 // and lengthValues (:478-523), extractBox (:568-593), sizeValue(s) (:605-631), extractBorder

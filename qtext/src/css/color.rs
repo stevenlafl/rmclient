@@ -1,3 +1,5 @@
+// Copyright (C) 2020-2022 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // The parts of Qt 6.10.3 QColor and QBrush that QCss reaches: the data layout and operator==
 // (qtbase/src/gui/painting/qcolor.h, qcolor.cpp:2881-2899), fromRgb/fromRgba/fromRgba64
 // (qcolor.cpp:2393-2476), fromHsv and fromHsl (:2493-2575), fromString with get_hex_rgb and

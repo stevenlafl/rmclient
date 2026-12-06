@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-only
 //! Itemizes each line of hex UTF-16 code units on stdin as the Qt oracle's bidi mode does
 //! (scripts/qtext-oracle/oracle_bidi.h: a QTextEngine with no block, so no format runs and no
 //! object handlers) and prints one JSON object per line: hasBidi, the items as [position, bidi

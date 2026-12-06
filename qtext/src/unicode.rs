@@ -1,3 +1,5 @@
+// Copyright (C) 2020-2022 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 qtbase/src/corelib/text/qunicodetables_p.h and the lookup in
 // qunicodetables.cpp. SPDX-License-Identifier: LGPL-3.0-only (Qt's code); the tables in data/
 // are Qt's generated UCD 17.0 data, Unicode-3.0.

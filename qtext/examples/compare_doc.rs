@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-only
 //! Lays out the document the Qt oracle built (its layout dump: frame, block and char formats,
 //! text) with qtext, and diffs every block position and line against the oracle's own layout.
 //! This checks layout separately from the HTML importer.

@@ -1,3 +1,7 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
+// SPDX-License-Identifier: GPL-3.0-only
+// (follows Qt's tst_qtextboundaryfinder, LicenseRef-Qt-Commercial OR GPL-3.0-only; test-only).
 // Unicode 17 conformance files, run the way Qt's tst_qtextboundaryfinder runs them
 // (generateDataFromFile, lineBoundariesDefault, graphemeBoundariesDefault). Qt 6.10.3 passes
 // every case, so the port must too. Like Qt's test, these use the default algorithm only

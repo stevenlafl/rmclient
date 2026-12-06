@@ -1,3 +1,5 @@
+// Copyright (C) 2020 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 qtbase/src/corelib/text/qunicodetools.cpp, namespace Tailored: the
 // per-script attribute passes initCharAttributes runs after the default algorithm
 // (indicAttributes, thaiAttributes, tibetanAttributes, myanmarAttributes, khmerAttributes,

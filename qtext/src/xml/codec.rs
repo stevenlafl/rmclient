@@ -1,3 +1,6 @@
+// Copyright (C) 2020-2022 The Qt Company Ltd.
+// Copyright (C) 2020 Intel Corporation.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of the parts of Qt 6.10.3 qtbase/src/corelib/text/qstringconverter.cpp,
 // qstringconverter_p.h and qstringconverter_base.h that QXmlStreamReader and QXmlStreamWriter
 // reach: the stateful UTF-8, UTF-16, UTF-32 and Latin-1 decoders with their BOM handling, the

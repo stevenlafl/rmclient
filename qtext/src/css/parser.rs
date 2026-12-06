@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 QCss::Parser: qcssparser_p.h:758-850 (the inline test/next helpers) and
 // qcssparser.cpp:2397-3147 (init, parse and every parse* function, until, lexemUntil,
 // testTokenAndEndsWith). SPDX-License-Identifier: LGPL-3.0-only

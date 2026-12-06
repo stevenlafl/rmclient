@@ -1,3 +1,7 @@
+// Copyright (C) 2021 The Qt Company Ltd.
+// Copyright (C) 2022 Intel Corporation.
+// Copyright (C) 2019 Mail.ru Group.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 qtbase/src/gui/text/qtextengine.cpp: QBidiAlgorithm (:202-1137, UAX #9
 // revision 37 as Qt implements it) and QTextEngine::bidiReorder (:1141-1190), with
 // QtPrivate::isRightToLeft (corelib/text/qstring.cpp:9688-9734) for FSI.

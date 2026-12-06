@@ -7,7 +7,16 @@ phases are in ../../docs/epub-port.md.
 License: LGPL-3.0-only (LICENSES/LGPL-3.0-only.txt, which builds on GPL-3.0-only.txt). It is a
 line-by-line port of Qt code under that license, kept as its own crate so the license boundary
 stays clear. The Unicode data and conformance files are Unicode-3.0. tests/css.rs and
-tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
+tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser, and so is
+tests/unicode_conformance.rs, which follows tst_qtextboundaryfinder; both Qt tests are
+GPL-3.0-only, and neither file is in a binary.
+
+Every file ported from Qt carries the copyright lines of the Qt files it ports ("Copyright (C)
+<years> The Qt Company Ltd." and any co-holders those files name) and "Modified: ported to Rust"
+(LGPL-3.0 section 4, GPL-3.0 section 5). The generated files get theirs from their scripts.
+src/app.rs is not a Qt port: it follows the app's own setHtml pipeline. It and the tests and
+examples that port nothing carry only the SPDX line. data/ is generated from Qt's tables
+(qunicodetables.cpp), which Qt generates from the Unicode data.
 
 ## Contents
 - src/unicode.rs: Qt's character property lookup and QChar's simple case conversion
@@ -145,7 +154,8 @@ tests/data/css_scanner are GPL-3.0-only, ported from Qt's tst_qcssparser.
   what was left out).
 
 ## Regenerating the data
-data/, src/script_tags.rs, src/css/generated.rs and src/html_tables.rs come from Qt's sources:
+data/, src/script_tags.rs, src/css/generated.rs, src/html_tables.rs and src/xml/tables.rs come
+from Qt's sources:
 
     python3 -I scripts/gen_unicode.py /media/Data3/Packages/qt-6.10.3/qtbase/src/corelib/text/qunicodetables.cpp
     python3 -I scripts/gen_scripts.py /media/Data3/Packages/qt-6.10.3/qtbase

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-only
 //! Prints, for each line of hex UTF-16 code units on stdin, the QCharAttributes bytes and the
 //! script runs, one JSON object per line, in the same layout as the Qt oracle's breaks mode
 //! (scripts/qtext-oracle), so the two can be diffed.
