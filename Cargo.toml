@@ -3,6 +3,7 @@ name = "rmclient"
 version = "0.1.0"
 edition = "2024"
 description = "Linux client for reMarkable Screen Share, written from the protocol docs in ../docs"
+license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
