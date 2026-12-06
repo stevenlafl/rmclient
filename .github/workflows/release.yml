@@ -2,20 +2,20 @@ name: Build & Release (Tagged Version)
 
 # A v* tag builds rmclient for Linux, Windows and macOS, each on x64 and arm64, and creates
 # one draft GitHub release with their packages and the Sparkle appcast the built-in updater reads
-# (client/src/update.rs). I check the draft and publish it by hand; until then the
+# (src/update.rs). I check the draft and publish it by hand; until then the
 # updater does not see it, since releases/latest/download/ serves only published releases. Unsigned: no code signing or notarization.
 #
-# - build: one job per platform and architecture runs client/scripts/build-release.sh and
+# - build: one job per platform and architecture runs scripts/build-release.sh and
 #   uploads the binaries with their THIRD-PARTY-LICENSES (and on Windows OpenSSL's DLLs and
 #   licence, on macOS the licence of the OpenSSL linked in).
-# - package: client/scripts/package.sh packs each build with pdfium and the notices, starts
+# - package: scripts/package.sh packs each build with pdfium and the notices, starts
 #   it from the packed layout, and uploads the packages: the archive the updater installs,
 #   plus a per-user installer on Windows and a drag-to-Applications DMG on macOS.
-# - release: client/scripts/release-notes.sh writes the notes and client/scripts/appcast.sh one
+# - release: scripts/release-notes.sh writes the notes and scripts/appcast.sh one
 #   appcast item per package; on a tag the draft release is created.
 # Run by hand (workflow_dispatch) it does everything but publish: the packages and appcast are
 # left as the run's `release` artifact, for the version in Cargo.toml. The scripts run the same
-# way locally (client/scripts/release.sh).
+# way locally (scripts/release.sh).
 
 on:
   push:
@@ -63,34 +63,34 @@ jobs:
       id: openssl
       uses: actions/cache/restore@v6
       with:
-        path: client/vendor/openssl
-        key: openssl-${{ matrix.arch }}-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
+        path: vendor/openssl
+        key: openssl-${{ matrix.arch }}-${{ hashFiles('scripts/fetch-openssl-windows.sh') }}
 
     - name: Fetch OpenSSL (Windows)
       if: runner.os == 'Windows'
-      run: client/scripts/fetch-openssl-windows.sh
+      run: scripts/fetch-openssl-windows.sh
 
     - name: Save OpenSSL (Windows)
       if: runner.os == 'Windows' && steps.openssl.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:
-        path: client/vendor/openssl
-        key: openssl-${{ matrix.arch }}-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
+        path: vendor/openssl
+        key: openssl-${{ matrix.arch }}-${{ hashFiles('scripts/fetch-openssl-windows.sh') }}
 
     - name: Build
-      run: client/scripts/build-release.sh "${{ github.repository }}"
+      run: scripts/build-release.sh "${{ github.repository }}"
 
     - name: Collect binaries
       run: |
         mkdir -p bin
         if [[ $RUNNER_OS == Windows ]]; then
-          ssl=client/vendor/openssl/${{ matrix.arch }}-windows
-          cp client/target/release/rmclient.exe client/target/release/rm_recover.exe client/target/release/THIRD-PARTY-LICENSES bin/
+          ssl=vendor/openssl/${{ matrix.arch }}-windows
+          cp target/release/rmclient.exe target/release/rm_recover.exe target/release/THIRD-PARTY-LICENSES bin/
           cp "$ssl/bin/libssl-3-${{ matrix.arch }}.dll" "$ssl/bin/libcrypto-3-${{ matrix.arch }}.dll" bin/
           cp "$ssl/share/openssl/copyright" bin/OPENSSL-LICENSE
         else
-          cp client/target/release/rmclient client/target/release/rm_recover client/target/release/THIRD-PARTY-LICENSES bin/
-          [[ $RUNNER_OS != macOS ]] || cp client/target/release/OPENSSL-LICENSE bin/
+          cp target/release/rmclient target/release/rm_recover target/release/THIRD-PARTY-LICENSES bin/
+          [[ $RUNNER_OS != macOS ]] || cp target/release/OPENSSL-LICENSE bin/
         fi
 
     - uses: actions/upload-artifact@v7
@@ -131,8 +131,8 @@ jobs:
     - name: Package
       run: |
         [[ $RUNNER_OS == Windows ]] || chmod 755 bin/rmclient bin/rm_recover
-        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
-        RMCLIENT_PREBUILT=$PWD/bin client/scripts/package.sh "$version" "${{ github.repository }}" dist
+        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+        RMCLIENT_PREBUILT=$PWD/bin scripts/package.sh "$version" "${{ github.repository }}" dist
     - uses: actions/upload-artifact@v7
       with:
         name: package-${{ matrix.platform }}-${{ matrix.arch }}
@@ -153,7 +153,7 @@ jobs:
     - name: Version
       id: version
       run: |
-        cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -1)
+        cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
         if [[ $GITHUB_REF == refs/tags/v* ]]; then
           v=${GITHUB_REF_NAME#v}
           [[ $v == "$cargo" ]] || { echo "tag v$v does not match Cargo.toml version $cargo" >&2; exit 1; }
@@ -163,9 +163,9 @@ jobs:
         echo "VERSION=$v" >> "$GITHUB_OUTPUT"
 
     # CHANGELOG.md's section for the version, else the commits since the last tag (capped),
-    # else a one-line first-release note (client/scripts/release-notes.sh).
+    # else a one-line first-release note (scripts/release-notes.sh).
     - name: Generate release notes
-      run: client/scripts/release-notes.sh "${{ steps.version.outputs.VERSION }}" RELEASE_NOTES.md
+      run: scripts/release-notes.sh "${{ steps.version.outputs.VERSION }}" RELEASE_NOTES.md
 
     - uses: actions/download-artifact@v8
       with:
@@ -174,7 +174,7 @@ jobs:
         merge-multiple: true
 
     - name: Appcast
-      run: client/scripts/appcast.sh "${{ steps.version.outputs.VERSION }}" "${{ github.repository }}" RELEASE_NOTES.md dist
+      run: scripts/appcast.sh "${{ steps.version.outputs.VERSION }}" "${{ github.repository }}" RELEASE_NOTES.md dist
 
     - name: Keep the release files (run by hand)
       if: github.event_name == 'workflow_dispatch'

@@ -94,7 +94,7 @@ trap 'rm -rf -- "${stage:?}"' EXIT
 # workflow's build job wrote them there.
 notices() {
   local dir=$1
-  cp "$here/../LICENSE" "$dir/LICENSE"
+  cp "$here/LICENSE" "$dir/LICENSE"
   cp "$pdfium/LICENSE" "$dir/PDFIUM-LICENSE"
   cp "$here/src/recover/uuu/NOTICE" "$dir/NOTICE"
   if [[ -f $bin/THIRD-PARTY-LICENSES && ( $os != macos || -f $bin/OPENSSL-LICENSE ) ]]; then

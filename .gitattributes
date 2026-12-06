@@ -1,0 +1,3 @@
+# Every file is checked out byte for byte as committed, on Windows too (no CRLF conversion):
+# test fixtures are compared byte for byte, and the scripts run in Git Bash.
+* -text

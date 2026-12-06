@@ -12,11 +12,11 @@
 # 3. With no previous tag (the first release), one line saying it is the first release. The
 #    whole history (about 500 commits) would otherwise go into the release and, repeated in
 #    every appcast item, make the appcast hundreds of KB.
-# The release workflow (../../.github/workflows/release.yml) runs it on the tag.
+# The release workflow (../.github/workflows/release.yml) runs it on the tag.
 set -euo pipefail
 [[ $# -eq 2 ]] || { sed -n '2,15p' "$0" >&2; exit 2; }
 version=$1 out=$2
-root=$(cd "$(dirname "$0")/../.." && pwd)
+root=$(cd "$(dirname "$0")/.." && pwd)
 max=40
 
 if [[ -f $root/CHANGELOG.md ]] && grep -qxF "## $version" "$root/CHANGELOG.md"; then
