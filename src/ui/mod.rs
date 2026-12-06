@@ -3711,10 +3711,14 @@ impl App {
                     None => false,
                 }
             }
+            // UX-FIX(qml/client/settings/AboutSettingsDialog.qml:18): app shows "reMarkable for
+            // <os>"; we show "rmclient for <os>" and the not-affiliated line because the project
+            // is not reMarkable's product (trademark, docs/publishing.md 1).
             Dialog::About => sheets::placeholder(
                 ui,
                 "About",
                 &format!("{}\n{}\n\n{}", sheets::about_row(), sheets::version_text(), sheets::NOT_AFFILIATED),
+                260.0,
             ),
             Dialog::WhatsNew => {
                 let mut url = None;
@@ -3762,7 +3766,7 @@ impl App {
                     None => false,
                 }
             }
-            Dialog::Naming(title) => sheets::placeholder(ui, title, "Not built yet."),
+            Dialog::Naming(title) => sheets::placeholder(ui, title, "Not built yet.", 200.0),
             // onAccepted: if modified, setEntryTags(id, selectedTags, partiallySelectedTags)
             // for each selected entry, then clear the selection.
             Dialog::Tags => {

@@ -36,8 +36,10 @@ import hashlib, json, os, re, subprocess, sys
 
 repo, out, target, here = sys.argv[1:]
 def cargo(*args):
-    return subprocess.run(["cargo", *args, "--locked", "--offline"], cwd=here, check=True, capture_output=True, text=True).stdout
-version = re.search(r'^version = "(.*)"$', open(f"{here}/Cargo.toml").read(), re.M).group(1)
+    # UTF-8 everywhere: Windows' Python would decode with the ANSI code page (-I ignores
+    # PYTHONUTF8), and metadata holds non-ASCII names.
+    return subprocess.run(["cargo", *args, "--locked", "--offline"], cwd=here, check=True, capture_output=True, encoding="utf-8").stdout
+version = re.search(r'^version = "(.*)"$', open(f"{here}/Cargo.toml", encoding="utf-8").read(), re.M).group(1)
 meta = json.loads(cargo("metadata", "--format-version", "1", "--filter-platform", target))
 pkgs = {(p["name"], p["version"]): p for p in meta["packages"]}
 
@@ -57,18 +59,40 @@ if "apple-darwin" in target:
 NAMES = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense)([-._].*)?$", re.I)
 SKIP = {"tests", "test", "testdata", "examples", "benches", "fuzz", "contrib", "doc", "docs", ".git", "target"}
 
-def licence_files(d):
-    found = []
-    for root, dirs, files in os.walk(d):
-        dirs[:] = sorted(x for x in dirs if x.lower() not in SKIP)
-        for f in sorted(files):
-            fonts = os.path.basename(root).lower() == "fonts" and f.endswith(".txt")
-            if fonts or NAMES.match(f) and not f.endswith((".rs", ".c", ".h", ".py", ".sh", ".in", ".cmake")):
-                found.append(os.path.join(root, f))
-    return found
+C_SOURCES = (".c", ".cc", ".cpp")
 
 def read(p):
     return open(p, encoding="utf-8", errors="replace").read().strip("\n")
+
+def header_comment(p):
+    # The comments before the first code (PCRE2 puts a banner comment before its licence one).
+    m = re.match(r"\s*((?:/\*.*?\*/\s*)+)", read(p), re.S)
+    return m.group(1).strip() if m and "Copyright" in m.group(1) else None
+
+def licence_files(d):
+    """(path, text) of each licence file, plus, for a folder of bundled C code with no licence
+    file in it or a parent below the crate root (pcre2-sys's PCRE2, whose upstream copy lacks
+    its LICENCE), the copyright header of its first C file that has one."""
+    found, cdirs = [], []
+    for root, dirs, files in os.walk(d):
+        dirs[:] = sorted(x for x in dirs if x.lower() not in SKIP)
+        if root != d and any(f.endswith(C_SOURCES) for f in files):
+            cdirs.append((root, sorted(f for f in files if f.endswith(C_SOURCES))))
+        for f in sorted(files):
+            fonts = os.path.basename(root).lower() == "fonts" and f.endswith(".txt")
+            if fonts or NAMES.match(f) and not f.endswith((".rs", ".py", ".sh", ".in", ".cmake") + C_SOURCES + (".h",)):
+                found.append(os.path.join(root, f))
+    out = [(p, read(p)) for p in found]
+    lic_dirs = {os.path.dirname(p) for p in found if os.path.dirname(p) != d}
+    for cdir, cfiles in cdirs:
+        if any(cdir == ld or cdir.startswith(ld + os.sep) for ld in lic_dirs):
+            continue
+        for f in cfiles:
+            h = header_comment(os.path.join(cdir, f))
+            if h:
+                out.append((os.path.join(cdir, f) + " (copyright header; no licence file beside it)", h))
+                break
+    return out
 
 rule = "=" * 78
 sections = []
@@ -123,8 +147,7 @@ for key in sorted(linked):
     files = licence_files(d)
     if not files:
         missing.append(f"{p['name']} {p['version']} ({lic})")
-    for path in files:
-        t = read(path)
+    for path, t in files:
         if not t.strip():
             continue
         h = hashlib.sha256(t.encode()).hexdigest()

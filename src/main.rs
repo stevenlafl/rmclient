@@ -281,6 +281,9 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Resul
         clipboard_shortcuts: false,
         ..Default::default()
     };
+    // UX-FIX(qml/main.qml:31): the app's name is "reMarkable"; ours is "rmclient" because the
+    // project is not reMarkable's product (trademark, docs/publishing.md 1). eframe uses it only
+    // as the default title and app id, both set above.
     eframe::run_native(
         ui::sheets::PRODUCT,
         opts,

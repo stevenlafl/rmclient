@@ -760,12 +760,13 @@ pub fn naming(ui: &mut egui::Ui, title: &str, text: &mut String, fresh: bool, co
     res
 }
 
-/// A simple stand-in sheet for dialogs not built yet: title, a line, Close. Returns closed.
-pub fn placeholder(ui: &mut egui::Ui, title: &str, line: &str) -> bool {
+/// A simple stand-in sheet for dialogs not built yet: title, a line, Close, on a card `height`
+/// tall. Returns closed.
+pub fn placeholder(ui: &mut egui::Ui, title: &str, line: &str, height: f32) -> bool {
     let r = ui.max_rect();
     ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 0x88));
     let mut close = ui.input(|i| i.key_pressed(Key::Escape));
-    let card = egui::Rect::from_center_size(r.center(), Vec2::new(456.0 + 64.0, 260.0));
+    let card = egui::Rect::from_center_size(r.center(), Vec2::new(456.0 + 64.0, height));
     ui.painter().rect_filled(card, 8.0, pal().light);
     ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(32.0)), |ui| {
         ui.vertical(|ui| {
