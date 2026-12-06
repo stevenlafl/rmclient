@@ -265,10 +265,14 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Resul
 
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("reMarkable")
+            // UX-FIX(qml/main.qml:31): app shows "reMarkable"; we show "rmclient" because the
+            // project is not reMarkable's product (trademark, docs/publishing.md 1).
+            .with_title(ui::sheets::PRODUCT)
             // Wayland takes the window icon from the .desktop file named by the app id
-            // (scripts/install-desktop.sh).
+            // (scripts/install-desktop.sh); Windows, macOS and X11 take this one, our own
+            // (assets/icon, docs/publishing.md 1), not the app's logo.
             .with_app_id("rmclient")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/rmclient-256.png")).expect("the committed icon is a PNG"))
             .with_inner_size([1270.0, 875.0])
             .with_min_inner_size([420.0, 400.0]),
         // egui-winit sends Ctrl+V on only when the clipboard has text/plain or an image, so a
@@ -278,7 +282,7 @@ fn run_app(rt: tokio::runtime::Runtime, cloud: Cloud, files: &[String]) -> Resul
         ..Default::default()
     };
     eframe::run_native(
-        "reMarkable",
+        ui::sheets::PRODUCT,
         opts,
         Box::new(move |cc| {
             ui::use_windows_wheel(&cc.egui_ctx);

@@ -356,12 +356,32 @@ impl Settings {
     }
 }
 
+/// The product name the user reads: in the window title, the child windows and About.
+// UX-FIX(qml/main.qml:31, qml/client/settings/AboutSettingsDialog.qml:18): app shows
+// "reMarkable"; we show "rmclient" because the project is not reMarkable's product (trademark,
+// docs/publishing.md 1).
+pub const PRODUCT: &str = "rmclient";
+
+/// The not-affiliated notice, on the About page and in the About dialog (docs/publishing.md 1).
+pub const NOT_AFFILIATED: &str =
+    "reMarkable is a trademark of reMarkable AS. rmclient is an independent project, not affiliated with or endorsed by reMarkable.";
+
 /// AboutSettingsDialog's one cell. `reMarkable for %1` takes Qt.platform.os.
 fn about(ui: &mut egui::Ui, stack: &mut Vec<Page>) {
-    cell_row(ui, &tr("AboutSettingsDialog", "reMarkable for %1").replace("%1", std::env::consts::OS), &version_text());
+    cell_row(ui, &about_row(), &version_text());
     if cell_row(ui, &tr("AboutSettingsDialog", "Show legal information"), "") {
         stack.push(Page::Legal);
     }
+    // UX-FIX(qml/client/settings/AboutSettingsDialog.qml): app has no such line; we add the
+    // not-affiliated notice because rmclient is not reMarkable's product (docs/publishing.md 1).
+    ui.add_space(16.0);
+    ui.label(RichText::new(NOT_AFFILIATED).size(14.0).color(pal().dark));
+}
+
+/// `reMarkable for %1`, translated with the app's string as the key, then the brand swapped for
+/// ours (UX-FIX on PRODUCT): "rmclient for linux".
+pub fn about_row() -> String {
+    tr("AboutSettingsDialog", "reMarkable for %1").replace("reMarkable", PRODUCT).replace("%1", std::env::consts::OS)
 }
 
 /// `Version %1 (%2)`: ours, not the Windows build we mirror.
@@ -370,7 +390,7 @@ pub fn version_text() -> String {
 }
 
 fn legal_text() -> String {
-    "rmclient, a Linux client for reMarkable tablets.\nNot made or endorsed by reMarkable AS.".into()
+    format!("rmclient, an unofficial client for reMarkable tablets, licensed GPL-3.0-or-later.\n{NOT_AFFILIATED}")
 }
 
 /// An Ark cell row: label on the left, status text and an arrow on the right. Returns clicked.
@@ -745,7 +765,7 @@ pub fn placeholder(ui: &mut egui::Ui, title: &str, line: &str) -> bool {
     let r = ui.max_rect();
     ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 0x88));
     let mut close = ui.input(|i| i.key_pressed(Key::Escape));
-    let card = egui::Rect::from_center_size(r.center(), Vec2::new(456.0 + 64.0, 200.0));
+    let card = egui::Rect::from_center_size(r.center(), Vec2::new(456.0 + 64.0, 260.0));
     ui.painter().rect_filled(card, 8.0, pal().light);
     ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(32.0)), |ui| {
         ui.vertical(|ui| {

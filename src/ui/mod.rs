@@ -2,7 +2,7 @@
 //! official app exactly; looks are close, not pixel-exact (Steven, 2026-12-02). Where the app's
 //! UI behaviour is a clear defect we fix it, marked `UX-FIX` (../CLAUDE.md, Parity).
 //!
-//! The main window "reMarkable" holds, top to bottom in priority: the Screen Share sheets, the
+//! The main window "rmclient" (the app's "reMarkable", sheets::PRODUCT) holds, top to bottom in priority: the Screen Share sheets, the
 //! login wizard, the dialogs, and under them the library with its settings panel. Screen
 //! Share's viewer is a window of its own.
 
@@ -24,7 +24,7 @@ mod recovery;
 mod screenshare;
 mod searchbar;
 mod selection;
-mod sheets;
+pub mod sheets;
 mod tagfilter;
 mod textmode;
 mod checker;
@@ -3714,7 +3714,7 @@ impl App {
             Dialog::About => sheets::placeholder(
                 ui,
                 "About",
-                &format!("reMarkable for {}\n{}", std::env::consts::OS, sheets::version_text()),
+                &format!("{}\n{}\n\n{}", sheets::about_row(), sheets::version_text(), sheets::NOT_AFFILIATED),
             ),
             Dialog::WhatsNew => {
                 let mut url = None;

@@ -3,8 +3,14 @@
 
 use clap::{Parser, Subcommand};
 
+/// The line `--help` ends with. UX-FIX(rm_recover.exe --help, docs/app/recovery.md section 4):
+/// the exe prints no such line; we add it because this is not reMarkable's tool, though it keeps
+/// the name rmclient's Recovery page runs (docs/publishing.md 1). `about` and `--version` stay
+/// the exe's.
+pub const NOT_OFFICIAL: &str = "rm_recover here is rmclient's independent reimplementation of reMarkable's recovery tool, not made by or affiliated with reMarkable AS.";
+
 #[derive(Parser, Debug)]
-#[command(name = "recovery-tools", version = super::store::VERSION, about = "Recovery Application for restoring device functionality")]
+#[command(name = "recovery-tools", version = super::store::VERSION, about = "Recovery Application for restoring device functionality", after_help = NOT_OFFICIAL)]
 pub struct Cli {
     /// Be more verbose. (-v=DEBUG -vv=TRACE)
     #[arg(short = 'v', action = clap::ArgAction::Count)]
@@ -82,5 +88,6 @@ mod tests {
             assert!(help.contains(line), "{line}\n{help}");
         }
         assert!(!help.contains("cli-markdown"));
+        assert!(help.trim_end().ends_with(NOT_OFFICIAL), "{help}");
     }
 }
