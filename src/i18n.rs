@@ -303,6 +303,37 @@ pub fn system_language(var: impl Fn(&str) -> Option<String>) -> String {
     if code.is_empty() { "C".into() } else { code }
 }
 
+/// `QLocale::languageToCode(QLocale::system().language())` on this OS: system_language over the
+/// environment on Linux; on Windows the user's default locale (GetUserDefaultLocaleName, which
+/// Qt's qlocale_win.cpp reads as LOCALE_USER_DEFAULT; inferred from Qt's source, not traced);
+/// on macOS the first preferred language (CFLocaleCopyPreferredLanguages through sys-locale;
+/// Qt reads CFLocaleCopyCurrent, whose language normally matches it: inferred). A name like
+/// `de-DE` gives `de`; none gives `C`.
+pub fn os_system_language() -> String {
+    #[cfg(windows)]
+    {
+        let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
+        // SAFETY: buf is writable for its whole length, which is passed.
+        let n = unsafe { windows_sys::Win32::Globalization::GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        let name = if n > 1 { String::from_utf16_lossy(&buf[..n as usize - 1]) } else { String::new() };
+        locale_language(&name)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        locale_language(&sys_locale::get_locale().unwrap_or_default())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        system_language(|k| std::env::var(k).ok())
+    }
+}
+
+/// The language part of a locale name (`de-DE`, `pt_BR`, `en`), lower-cased; `C` for none.
+pub fn locale_language(name: &str) -> String {
+    let code = name.split(['_', '-', '.', '@']).next().unwrap_or("").to_lowercase();
+    if code.is_empty() { "C".into() } else { code }
+}
+
 /// LanguageSettings::getLanguageDisplayName (FUN_14046f550): `en` is `English`; the other three
 /// are Qt 6.10.3's native names with the first letter upper-cased (`es` looked up as `es_US`);
 /// any other code is `Other (%1)`, translated. rmclient's empty code (no translation could load)
@@ -440,6 +471,8 @@ pub(crate) mod tests {
         assert_eq!(system_language(env(&[("LANG", "en_US.UTF-8"), ("LANGUAGE", "de:en")])), "de");
         assert_eq!(system_language(env(&[("LANG", "en_GB.UTF-8"), ("LANGUAGE", "en_US:en")])), "en");
         assert_eq!(system_language(env(&[("LANG", "C"), ("LANGUAGE", "de")])), "C");
+        assert_eq!((locale_language("de-DE"), locale_language("pt_BR"), locale_language("en"), locale_language("")), ("de".into(), "pt".into(), "en".into(), "C".into()));
+        assert!(!os_system_language().is_empty());
         assert_eq!(system_language(env(&[])), "C");
     }
 

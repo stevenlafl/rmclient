@@ -15,7 +15,7 @@ use super::usb::{self, Detection};
 
 pub async fn run(cli: Cli) -> Result<(), Error> {
     let tracer = Tracer::new(cli.trace_json, cli.verbose);
-    tracer.event(Level::Debug, RECOVERY, "Loaded config for: Linux", &[]);
+    tracer.event(Level::Debug, RECOVERY, &format!("Loaded config for: {}", store::host().name), &[]);
     match &cli.command {
         Command::CheckVersion => check_version().await,
         Command::DiscoverDevice => discover(&tracer, &cli),

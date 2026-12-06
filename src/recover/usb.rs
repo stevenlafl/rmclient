@@ -1,11 +1,15 @@
 //! The USB side of rm_recover's discover-device (docs/app/recovery.md section 4): which
 //! connected devices are reMarkable tablets, and in which mode.
 //!
-//! rm_recover asks libusb; on Linux the same descriptors are in sysfs, which this reads
-//! without opening any device. RM_RECOVER_SYSFS replaces /sys/bus/usb/devices so tests run
-//! against a fake tree. Never point this tool at Steven's tablet (../../CLAUDE.md).
+//! rm_recover asks libusb through rusb, and so does this, on every OS: each device's ids from
+//! its cached device descriptor, its bus number and its port numbers, without opening it.
+//! The usb path it hands to `uuu -m` is built from those, and uuu (libusb too) matches it
+//! against its own listing, so it must be libusb's numbering on every OS.
+//! RM_RECOVER_SYSFS names a fake sysfs-style tree (`<bus>-<port>.<port>/idVendor`,
+//! `idProduct`) that replaces the listing, so tests run without USB on every OS. Never point
+//! this tool at Steven's tablet (../../CLAUDE.md).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The mode names packed after the host config in rm_recover (0 Linux .. 3 IMX IPL/SDP).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -85,24 +89,21 @@ pub struct Device {
     pub pid: u16,
     pub mode: Mode,
     pub family: Option<u8>,
-    /// The path rm_recover passes to `uuu -m` and --usbpath takes: the bus, `:`, then each port
-    /// number in decimal with no separator (FUN_140164f70 and its fold FUN_14015f840), which is
-    /// uuu's own get_device_path (libuuu/usbhotplug.cpp). Sysfs `3-1.4` is `3:14`.
+    /// The path rm_recover passes to `uuu -m` and --usbpath takes: libusb's bus number, `:`,
+    /// then each port number in decimal with no separator (FUN_140164f70 and its fold
+    /// FUN_14015f840), which is uuu's own get_device_path (libuuu/usbhotplug.cpp). Sysfs
+    /// `3-1.4` is `3:14`.
     pub usbpath: String,
-}
-
-fn sysfs_root() -> PathBuf {
-    std::env::var_os("RM_RECOVER_SYSFS").map_or_else(|| PathBuf::from("/sys/bus/usb/devices"), PathBuf::from)
 }
 
 fn hex_attr(dir: &Path, name: &str) -> Option<u16> {
     u16::from_str_radix(std::fs::read_to_string(dir.join(name)).ok()?.trim(), 16).ok()
 }
 
-/// Every connected device rm_recover knows, sorted by usbpath. Interfaces (`1-2:1.0`) and
-/// root hubs (`usb1`) are skipped.
-pub fn devices() -> Vec<Device> {
-    let mut v: Vec<Device> = std::fs::read_dir(sysfs_root())
+/// The fake tree: every `<bus>-<ports>` folder with idVendor and idProduct. Interfaces
+/// (`1-2:1.0`) and root hubs (`usb1`) are skipped, as on Linux's /sys/bus/usb/devices.
+fn fake_listing(root: &Path) -> Vec<(u16, u16, u8, Vec<u8>)> {
+    std::fs::read_dir(root)
         .into_iter()
         .flatten()
         .flatten()
@@ -112,10 +113,42 @@ pub fn devices() -> Vec<Device> {
                 return None;
             }
             let dir = e.path();
-            let (vid, pid) = (hex_attr(&dir, "idVendor")?, hex_attr(&dir, "idProduct")?);
-            let mode = mode_of(vid, pid)?;
             let (bus, chain) = name.split_once('-')?;
-            Some(Device { vid, pid, mode, family: family_of(vid, pid), usbpath: format!("{bus}:{}", chain.replace('.', "")) })
+            let ports = chain.split('.').map(|p| p.parse().ok()).collect::<Option<Vec<u8>>>()?;
+            Some((hex_attr(&dir, "idVendor")?, hex_attr(&dir, "idProduct")?, bus.parse().ok()?, ports))
+        })
+        .collect()
+}
+
+/// libusb's listing (FUN_140165bb0 opens the context and unwraps it): vendor, product, bus and
+/// port numbers of every device. A device whose descriptor or ports cannot be read is left out.
+fn libusb_listing() -> Vec<(u16, u16, u8, Vec<u8>)> {
+    rusb::devices()
+        .unwrap()
+        .iter()
+        .filter_map(|d| {
+            let desc = d.device_descriptor().ok()?;
+            Some((desc.vendor_id(), desc.product_id(), d.bus_number(), d.port_numbers().ok()?))
+        })
+        .collect()
+}
+
+/// The usb path: the bus, `:`, then each port number in decimal with no separator.
+pub fn usbpath(bus: u8, ports: &[u8]) -> String {
+    format!("{bus}:{}", ports.iter().map(u8::to_string).collect::<String>())
+}
+
+/// Every connected device rm_recover knows, sorted by usbpath.
+pub fn devices() -> Vec<Device> {
+    let listing = match std::env::var_os("RM_RECOVER_SYSFS") {
+        Some(root) => fake_listing(Path::new(&root)),
+        None => libusb_listing(),
+    };
+    let mut v: Vec<Device> = listing
+        .into_iter()
+        .filter_map(|(vid, pid, bus, ports)| {
+            let mode = mode_of(vid, pid)?;
+            Some(Device { vid, pid, mode, family: family_of(vid, pid), usbpath: usbpath(bus, &ports) })
         })
         .collect();
     v.sort_by(|a, b| a.usbpath.cmp(&b.usbpath));
@@ -237,9 +270,12 @@ mod tests {
     }
 
     #[test]
-    fn sysfs_scan_and_discovery() {
+    fn fake_tree_scan_and_discovery() {
         let root = std::env::temp_dir().join(format!("rm-recover-sysfs-{}", std::process::id()));
-        for (dir, vid, pid) in [("1-2", "04b3", "4010"), ("1-2:1.0", "04b3", "4010"), ("usb1", "1d6b", "0002"), ("3-1.4", "2edd", "0140"), ("2-1", "046d", "c52b")] {
+        // An interface folder (1-2:1.0) is skipped; Windows allows no ':' in a name, so there
+        // the tree has none.
+        let tree = [("1-2", "04b3", "4010"), ("1-2:1.0", "04b3", "4010"), ("usb1", "1d6b", "0002"), ("3-1.4", "2edd", "0140"), ("2-1", "046d", "c52b")];
+        for (dir, vid, pid) in tree.into_iter().filter(|(d, ..)| cfg!(unix) || !d.contains(':')) {
             std::fs::create_dir_all(root.join(dir)).unwrap();
             std::fs::write(root.join(dir).join("idVendor"), format!("{vid}\n")).unwrap();
             std::fs::write(root.join(dir).join("idProduct"), format!("{pid}\n")).unwrap();
@@ -255,5 +291,6 @@ mod tests {
         assert_eq!(detect(d.clone(), Some("9:9")), Detection::NoDevice);
         assert_eq!(recovery_target(&d[1]), Some(("imx93", "IPL")));
         assert_eq!(recovery_target(&d[0]), None);
+        assert_eq!((usbpath(3, &[1, 4]), usbpath(1, &[12]), usbpath(2, &[])), ("3:14".into(), "1:12".into(), "2:".into()));
     }
 }

@@ -1,10 +1,11 @@
 name: CI
 
-# Builds rmclient and runs the tests that need nothing outside a clone: the unit and
-# integration tests in client/, qtext's, and the e2e package against ../cloud/bench. The
-# gitignored inputs (input/, extracted/, ghidra/, windows-fonts/, tests/data/samples/) are never
-# here; the tests that read them skip without them. pdfium comes from
-# client/scripts/fetch-pdfium.sh, as on a fresh clone.
+# Builds rmclient and runs the tests that need nothing outside a clone, on Linux, Windows and
+# macOS (arm64): the unit and integration tests in client/ and qtext's. The e2e package runs
+# against ../cloud/bench on Linux only. The gitignored inputs (input/, extracted/, ghidra/,
+# windows-fonts/, tests/data/samples/) are never here; the tests that read them skip without
+# them. pdfium comes from client/scripts/fetch-pdfium.sh and, on Windows, OpenSSL from
+# client/scripts/fetch-openssl-windows.sh, as on a fresh clone.
 #
 # The e2e job checks out the private stevenlafl/remarkable-cloud next to desktop, as
 # client/e2e/Cargo.toml expects (../../../cloud/bench). That needs the CLOUD_DEPLOY_KEY secret:
@@ -28,14 +29,20 @@ env:
 
 jobs:
   client:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
+        shell: bash
         working-directory: client
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
-    - name: Install build tools
+    - name: Install build tools (Linux)
+      if: runner.os == 'Linux'
       working-directory: .
       run: |
         sudo apt-get update
@@ -47,6 +54,31 @@ jobs:
       with:
         workspaces: client -> target
 
+    # Saved right after the fetch, so a later failing step does not lose the 15-minute build.
+    - name: Restore OpenSSL (Windows)
+      if: runner.os == 'Windows'
+      id: openssl
+      uses: actions/cache/restore@v6
+      with:
+        path: client/vendor/openssl
+        key: openssl-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
+
+    - name: Fetch OpenSSL (Windows)
+      if: runner.os == 'Windows'
+      run: |
+        scripts/fetch-openssl-windows.sh
+        root="$PWD/vendor/openssl/x64-windows"
+        echo "OPENSSL_ROOT_DIR=$(cygpath -w "$root")" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-L native=$(cygpath -w "$root/lib")" >> "$GITHUB_ENV"
+        cygpath -w "$root/bin" >> "$GITHUB_PATH"
+
+    - name: Save OpenSSL (Windows)
+      if: runner.os == 'Windows' && steps.openssl.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: client/vendor/openssl
+        key: openssl-${{ hashFiles('client/scripts/fetch-openssl-windows.sh') }}
+
     - name: Fetch pdfium
       run: scripts/fetch-pdfium.sh
 
@@ -57,12 +89,17 @@ jobs:
       run: cargo test --locked --lib --bins --tests
 
   qtext:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
+        shell: bash
         working-directory: client/qtext
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - uses: dtolnay/rust-toolchain@stable
 
@@ -79,11 +116,11 @@ jobs:
       run:
         working-directory: desktop/client/e2e
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         path: desktop
 
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         repository: stevenlafl/remarkable-cloud
         ssh-key: ${{ secrets.CLOUD_DEPLOY_KEY }}

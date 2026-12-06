@@ -1996,7 +1996,6 @@ mod tests {
     /// bundle is left behind (the app leaves the file out silently).
     #[test]
     fn an_unreadable_file_fails_the_export() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("rmclient-export-unreadable-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         let id = "33333333-3333-4333-8333-333333333333";
@@ -2005,7 +2004,17 @@ mod tests {
         std::fs::write(dir.join(format!("{id}.content")), b"{}").unwrap();
         let page = dir.join(id).join("p.rm");
         std::fs::write(&page, b"x").unwrap();
-        std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Unreadable: no permissions on Unix; on Windows, held open with no sharing.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::File::options().read(true).share_mode(0).open(&page).unwrap()
+        };
         if std::fs::read(&page).is_ok() {
             // Running as root: permissions do not stop the read, so there is nothing to test.
             std::fs::remove_dir_all(&dir).ok();
@@ -2016,7 +2025,13 @@ mod tests {
         let u = err.downcast_ref::<edit::Unreadable>().expect("an Unreadable error");
         assert_eq!(u.0, page);
         assert!(!out.exists() && !dir.join("D.rmdoc.part").exists());
-        std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&page, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        drop(held);
         edit::export_rmdoc(&dir, id, &out).unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2693,13 +2708,10 @@ mod tests {
         }
         assert!([before, after].contains(&z.by_index(0).unwrap().last_modified().unwrap().datepart()), "in-memory entries take now");
         // a.rm carries its own modification time, in local time.
-        let tt = 1_700_000_001 as libc::time_t;
-        // SAFETY: localtime_r writes only into the tm it is given.
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        unsafe { libc::localtime_r(&tt, &mut tm) };
+        let (y, mo, d, h, mi, sec) = crate::epub::kzip::local_time(1_700_000_001);
         let m = z.by_index(5).unwrap().last_modified().unwrap();
         let fields = (m.year() as i32, m.month() as i32, m.day() as i32, m.hour() as i32, m.minute() as i32, m.second() as i32);
-        assert_eq!(fields, (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec & !1));
+        assert_eq!(fields, (y, mo, d, h, mi, sec & !1));
         // Every entry reads back through the zip crate, CRC checked, as its source.
         for i in 3..z.len() {
             let mut f = z.by_index(i).unwrap();

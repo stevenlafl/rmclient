@@ -87,12 +87,14 @@ mod tests {
     fn a_second_process_hands_its_files_to_the_first() {
         let d = std::env::temp_dir().join(format!("rmclient-openwith-{}", std::process::id()));
         std::fs::remove_dir_all(&d).ok();
+        // Absolute on this OS: "/a/x.pdf" is drive-relative on Windows.
+        let abs = |p: &str| std::path::absolute(p).unwrap();
         let first = start(&d, &["/a/x.pdf".into()]).unwrap();
         assert!(matches!(first, Start::First(_)));
-        assert_eq!(std::fs::read_to_string(d.join(FILE_IMPORTED)).unwrap(), "/a/x.pdf;");
+        assert_eq!(std::fs::read_to_string(d.join(FILE_IMPORTED)).unwrap(), format!("{};", abs("/a/x.pdf").display()));
         // A second process overwrites the value, as the app's does, and exits.
         assert!(matches!(start(&d, &["/b/y.epub".into(), "/c/z.rmdoc".into()]).unwrap(), Start::Handed));
-        assert_eq!(take(&d), vec![PathBuf::from("/b/y.epub"), PathBuf::from("/c/z.rmdoc")]);
+        assert_eq!(take(&d), vec![abs("/b/y.epub"), abs("/c/z.rmdoc")]);
         assert_eq!(std::fs::read_to_string(d.join(FILE_IMPORTED)).unwrap(), "");
         assert!(take(&d).is_empty());
         // A relative path is handed over absolute (UX-FIX in write).

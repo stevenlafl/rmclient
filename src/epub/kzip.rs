@@ -575,11 +575,26 @@ pub fn dos_time(t: SystemTime) -> (u16, u16) {
         Ok(d) => d.as_secs() as i64,
         Err(e) => -(e.duration().as_secs_f64().ceil() as i64),
     };
+    let (y, mo, d, h, mi, s) = local_time(secs);
+    dos_fields(y, mo, d, h, mi, s)
+}
+
+/// Seconds since 1970 as local year, month, day, hour, minute and second, through the C
+/// library's localtime: localtime_r on Unix, localtime_s on Windows (which leaves the fields at
+/// zero for a time before 1970).
+pub(crate) fn local_time(secs: i64) -> (i32, i32, i32, i32, i32, i32) {
     let tt = secs as libc::time_t;
-    // SAFETY: localtime_r writes only into the tm it is given.
+    // SAFETY: both write only into the tm they are given.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&tt, &mut tm) };
-    dos_fields(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
+    #[cfg(unix)]
+    unsafe {
+        libc::localtime_r(&tt, &mut tm)
+    };
+    #[cfg(windows)]
+    unsafe {
+        libc::localtime_s(&mut tm, &tt)
+    };
+    (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
 struct Written {

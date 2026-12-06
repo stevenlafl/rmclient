@@ -43,3 +43,5 @@ pub mod template_lib;
 pub mod ui;
 pub mod update;
 pub mod webrtc;
+#[doc(hidden)]
+pub mod testutil;

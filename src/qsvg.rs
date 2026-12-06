@@ -776,8 +776,8 @@ static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
         load(&dir);
         load(&dir.join("fonts"));
     }
-    if let Some(w) = crate::store::load_settings().windows_fonts {
-        load(Path::new(&w));
+    if let Some(w) = crate::store::windows_fonts_dir() {
+        load(&w);
     }
     for f in crate::epub::fallback::files() {
         db.load_font_data(f.to_vec());

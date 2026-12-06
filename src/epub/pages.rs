@@ -48,10 +48,11 @@ impl Fonts {
     }
 }
 
-/// Fonts as import and the renderer use them, with the Windows fonts folder from settings.
+/// Fonts as import and the renderer use them, with the Windows fonts folder (the system's on
+/// Windows, else the one from settings: store::windows_fonts_dir).
 pub fn app_fonts() -> Result<Fonts> {
     let qrc = crate::text::resources_dir().ok_or_else(|| anyhow!("no app fonts to lay the book out with"))?;
-    Ok(Fonts::new(qrc, crate::store::load_settings().windows_fonts.map(PathBuf::from)))
+    Ok(Fonts::new(qrc, crate::store::windows_fonts_dir()))
 }
 
 /// The name a book's notices and warnings use: its title, else its id.

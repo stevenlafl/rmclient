@@ -25,10 +25,12 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The enclosure markers for this machine: WinSparkle takes "windows-<arch>" over "windows"
-/// over an enclosure with no sparkle:os; ours are "linux-<arch>" and "linux".
-const OS_GENERIC: &str = "linux";
+/// over an enclosure with no sparkle:os. Ours are Rust's OS and architecture names, the same
+/// scheme on every OS: "<os>-x86_64" or "<os>-aarch64", then "<os>" for linux, windows and
+/// macos (scripts/appcast.sh writes them).
+const OS_GENERIC: &str = std::env::consts::OS;
 fn os_arch() -> String {
-    format!("linux-{}", std::env::consts::ARCH)
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
 pub fn feed_url() -> Option<String> {
@@ -172,7 +174,8 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
 }
 
 /// What WinSparkle keeps in its registry key (HKCU\Software\remarkable\reMarkable\WinSparkle):
-/// LastCheckTime and SkipThisVersion. Ours is $XDG_CONFIG_HOME/rmclient/updates.json.
+/// LastCheckTime and SkipThisVersion. Ours is `<config base>/rmclient/updates.json`
+/// (store::config_base).
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
 pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,14 +260,10 @@ pub fn skip(item: &Item) -> Result<()> {
     save_state(&st)
 }
 
-/// Where downloads go: $XDG_CACHE_HOME/rmclient/updates (WinSparkle uses a temp folder).
+/// Where downloads go: `<cache base>/rmclient/updates` (store::cache_base; ~/.cache on Linux).
+/// WinSparkle uses a temp folder.
 pub fn download_dir() -> Result<PathBuf> {
-    let base = std::env::var_os("RMCLIENT_CACHE_HOME")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("no HOME or XDG_CACHE_HOME")?;
-    Ok(base.join("rmclient").join("updates"))
+    Ok(crate::store::cache_base()?.join("rmclient").join("updates"))
 }
 
 /// UpdateDownloader: fetch the enclosure into `dir`, reporting (received, total) as it goes.
@@ -305,6 +304,131 @@ pub async fn download(http: &reqwest::Client, item: &Item, dir: &Path, mut progr
     Ok(path)
 }
 
+/// The folder a package unpacks over, from the running executable `exe`: its own folder on
+/// Linux and Windows (the tarball and the zip hold the files with no folder), and on macOS the
+/// app bundle that holds it (`<app>.app/Contents/MacOS/rmclient`; the zip holds rmclient.app).
+pub fn install_target(exe: &Path, os: &str) -> Result<PathBuf> {
+    if os == "macos" {
+        let app = exe.ancestors().nth(3).filter(|a| a.extension().is_some_and(|e| e == "app") && exe.parent().is_some_and(|m| m.ends_with("Contents/MacOS")));
+        return app.map(Path::to_path_buf).with_context(|| format!("{} is not inside an app bundle", exe.display()));
+    }
+    exe.parent().map(Path::to_path_buf).context("the executable has no folder")
+}
+
+/// What our Install update does in place of WinSparkle's ShellExecuteEx of the installer: the
+/// downloaded package (`package`, this OS's enclosure) is unpacked beside the running install
+/// and replaces it, file by file on Linux and Windows, as a whole app bundle on macOS. The
+/// caller then quits and starts the executable again (`exe`'s path, unchanged).
+/// - A running executable or a loaded library can be replaced on Linux and macOS by a rename
+///   over it. Windows refuses to overwrite or delete them but allows a rename, so each old file
+///   is first renamed to `<name>.old`; remove_leftovers deletes those on the next start.
+/// - The unpacking happens in `.rmclient-update` beside the target, so every rename stays on
+///   one file system and a failed unpack leaves the install untouched.
+pub fn install(package: &Path, exe: &Path, os: &str) -> Result<()> {
+    let target = install_target(exe, os)?;
+    let parent = if os == "macos" { target.parent().context("app bundle has no folder")? } else { &target };
+    let stage = parent.join(".rmclient-update");
+    if stage.exists() {
+        std::fs::remove_dir_all(&stage).with_context(|| format!("removing {}", stage.display()))?;
+    }
+    std::fs::create_dir_all(&stage)?;
+    let r = (|| {
+        unpack(package, &stage)?;
+        if os == "macos" {
+            let app = stage.join("rmclient.app");
+            anyhow::ensure!(app.join("Contents/MacOS/rmclient").is_file(), "{} holds no rmclient.app", package.display());
+            let old = parent.join(".rmclient-old.app");
+            if old.exists() {
+                std::fs::remove_dir_all(&old)?;
+            }
+            std::fs::rename(&target, &old).with_context(|| format!("moving {} aside", target.display()))?;
+            if let Err(e) = std::fs::rename(&app, &target) {
+                std::fs::rename(&old, &target).ok();
+                return Err(e).with_context(|| format!("moving the new app to {}", target.display()));
+            }
+            std::fs::remove_dir_all(&old).ok();
+            return Ok(());
+        }
+        let exe_name = exe.file_name().context("the executable has no name")?;
+        anyhow::ensure!(stage.join(exe_name).is_file(), "{} holds no {}", package.display(), Path::new(exe_name).display());
+        for e in std::fs::read_dir(&stage)? {
+            let e = e?;
+            let dest = target.join(e.file_name());
+            if os == "windows" && dest.exists() {
+                let mut old = e.file_name();
+                old.push(".old");
+                let old = target.join(old);
+                // Left by an earlier install whose process still runs: then the rename below
+                // fails and says so.
+                std::fs::remove_file(&old).ok();
+                std::fs::rename(&dest, &old).with_context(|| format!("moving {} aside", dest.display()))?;
+            }
+            std::fs::rename(e.path(), &dest).with_context(|| format!("replacing {}", dest.display()))?;
+        }
+        Ok(())
+    })();
+    std::fs::remove_dir_all(&stage).ok();
+    r
+}
+
+/// The `.old` files a Windows install renamed aside (install), deleted once their process is
+/// gone. Nothing to do on Linux and macOS.
+pub fn remove_leftovers(exe: &Path, os: &str) {
+    if os != "windows" {
+        return;
+    }
+    let Some(dir) = exe.parent() else { return };
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".old") && e.path().is_file() {
+            std::fs::remove_file(e.path()).ok();
+        }
+    }
+}
+
+/// A `.tar.gz` (Linux) through the system's tar, or a `.zip` (Windows, macOS) through the zip
+/// crate, keeping Unix modes.
+fn unpack(package: &Path, into: &Path) -> Result<()> {
+    let name = package.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if name.ends_with(".tar.gz") {
+        let st = std::process::Command::new("tar").arg("-xzf").arg(package).arg("-C").arg(into).status().context("running tar")?;
+        anyhow::ensure!(st.success(), "tar could not unpack {name}: {st}");
+        return Ok(());
+    }
+    anyhow::ensure!(name.ends_with(".zip"), "{name} is not a package this updater knows");
+    let mut z = zip::ZipArchive::new(std::fs::File::open(package)?).with_context(|| format!("reading {name}"))?;
+    for i in 0..z.len() {
+        let mut f = z.by_index(i)?;
+        let Some(rel) = f.enclosed_name() else { bail!("{name} has an entry outside its folder: {}", f.name()) };
+        let out = into.join(rel);
+        if f.is_dir() {
+            std::fs::create_dir_all(&out)?;
+            continue;
+        }
+        if let Some(p) = out.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let mut w = std::fs::File::create(&out)?;
+        std::io::copy(&mut f, &mut w)?;
+        #[cfg(unix)]
+        if let Some(mode) = f.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o7777))?;
+        }
+    }
+    Ok(())
+}
+
+/// The executable to start once the app has quit, set by a finished install.
+static RELAUNCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn request_relaunch(exe: PathBuf) {
+    *RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(exe);
+}
+
+pub fn take_relaunch() -> Option<PathBuf> {
+    RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,11 +467,49 @@ mod tests {
             </channel></rss>"#
         );
         let items = parse_appcast(&xml).unwrap();
+        // "Win only" has an enclosure only Windows takes.
+        let win_only = cfg!(windows).then_some(("Win only", "9.0", "https://x/win.exe"));
         assert_eq!(items.iter().map(|i| (i.title.as_str(), i.version.as_str(), i.download_url.as_str())).collect::<Vec<_>>(), [
-            ("Two", "0.2.0", "https://x/arch.tar"),
-            ("Legacy", "0.1.1", "https://x/old.tar")
-        ]);
+            Some(("Two", "0.2.0", "https://x/arch.tar")),
+            win_only,
+            Some(("Legacy", "0.1.1", "https://x/old.tar")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>());
         assert_eq!((items[0].length, items[0].description.as_str()), (Some(7), "notes"));
+    }
+
+    /// The release appcast (scripts/appcast.sh): one item per package, and each OS takes its
+    /// own.
+    #[test]
+    fn each_os_takes_its_own_package() {
+        let item = |os: &str, file: &str| {
+            format!(r#"<item><title>rmclient 0.2.0</title><sparkle:version>0.2.0</sparkle:version><enclosure url="https://x/v0.2.0/{file}" sparkle:os="{os}" length="1" type="application/zip"/></item>"#)
+        };
+        let items: String = [
+            ("linux-x86_64", "rmclient-0.2.0-linux-x64.tar.gz"),
+            ("linux-aarch64", "rmclient-0.2.0-linux-arm64.tar.gz"),
+            ("windows-x86_64", "rmclient-0.2.0-windows-x64.zip"),
+            ("windows-aarch64", "rmclient-0.2.0-windows-arm64.zip"),
+            ("macos-x86_64", "rmclient-0.2.0-macos-x64.zip"),
+            ("macos-aarch64", "rmclient-0.2.0-macos-arm64.zip"),
+        ]
+        .iter()
+        .map(|(os, file)| item(os, file))
+        .collect();
+        let xml = format!(r#"<rss version="2.0" xmlns:sparkle="{SPARKLE_NS}"><channel>{items}</channel></rss>"#);
+        let items = parse_appcast(&xml).unwrap();
+        let want = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => Some("linux-x64.tar.gz"),
+            ("windows", "x86_64") => Some("windows-x64.zip"),
+            ("macos", "aarch64") => Some("macos-arm64.zip"),
+            ("macos", "x86_64") => Some("macos-x64.zip"),
+            ("linux", "aarch64") => Some("linux-arm64.tar.gz"),
+            ("windows", "aarch64") => Some("windows-arm64.zip"),
+            _ => None,
+        };
+        assert_eq!(items.iter().map(|i| i.download_url.rsplit_once("0.2.0-").unwrap().1).collect::<Vec<_>>(), want.into_iter().collect::<Vec<_>>());
     }
 
     #[test]
@@ -356,5 +518,111 @@ mod tests {
         assert_eq!(until_next_check(&s, 1000), CHECK_INTERVAL);
         assert_eq!(until_next_check(&s, 1000 + 3600), Duration::ZERO);
         assert_eq!(until_next_check(&State::default(), 1_700_000_000), Duration::ZERO, "never checked: due now");
+    }
+
+    fn zip_of(path: &Path, files: &[(&str, &[u8], u32)]) {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (name, body, mode) in files {
+            z.start_file(*name, zip::write::SimpleFileOptions::default().unix_permissions(*mode)).unwrap();
+            std::io::Write::write_all(&mut z, body).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rmclient-update-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn install_targets_per_os() {
+        let exe = Path::new("/opt/rm/rmclient");
+        assert_eq!(install_target(exe, "linux").unwrap(), Path::new("/opt/rm"));
+        assert_eq!(install_target(Path::new("C:/rm/rmclient.exe"), "windows").unwrap(), Path::new("C:/rm"));
+        assert_eq!(install_target(Path::new("/Applications/rmclient.app/Contents/MacOS/rmclient"), "macos").unwrap(), Path::new("/Applications/rmclient.app"));
+        assert!(install_target(exe, "macos").is_err(), "not in a bundle");
+    }
+
+    /// Windows: the running files are renamed aside, the new ones take their names, and the
+    /// next start deletes the old ones. Linux renames over them.
+    #[test]
+    fn a_zip_replaces_the_files_beside_the_executable() {
+        for os in ["windows", "linux"] {
+            let d = scratch(os);
+            let root = d.join("rm");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("rmclient.exe"), "old exe").unwrap();
+            std::fs::write(root.join("pdfium.dll"), "old dll").unwrap();
+            std::fs::write(root.join("mine.txt"), "kept").unwrap();
+            let pkg = d.join("rmclient-0.2.0-windows-x64.zip");
+            zip_of(&pkg, &[("rmclient.exe", b"new exe", 0o755), ("pdfium.dll", b"new dll", 0o644), ("rm_recover.exe", b"tool", 0o755)]);
+            let exe = root.join("rmclient.exe");
+            install(&pkg, &exe, os).unwrap();
+            let read = |n: &str| std::fs::read_to_string(root.join(n)).ok();
+            assert_eq!((read("rmclient.exe"), read("pdfium.dll"), read("rm_recover.exe"), read("mine.txt")), (Some("new exe".into()), Some("new dll".into()), Some("tool".into()), Some("kept".into())));
+            let old = if os == "windows" { (Some("old exe".into()), Some("old dll".into())) } else { (None, None) };
+            assert_eq!((read("rmclient.exe.old"), read("pdfium.dll.old")), old, "{os}");
+            assert!(!root.join(".rmclient-update").exists());
+            remove_leftovers(&exe, os);
+            assert_eq!((read("rmclient.exe.old"), read("mine.txt")), (None, Some("kept".into())));
+            std::fs::remove_dir_all(&d).ok();
+        }
+    }
+
+    #[test]
+    fn a_package_without_the_executable_changes_nothing() {
+        let d = scratch("missing");
+        std::fs::write(d.join("rmclient"), "old").unwrap();
+        let pkg = d.join("p.zip");
+        zip_of(&pkg, &[("other", b"x", 0o644)]);
+        assert!(install(&pkg, &d.join("rmclient"), "linux").is_err());
+        assert_eq!(std::fs::read_to_string(d.join("rmclient")).unwrap(), "old");
+        assert!(!d.join("other").exists() && !d.join(".rmclient-update").exists());
+        let evil = d.join("evil.zip");
+        zip_of(&evil, &[("../escaped", b"x", 0o644)]);
+        assert!(install(&evil, &d.join("rmclient"), "linux").is_err());
+        assert!(!d.parent().unwrap().join("escaped").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// macOS: the whole bundle is swapped, under the running bundle's own name.
+    #[test]
+    fn a_zip_replaces_the_app_bundle() {
+        let d = scratch("macos");
+        let app = d.join("My rmclient.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/rmclient"), "old").unwrap();
+        std::fs::write(app.join("Contents/MacOS/stale"), "gone").unwrap();
+        let pkg = d.join("rmclient-0.2.0-macos-arm64.zip");
+        zip_of(&pkg, &[("rmclient.app/Contents/MacOS/rmclient", b"new", 0o755), ("rmclient.app/Contents/MacOS/libpdfium.dylib", b"lib", 0o644), ("rmclient.app/Contents/Info.plist", b"plist", 0o644)]);
+        install(&pkg, &app.join("Contents/MacOS/rmclient"), "macos").unwrap();
+        assert_eq!(std::fs::read_to_string(app.join("Contents/MacOS/rmclient")).unwrap(), "new");
+        assert!(app.join("Contents/MacOS/libpdfium.dylib").is_file() && !app.join("Contents/MacOS/stale").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(app.join("Contents/MacOS/rmclient")).unwrap().permissions().mode() & 0o777, 0o755);
+        }
+        let names: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names.len(), 2, "only the app and the package are left: {names:?}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The Linux tarball, unpacked by the system's tar.
+    #[test]
+    fn a_tarball_replaces_the_files_beside_the_executable() {
+        let d = scratch("tar");
+        let (src, root) = (d.join("src"), d.join("rm"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(src.join("rmclient"), "new").unwrap();
+        std::fs::write(root.join("rmclient"), "old").unwrap();
+        let pkg = d.join("rmclient-0.2.0-linux-x64.tar.gz");
+        assert!(std::process::Command::new("tar").arg("-czf").arg(&pkg).arg("-C").arg(&src).arg("rmclient").status().unwrap().success());
+        install(&pkg, &root.join("rmclient"), "linux").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("rmclient")).unwrap(), "new");
+        std::fs::remove_dir_all(&d).ok();
     }
 }

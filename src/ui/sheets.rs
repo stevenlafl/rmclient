@@ -247,9 +247,10 @@ impl Settings {
                 go(ui, "Cloud", &tr("GeneralSettings", "Check sync"), Some(Page::Cloud));
                 go(ui, &tr("GeneralSettings", "Document paper width"), paper_name, Some(Page::PaperWidth));
                 // UX-FIX(GeneralSettings.qml): the app has no such row, since on Windows the
-                // fonts EPUB pagination falls back to are installed; rmclient needs their folder
-                // to paginate books that use them (docs/epub-port.md 1.4).
-                if go(ui, "Windows fonts", if v.windows_fonts.is_empty() { "Not set" } else { v.windows_fonts }, None) {
+                // fonts EPUB pagination falls back to are installed; rmclient on Linux and macOS
+                // needs their folder to paginate books that use them (docs/epub-port.md 1.4).
+                // On Windows it takes the system's folder and shows no row, as the app.
+                if crate::store::WINDOWS_FONTS_SETTING && go(ui, "Windows fonts", if v.windows_fonts.is_empty() { "Not set" } else { v.windows_fonts }, None) {
                     out.push(Out::PickWindowsFonts);
                 }
                 ui.add_space(32.0);
@@ -809,6 +810,19 @@ mod tests {
         assert!(!t.iter().any(|x| x == "Check sync") && t.iter().any(|x| x == "Syncing..."), "running hides the button: {t:?}");
     }
 
+    /// On Windows there is no row: the system's fonts folder is used (store::windows_fonts_dir).
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_fonts_setting_is_not_on_windows() {
+        let c = crate::ui::checker::Checker::default();
+        let v = Values { email: "", subscribed: false, logged_in: true, client_edit: true, language: "en", hwc_language: "en_US", paper: (1404, 1872), windows_fonts: "", checker: &c };
+        let t = general_texts(&v);
+        assert!(!t.iter().any(|x| x == "Windows fonts") && t.iter().any(|x| x == "Help"), "{t:?}");
+        let dir = crate::store::windows_fonts_dir().unwrap();
+        assert!(dir.join("arial.ttf").is_file(), "{}", dir.display());
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn the_windows_fonts_setting_appears() {
         let c = crate::ui::checker::Checker::default();

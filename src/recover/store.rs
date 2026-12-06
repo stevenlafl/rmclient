@@ -249,14 +249,34 @@ fn progress_clear() -> String {
     format!("{}{:>120}", if std::io::stdout().is_terminal() { "\x1b[2K" } else { "" }, "\r")
 }
 
-/// The host triple in the uuu object path.
-pub fn host_triple() -> String {
-    format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
+/// rm_recover's host config (`Loaded config for: Windows`; docs/app/recovery.md): the OS name
+/// it logs, the target triple and the uuu file name in the bucket's uuu path. The exe has only
+/// Windows' (`Windows`, `x86_64-pc-windows-msvc`, `uuu.exe`). Linux and macOS are ours: the
+/// bucket holds `host/1.14.1/<arch>-unknown-linux-gnu-public/bin/uuu` and
+/// `host/1.14.1/<arch>-apple-darwin-public/bin/uuu` (HEAD 200, 2026-12-05), so those are the
+/// triples; the names `Linux` and `macOS` are inferred (no build of the tool for either was
+/// read). Windows on ARM keeps the exe's x86_64 config: the bucket has no
+/// aarch64-pc-windows-msvc uuu (HEAD 404, 2026-12-05), and Windows 11 on ARM runs the x64
+/// uuu.exe under emulation (inferred; not run).
+pub struct Host {
+    pub name: &'static str,
+    pub triple: String,
+    pub uuu: &'static str,
+}
+
+pub fn host() -> Host {
+    let arch = std::env::consts::ARCH;
+    match std::env::consts::OS {
+        "windows" => Host { name: "Windows", triple: "x86_64-pc-windows-msvc".into(), uuu: "uuu.exe" },
+        "macos" => Host { name: "macOS", triple: format!("{arch}-apple-darwin"), uuu: "uuu" },
+        _ => Host { name: "Linux", triple: format!("{arch}-unknown-linux-gnu"), uuu: "uuu" },
+    }
 }
 
 /// uuu: `--uuu` when that path exists, else `host/<major.minor.patch of VERSION>/<triple>-
-/// public/bin/uuu` into the artifacts folder: the exe fetches its own version's uuu, with no
-/// release-latest lookup (docs/traces/recovery-usb.md row 4; the Linux 1.14.1 object exists).
+/// public/bin/<uuu>` (host) into the artifacts folder: the exe fetches its own version's uuu, with no
+/// release-latest lookup (docs/traces/recovery-usb.md row 4; the 1.14.1 objects exist for
+/// every host config).
 /// A `--uuu` that does not exist falls back to the download (recovery-runtime.md Q5): the exe
 /// probes it with std::fs::metadata (FUN_1404360f0) and drops the error, so any path whose
 /// metadata reads, a directory included, counts.
@@ -270,7 +290,8 @@ pub async fn uuu(tracer: &Tracer, over: Option<&str>) -> Result<PathBuf, Error> 
     let [a, b, c]: [&str; 3] = core.split('.').collect::<Vec<_>>().try_into().expect("VERSION is major.minor.patch");
     // public_access.rs:58, the semver Version's Debug.
     tracer.event(Level::Debug, PUBLIC_ACCESS, &format!("version: Version {{ major: {a}, minor: {b}, patch: {c}{pre} }}"), &[]);
-    let path = format!("host/{a}.{b}.{c}/{}-public/bin/uuu", host_triple());
+    let host = host();
+    let path = format!("host/{a}.{b}.{c}/{}-public/bin/{}", host.triple, host.uuu);
     tracer.event(
         Level::Debug,
         PUBLIC_ACCESS,
@@ -278,8 +299,11 @@ pub async fn uuu(tracer: &Tracer, over: Option<&str>) -> Result<PathBuf, Error> 
         &[],
     );
     let p = download(tracer, &path).await.map_err(Error::Download)?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).map_err(Error::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).map_err(Error::Io)?;
+    }
     Ok(p)
 }
 

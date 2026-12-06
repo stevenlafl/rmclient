@@ -91,11 +91,12 @@ static SEEN: LazyLock<Mutex<HashMap<String, FreeReport>>> = LazyLock::new(Defaul
 /// Notices not shown yet.
 static PENDING: LazyLock<Mutex<VecDeque<String>>> = LazyLock::new(Default::default);
 
-/// The notice for a book that used the free fonts. `windows_fonts` is whether the Windows fonts
-/// setting names a folder.
+/// The notice for a book that used the free fonts. `windows_fonts` is whether a Windows fonts
+/// folder is in use; the pointer to the setting is left out where there is no such setting
+/// (Windows, store::WINDOWS_FONTS_SETTING).
 pub fn notice_text(name: &str, windows_fonts: bool) -> String {
     let mut t = format!("\"{name}\" uses fonts this computer doesn't have, so its pages may differ from the Windows app");
-    if !windows_fonts {
+    if !windows_fonts && crate::store::WINDOWS_FONTS_SETTING {
         t.push_str(". Set Windows fonts in Settings to a copy of the Windows fonts for a closer match");
     }
     t
@@ -158,7 +159,7 @@ mod tests {
         report("fallback-test-doc", "Book", &r, false);
         let mine: Vec<String> = std::iter::from_fn(take_notice).filter(|n| n.starts_with("\"Book\"")).collect();
         assert_eq!(mine, [notice_text("Book", false)]);
-        assert!(mine[0].contains("Set Windows fonts in Settings"));
+        assert_eq!(mine[0].contains("Set Windows fonts in Settings"), !cfg!(windows), "no such setting on Windows");
         assert!(!notice_text("Book", true).contains("Settings"));
     }
 }
