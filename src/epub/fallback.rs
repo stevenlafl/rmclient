@@ -2,7 +2,7 @@
 //! section 1.4): app lays a book out with the fonts Windows ships, which it always has; we may
 //! run without them, since Microsoft's fonts cannot be bundled, so we fall back on free fonts
 //! compiled into rmclient instead of failing the import or the chapter, and warn that the pages
-//! may differ (Steven, 2026-12-04). They are the last resort only: the app's fonts and the
+//! may differ (my decision, 2026-12-04). They are the last resort only: the app's fonts and the
 //! Windows fonts folder (the Windows fonts setting) always win, and the free fonts are reached
 //! only where the resolution ported from Qt would fail (qtext::fontdb::FreeFonts), so a book
 //! that lays out with registered fonts lays out exactly as before.
@@ -17,7 +17,7 @@
 //! - Liberation Sans also stands in for Tahoma, the end of every list Qt resolves, generic names
 //!   included: the target is still Windows' page count, and of the free fonts its widths are
 //!   the closest to Tahoma's (98.5% of Tahoma's advance on 20 KB of English text, where DejaVu
-//!   Sans is 112.9% and Liberation Serif 89.9%; Steven chose it, 2026-12-04). Tahoma has no
+//!   Sans is 112.9% and Liberation Serif 89.9%; I chose it, 2026-12-04). Tahoma has no
 //!   italic, so Qt on Windows slants its regular; here the italic is Liberation Sans Italic.
 //! - DejaVu Sans 2.37 (Bitstream Vera licence) gives a character no registered font has, after
 //!   Liberation Sans (U+2713, which Windows takes from Segoe UI Symbol): of the widely used free

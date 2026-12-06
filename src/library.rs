@@ -1326,7 +1326,7 @@ pub mod edit {
 
     /// EntitySource 0 as FUN_14074a1e0 formats it: "com.remarkable." + "windows" (table at
     /// 0x140d2d2a0). The app's table has no Linux value; rmclient writes the Windows one, as the
-    /// app does (Steven, 2026-12-04).
+    /// app does (my decision, 2026-12-04).
     pub const SOURCE_WINDOWS: &str = "com.remarkable.windows";
 
     /// PlatformHelpers::handleDocumentAccepted (FUN_1400f6350 -> FUN_1400f6680, the file dialog
@@ -1705,7 +1705,7 @@ pub mod edit {
         let id = keys.iter().find_map(|n| n.strip_suffix(".metadata")).ok_or_else(|| fail("bundle doesn't contain an rM Document..".into()))?.to_owned();
         // UX-FIX(FUN_14049fbf0 0x1404a0021): app uses `<TempLocation>/remarkable-imports`; we
         // use `remarkable-imports` beside the library because /tmp is tmpfs (RAM) here and a
-        // large bundle would sit in memory until the clone (Steven, 2026-12-04). Local only, no
+        // large bundle would sit in memory until the clone (my decision, 2026-12-04). Local only, no
         // wire effect. Same life as the app's: cleared first, a failure there only logged,
         // kept after a failed unpack or load, removed after success.
         let work = dir.with_file_name("remarkable-imports");

@@ -1,4 +1,4 @@
-//! The Linux rm_recover (src/recover). Never run it against Steven's tablet (../../CLAUDE.md).
+//! The Linux rm_recover (src/recover). Never run it against my tablet (../../CLAUDE.md).
 
 use clap::Parser;
 

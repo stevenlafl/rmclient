@@ -578,7 +578,7 @@ impl DocumentView {
     /// LoadError (a .rm the reader refuses or a PDF page that fails to load), or the
     /// TooLargeError and StorageError a refused store leaves. No background fill. The diagnostics column is anchored bottom with NaN margins, so Qt
     /// ignores the y and leaves it at the top of the overlay, over the title
-    /// (docs/traces/qt-runtime.md row 5). Copied; moving it is a UX-FIX candidate for Steven
+    /// (docs/traces/qt-runtime.md row 5). Copied; moving it is a UX-FIX candidate for me to decide
     /// (docs/app/document.md 12).
     fn error_overlay(&self, ui: &egui::Ui, view: Rect, (title, text): (&str, &str), details: &str) {
         let p = ui.painter();
@@ -748,7 +748,7 @@ impl DocumentView {
                 });
             }
         }
-        // ENHANCEMENT (Steven): Undo and Redo in the header in every tool, left of the tool
+        // ENHANCEMENT: Undo and Redo in the header in every tool, left of the tool
         // buttons, disabled when the stack has nothing to undo or redo. They trigger the Edit
         // menu's undoAction and redoAction (A::Undo, A::Redo). Hidden with the other tools while
         // the search bar shows, so its bounds are unchanged.
@@ -1956,7 +1956,7 @@ impl DocumentView {
         self.text_editor();
         // UX-FIX(FUN_1404428b0): the app removes a selection under the picture as an undo step
         // of its own before the picture's; we take the depth before it, so the removal joins
-        // the picture's fold and one Undo takes the whole paste back (Steven 2026-12-06). The
+        // the picture's fold and one Undo takes the whole paste back (my decision, 2026-12-06). The
         // fold runs no action, so the bytes are the app's.
         let before = self.editor.as_ref().filter(|e| Some(&e.page) == self.text.page.as_ref()).map(|e| e.stack.mark());
         let (pos, e) = self.text.image_insert_pos(now);
@@ -2060,7 +2060,7 @@ impl DocumentView {
     /// on an empty text with ink below); we fold the write-out, the paste and the entry under
     /// them (the strokes' delete) into one entry, so one Undo restores the page as it was before
     /// the conversion and one Redo does all of it again, because the conversion is one user
-    /// action (Steven 2026-12-06). The actions and their order are the app's, so the bytes
+    /// action (my decision, 2026-12-06). The actions and their order are the app's, so the bytes
     /// written by the paste, by the Undo and by the Redo are those of the app's presses in a row.
     pub fn paste_conversion(&mut self, origin: Pos2, paras: &[crate::textedit::ClipParagraph], now: f64, out: &mut Vec<Out>) -> bool {
         let Some(v) = self.view else { return false };

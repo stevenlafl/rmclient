@@ -3,7 +3,7 @@
 //! popup shows. The tool is reMarkable's rm_recover on Windows; ours is the `rm_recover` binary
 //! built from src/recover, found beside rmclient by `tool_path()`.
 //!
-//! Never run a real recovery tool against Steven's tablet (../../CLAUDE.md).
+//! Never run a real recovery tool against my tablet (../../CLAUDE.md).
 
 use std::path::PathBuf;
 use std::process::Stdio;

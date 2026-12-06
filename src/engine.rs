@@ -373,7 +373,7 @@ impl Engine {
         // sockets, so the tablet's offer is lost and the session ends silently at the 10 s
         // negotiation timer. We hold the request (byte for byte the app's) until the socket
         // is connected, and the negotiation timeout counts from when it goes out, because an
-        // Accept that silently does nothing is broken client logic (Steven, 2026-12-04). With
+        // Accept that silently does nothing is broken client logic (my decision, 2026-12-04). With
         // the socket up, as in every normal Accept, nothing differs.
         if self.notifications_up {
             self.request_offer(room.id);

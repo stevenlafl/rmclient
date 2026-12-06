@@ -345,7 +345,7 @@ impl Auth {
         // token again with no device token, and a 401/403 runs logout again, sending
         // device/delete with an empty bearer (or, after a new pairing, logs that session out and
         // deletes its device). We drop the reply, because it belongs to a session that is gone
-        // (Steven, 2026-12-04: when the client sends is client logic; requests stay the app's).
+        // (my decision, 2026-12-04: when the client sends is client logic; requests stay the app's).
         if session != self.session {
             log::info!("Dropping a user/new reply asked before logout");
             return;
@@ -363,7 +363,7 @@ impl Auth {
         // device on any 401/403, whoever sent it. We do so only when the reply is the cloud's
         // own error (api::cloud_error); a 401/403 from a proxy, captive portal or CDN rule is
         // handled as a network error (no status, no body: tryRetry), because unpairing on it
-        // loses the pairing for nothing (Steven, 2026-12-04; ../cloud/docs/rmfakecloud-fork.md
+        // loses the pairing for nothing (my decision, 2026-12-04; ../cloud/docs/rmfakecloud-fork.md
         // has a CDN 403 on user/new unpairing tablets).
         // A body naming a missing tablet still sets deviceMissing first, as in the app.
         if matches!(status, 401 | 403) && !body.contains("You must connect a rM device") && !crate::api::cloud_error(&content_type, &body) {

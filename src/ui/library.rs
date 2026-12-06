@@ -1738,7 +1738,7 @@ fn star_icon(ui: &egui::Ui, at: egui::Pos2, selected: bool, filled: bool, colour
 /// show an outline star on a hovered tile that is not a favorite, and make the star a button:
 /// under the pointer it shows what a click gives (filled to favorite, outline to unfavorite,
 /// with that word as its tooltip) and a click runs togglePinned on that entry alone, without
-/// selecting or opening it (Steven, 2026-12-05). `hot`: the pointer is on the tile. Clicked.
+/// selecting or opening it (my decision, 2026-12-05). `hot`: the pointer is on the tile. Clicked.
 fn tile_star(ui: &egui::Ui, at: egui::Pos2, e: &Entry, selected: bool, colour: Color32, hot: bool) -> bool {
     let area = egui::Rect::from_center_size(at, Vec2::splat(24.0));
     let resp = ui.interact(area, ui.scope_id().with(("pin", &e.id)), Sense::click());
@@ -2184,7 +2184,7 @@ mod tests {
         out
     }
 
-    /// A double click opens the tile clicked, selected before or not: Steven saw an already
+    /// A double click opens the tile clicked, selected before or not: I saw an already
     /// selected document only unselect, because rmclient opened "the one selected" after the
     /// first click had cleared it.
     #[test]

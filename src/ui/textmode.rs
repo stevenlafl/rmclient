@@ -46,7 +46,7 @@ pub enum Push {
 /// changes the records) or when the placeholder lines were written out and the ink anchored
 /// first (FUN_14094be00, each push its own entry); we fold everything pushed since `start`
 /// (the depth before the action's first push) into one entry, up to each Push::Break, because
-/// one key press should take one Undo (Steven 2026-12-06). The fold runs no action, so the
+/// one key press should take one Undo (my decision, 2026-12-06). The fold runs no action, so the
 /// page bytes after the edit, the Undo and the Redo are the app's for the same presses.
 pub fn replay<T: 'static>(s: &mut crate::undo::Stack<T>, t: &mut T, steps: Vec<Push>, start: usize, wrap: impl Fn(Action) -> Box<dyn crate::undo::Edit<T>>) {
     let mut m = start;

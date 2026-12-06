@@ -674,7 +674,7 @@ fn clean_page(folder: &Path, doc: &str, page: &str) -> bool {
     // parse as listing no images, so it deletes every image in the page's folder and the
     // tombstones then delete them on the server; we delete nothing on such a page and only
     // clear its marker, because a damaged or missing page file is no evidence the images are
-    // unused (Steven, 2026-12-04). Deletions that do happen keep the app's exact tombstones.
+    // unused (my decision, 2026-12-04). Deletions that do happen keep the app's exact tombstones.
     // The marker goes so sync stops rolling the document back (beginEntry skips a document
     // with a marker).
     let Some(page_file) = std::fs::read(folder.join(format!("{page}.rm"))).ok().and_then(|b| crate::lines::File::read(&b).ok()) else {

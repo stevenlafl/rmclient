@@ -1,5 +1,5 @@
 //! The app's windows (docs/app/main.md, dialogs.md, screenshare-ui.md). Function follows the
-//! official app exactly; looks are close, not pixel-exact (Steven, 2026-12-02). Where the app's
+//! official app exactly; looks are close, not pixel-exact (my decision, 2026-12-02). Where the app's
 //! UI behaviour is a clear defect we fix it, marked `UX-FIX` (../CLAUDE.md, Parity).
 //!
 //! The main window "rmclient" (the app's "reMarkable", sheets::PRODUCT) holds, top to bottom in priority: the Screen Share sheets, the
@@ -7556,7 +7556,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Steven's path in a new notebook: text mode on, typing, the cursor moved, then the
+    /// My path in a new notebook: text mode on, typing, the cursor moved, then the
     /// selection tool and the Text button again. exitEditMode hides the cursor
     /// (setCursorVisible(false)) and keeps its index; focusRootDocument then finds the
     /// controller on the root text and leaves the cursor where it was (FUN_14042c700), and

@@ -2756,7 +2756,7 @@ impl Syncer {
                 // Rehash mark on the root is never acted on), so the root blob's name does not
                 // match its listing; we rehash the root after the rollback because a root whose
                 // hash does not cover its listing is a client bug, and the requests stay ones the
-                // app sends (Steven 2026-12-04).
+                // app sends (my decision, 2026-12-04).
                 if !violations.is_empty() {
                     rolled_back = true;
                     self.mark_schema_violating_entries(&violations, &mut final_entries, &mut tree_entries, &mut out);

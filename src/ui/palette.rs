@@ -3,7 +3,7 @@
 //!
 //! UX-FIX(qml/client/Colors.qml:1): the app has one fixed light palette and ignores the system
 //! color scheme; we follow the system's light or dark theme (egui resolves it from the desktop
-//! each frame) because Steven asked for it (2026-12-03): on a dark desktop the light-only UI
+//! each frame) because I chose it (2026-12-03): on a dark desktop the light-only UI
 //! clashed, and egui's own widgets already went dark, leaving text fields and radio buttons
 //! dark on dark. Light is the app's palette unchanged; dark is derived from it (Colors.dark and
 //! dark2 as surfaces, the light tones as text). Paper (pages, thumbnails, covers) stays white

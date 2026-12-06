@@ -651,7 +651,7 @@ fn anchored_groups_select_and_commit_where_they_are_drawn() {
 }
 
 /// A rotation about the selection's centre in scene units: the drag preview of a line in an
-/// anchored group turns it in place, where the commit puts it (Steven saw the preview swing
+/// anchored group turns it in place, where the commit puts it (I saw the preview swing
 /// wide while the commit landed elsewhere).
 #[test]
 fn an_anchored_lines_preview_rotates_where_the_commit_puts_it() {

@@ -112,7 +112,7 @@ impl Wizard {
                 self.page = Page::Login;
                 // UX-FIX(qml/client/dialogs/LoginWizard.qml:41-73, onDeviceTokenReceived
                 // FUN_14007cfb0): a 409 leaves loginErrorMessage empty, so the app shows an empty
-                // toast. We show the request's error instead (Steven, 2026-12-04), since an
+                // toast. We show the request's error instead (my decision, 2026-12-04), since an
                 // empty bar tells the user nothing.
                 Some(if message.is_empty() { detail.to_owned() } else { message.to_owned() })
             }
@@ -124,7 +124,7 @@ impl Wizard {
     /// UX-FIX(qml/client/dialogs/LoginWizard.qml:123-131, onDeviceTokenReceived FUN_14007cfb0):
     /// the app never calls handleErrorMessage and stays on "Pairing your device." until it is
     /// quit. We toast the request's error for 8000 ms and go back to the code page, as its
-    /// other failures do (Steven, 2026-12-04), so the user can try again.
+    /// other failures do (my decision, 2026-12-04), so the user can try again.
     pub fn generic_failure(&mut self, detail: &str) -> String {
         self.page = Page::Login;
         detail.to_owned()
@@ -134,7 +134,7 @@ impl Wizard {
     /// UX-FIX(qml/client/dialogs/LoginWizard.qml:140-146): the app calls handleErrorMessage,
     /// which ignores the body and reads the (empty) loginErrorMessage: an empty 8000 ms toast,
     /// and the state goes to `login` even when the wizard is hidden. We toast the reply's body
-    /// and leave the page alone (Steven, 2026-12-04): moving a hidden wizard has no use, and on
+    /// and leave the page alone (my decision, 2026-12-04): moving a hidden wizard has no use, and on
     /// the missing-device page it would swap in the code page while logged in.
     pub fn user_token_error(&self, body: &str) -> String {
         body.trim().to_owned()

@@ -2689,7 +2689,7 @@ mod tests {
 
     /// Typing on a Paper Pro Move page with no layout stamped: the app's mode 1 box (936 at
     /// -468) would run past the 820-wide page, so the text is 740 wide at -370, as the Move
-    /// writes it (Steven's Quick sheets page). A 1404-wide page keeps the app's 936.
+    /// writes it (my Quick sheets page). A 1404-wide page keeps the app's 936.
     #[test]
     fn a_new_root_text_fits_a_narrow_page() {
         let root = |paper| {

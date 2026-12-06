@@ -7,7 +7,7 @@
 //! against its own listing, so it must be libusb's numbering on every OS.
 //! RM_RECOVER_SYSFS names a fake sysfs-style tree (`<bus>-<port>.<port>/idVendor`,
 //! `idProduct`) that replaces the listing, so tests run without USB on every OS. Never point
-//! this tool at Steven's tablet (../../CLAUDE.md).
+//! this tool at my tablet (../../CLAUDE.md).
 
 use std::path::Path;
 

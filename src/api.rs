@@ -269,7 +269,7 @@ impl Manager {
     }
 }
 
-/// The Windows app's User-Agent, byte for byte (docs/screenshare-ui.md section 10). Steven's
+/// The Windows app's User-Agent, byte for byte (docs/screenshare-ui.md section 10). My
 /// choice: send exactly what the app sends.
 pub const USER_AGENT: &str = "desktop/3.29.0.1804 (windows 11 build 26100)";
 

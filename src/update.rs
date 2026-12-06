@@ -4,7 +4,7 @@
 //! WinSparkle's (vslavik/winsparkle v0.9.1, src/updatechecker.cpp and src/appcast.cpp), written
 //! here from reading it. The app's feed is reMarkable's
 //! (`https://get-updates.cloud.remarkable.engineering/sparkle/<channel>/reMarkableWindows/appcast.xml`);
-//! rmclient's is the appcast our release workflow publishes (Steven, 2026-12-02).
+//! rmclient's is the appcast our release workflow publishes (my decision, 2026-12-02).
 //!
 //! The feed URL comes from RMCLIENT_UPDATE_FEED, at run time (tests) or at build time (the
 //! release workflow sets it). A build without one has no updater: Check for updates shows and

@@ -160,7 +160,7 @@ pub const FALLBACK_FAMILY: &str = "Tahoma";
 /// UX-FIX(QFontDatabasePrivate::findFont step 4, QFontEngineMulti::stringToCMap): the app always
 /// has the Windows fonts its lists end on (Tahoma, Times New Roman, Arial, Courier New, Segoe UI
 /// Symbol); rmclient may run without them, since Microsoft's fonts cannot be bundled, so a FontDb
-/// given free fonts lays the text out in them instead of refusing it (Steven, 2026-12-04). They
+/// given free fonts lays the text out in them instead of refusing it (my decision, 2026-12-04). They
 /// are the last resort only: they are kept apart from the registered faces, never join Qt's
 /// fallback lists or match a family a book names, and are reached only where the ported
 /// resolution would fail, so a book whose text the registered fonts cover lays out exactly as

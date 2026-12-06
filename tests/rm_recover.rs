@@ -2,7 +2,7 @@
 //! (RM_RECOVER_SYSFS), a uuu shell script that logs its arguments and flips the fake device to
 //! Linux mode on `FB: acmd reset` (run through Git's sh on Windows: rmclient::testutil), and a
 //! local HTTP bucket (RM_RECOVER_BUCKET). Nothing reads real USB or the real bucket, and
-//! nothing reaches Steven's tablet.
+//! nothing reaches my tablet.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -265,7 +265,7 @@ fn discovery_refuses_what_is_not_one_device_in_boot_rom_mode() {
     let (ok, out, err) = r.run_full(&["discover-device"], "");
     assert!(!ok && err == "Error: NoDeviceInRecovery\n", "{err}");
     assert!(out.contains("No device detected, connect with usb-cable and push power button to enter recovery mode, status: FAIL"));
-    // A running tablet (Steven's, 04b3:4010) is found but not in recovery.
+    // A running tablet (mine, 04b3:4010) is found but not in recovery.
     device(&r.sysfs, "3-1", "04b3", "4010");
     let (ok, out) = r.run(&["--trace-json", "discover-device"], "");
     assert!(!ok && out.contains("possible device detected, but not in recovery mode"), "{out}");

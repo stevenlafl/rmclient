@@ -349,8 +349,8 @@ fn props_default(a: A, c: &Ctx) -> Props {
         OpenWindow => p("Open in a new window", true, c.can_open()),
         // UX-FIX(qml/client/ActionManager.qml:150-152): the app's bookmarkAction always reads
         // "Favorite", though togglePinned unpins when every selected entry is already one, so
-        // its menus never say that the click removes; we say "Unfavorite" then (Steven,
-        // 2026-12-05). Not one of the app's strings, so it is not translated.
+        // its menus never say that the click removes; we say "Unfavorite" then (my
+        // decision, 2026-12-05). Not one of the app's strings, so it is not translated.
         Bookmark => p(if c.sel.includes_only_pinned { "Unfavorite" } else { "Favorite" }, true, c.can_bookmark()),
         Copy => p("Copy", true, c.can_copy()),
         Cut => p("Cut", true, c.can_move()),

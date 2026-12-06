@@ -2,7 +2,7 @@
 //! sections 1-2). The tool runs on its own thread; its events come back through a channel that
 //! `poll` drains each frame.
 //!
-//! Never run a real recovery tool against Steven's tablet (../../CLAUDE.md).
+//! Never run a real recovery tool against my tablet (../../CLAUDE.md).
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 

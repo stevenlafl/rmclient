@@ -1,4 +1,4 @@
-//! ENHANCEMENT (Steven, 2026-12-06): the app's own resources on a machine with no checkout.
+//! ENHANCEMENT (2026-12-06): the app's own resources on a machine with no checkout.
 //! reMarkable.exe carries its fonts, templates, translations, icons and the rest as Qt
 //! resources; rmclient reads the same files (text.rs resources_dir) but may not ship them, as
 //! they are reMarkable's. So on first start rmclient downloads reMarkable's own Windows

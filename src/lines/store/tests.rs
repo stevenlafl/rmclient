@@ -139,7 +139,7 @@ fn same_blocks(got: &[u8], want: &[u8], name: &str) {
     assert_eq!(got, want, "{name}");
 }
 
-/// The 3.29.1.0 page from Steven's tablet (gitignored; RM_SAMPLES points at another copy of
+/// The 3.29.1.0 page from my tablet (gitignored; RM_SAMPLES points at another copy of
 /// tests/data/samples). Skipped without it.
 #[test]
 fn the_tablet_3_29_page_comes_back_with_one_more_load() {

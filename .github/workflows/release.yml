@@ -2,7 +2,7 @@ name: Build & Release (Tagged Version)
 
 # A v* tag builds rmclient for Linux, Windows and macOS, each on x64 and arm64, and creates
 # one draft GitHub release with their packages and the Sparkle appcast the built-in updater reads
-# (client/src/update.rs). Steven checks the draft and publishes it by hand; until then the
+# (client/src/update.rs). I check the draft and publish it by hand; until then the
 # updater does not see it, since releases/latest/download/ serves only published releases. Unsigned: no code signing or notarization.
 #
 # - build: one job per platform and architecture runs client/scripts/build-release.sh and

@@ -139,7 +139,7 @@ impl Onboarding {
     /// reach the view under it: Escape does not close the notebook behind the tutorial.
     /// UX-FIX(OnboardingDialog.qml): the app handles no keys here; Left and Right go back and
     /// forward (Right on the last page does not close it) and Escape skips, as a carousel does
-    /// (Steven, 2026-12-05).
+    /// (my decision, 2026-12-05).
     pub fn take_keys(&mut self, ctx: &egui::Context) {
         if self.visible {
             let pressed = |k| ctx.input(|i| i.key_pressed(k));
@@ -197,7 +197,7 @@ impl Onboarding {
             // PageIndicator: radius 4, 16 apart, 2 px border, filled for the current page.
             let c = Pos2::new(strip.center().x + (i as f32 - 1.0) * (8.0 + 16.0), strip.center().y);
             // UX-FIX(OnboardingDialog.qml:160-167): the app's PageIndicator only shows the page;
-            // each dot here is also a button to its page (Steven, 2026-12-05).
+            // each dot here is also a button to its page (my decision, 2026-12-05).
             let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(20.0)), ui.scope_id().with(("onboarding-dot", i)), Sense::click());
             if resp.hovered() && i != self.page {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -218,7 +218,7 @@ impl Onboarding {
         }
         // UX-FIX(OnboardingDialog.qml): side arrows, as a carousel has, outside the card on the
         // dimmed overlay (inside they would cover the text): back on the left from the second
-        // page, forward on the right up to the last (Steven, 2026-12-05).
+        // page, forward on the right up to the last (my decision, 2026-12-05).
         let side = |x: f32| Rect::from_center_size(Pos2::new(x, r.center().y), Vec2::splat(48.0));
         if self.page > 0 && icon_button(ui, side(r.min.x - 16.0 - 24.0), "chevron_left") {
             self.back();
@@ -241,7 +241,7 @@ impl Onboarding {
         }
         // UX-FIX(OnboardingDialog.qml:140-146): "Learn more" is the app's Next; an arrow after it
         // (and after Next) says it moves on, where the label alone reads like a link
-        // (Steven, 2026-12-05). Close has none.
+        // (my decision, 2026-12-05). Close has none.
         let arrow = (!last).then_some("arrow_right");
         if text_button(ui, Rect::from_min_size(Pos2::new(x, by), Vec2::new(215.0, 40.0)), self.primary_text(), Kind::Primary, arrow) {
             self.next();
@@ -413,7 +413,7 @@ mod tests {
         assert!(!o.visible && o.completed && o.page == 0, "Skip is navDone");
     }
 
-    /// The UX-FIX navigation (Steven, 2026-12-05): Left and Right move between pages without
+    /// The UX-FIX navigation (2026-12-05): Left and Right move between pages without
     /// closing on the last, Escape skips, a dot goes to its page, the side arrows go back and on.
     #[test]
     fn keys_dots_and_side_arrows_move_between_pages() {
