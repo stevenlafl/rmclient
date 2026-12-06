@@ -7626,4 +7626,209 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// The stroke notebook with a picture far below the strokes, so the strokes and the picture
+    /// are ink below the (not yet made) root text.
+    fn ink_below_notebook(tag: &str, d: &str) -> std::path::PathBuf {
+        let dir = stroke_notebook(tag, d);
+        let rm = dir.join(d).join("A.rm");
+        let mut s = crate::sceneedit::PageScene::load(&std::fs::read(&rm).unwrap(), &[5; 16]).unwrap();
+        let bottom = s.items_rect().map(|r| r.1 + r.3).unwrap();
+        let layer = s.current_layer().unwrap();
+        let pic = crate::images::place::Picture { w: 2, h: 1, rgba: vec![255; 8], alpha: false };
+        let p = crate::images::place::Persisted { key: [5; 16], name: "x.png".into(), size: (100, 50), pic };
+        s.place_image(layer, &p, (0.0, bottom + 1500.0)).unwrap();
+        std::fs::write(&rm, s.write()).unwrap();
+        dir
+    }
+
+    /// The first edit on a page with ink below and no typed text (the UX-FIX in
+    /// textmode::replay): typing a character, Ctrl+V of plain text, Enter and Ctrl+2 each write
+    /// the placeholder lines out and anchor the ink first, which the app leaves as about twenty
+    /// undo entries here; in rmclient one Undo gives the page back as it was (no text, the
+    /// lines unanchored, nothing left to undo) and one Redo does it all again. Typing on after
+    /// the first character still merges into the same step. Needs the app's fonts.
+    #[test]
+    fn a_first_edit_above_ink_is_one_undo_step() {
+        if crate::text::paragraph_pitch().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let key = |k: egui::Key, m: egui::Modifiers| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m };
+        let text_ev = |t: &str| egui::Event::Text(t.into());
+        let cases: Vec<(&str, Vec<Vec<egui::Event>>)> = vec![
+            ("type", vec![vec![text_ev("x")]]),
+            ("type on", vec![vec![text_ev("x")], vec![text_ev("y")]]),
+            ("paste", vec![]),
+            ("enter", vec![vec![key(egui::Key::Enter, egui::Modifiers::NONE)]]),
+            ("ctrl+2", vec![vec![key(egui::Key::Num2, ctrl)]]),
+        ];
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        for (i, (name, events)) in cases.into_iter().enumerate() {
+            let d_id = format!("6f0d6a6e-0000-4000-8000-0000000002{i:02}");
+            let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let (_, rx) = std::sync::mpsc::channel();
+            let ctx = egui::Context::default();
+            let dir = ink_below_notebook(&format!("first-edit-{i}"), &d_id);
+            let rm = dir.join(&d_id).join("A.rm");
+            let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+            app.client_edit = true;
+            app.open_document(&ctx, &d_id, None);
+            app.enter_text_mode(0.0);
+            let frame = |app: &mut App, events: Vec<egui::Event>| {
+                ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+            };
+            // The held page: its text and its lines as (ID, move ID), anchored copies having
+            // new IDs that point at the originals.
+            let page = |app: &App| {
+                let d = app.document.as_ref().unwrap();
+                let b = d.doc.pending.get(&d.doc.pages[0].0).cloned().unwrap_or_else(|| std::fs::read(&rm).unwrap());
+                let text = String::from_utf16_lossy(&crate::textedit::Editor::open_page(Some(&b), true, &app.author).unwrap().units());
+                let lines: Vec<_> = crate::lines::File::read(&b)
+                    .unwrap()
+                    .items()
+                    .filter_map(|(_, i)| match &i.value.as_ref()?.v {
+                        crate::lines::ItemValue::Line(l) => Some(l.move_id.is_some()),
+                        _ => None,
+                    })
+                    .collect();
+                (text, lines.len(), lines.iter().filter(|m| **m).count())
+            };
+            frame(&mut app, vec![]);
+            assert!(app.document.as_ref().unwrap().text.lines() > 0, "{name}: placeholder lines");
+            let before = page(&app);
+            assert_eq!(before.2, 0, "{name}: nothing anchored yet");
+            if name == "paste" {
+                let mut out = Vec::new();
+                let c = crate::textedit::ClipText { text: "hi".into(), page: String::new(), paras: Vec::new() };
+                assert!(app.document.as_mut().unwrap().paste_text(&c, true, 0.0, &mut out));
+            }
+            for e in events {
+                frame(&mut app, e);
+            }
+            let after = page(&app);
+            assert!(after.0.starts_with('\n') && after.2 > 0, "{name}: lines written out and ink anchored: {after:?}");
+            let d = app.document.as_ref().unwrap();
+            assert_eq!(d.undo_depth(), 1, "{name}: one undo step");
+            app.run(&ctx, A::Undo);
+            let undone = page(&app);
+            assert_eq!((undone.0.as_str(), undone.1), ("", before.1), "{name}: one Undo gives the page back");
+            assert!(!app.document.as_ref().unwrap().undo_available(), "{name}");
+            app.run(&ctx, A::Redo);
+            assert_eq!(page(&app), after, "{name}: one Redo does it all again");
+            assert!(!app.document.as_ref().unwrap().redo_available(), "{name}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// The fold in textmode::replay runs no action: on the scene, the placeholder lines'
+    /// write-out with the ink's first anchoring (each entry as the app pushes it) and a typed
+    /// character replayed as rmclient does write the same page after the edit, after undoing
+    /// everything (one press against the app's many) and after redoing everything. Needs the
+    /// app's fonts.
+    #[test]
+    fn the_first_edit_fold_writes_what_the_presses_in_a_row_write() {
+        if crate::text::paragraph_pitch().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        let bytes = {
+            let d = "6f0d6a6e-0000-4000-8000-0000000002ff";
+            let dir = ink_below_notebook("first-edit-bytes", d);
+            let b = std::fs::read(dir.join(d).join("A.rm")).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+            b
+        };
+        let run = |ours: bool| {
+            let mut s = crate::sceneedit::PageScene::load(&bytes, &[9; 16]).unwrap();
+            let mut stack: crate::undo::Stack<crate::sceneedit::PageScene> = crate::undo::Stack::new();
+            s.with_text(|t| {
+                t.ensure_root();
+                t.placeholder = 5;
+            });
+            let start = stack.mark();
+            // write_placeholder_first's pushes.
+            for e in s.before_text_edit(0) {
+                let m = stack.mark();
+                for a in e {
+                    stack.push(a, &mut s);
+                }
+                stack.fold(m);
+            }
+            let a = s.with_text(|t| t.insert(5, "x", (false, false))).flatten().unwrap();
+            let steps = vec![textmode::Push::Fold(vec![a])];
+            let wrap = |a| Box::new(crate::sceneedit::TextEdit::new(a)) as Box<dyn crate::undo::Edit<crate::sceneedit::PageScene>>;
+            // The app: each push as it comes, nothing folded across them.
+            let from = if ours { start } else { stack.mark() };
+            textmode::replay(&mut stack, &mut s, steps, from, wrap);
+            let done = s.write();
+            let mut presses = 0;
+            while stack.undo(&mut s) {
+                presses += 1;
+            }
+            let undone = s.write();
+            while stack.redo(&mut s) {}
+            (presses, done, undone, s.write())
+        };
+        let (ours, app) = (run(true), run(false));
+        assert_eq!(ours.0, 1);
+        assert!(app.0 > 2, "the app's presses: {}", app.0);
+        assert!(ours.1 == app.1 && ours.2 == app.2 && ours.3 == app.3, "the same bytes");
+    }
+
+    /// A picture pasted in text mode over a selection (the UX-FIX in insert_picture_in_text):
+    /// the app removes the selection as an undo step of its own before the picture's; in
+    /// rmclient one Undo gives the text back with no picture and one Redo does both again.
+    /// Needs the app's fonts.
+    #[test]
+    fn a_picture_pasted_over_a_text_selection_is_one_undo_step() {
+        if crate::text::paragraph_pitch().is_none() {
+            eprintln!("skipped: no app fonts");
+            return;
+        }
+        const D: &str = "6f0d6a6e-0000-4000-8000-000000000300";
+        let mut ed = crate::textedit::Editor::open_page(None, false, &[5; 16]).unwrap();
+        assert!(ed.ensure_root());
+        ed.insert(0, "Hello", (false, false)).unwrap();
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("rmclient-picsel-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join(D)).unwrap();
+        let c = serde_json::json!({"fileType": "notebook", "formatVersion": 1, "pageCount": 1, "pages": ["A"]});
+        std::fs::write(dir.join(format!("{D}.content")), serde_json::to_vec(&c).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{D}.metadata")), br#"{"visibleName":"d","type":"DocumentType","parent":"","lastOpenedPage":0,"lastModified":"1"}"#).unwrap();
+        std::fs::write(dir.join(D).join("A.rm"), ed.write_page().unwrap()).unwrap();
+        let mut app = App::new(tx, rx, SharedFb::default(), true).with_library(dir.clone());
+        app.client_edit = true;
+        app.open_document(&ctx, D, None);
+        app.enter_text_mode(0.0);
+        let screen = Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1270.0, 875.0)));
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        for events in [vec![], vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: ctrl }]] {
+            ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| app.main_window(ui)).textures_delta.clear();
+        }
+        let page = |app: &App| {
+            let d = app.document.as_ref().unwrap();
+            let b = d.doc.pending.get(&d.doc.pages[0].0).cloned().unwrap_or_else(|| std::fs::read(dir.join(D).join("A.rm")).unwrap());
+            let text = String::from_utf16_lossy(&crate::textedit::Editor::open_page(Some(&b), true, &app.author).unwrap().units());
+            let pics = crate::lines::File::read(&b).unwrap().items().filter(|(_, i)| matches!(i.value.as_ref().map(|v| &v.v), Some(crate::lines::ItemValue::Raw { kind: 7, .. }))).count();
+            (text, pics)
+        };
+        assert!(app.document.as_ref().unwrap().text_selection());
+        let pic = crate::images::place::Picture { w: 4, h: 2, rgba: vec![255; 32], alpha: false };
+        let mut out = Vec::new();
+        assert!(app.document.as_mut().unwrap().insert_picture_in_text(&pic, 0.0, &mut out));
+        let after = page(&app);
+        assert!(!after.0.contains("Hello") && after.1 == 1, "{after:?}");
+        assert_eq!(app.document.as_ref().unwrap().undo_depth(), 1, "one undo step");
+        app.run(&ctx, A::Undo);
+        assert_eq!(page(&app), ("Hello".to_string(), 0), "one Undo gives the text back");
+        assert!(!app.document.as_ref().unwrap().undo_available());
+        app.run(&ctx, A::Redo);
+        assert_eq!(page(&app), after, "one Redo does both again");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
