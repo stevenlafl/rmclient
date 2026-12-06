@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of QXmlStreamWriter from Qt 6.10.3 qtbase/src/corelib/serialization/qxmlstream.cpp
 // (:3124-4332), writing to a QIODevice (the app's QBuffer) as UTF-8. Only the calls the app's
 // chapter rewrite makes are here: writeCurrentToken and what it calls, and the two-argument

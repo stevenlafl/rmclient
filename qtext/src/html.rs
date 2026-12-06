@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 qtbase/src/gui/text/qtexthtmlparser.cpp and qtexthtmlparser_p.h: the HTML
 // parser that QTextDocument::setHtml runs before QTextHtmlImporter (import.rs). It builds the
 // same flat node list with parent and child indexes, element defaults (initializeProperties),

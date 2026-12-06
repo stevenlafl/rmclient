@@ -1,3 +1,6 @@
+// Copyright (C) 2016-2021 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
+// SPDX-License-Identifier: LGPL-3.0-only
 //! Where QTextDocumentLayout::draw puts each glyph: the paint-side geometry Qt keeps out of
 //! layout. For every line in a page band, QTextLine::draw_internal starts at the line's x plus
 //! QTextEngine::alignLine (qtextengine.cpp:3542), which runs justify (:2578) first, and steps

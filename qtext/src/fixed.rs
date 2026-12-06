@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 qtbase/src/gui/painting/qfixed_p.h. SPDX-License-Identifier: LGPL-3.0-only
 
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};

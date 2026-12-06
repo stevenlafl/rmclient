@@ -1,3 +1,10 @@
+// Copyright (C) 2020-2022 The Qt Company Ltd.
+// Copyright (C) 2016-2022 Intel Corporation.
+// Copyright (C) 2019 Mail.ru Group.
+// Copyright (C) 2020 Klarälvdalens Datakonsult AB, a KDAB Group company, info@kdab.com, author Marc Mutz <marc.mutz@kdab.com>
+// Copyright (C) 2021 Klarälvdalens Datakonsult AB, a KDAB Group company, info@kdab.com
+// Copyright (C) 2025 Klarälvdalens Datakonsult AB, a KDAB Group company, info@kdab.com, author Giuseppe D'Angelo <giuseppe.dangelo@kdab.com>
+// Modified: ported to Rust for qtext (rmclient).
 // Port of the Qt 6.10.3 QtCore string and number helpers QCss relies on:
 // QStringView::toDouble (qstring.cpp:8037-8046) with qt_asciiToDouble
 // (qlocale_tools.cpp:256-367), QString::toLongLong/toInt (qstring.cpp:7765-7790, qstring.h:1169-1182)

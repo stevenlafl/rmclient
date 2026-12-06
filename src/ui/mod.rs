@@ -2,7 +2,7 @@
 //! official app exactly; looks are close, not pixel-exact (Steven, 2026-12-02). Where the app's
 //! UI behaviour is a clear defect we fix it, marked `UX-FIX` (../CLAUDE.md, Parity).
 //!
-//! The main window "reMarkable" holds, top to bottom in priority: the Screen Share sheets, the
+//! The main window "rmclient" (the app's "reMarkable", sheets::PRODUCT) holds, top to bottom in priority: the Screen Share sheets, the
 //! login wizard, the dialogs, and under them the library with its settings panel. Screen
 //! Share's viewer is a window of its own.
 
@@ -24,7 +24,7 @@ mod recovery;
 mod screenshare;
 mod searchbar;
 mod selection;
-mod sheets;
+pub mod sheets;
 mod tagfilter;
 mod textmode;
 mod checker;
@@ -3711,10 +3711,14 @@ impl App {
                     None => false,
                 }
             }
+            // UX-FIX(qml/client/settings/AboutSettingsDialog.qml:18): app shows "reMarkable for
+            // <os>"; we show "rmclient for <os>" and the not-affiliated line because the project
+            // is not reMarkable's product (trademark, docs/publishing.md 1).
             Dialog::About => sheets::placeholder(
                 ui,
                 "About",
-                &format!("reMarkable for {}\n{}", std::env::consts::OS, sheets::version_text()),
+                &format!("{}\n{}\n\n{}", sheets::about_row(), sheets::version_text(), sheets::NOT_AFFILIATED),
+                260.0,
             ),
             Dialog::WhatsNew => {
                 let mut url = None;
@@ -3762,7 +3766,7 @@ impl App {
                     None => false,
                 }
             }
-            Dialog::Naming(title) => sheets::placeholder(ui, title, "Not built yet."),
+            Dialog::Naming(title) => sheets::placeholder(ui, title, "Not built yet.", 200.0),
             // onAccepted: if modified, setEntryTags(id, selectedTags, partiallySelectedTags)
             // for each selected entry, then clear the selection.
             Dialog::Tags => {

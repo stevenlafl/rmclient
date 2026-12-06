@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 qtbase/src/corelib/serialization/qxmlstream_p.h: XmlStringRef and
 // QXmlStreamPrivateTagStack, which the reader and the writer share.
 // SPDX-License-Identifier: LGPL-3.0-only

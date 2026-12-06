@@ -1,3 +1,6 @@
+// Copyright (C) 2020-2021 The Qt Company Ltd.
+// Copyright (C) 2013 Konstantin Ritt
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 qtbase/src/gui/text/qtextengine.cpp: QTextEngine::shapeText,
 // shapeTextWithHarfbuzzNG and applyVisibilityRules, with qharfbuzzng.cpp's font setup
 // (_hb_qt_font_create, the Qt font funcs), over a QFontEngineMulti (qfontengine.cpp:

@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 QTextHtmlImporter (qtbase/src/gui/text/qtextdocumentfragment.cpp:432-1290)
 // as QTextDocument::setHtml runs it (ImportToDocument), writing into a model of the piece table
 // instead of a QTextCursor: a list of blocks, each with its block format, block char format and

@@ -1,3 +1,5 @@
+// Copyright (C) 2016-2021 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // The CSS side of Qt 6.10.3's HTML parser (qtbase/src/gui/text/qtexthtmlparser.cpp): style sheet
 // bookkeeping (inline <style>, <link> and @import), QTextHtmlStyleSelector, the cascade in
 // declarationsForNode with standardDeclarationForNode, applyCssDeclarations and

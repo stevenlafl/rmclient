@@ -39,7 +39,10 @@ impl App {
         let id = ViewportId::from_hash_of(("rmclient-child", self.next_child));
         let doc = view.id.clone();
         // qsTr("reMarkable - %1").arg(document.visibleName).
-        let title = format!("reMarkable - {name}");
+        // UX-FIX(qml/client/desktop/ChildWindow.qml:10): app shows "reMarkable - <name>"; we show
+        // "rmclient - <name>" because the project is not reMarkable's product (trademark,
+        // docs/publishing.md 1).
+        let title = format!("{} - {name}", super::sheets::PRODUCT);
         self.children.push(ChildWindow { id, view: Some(view), doc, title, size: self.main_size * 0.9, close: false });
         self.library.selection.clear();
     }
@@ -252,7 +255,7 @@ mod tests {
         assert!(app.document.is_none(), "the main window keeps the library");
         assert_eq!(app.children.len(), 1);
         let w = &app.children[0];
-        assert_eq!((w.title.as_str(), w.size), ("reMarkable - Notes", Vec2::new(900.0, 720.0)));
+        assert_eq!((w.title.as_str(), w.size), ("rmclient - Notes", Vec2::new(900.0, 720.0)));
         assert!(w.view.as_ref().is_some_and(|v| v.child && v.id == D));
         assert!(app.library.selection.is_empty(), "DocumentSelection.clear()");
         // documentViews.window(id) is set: canOpen is off for it.

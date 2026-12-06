@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-only
 //! The whole pipeline against the oracle: builds the document from the HTML with qtext (parser,
 //! CSS, importer, the app's setup and block pass), diffs it against the document the oracle's Qt
 //! built (root frame format, each block's text, separator, block format, block char format,

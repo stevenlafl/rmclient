@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 QCss selectors and the cascade: Selector::specificity, pseudoElement and
 // pseudoClass (qcssparser.cpp:1967-2006), StyleSheet::buildIndexes (:2008-2058) and
 // StyleSelector (qcssparser_p.h:654-687, qcssparser.cpp:2060-2304: nodeNameEquals, nodeIds,

@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 qtbase/src/gui/text/qtextdocumentlayout.cpp: QTextDocumentLayoutPrivate::
 // layoutFrame (:2899-3063), layoutFlow (:3064-3394), getLineHeightParams (:3395) and layoutBlock
 // (:3417-3600), QTextLayoutStruct (:85-123), dynamicPageCount (:3962), and for tables

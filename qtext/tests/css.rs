@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 tests/auto/gui/text/qcssparser/tst_qcssparser.cpp, the cases that cover
 // what qtext::css ports. SPDX-License-Identifier: GPL-3.0-only (the Qt test is
 // LicenseRef-Qt-Commercial OR GPL-3.0-only; LICENSES/GPL-3.0-only.txt). The scanner data in

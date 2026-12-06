@@ -7,10 +7,12 @@
 #
 # <repo> is the GitHub owner/name: the build bakes in
 # RMCLIENT_UPDATE_FEED=https://github.com/<repo>/releases/latest/download/appcast.xml.
-# Leaves target/release/rmclient and rm_recover (.exe on Windows). On Windows it first fetches
-# OpenSSL (scripts/fetch-openssl-windows.sh) and builds against it.
+# Leaves target/release/rmclient and rm_recover (.exe on Windows), and beside them
+# THIRD-PARTY-LICENSES for this machine's target (scripts/third-party-licenses.sh; on macOS also
+# OPENSSL-LICENSE), which scripts/package.sh ships. On Windows it first fetches OpenSSL
+# (scripts/fetch-openssl-windows.sh) and builds against it.
 set -euo pipefail
-[[ $# -eq 1 ]] || { sed -n '2,12p' "$0" >&2; exit 2; }
+[[ $# -eq 1 ]] || { sed -n '2,14p' "$0" >&2; exit 2; }
 repo=$1
 here=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -28,3 +30,4 @@ esac
 
 feed="https://github.com/$repo/releases/latest/download/appcast.xml"
 cd "$here" && RMCLIENT_UPDATE_FEED=$feed cargo build --release --locked --bins
+"$here/scripts/third-party-licenses.sh" "$repo" "$here/target/release"

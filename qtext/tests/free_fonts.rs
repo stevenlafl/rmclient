@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-only
 //! The free-font fallback (fontdb::FreeFonts, a UX-FIX): reached only where the resolution ported
 //! from Qt would fail, recorded in the FreeReport, and never changing text the registered fonts
 //! cover. Uses rmclient's embedded fonts (client/fonts/fallback, committed), so it runs anywhere.

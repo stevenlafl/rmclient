@@ -1,3 +1,5 @@
+// Copyright (C) 2020 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 qtbase/src/corelib/text/qunicodetools.cpp: getGraphemeBreaks,
 // getLineBreaks, getWhiteSpaces, initCharAttributes and initScripts, line for line.
 // SPDX-License-Identifier: LGPL-3.0-only

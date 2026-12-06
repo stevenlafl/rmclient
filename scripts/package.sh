@@ -3,17 +3,24 @@
 # (src/update.rs install) downloads and puts in place, and the appcast lists:
 # - Linux:   rmclient-<version>-linux-<arch>.tar.gz: rmclient, rm_recover, libpdfium.so and the
 #            notices, with no folder.
+#            The notices, in every package: LICENSE (rmclient's GPL-3.0-or-later),
+#            THIRD-PARTY-LICENSES (scripts/third-party-licenses.sh: qtext's LGPL and Unicode
+#            texts, Qt's file-16.png, the embedded fonts' licences and every linked crate's),
+#            PDFIUM-LICENSE and NOTICE (below), and on Windows and macOS OPENSSL-LICENSE. They
+#            are flat files, not a folder, because the updater replaces the package's top-level
+#            entries by renaming them over the installed ones.
 # - Windows: rmclient-<version>-windows-<arch>.zip: rmclient.exe, rm_recover.exe, pdfium.dll,
 #            OpenSSL's libssl-3-<arch>.dll and libcrypto-3-<arch>.dll (datachannel links them,
 #            as reMarkable.exe ships the x64 pair), the Visual C++ runtime DLLs (vcruntime140.dll,
 #            vcruntime140_1.dll, msvcp140.dll, from Visual Studio's redist folder, which
 #            Microsoft lets apps ship beside themselves, so a machine without the VC++
-#            Redistributable runs it) and the notices, with no folder. Beside it
+#            Redistributable runs it), rmclient.ico and the notices, with no folder. Beside it
 #            rmclient-<version>-windows-<arch>-setup.exe, a per-user NSIS installer of the same
 #            files (scripts/windows-installer.nsi; needs makensis).
 # - macOS:   rmclient-<version>-macos-<arch>.zip: rmclient.app, with rmclient, rm_recover and
 #            libpdfium.dylib in Contents/MacOS (beside the executable, where src/pdf.rs and the
-#            Recovery page look) and the notices in Contents/Resources. Beside it
+#            Recovery page look), and the icon (rmclient.icns) and the notices in
+#            Contents/Resources. Beside it
 #            rmclient-<version>-macos-<arch>.dmg, the same app with an Applications link to
 #            drag it to. Unsigned beyond the linker's own ad-hoc signature; no notarization.
 # rm_recover's uuu scripts are built into it (src/recover/uuu, under NXP's BSD-3-Clause notice
@@ -23,14 +30,15 @@
 #
 # Builds first with scripts/build-release.sh <repo>, unless RMCLIENT_PREBUILT names a folder
 # holding rmclient and rm_recover already built (and on Windows the two OpenSSL DLLs and
-# OPENSSL-LICENSE, else they come from vendor/openssl). <arch> is x64 or arm64, this machine's. Then it starts each binary from the
+# OPENSSL-LICENSE, else they come from vendor/openssl; THIRD-PARTY-LICENSES, and on macOS
+# OPENSSL-LICENSE, are taken from it too, else generated here, which needs cargo's registry). <arch> is x64 or arm64, this machine's. Then it starts each binary from the
 # packed layout (rm_recover --version, and rmclient's usage exit) to show that every library
 # they link is found there, loads the packed pdfium (which rmclient opens at run time, so the
 # starts do not show it) with Python's ctypes and calls FPDF_InitLibrary, and on macOS lists
 # what each links (otool -L).
 # Fails if <version> is not the version in Cargo.toml.
 set -euo pipefail
-[[ $# -eq 3 ]] || { sed -n '2,31p' "$0" >&2; exit 2; }
+[[ $# -eq 3 ]] || { sed -n '2,39p' "$0" >&2; exit 2; }
 version=$1 repo=$2 out=$3
 here=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -81,6 +89,22 @@ if [[ $os == windows ]]; then py=$(command -v python || true); else py=$(command
 [[ -n $py ]] || { echo "no python to load the packed pdfium" >&2; exit 1; }
 trap 'rm -rf -- "${stage:?}"' EXIT
 
+# The notices every package carries (list in the header), into <dir>. THIRD-PARTY-LICENSES
+# (and macOS's OPENSSL-LICENSE) come from the build folder when build-release.sh or the
+# workflow's build job wrote them there.
+notices() {
+  local dir=$1
+  cp "$here/../LICENSE" "$dir/LICENSE"
+  cp "$pdfium/LICENSE" "$dir/PDFIUM-LICENSE"
+  cp "$here/src/recover/uuu/NOTICE" "$dir/NOTICE"
+  if [[ -f $bin/THIRD-PARTY-LICENSES && ( $os != macos || -f $bin/OPENSSL-LICENSE ) ]]; then
+    cp "$bin/THIRD-PARTY-LICENSES" "$dir/"
+    [[ $os != macos ]] || cp "$bin/OPENSSL-LICENSE" "$dir/"
+  else
+    "$here/scripts/third-party-licenses.sh" "$repo" "$dir"
+  fi
+}
+
 # Starts the packed binaries: rm_recover prints its version, rmclient `pair` with no code
 # prints its usage and exits 2. Both fail at once if a library is missing. Then loads the packed
 # pdfium (<dir>/<pdfium file>) and initialises it; on macOS this also fails for a dylib with no
@@ -104,11 +128,10 @@ case $os in
   linux)
     name="rmclient-$version-linux-$arch.tar.gz"
     cp "$bin/rmclient" "$bin/rm_recover" "$pdfium/lib/libpdfium.so" "$stage/"
-    cp "$pdfium/LICENSE" "$stage/PDFIUM-LICENSE"
-    cp "$here/src/recover/uuu/NOTICE" "$stage/NOTICE"
+    notices "$stage"
     chmod 755 "$stage/rmclient" "$stage/rm_recover"
     check "$stage" libpdfium.so
-    tar -czf "$out/$name" -C "$stage" rmclient rm_recover PDFIUM-LICENSE libpdfium.so NOTICE
+    tar -czf "$out/$name" -C "$stage" rmclient rm_recover libpdfium.so LICENSE THIRD-PARTY-LICENSES PDFIUM-LICENSE NOTICE
     ;;
   windows)
     name="rmclient-$version-windows-$arch.zip"
@@ -118,9 +141,9 @@ case $os in
     lic="$ssl/OPENSSL-LICENSE"
     [[ -f $lic ]] || lic="$here/vendor/openssl/$arch-windows/share/openssl/copyright"
     cp "$bin/rmclient.exe" "$bin/rm_recover.exe" "$pdfium/bin/pdfium.dll" "$ssl/${ssldlls[0]}" "$ssl/${ssldlls[1]}" "$stage/"
-    cp "$pdfium/LICENSE" "$stage/PDFIUM-LICENSE"
+    cp "$here/assets/icon/rmclient.ico" "$stage/"
+    notices "$stage"
     cp "$lic" "$stage/OPENSSL-LICENSE"
-    cp "$here/src/recover/uuu/NOTICE" "$stage/NOTICE"
     crt=(vcruntime140.dll vcruntime140_1.dll msvcp140.dll)
     if [[ ! -f $bin/${crt[0]} ]]; then
       vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -property installationPath)
@@ -138,7 +161,7 @@ case $os in
     fi
     # Only the system's folders on PATH, so the DLLs must come from beside the executables.
     PATH="/c/Windows/System32:/c/Windows" check "$stage" pdfium.dll
-    files=(rmclient.exe rm_recover.exe pdfium.dll "${ssldlls[@]}" "${crt[@]}" PDFIUM-LICENSE OPENSSL-LICENSE NOTICE)
+    files=(rmclient.exe rm_recover.exe pdfium.dll "${ssldlls[@]}" "${crt[@]}" rmclient.ico LICENSE THIRD-PARTY-LICENSES PDFIUM-LICENSE OPENSSL-LICENSE NOTICE)
     # Windows' own bsdtar writes a zip when the name ends in .zip (-a).
     (cd "$stage" && /c/Windows/System32/tar.exe -a -c -f "$(cygpath -w "$out/$name")" "${files[@]}")
     makensis=$(command -v makensis || echo "/c/Program Files (x86)/NSIS/makensis.exe")
@@ -156,8 +179,8 @@ case $os in
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     cp "$bin/rmclient" "$bin/rm_recover" "$pdfium/lib/libpdfium.dylib" "$app/Contents/MacOS/"
     chmod 755 "$app/Contents/MacOS/rmclient" "$app/Contents/MacOS/rm_recover"
-    cp "$pdfium/LICENSE" "$app/Contents/Resources/PDFIUM-LICENSE"
-    cp "$here/src/recover/uuu/NOTICE" "$app/Contents/Resources/NOTICE"
+    cp "$here/assets/icon/rmclient.icns" "$app/Contents/Resources/"
+    notices "$app/Contents/Resources"
     owner=$(printf '%s' "${repo%%/*}" | tr -c 'A-Za-z0-9\n' '-')
     cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -166,6 +189,7 @@ case $os in
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleExecutable</key><string>rmclient</string>
+  <key>CFBundleIconFile</key><string>rmclient</string>
   <key>CFBundleIdentifier</key><string>com.github.$owner.rmclient</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>rmclient</string>

@@ -1,3 +1,5 @@
+// Copyright (C) 2016-2024 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // The parts of Qt 6.10.3 QFont that QCss::ValueExtractor sets: the request fields, the
 // QFontPrivate flags and the resolve mask (qtbase/src/gui/text/qfont.h:113-136, qfont_p.h:38-90),
 // the setters with their range checks (qfont.cpp:1023-1078, 1129-1138, 1218-1233, 1275-1337,

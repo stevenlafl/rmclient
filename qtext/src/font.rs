@@ -1,3 +1,5 @@
+// Copyright (C) 2016-2021 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // The font engine the app gets on Windows: QWindowsFontEngineDirectWrite
 // (qtbase/src/gui/text/windows/qwindowsfontenginedirectwrite.cpp) under QFontEngine's height
 // metrics and bearings (qtbase/src/gui/text/qfontengine.cpp), Qt 6.10.3, reading the font's

@@ -1,3 +1,5 @@
+// Copyright (C) 2016-2018 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 QCss, the CSS engine QTextDocument::setHtml runs:
 // qtbase/src/gui/text/qcssparser_p.h (types, :56-850), qcssparser.cpp and the generated
 // qcssscanner.cpp. SPDX-License-Identifier: LGPL-3.0-only

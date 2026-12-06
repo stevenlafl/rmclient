@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // The parts of a QTextDocument that layout reads: the root frame's format, and each block's
 // text, block format, block char format and char format ranges (QTextBlock::textFormats, one
 // range per run of equal format index). Built by the HTML importer, or loaded from the oracle's

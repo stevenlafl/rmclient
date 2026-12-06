@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- rmclient's icon, drawn by hand for this project: a sheet of paper with a folded corner,
+     three lines of writing and a pen across it. Not derived from any reMarkable artwork.
+     GPL-3.0-or-later, as the rest of rmclient. PNG, ICO and ICNS sizes are made from it by
+     client/scripts/icons.sh. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <rect x="8" y="8" width="240" height="240" rx="48" ry="48" fill="#2f5d62"/>
+  <polygon points="64,40 160,40 200,80 200,216 64,216" fill="#f4f1ea"/>
+  <polygon points="160,40 160,80 200,80" fill="#c9c3b5"/>
+  <rect x="84" y="104" width="96" height="10" rx="5" ry="5" fill="#7a8b8c"/>
+  <rect x="84" y="134" width="80" height="10" rx="5" ry="5" fill="#7a8b8c"/>
+  <rect x="84" y="164" width="56" height="10" rx="5" ry="5" fill="#7a8b8c"/>
+  <polygon points="214,92 232,110 150,192 132,174" fill="#e07a3f"/>
+  <polygon points="132,174 150,192 122,202" fill="#2b2b2b"/>
+</svg>

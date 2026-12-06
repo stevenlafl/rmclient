@@ -1,3 +1,5 @@
+// Copyright (C) 2021 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 qtbase/src/gui/text/qtextengine.cpp: QTextEngine::itemize (:1968-2222) and
 // the Itemizer, with the bidi levels from crate::bidi. SPDX-License-Identifier: LGPL-3.0-only
 //

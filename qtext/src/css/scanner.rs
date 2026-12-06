@@ -1,3 +1,5 @@
+// Copyright (C) 2016 The Qt Company Ltd.
+// Modified: ported to Rust for qtext (rmclient).
 // Port of Qt 6.10.3 QCss::Scanner and QCss::Symbol: qcssparser_p.h:689-756 (TokenType, Symbol,
 // Scanner), qcssparser.cpp:2306-2395 (preprocess, handleCommentStart, scan, Symbol::lexem). The
 // state machine itself (qcssscanner.cpp) is generated into generated.rs by scripts/gen_css.py.

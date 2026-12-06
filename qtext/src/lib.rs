@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-only
 //! qtext: the parts of Qt 6.10.3's text layout that decide where EPUB pages break, ported to
 //! Rust so rmclient lays out a book exactly as the reMarkable desktop app does
 //! (docs/epub-port.md). LGPL-3.0-only, because it is a line-by-line port of Qt's LGPL code;
