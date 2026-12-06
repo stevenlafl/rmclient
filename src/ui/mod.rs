@@ -4969,11 +4969,20 @@ mod tests {
         d.add_selection_rect((-100_000, -100_000, 200_000, 100_000 + strokes_bottom.ceil() as i64 + 10), false);
         let strokes = d.selection_strokes().len();
         assert!(strokes > 0);
+        // The live lines of the page as held (the page file before the first edit).
+        let lines = |app: &App| {
+            let d = app.document.as_ref().unwrap();
+            let b = d.doc.pending.get(&d.doc.pages[0].0).cloned().unwrap_or_else(|| std::fs::read(&rm).unwrap());
+            crate::lines::File::read(&b).unwrap().items().filter(|(_, i)| matches!(i.value.as_ref().map(|v| &v.v), Some(crate::lines::ItemValue::Line(_)))).count()
+        };
+        let before = lines(&app);
         app.run(&ctx, A::ConvertSelectionToText);
         let word = |t: &str, brk: bool| crate::hwc::Word { rect: crate::hwc::Rect { x: 100.0, y: 100.0, w: 50.0, h: 40.0 }, text: t.into(), brk };
         let mut pages = std::collections::BTreeMap::new();
         pages.insert(0, vec![vec![word("Buy", false), word(" milk", true)]]);
         app.converted(&ctx, crate::hwc::job::Outcome { status: crate::hwc::job::Status::Done, error: crate::hwc::job::ConvertError::NoError, pages });
+        let pasted = lines(&app);
+        assert!(pasted + strokes <= before, "the selection's lines deleted: {pasted} of {before}");
         let text = |app: &mut App| {
             let d = app.document.as_mut().unwrap();
             let held = d.doc.pending.get(&d.doc.pages[0].0).cloned().unwrap();
@@ -4989,10 +4998,12 @@ mod tests {
         assert_eq!((d.undo_available(), d.redo_available()), (true, false));
         app.run(&ctx, A::Undo);
         assert_eq!(text(&mut app), "", "one Undo takes the paste and the newlines");
+        assert_eq!(lines(&app), before, "and brings the strokes back");
         let d = app.document.as_ref().unwrap();
         assert!(!d.undo_available(), "nothing else is left to undo");
         app.run(&ctx, A::Redo);
         assert_eq!(text(&mut app), t, "one Redo puts them back");
+        assert_eq!(lines(&app), pasted, "and deletes the strokes again");
         let d = app.document.as_ref().unwrap();
         assert!(d.undo_available() && !d.redo_available());
         app.run(&ctx, A::Undo);
