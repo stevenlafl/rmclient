@@ -3,8 +3,8 @@
 //! `<uuid>/<page>.rm`, ...), and remember the tree for the next run.
 //!
 //! Local changes are resolved against the server's and the previous tree's with ResolveTree's
-//! rules and uploaded; on the production cloud uploads wait behind RMCLIENT_CLOUD_WRITES=1
-//! (`writes_allowed`). No sync report is sent.
+//! rules and uploaded, as the app does; RMCLIENT_CLOUD_WRITES=0 holds uploads back on the
+//! production cloud (`writes_allowed`). No sync report is sent.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -408,7 +408,7 @@ impl Transport {
     /// does, so a body that breaks off is not retried here (the caller resumes it).
     pub async fn send_with(&self, method: Method, path: &str, filename: Option<&str>, extra: &[(&str, String)], body: Option<Vec<u8>>, reader: bool) -> Result<Reply> {
         ensure!(path.starts_with('/'), "path must start with /");
-        ensure!(method == Method::GET || writes_allowed(&self.cloud), "cloud writes are off (RMCLIENT_CLOUD_WRITES): refused {method} {path}");
+        ensure!(method == Method::GET || writes_allowed(&self.cloud), "cloud writes are off (RMCLIENT_CLOUD_WRITES=0): refused {method} {path}");
         // The gateway host comes from the user token (its tectonic claim), so both are read
         // from the same, refreshed Api.
         let (token, mut base) = {
@@ -428,7 +428,7 @@ impl Transport {
     /// transport error.
     pub async fn post_report(&self, body: String) -> Option<u16> {
         if !writes_allowed(&self.cloud) {
-            log::info!("sync report not sent: cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            log::info!("sync report not sent: cloud writes are off (RMCLIENT_CLOUD_WRITES=0)");
             return None;
         }
         let mut api = self.auth.lock().await;
@@ -1044,12 +1044,13 @@ fn file_children(files: &[FileRec]) -> Vec<Child> {
     files.iter().map(|f| Child { hash: f.hash.clone(), hints: f.hints, name: f.name.clone(), subfiles: 0, size: f.size }).collect()
 }
 
-/// Cloud writes (uploads and root updates) on the production cloud need RMCLIENT_CLOUD_WRITES=1
-/// until Steven turns them on; the bench and rmfakecloud always allow them.
+/// Cloud writes (uploads and root updates) are on, as in the app. RMCLIENT_CLOUD_WRITES=0 turns
+/// them off on the production cloud, for development against a real account; the bench and
+/// rmfakecloud always allow them.
 pub fn writes_allowed(cloud: &Cloud) -> bool {
     match cloud {
         Cloud::Bench(_) => true,
-        _ => std::env::var("RMCLIENT_CLOUD_WRITES").as_deref() == Ok("1"),
+        _ => std::env::var("RMCLIENT_CLOUD_WRITES").as_deref() != Ok("0"),
     }
 }
 
@@ -2670,7 +2671,7 @@ impl Syncer {
         }
         if root_changed {
             if !writes_allowed(&self.t.cloud) {
-                log::warn!("cloud writes are off (RMCLIENT_CLOUD_WRITES): {} files and {} entries wait for upload", uploads.len(), schema_uploads.len());
+                log::warn!("cloud writes are off (RMCLIENT_CLOUD_WRITES=0): {} files and {} entries wait for upload", uploads.len(), schema_uploads.len());
                 out.writes_skipped = true;
                 // rmclient's gate, not the app's: the entries are done for this run.
                 self.progress.finish(std::mem::take(&mut upload_entries), self.t.session.throttled());
@@ -3838,8 +3839,9 @@ mod tests {
 
     #[test]
     fn send_refuses_production_writes_before_any_request() {
-        // SAFETY: tests in this module do not read this variable concurrently.
-        unsafe { std::env::remove_var("RMCLIENT_CLOUD_WRITES") };
+        let _guard = WRITES_VAR.lock().unwrap();
+        // SAFETY: the tests that touch this variable hold WRITES_VAR.
+        unsafe { std::env::set_var("RMCLIENT_CLOUD_WRITES", "0") };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         // No token: if the guard did not come first, this would fail later on the token or
         // the network instead, with another message.
@@ -3847,13 +3849,22 @@ mod tests {
         let t = Transport::new(api).unwrap();
         let Err(e) = rt.block_on(t.send(Method::PUT, "/sync/v3/root", Some("roothash"), &[], Some(b"{}".to_vec()))) else { panic!("PUT went out") };
         assert!(format!("{e:#}").contains("cloud writes are off"), "{e:#}");
+        unsafe { std::env::remove_var("RMCLIENT_CLOUD_WRITES") };
     }
 
+    static WRITES_VAR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
-    fn production_writes_need_the_switch() {
-        // SAFETY: tests in this module do not read this variable concurrently.
+    fn production_writes_are_on_unless_switched_off() {
+        let _guard = WRITES_VAR.lock().unwrap();
+        // SAFETY: the tests that touch this variable hold WRITES_VAR.
         unsafe { std::env::remove_var("RMCLIENT_CLOUD_WRITES") };
+        assert!(writes_allowed(&Cloud::Production), "on by default, as in the app");
+        unsafe { std::env::set_var("RMCLIENT_CLOUD_WRITES", "1") };
+        assert!(writes_allowed(&Cloud::Production));
+        unsafe { std::env::set_var("RMCLIENT_CLOUD_WRITES", "0") };
         assert!(!writes_allowed(&Cloud::Production));
         assert!(writes_allowed(&Cloud::Bench(url::Url::parse("http://127.0.0.1:8085").unwrap())));
+        unsafe { std::env::remove_var("RMCLIENT_CLOUD_WRITES") };
     }
 }

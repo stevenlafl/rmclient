@@ -1053,7 +1053,7 @@ impl App {
         }
         if !self.writable {
             // Not the app's behaviour: rmclient's own gate until cloud writes are turned on.
-            log::warn!("import: refused, cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            log::warn!("import: refused, cloud writes are off (RMCLIENT_CLOUD_WRITES=0)");
             self.toast = Some(("Editing is off until cloud writes are turned on".into(), 0.0));
             self.toast_pending = true;
             return false;
@@ -1194,7 +1194,7 @@ impl App {
         let Some(dir) = self.library_dir.clone() else { return };
         if !self.writable {
             // Not the app's behaviour: rmclient's own gate until cloud writes are turned on.
-            log::warn!("{what}: refused, cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            log::warn!("{what}: refused, cloud writes are off (RMCLIENT_CLOUD_WRITES=0)");
             self.toast = Some(("Editing is off until cloud writes are turned on".into(), 0.0));
             self.toast_pending = true;
             return;
@@ -2407,7 +2407,7 @@ impl App {
     /// silently: unlike a library edit nothing was asked for, so no toast.
     fn quiet_edit(&mut self, what: &str, f: impl FnOnce(&std::path::Path) -> anyhow::Result<()>) {
         if !self.writable {
-            log::info!("{what}: skipped, cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            log::info!("{what}: skipped, cloud writes are off (RMCLIENT_CLOUD_WRITES=0)");
             return;
         }
         self.edit(what, |d, _| f(d));
@@ -2418,7 +2418,7 @@ impl App {
     /// and requests nothing).
     fn local_edit(&mut self, what: &str, f: impl FnOnce(&std::path::Path) -> anyhow::Result<()>) {
         if !self.writable {
-            log::info!("{what}: skipped, cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            log::info!("{what}: skipped, cloud writes are off (RMCLIENT_CLOUD_WRITES=0)");
             return;
         }
         self.edit_upload(what, |d, _| f(d), false);
@@ -3230,7 +3230,7 @@ impl App {
     /// differs from 1404 x 1872, and a changed template defers its store and thumbnail.
     fn template_task(&mut self, ctx: &egui::Context, id: &str, index: usize, name: &str, paper: Option<crate::pageedit::Paper>) {
         if !self.writable {
-            log::info!("setTemplateForPage: skipped, cloud writes are off (RMCLIENT_CLOUD_WRITES)");
+            log::info!("setTemplateForPage: skipped, cloud writes are off (RMCLIENT_CLOUD_WRITES=0)");
             return;
         }
         let author = self.author;

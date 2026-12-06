@@ -58,12 +58,12 @@ const TRIES: u32 = 3;
 /// checkAuthentication FUN_14031f620 requeues a 401 until its count reaches 4 (FUN_14031f770).
 const REQUEUES: u32 = 4;
 
-/// The project rule: nothing goes to /convert/v1/handwriting on the real cloud (and on to
-/// MyScript) unless RMCLIENT_CLOUD_HWC=1 says so.
+/// Handwriting conversion on the real cloud (/convert/v1/handwriting, and on to MyScript) is
+/// on, as in the app; RMCLIENT_CLOUD_HWC=0 turns it off for development.
 fn allowed(cloud: &Cloud) -> bool {
     match cloud {
         Cloud::Bench(_) => true,
-        Cloud::Production => std::env::var("RMCLIENT_CLOUD_HWC").as_deref() == Ok("1"),
+        Cloud::Production => std::env::var("RMCLIENT_CLOUD_HWC").as_deref() != Ok("0"),
     }
 }
 
@@ -144,7 +144,7 @@ async fn send(api: &mut Api, lang: &str, strokes: &[Stroke]) -> Sent {
 /// (FUN_14030ff60); rmclient has no such check, so callers pass true. `progress` gets the
 /// finished task count after each task.
 pub async fn run(api: &mut Api, lang: &str, tasks: Vec<Task>, online: bool, mut progress: impl FnMut(usize)) -> Result<Outcome> {
-    ensure!(allowed(&api.cloud), "handwriting conversion on the real cloud is off (RMCLIENT_CLOUD_HWC)");
+    ensure!(allowed(&api.cloud), "handwriting conversion on the real cloud is off (RMCLIENT_CLOUD_HWC=0)");
     let mut out = Outcome { status: Status::Processing, error: ConvertError::NoError, pages: BTreeMap::new() };
     if tasks.is_empty() {
         out.status = Status::Error;
