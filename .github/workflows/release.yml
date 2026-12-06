@@ -5,12 +5,13 @@ name: Build & Release (Tagged Version)
 # (client/src/update.rs). Unsigned: no code signing or notarization.
 #
 # - build: one job per platform and architecture runs client/scripts/build-release.sh and
-#   uploads the binaries (and on Windows OpenSSL's DLLs and licence).
+#   uploads the binaries with their THIRD-PARTY-LICENSES (and on Windows OpenSSL's DLLs and
+#   licence, on macOS the licence of the OpenSSL linked in).
 # - package: client/scripts/package.sh packs each build with pdfium and the notices, starts
 #   it from the packed layout, and uploads the packages: the archive the updater installs,
 #   plus a per-user installer on Windows and a drag-to-Applications DMG on macOS.
-# - release: client/scripts/appcast.sh writes one appcast item per package; on a tag the
-#   release is published.
+# - release: client/scripts/release-notes.sh writes the notes and client/scripts/appcast.sh one
+#   appcast item per package; on a tag the release is published.
 # Run by hand (workflow_dispatch) it does everything but publish: the packages and appcast are
 # left as the run's `release` artifact, for the version in Cargo.toml. The scripts run the same
 # way locally (client/scripts/release.sh).
@@ -83,11 +84,12 @@ jobs:
         mkdir -p bin
         if [[ $RUNNER_OS == Windows ]]; then
           ssl=client/vendor/openssl/${{ matrix.arch }}-windows
-          cp client/target/release/rmclient.exe client/target/release/rm_recover.exe bin/
+          cp client/target/release/rmclient.exe client/target/release/rm_recover.exe client/target/release/THIRD-PARTY-LICENSES bin/
           cp "$ssl/bin/libssl-3-${{ matrix.arch }}.dll" "$ssl/bin/libcrypto-3-${{ matrix.arch }}.dll" bin/
           cp "$ssl/share/openssl/copyright" bin/OPENSSL-LICENSE
         else
-          cp client/target/release/rmclient client/target/release/rm_recover bin/
+          cp client/target/release/rmclient client/target/release/rm_recover client/target/release/THIRD-PARTY-LICENSES bin/
+          [[ $RUNNER_OS != macOS ]] || cp client/target/release/OPENSSL-LICENSE bin/
         fi
 
     - uses: actions/upload-artifact@v7
@@ -145,7 +147,7 @@ jobs:
     steps:
     - uses: actions/checkout@v7
       with:
-        fetch-depth: 0  # Fetch all history for the changelog
+        fetch-depth: 0  # All history and tags, for the release notes
 
     - name: Version
       id: version
@@ -159,14 +161,10 @@ jobs:
         fi
         echo "VERSION=$v" >> "$GITHUB_OUTPUT"
 
+    # CHANGELOG.md's section for the version, else the commits since the last tag (capped),
+    # else a one-line first-release note (client/scripts/release-notes.sh).
     - name: Generate release notes
-      run: |
-        PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
-        if [ -z "$PREV_TAG" ]; then
-          git log --pretty=format:"- %s (%h)" --reverse > RELEASE_NOTES.md
-        else
-          git log --pretty=format:"- %s (%h)" --reverse ${PREV_TAG}..HEAD > RELEASE_NOTES.md
-        fi
+      run: client/scripts/release-notes.sh "${{ steps.version.outputs.VERSION }}" RELEASE_NOTES.md
 
     - uses: actions/download-artifact@v8
       with:
