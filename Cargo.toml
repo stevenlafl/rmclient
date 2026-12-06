@@ -70,6 +70,11 @@ rusb = { version = "0.9.4", features = ["vendored"] }
 # for fixtures and as an independent reader of the bundle export (the app's zip code is
 # src/epub/kzip.rs).
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# The app's own resources (fonts, templates, translations, icons) are reMarkable's and never
+# shipped: src/appres downloads reMarkable's Windows installer on first start and unpacks them
+# (7z with LZMA, then the Qt resource tree, zlib or zstd per file). Pure Rust on every OS.
+sevenz-rust2 = { version = "0.27", default-features = false }
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 
 # datachannel builds libdatachannel itself. Linux and Windows link OpenSSL 3 dynamically, as
 # the app does on Windows (it ships libssl-3-x64.dll and libcrypto-3-x64.dll beside
@@ -102,5 +107,7 @@ webbrowser = "1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading", "Win32_Globalization"] }
 
 [dev-dependencies]
+# Builds the synthetic installers the src/appres tests unpack.
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress"] }
 # A paused clock for timer tests (tokio::test(start_paused)).
 tokio = { version = "1", features = ["test-util"] }

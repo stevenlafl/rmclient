@@ -7,6 +7,7 @@
 //! Share's viewer is a window of its own.
 
 pub mod actions;
+mod appres;
 mod covers;
 mod document;
 mod fmtbar;
@@ -485,6 +486,8 @@ pub struct App {
     export_folder: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// WinSparkle's updater (PlatformApp +0x1d8): its own window over everything.
     updater: update::Updater,
+    /// ENHANCEMENT: the first-start download of the app's resources (appres.rs).
+    app_resources: appres::Fetcher,
     /// The DocumentView sheet over the library, while a document is open (main.md 10.1).
     document: Option<document::DocumentView>,
     /// The ChildWindows ("Open in a new window"), each with its own DocumentView (childwin.rs).
@@ -625,6 +628,7 @@ impl App {
             exports: Vec::new(),
             export_folder: Arc::default(),
             updater: update::Updater::default(),
+            app_resources: appres::Fetcher::default(),
         }
     }
 
@@ -1103,6 +1107,13 @@ impl App {
     /// started LanguageSettings from them).
     pub fn with_translations(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
         self.translation_dirs = dirs;
+        self
+    }
+
+    /// ENHANCEMENT: download and unpack the app's resources on the first frame (main turns it on
+    /// when there are none; crate::appres).
+    pub fn with_app_resources(mut self, fetch: bool) -> Self {
+        self.app_resources = appres::Fetcher::new(fetch);
         self
     }
 
@@ -2210,6 +2221,7 @@ impl App {
             }
             // WinSparkle's window is its own top-level window over the app.
             self.updater.draw(ui);
+            self.app_resources.draw(&ctx);
             self.paint_toast(ui);
             // ImportProgress (main.qml:448-458): z 1 after the notifications, from the sidebar's
             // edge while the navigator shows (navigatorVisible: no wizard, dialog or document).
@@ -4076,6 +4088,7 @@ impl eframe::App for App {
         let mut any = false;
         // SparkleWindows' init at start: automatic checks every 3600 s.
         self.updater.start(ctx);
+        self.app_resources.start(ctx);
         // The helper's SYNC_REFRESH_INACTIVE_MS timer (Limited mode only).
         let now = ctx.input(|i| i.time);
         self.clock = now;
