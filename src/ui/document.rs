@@ -2039,11 +2039,20 @@ impl DocumentView {
     /// text mode on (ensureRootDocument, the Title root held with no undo action), the cursor
     /// at `origin` + 50 view px down mapped with the view as it is now (FUN_14093a750 with
     /// OverscrollAllowed), then pasteClipboardContent(KeepStyle, MergeWithPreviousAction):
-    /// the paste's actions as one entry joined with the one under it: the strokes' delete, or
-    /// the last entry the placeholder lines' write-out pushed (FUN_1409502d0 runs
+    /// the paste's actions as one entry joined with the one under it: in the app the strokes'
+    /// delete, or the last entry the placeholder lines' write-out pushed (FUN_1409502d0 runs
     /// FUN_14094d710 first, which pushes it). With ink below the text the cursor goes to the
     /// end of the text and the overscroll becomes placeholder lines (handwriting-selection.md
     /// 5.2), written out before the paste.
+    ///
+    /// UX-FIX(FUN_14094be00): the app pushes the placeholder lines' write-out and each of the
+    /// ink's anchoring actions (FUN_14096e060, FUN_140975140) as their own undo entries, so the
+    /// paste joins only the last of them and getting the strokes back takes several Undos (six
+    /// on an empty text with ink below); we fold the write-out, the paste and the entry under
+    /// them (the strokes' delete) into one entry, so one Undo restores the page as it was before
+    /// the conversion and one Redo does all of it again, because the conversion is one user
+    /// action (Steven 2026-12-06). The actions and their order are the app's, so the bytes
+    /// written by the paste, by the Undo and by the Redo are those of the app's presses in a row.
     pub fn paste_conversion(&mut self, origin: Pos2, paras: &[crate::textedit::ClipParagraph], now: f64, out: &mut Vec<Out>) -> bool {
         let Some(v) = self.view else { return false };
         self.set_text_mode(true, now, out);
@@ -2052,6 +2061,21 @@ impl DocumentView {
         }
         self.refresh_content();
         self.text.place_cursor(v.to_scene(origin + Vec2::new(0.0, 50.0)), crate::text::Overscroll::Allowed, now);
+        // The depth under the write-out: the entry below it (MergeWithPreviousAction's) joins
+        // the fold too.
+        let mark = self.editor.as_ref().map(|e| e.stack.mark().saturating_sub(1));
+        let pasted = self.paste_converted(paras, now, out);
+        if let Some(m) = mark
+            && let Some(ed) = self.editor.as_mut()
+        {
+            ed.stack.fold(m);
+        }
+        pasted
+    }
+
+    /// paste_conversion's write-out and pasteClipboardContent(KeepStyle,
+    /// MergeWithPreviousAction).
+    fn paste_converted(&mut self, paras: &[crate::textedit::ClipParagraph], now: f64, out: &mut Vec<Out>) -> bool {
         self.write_placeholder_first(false, out);
         if !self.text_editor() {
             return false;

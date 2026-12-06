@@ -4934,12 +4934,13 @@ mod tests {
 
     /// The conversion paste with ink below the selection: the cursor overscrolls past the end
     /// of the text (FUN_14093a750 mode 1), the pending lines are written out before the text
-    /// (FUN_14094d710 -> FUN_14094be00, its own entries, and on the empty text the initial
-    /// anchors, each its own entry), and the paste joins the last of those entries
-    /// (MergeWithPreviousAction), not the strokes' delete. Needs the app's fonts.
+    /// (FUN_14094d710 -> FUN_14094be00, and on the empty text the initial anchors), and all of
+    /// it with the paste and the strokes' delete is one undo step (the app's takes six; the
+    /// UX-FIX in paste_conversion). Needs the app's fonts.
     #[test]
     fn a_conversion_paste_above_ink_overscrolls_and_writes_the_lines_out_first() {
         if crate::text::paragraph_pitch().is_none() {
+            eprintln!("skipped: no app fonts");
             return;
         }
         const D: &str = "6f0d6a6e-0000-4000-8000-0000000000eb";
@@ -4968,11 +4969,20 @@ mod tests {
         d.add_selection_rect((-100_000, -100_000, 200_000, 100_000 + strokes_bottom.ceil() as i64 + 10), false);
         let strokes = d.selection_strokes().len();
         assert!(strokes > 0);
+        // The live lines of the page as held (the page file before the first edit).
+        let lines = |app: &App| {
+            let d = app.document.as_ref().unwrap();
+            let b = d.doc.pending.get(&d.doc.pages[0].0).cloned().unwrap_or_else(|| std::fs::read(&rm).unwrap());
+            crate::lines::File::read(&b).unwrap().items().filter(|(_, i)| matches!(i.value.as_ref().map(|v| &v.v), Some(crate::lines::ItemValue::Line(_)))).count()
+        };
+        let before = lines(&app);
         app.run(&ctx, A::ConvertSelectionToText);
         let word = |t: &str, brk: bool| crate::hwc::Word { rect: crate::hwc::Rect { x: 100.0, y: 100.0, w: 50.0, h: 40.0 }, text: t.into(), brk };
         let mut pages = std::collections::BTreeMap::new();
         pages.insert(0, vec![vec![word("Buy", false), word(" milk", true)]]);
         app.converted(&ctx, crate::hwc::job::Outcome { status: crate::hwc::job::Status::Done, error: crate::hwc::job::ConvertError::NoError, pages });
+        let pasted = lines(&app);
+        assert!(pasted + strokes <= before, "the selection's lines deleted: {pasted} of {before}");
         let text = |app: &mut App| {
             let d = app.document.as_mut().unwrap();
             let held = d.doc.pending.get(&d.doc.pages[0].0).cloned().unwrap();
@@ -4982,25 +4992,25 @@ mod tests {
         let n = t.len() - "Buy milk".len();
         assert!(n >= 1 && t == format!("{}Buy milk", "\n".repeat(n)), "{t:?}");
         assert_eq!(app.document.as_ref().unwrap().text.lines(), 0);
-        // Undo walks back: the paste with the last write-out entry, then the rest of them, the
-        // newlines, and last the strokes' delete.
-        let mut seen = vec![t];
-        for _ in 0..64 {
-            app.run(&ctx, A::Undo);
-            let t = text(&mut app);
-            if seen.last() != Some(&t) {
-                seen.push(t);
-            }
-            let d = app.document.as_mut().unwrap();
-            d.selection_mode = true;
-            d.add_selection_rect((-100_000, -100_000, 200_000, 100_000 + strokes_bottom.ceil() as i64 + 10), false);
-            if d.selection_strokes().len() == strokes {
-                break;
-            }
-        }
-        assert!(!seen[1].contains("Buy"), "the first undo takes the paste: {seen:?}");
-        assert_eq!(seen.last().map(String::as_str), Some(""), "{seen:?}");
-        assert!(seen.iter().any(|t| t == &"\n".repeat(n)), "the newlines are their own entry: {seen:?}");
+        // paste_conversion's divergence: one Undo takes the paste, the newlines, the ink's anchoring
+        // and the strokes' delete together; one Redo puts all of it back.
+        let d = app.document.as_ref().unwrap();
+        assert_eq!((d.undo_available(), d.redo_available()), (true, false));
+        app.run(&ctx, A::Undo);
+        assert_eq!(text(&mut app), "", "one Undo takes the paste and the newlines");
+        assert_eq!(lines(&app), before, "and brings the strokes back");
+        let d = app.document.as_ref().unwrap();
+        assert!(!d.undo_available(), "nothing else is left to undo");
+        app.run(&ctx, A::Redo);
+        assert_eq!(text(&mut app), t, "one Redo puts them back");
+        assert_eq!(lines(&app), pasted, "and deletes the strokes again");
+        let d = app.document.as_ref().unwrap();
+        assert!(d.undo_available() && !d.redo_available());
+        app.run(&ctx, A::Undo);
+        let d = app.document.as_mut().unwrap();
+        d.selection_mode = true;
+        d.add_selection_rect((-100_000, -100_000, 200_000, 100_000 + strokes_bottom.ceil() as i64 + 10), false);
+        assert_eq!(d.selection_strokes().len(), strokes, "with the strokes' delete");
         std::fs::remove_dir_all(&dir).ok();
     }
 

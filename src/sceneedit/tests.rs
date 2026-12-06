@@ -682,3 +682,62 @@ fn an_anchored_lines_preview_rotates_where_the_commit_puts_it() {
     let fin = (fin.0 + go.0, fin.1 + go.1);
     assert!((fin.0 - pv.0).abs() < 0.5 && (fin.1 - pv.1).abs() < 0.5, "commit {fin:?} vs preview {pv:?}");
 }
+
+/// The selection conversion's paste on an empty text with ink below (ui/document.rs
+/// paste_conversion): the strokes' delete, the placeholder lines written out with the ink's
+/// initial anchoring (FUN_14094be00, each push its own entry as in the app) and the paste
+/// merged onto the top entry, then all of it folded into one entry (the UX-FIX). The fold
+/// changes only the grouping: the page written after the paste, after undoing everything and
+/// after redoing everything is the same with one press as with the app's presses in a row.
+/// Needs the app's fonts (the anchoring needs a layout).
+#[test]
+fn a_folded_conversion_paste_writes_what_the_presses_in_a_row_write() {
+    if crate::text::paragraph_pitch().is_none() {
+        eprintln!("skipped: no app fonts");
+        return;
+    }
+    let run = |fold: bool| {
+        let mut s = PageScene::load(&fixture("Color_and_tool_v3.14.4.rm"), &ME).unwrap();
+        let before = s.write();
+        let (layer, ids) = strokes(&s);
+        let mut stack: Stack<PageScene> = Stack::new();
+        let del = s.delete_selected(&[Selected { parent: layer, ids: ids[..ids.len() / 2].to_vec() }]).unwrap();
+        stack.push(Box::new(del), &mut s);
+        let mark = stack.mark() - 1;
+        s.with_text(|t| {
+            t.ensure_root();
+            t.placeholder = 3;
+        });
+        for e in s.before_text_edit(0) {
+            let m = stack.mark();
+            for a in e {
+                stack.push(a, &mut s);
+            }
+            stack.fold(m);
+        }
+        let (acts, _) = s.with_text(|t| t.paste(3, 0, &[(crate::textedit::ParagraphStyle::PARAGRAPH, "Buy milk".to_string())])).unwrap();
+        stack.push_and_merge(Box::new(TextEdit::new(crate::textedit::Action::Group(acts))), &mut s);
+        if fold {
+            stack.fold(mark);
+        }
+        let done = s.write();
+        assert_eq!(s.with_text(|t| String::from_utf16_lossy(&t.units())).unwrap(), "\n\n\nBuy milk");
+        let mut presses = 0;
+        while stack.undo(&mut s) {
+            presses += 1;
+        }
+        let undone = s.write();
+        assert_eq!(strokes(&s).1.len(), ids.len(), "the strokes back (undo reinserts them under new IDs)");
+        assert_eq!(s.with_text(|t| t.len()).unwrap(), 0);
+        while stack.redo(&mut s) {}
+        (before, done, undone, s.write(), presses)
+    };
+    let (before, done, undone, redone, presses) = run(true);
+    let app = run(false);
+    assert_eq!(presses, 1, "one Undo");
+    assert!(app.4 >= 3, "the app's presses: {}", app.4);
+    assert_eq!(before, app.0);
+    assert!(done == app.1, "the paste's bytes are the app's");
+    assert!(undone == app.2, "one Undo writes what the app's Undos in a row write");
+    assert!(redone == app.3, "one Redo writes what the app's Redos in a row write");
+}
