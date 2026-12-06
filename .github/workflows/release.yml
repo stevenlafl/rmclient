@@ -1,8 +1,9 @@
 name: Build & Release (Tagged Version)
 
-# A v* tag builds rmclient for Linux, Windows and macOS, each on x64 and arm64, and publishes
-# one GitHub release with their packages and the Sparkle appcast the built-in updater reads
-# (client/src/update.rs). Unsigned: no code signing or notarization.
+# A v* tag builds rmclient for Linux, Windows and macOS, each on x64 and arm64, and creates
+# one draft GitHub release with their packages and the Sparkle appcast the built-in updater reads
+# (client/src/update.rs). Steven checks the draft and publishes it by hand; until then the
+# updater does not see it, since releases/latest/download/ serves only published releases. Unsigned: no code signing or notarization.
 #
 # - build: one job per platform and architecture runs client/scripts/build-release.sh and
 #   uploads the binaries with their THIRD-PARTY-LICENSES (and on Windows OpenSSL's DLLs and
@@ -11,7 +12,7 @@ name: Build & Release (Tagged Version)
 #   it from the packed layout, and uploads the packages: the archive the updater installs,
 #   plus a per-user installer on Windows and a drag-to-Applications DMG on macOS.
 # - release: client/scripts/release-notes.sh writes the notes and client/scripts/appcast.sh one
-#   appcast item per package; on a tag the release is published.
+#   appcast item per package; on a tag the draft release is created.
 # Run by hand (workflow_dispatch) it does everything but publish: the packages and appcast are
 # left as the run's `release` artifact, for the version in Cargo.toml. The scripts run the same
 # way locally (client/scripts/release.sh).
@@ -191,7 +192,7 @@ jobs:
       uses: softprops/action-gh-release@v3
       with:
         name: rmclient ${{ github.ref_name }}
-        draft: false
+        draft: true
         prerelease: ${{ contains(github.ref, '-pre') || contains(github.ref, '-rc') }}
         body_path: RELEASE_NOTES.md
         files: |
