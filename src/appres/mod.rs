@@ -196,7 +196,14 @@ pub fn install(installer: &Path, src: &Source, root: &Path) -> Result<PathBuf> {
         if dest.is_dir() && !dest.join("installed.json").is_file() {
             std::fs::remove_dir_all(&dest)?;
         }
-        std::fs::rename(&tmp, &dest).with_context(|| format!("moving the resources into {}", dest.display()))?;
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            // Another rmclient (a second profile) put the same version in place first.
+            if dest.join("installed.json").is_file() {
+                std::fs::remove_dir_all(&tmp).ok();
+                return Ok(dest.join("qrc"));
+            }
+            return Err(anyhow::Error::from(e).context(format!("moving the resources into {}", dest.display())));
+        }
         Ok(dest.join("qrc"))
     })();
     if r.is_err() {

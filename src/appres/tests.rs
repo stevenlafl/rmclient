@@ -244,6 +244,8 @@ fn installer_urls_and_the_feed_are_checked_like_fetch_sh() {
 enum Reply {
     /// Honour Range; send at most this many bytes then close (None: all).
     Serve(Option<usize>),
+    /// Honour Range, send this many bytes, then hold the connection open, silent.
+    Stall(usize),
     /// Ignore Range: 200 with the whole body.
     Whole,
     Status(u16, &'static str),
@@ -272,6 +274,13 @@ async fn server(body: Vec<u8>, script: Vec<Reply>) -> (String, Arc<std::sync::Mu
                 let out = match &script[i] {
                     Reply::Status(code, extra) => format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n{extra}\r\n").into_bytes(),
                     Reply::Whole => [format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len()).into_bytes(), body.clone()].concat(),
+                    Reply::Stall(n) => {
+                        let start: usize = range.as_deref().map_or(0, |r| r.parse().unwrap());
+                        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len() - start);
+                        c.write_all(&[head.into_bytes(), body[start..start + n].to_vec()].concat()).await.ok();
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        return;
+                    }
                     Reply::Serve(cut) => {
                         let start: usize = range.as_deref().map_or(0, |r| r.parse().unwrap());
                         let rest = &body[start..];
@@ -300,6 +309,7 @@ fn cfg(base: &str) -> fetch::Config {
         pinned: Source { version: "0".into(), url: format!("{base}/pinned/reMarkable-0-win64.exe"), length: 1, sha256: None },
         feed_url: format!("{base}/appcast.xml"),
         host: format!("{base}/"),
+        stall: Duration::from_millis(300),
     }
 }
 
@@ -339,6 +349,18 @@ async fn a_cut_connection_continues_and_a_200_starts_over() {
     let p = get(&base, &source(&base, &body, true), &dir).await.unwrap();
     assert_eq!(std::fs::read(&p).unwrap(), body);
     assert_eq!(*seen.lock().unwrap(), [None, Some("10000".to_string())]);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// A connection that goes quiet without closing is dropped after Config::stall and resumed.
+#[tokio::test]
+async fn a_stalled_connection_is_retried() {
+    let body: Vec<u8> = (0..30_000u32).map(|i| (i % 7) as u8).collect();
+    let (base, seen) = server(body.clone(), vec![Reply::Stall(5_000), Reply::Serve(None)]).await;
+    let dir = tmp("stall");
+    let p = get(&base, &source(&base, &body, true), &dir).await.unwrap();
+    assert_eq!(std::fs::read(&p).unwrap(), body);
+    assert_eq!(*seen.lock().unwrap(), [None, Some("5000".to_string())]);
     std::fs::remove_dir_all(dir).ok();
 }
 

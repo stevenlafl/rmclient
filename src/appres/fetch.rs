@@ -6,7 +6,8 @@
 //! Resumable: the file grows as `<dir>/<name>.part` and a retry asks for the rest with
 //! `Range: bytes=<have>-`. A 206 must start where the file ends and give the expected total; a
 //! 200 means the server sent it all again, so the file starts over; a 416 or a part longer
-//! than the installer starts over too. Transient failures (connection, 5xx, 408) retry with
+//! than the installer starts over too. Transient failures (connection, 5xx, 408, no response
+//! or no bytes for Config::stall) retry with
 //! doubling backoff; 429 and 503 wait for Retry-After when given. 404 and 410 are Error::Gone,
 //! which sends appres to the feed fallback. The finished file must have the expected length,
 //! and the pinned sha256 when there is one; a mismatch deletes it and downloads once more.
@@ -49,6 +50,8 @@ pub struct Config {
     pub feed_url: String,
     /// The only prefix an installer URL may have (super::HOST).
     pub host: String,
+    /// No response or no bytes for this long counts as a dropped connection (retried).
+    pub stall: Duration,
 }
 
 impl Default for Config {
@@ -60,6 +63,7 @@ impl Default for Config {
             pinned: Source::pinned(),
             feed_url: super::FALLBACK_FEED.into(),
             host: super::HOST.into(),
+            stall: Duration::from_secs(60),
         }
     }
 }
@@ -122,7 +126,7 @@ async fn fetch(http: &reqwest::Client, src: &Source, part: &Path, cfg: &Config, 
     let mut backoff = cfg.first_backoff;
     let mut last = None;
     for n in 0..cfg.attempts {
-        match attempt(http, src, part, cancel, progress).await? {
+        match attempt(http, src, part, cfg.stall, cancel, progress).await? {
             Attempt::Done => return Ok(()),
             Attempt::Retry(wait, e) => {
                 let wait = wait.max(backoff).min(cfg.max_wait);
@@ -153,7 +157,26 @@ fn content_range(r: &reqwest::Response) -> Option<(u64, u64)> {
     Some((range.split_once('-')?.0.parse().ok()?, total.parse().ok()?))
 }
 
-async fn attempt(http: &reqwest::Client, src: &Source, part: &Path, cancel: &AtomicBool, progress: &(dyn Fn(u64, u64) + Sync)) -> Result<Attempt> {
+/// Awaits `fut`, giving up with None after `stall`, and with Error::Cancelled as soon as
+/// Cancel is pressed (checked every 200 ms), so a quiet connection never hangs the job.
+async fn within<F: std::future::Future>(fut: F, stall: Duration, cancel: &AtomicBool) -> Result<Option<F::Output>> {
+    let until = tokio::time::Instant::now() + stall;
+    tokio::pin!(fut);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled.into());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= until {
+            return Ok(None);
+        }
+        if let Ok(v) = tokio::time::timeout((until - now).min(Duration::from_millis(200)), &mut fut).await {
+            return Ok(Some(v));
+        }
+    }
+}
+
+async fn attempt(http: &reqwest::Client, src: &Source, part: &Path, stall: Duration, cancel: &AtomicBool, progress: &(dyn Fn(u64, u64) + Sync)) -> Result<Attempt> {
     let mut have = tokio::fs::metadata(part).await.map_or(0, |m| m.len());
     if have > src.length {
         have = 0;
@@ -166,9 +189,10 @@ async fn attempt(http: &reqwest::Client, src: &Source, part: &Path, cancel: &Ato
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
     }
-    let r = match req.send().await {
-        Ok(r) => r,
-        Err(e) => return Ok(Attempt::Retry(Duration::ZERO, e.into())),
+    let r = match within(req.send(), stall, cancel).await? {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => return Ok(Attempt::Retry(Duration::ZERO, e.into())),
+        None => return Ok(Attempt::Retry(Duration::ZERO, anyhow!("no response in {}s", stall.as_secs()))),
     };
     let status = r.status().as_u16();
     let resume = match status {
@@ -207,16 +231,23 @@ async fn attempt(http: &reqwest::Client, src: &Source, part: &Path, cancel: &Ato
     let mut r = r;
     progress(have, src.length);
     loop {
-        if cancel.load(Ordering::Relaxed) {
-            f.flush().await?;
-            return Err(Error::Cancelled.into());
-        }
-        let chunk = match r.chunk().await {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
+        let next = match within(r.chunk(), stall, cancel).await {
+            Ok(n) => n,
             Err(e) => {
                 f.flush().await?;
+                return Err(e);
+            }
+        };
+        let chunk = match next {
+            Some(Ok(Some(c))) => c,
+            Some(Ok(None)) => break,
+            Some(Err(e)) => {
+                f.flush().await?;
                 return Ok(Attempt::Retry(Duration::ZERO, e.into()));
+            }
+            None => {
+                f.flush().await?;
+                return Ok(Attempt::Retry(Duration::ZERO, anyhow!("no data for {}s at {have} bytes", stall.as_secs())));
             }
         };
         have += chunk.len() as u64;

@@ -4,10 +4,11 @@
 //! as before (no typed-text layout, no templates or app icons); Cancel keeps what was
 //! downloaded and the next start resumes it.
 //!
-//! The resources take effect at the next start: the fonts, icons, ink textures, SVG fonts and
-//! templates are each read once and kept (absent included), and translations and What's new
-//! are read before the window opens, so the card offers Restart, which starts rmclient again
-//! the way an installed update does (update::request_relaunch).
+//! Readers that look each time (resources_dir is not cached) see the files at once, but the
+//! fonts, the missing-image icon, ink textures, SVG fonts and templates are each read once and
+//! kept (absent included), and translations and What's new are read before the window opens,
+//! so the card offers Restart, which starts rmclient again the way an installed update does
+//! (update::request_relaunch).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
