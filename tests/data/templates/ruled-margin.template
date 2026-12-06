@@ -1,0 +1,112 @@
+{
+    "author": "rmclient",
+    "categories": [
+        "Lines"
+    ],
+    "constants": [
+        {
+            "gap": "templateHeight / 36"
+        },
+        {
+            "margin": "templateWidth / 8"
+        },
+        {
+            "top": "gap * 3"
+        }
+    ],
+    "formatVersion": 1,
+    "iconData": "iVBORw0KGgoAAAANSUhEUgAAAAMAAAAECAAAAABuRtrbAAAAD0lEQVR4nGP4//8/AxIGAF+wC/UTx1NCAAAAAElFTkSuQmCC",
+    "items": [
+        {
+            "boundingBox": {
+                "height": "gap",
+                "width": "paperWidth",
+                "x": "paperOriginX",
+                "y": "top"
+            },
+            "children": [
+                {
+                    "data": [
+                        "M",
+                        0,
+                        0,
+                        "L",
+                        "parentWidth",
+                        0
+                    ],
+                    "id": "rule",
+                    "type": "path"
+                }
+            ],
+            "id": "rules",
+            "repeat": {
+                "rows": "down"
+            },
+            "type": "group"
+        },
+        {
+            "boundingBox": {
+                "height": "templateHeight",
+                "width": "templateWidth",
+                "x": 0,
+                "y": 0
+            },
+            "children": [
+                {
+                    "data": [
+                        "M",
+                        "margin",
+                        0,
+                        "L",
+                        "margin",
+                        "parentHeight"
+                    ],
+                    "id": "margin line",
+                    "strokeColor": "#555555",
+                    "strokeWidth": 2,
+                    "type": "path"
+                }
+            ],
+            "id": "margin",
+            "repeat": {
+                "rows": "down"
+            },
+            "type": "group"
+        },
+        {
+            "data": [
+                "M",
+                "templateWidth - margin * 2",
+                "gap",
+                "L",
+                "templateWidth - margin / 2",
+                "gap",
+                "L",
+                "templateWidth - margin / 2",
+                "gap * 2",
+                "L",
+                "templateWidth - margin * 2",
+                "gap * 2",
+                "Z"
+            ],
+            "fillColor": "#40000000",
+            "id": "date box",
+            "strokeColor": null,
+            "type": "path"
+        },
+        {
+            "color": "#000000",
+            "fontSize": 32,
+            "id": "title",
+            "position": {
+                "x": "margin",
+                "y": "gap * 2"
+            },
+            "text": "Notes",
+            "type": "text"
+        }
+    ],
+    "name": "Ruled with margin",
+    "orientation": "portrait",
+    "templateVersion": "1.0.0"
+}
