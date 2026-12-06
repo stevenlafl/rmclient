@@ -95,7 +95,8 @@ check() {
   set -e
   [[ $code -eq 2 ]] || { echo "packed rmclient did not start (exit $code)" >&2; exit 1; }
   local path="$dir/$lib"
-  [[ $os == windows ]] && path=$(cygpath -w "$path")
+  # Git Bash's own pwd -W: check runs with only Windows' folders on PATH, so no cygpath.
+  [[ $os == windows ]] && path="$(cd "$dir" && pwd -W)/$lib"
   "$py" -c 'import ctypes, sys; l = ctypes.CDLL(sys.argv[1]); l.FPDF_InitLibrary(); l.FPDF_DestroyLibrary(); print("packed pdfium loads")' "$path"
 }
 
@@ -177,7 +178,10 @@ case $os in
 </plist>
 PLIST
     for f in rmclient rm_recover libpdfium.dylib; do otool -L "$app/Contents/MacOS/$f"; done
-    codesign -dv "$app/Contents/MacOS/libpdfium.dylib" 2>&1 | sed -n 's/^Signature=/libpdfium.dylib signature: /p'
+    # pdfium's arm64 dylib is ad-hoc signed (arm64 Macs load nothing unsigned); its x64 one is
+    # not, which Intel Macs allow. check's load shows either way.
+    sig=$(codesign -dv "$app/Contents/MacOS/libpdfium.dylib" 2>&1 | sed -n 's/^Signature=//p' || true)
+    echo "libpdfium.dylib signature: ${sig:-none}"
     check "$app/Contents/MacOS" libpdfium.dylib
     ditto -c -k --keepParent "$app" "$out/$name"
     dmg="rmclient-$version-macos-$arch.dmg"
